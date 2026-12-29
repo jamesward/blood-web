@@ -51,9 +51,9 @@ WASM built with `blood 0.0.26` and `--opt z`, without `wasm-opt`:
 
 | Module | Raw | Gzip (-9) | Brotli (-11) |
 | --- | ---: | ---: | ---: |
-| `counter.wasm` | 119,111 B | 45,920 B | **38,681 B** |
-| `todo.wasm` (keyed list, forms, child component) | 141,208 B | 53,847 B | **45,536 B** |
-| `crud.wasm` (router, auth, forms, 1k-row list) | 211,057 B | 87,968 B | **75,203 B** |
+| `counter.wasm` | 119,180 B | 45,974 B | **38,816 B** |
+| `todo.wasm` (keyed list, forms, child component) | 141,285 B | 53,916 B | **45,599 B** |
+| `crud.wasm` (router, auth, forms, 1k-row list) | 216,988 B | 90,052 B | **77,212 B** |
 
 About 38 KiB of Brotli is the floor for a `View` island (allocator, view builder, and reconciler); islands on a page can share one module, so the floor is paid once. Keep `View` as the default for general UI, SSR, and hydration. For tiny standalone islands (~20 KiB Brotli) or large flat keyed lists, `pkg/web/slots.blood` and `pkg/web/slot_list.blood` (`TplBuilder`, `SlotTpl`, `SlotHost`, `SlotList`, `SlotBranch`) provide a low-level, VDOM-free escape hatch using explicit typed slot handles.
 
