@@ -88,7 +88,7 @@ const EVENTS = {
   1: "click", 2: "input", 3: "submit", 4: "change", 5: "keydown", 6: "focus", 7: "blur",
   8: "keyup", 9: "pointerdown", 10: "pointermove", 11: "pointerup", 12: "pointercancel",
   13: "pointerenter", 14: "pointerleave", 15: "lostpointercapture", 16: "wheel",
-  17: "scroll", 18: "copy", 19: "select",
+  17: "scroll", 18: "copy", 19: "select", 20: "dblclick", 21: "contextmenu",
 };
 const CAPTURE_EVENTS = new Set([6, 7, 13, 14, 17]);
 const RAW_TEXT_TAG = /^(textarea|title|option|style|script)$/i;
@@ -114,7 +114,7 @@ function modBits(ev) {
 
 function eventPayload(kind, ev, el) {
   const t = ev?.target;
-  if (kind === 1) return `${modBits(ev)},${num(ev?.button)}`;
+  if (kind === 1 || kind === 20) return `${modBits(ev)},${num(ev?.button)}`;
   if (kind === 2 || kind === 4) {
     if (t && t.type === "checkbox") return t.checked ? "1" : "0";
     return t && typeof t.value === "string" ? t.value : "";
@@ -125,7 +125,7 @@ function eventPayload(kind, ev, el) {
   if (kind === 3 && t && typeof FormData !== "undefined" && t.tagName === "FORM") {
     try { return new URLSearchParams(new FormData(t)).toString(); } catch { return ""; }
   }
-  if (kind >= 9 && kind <= 15) {
+  if ((kind >= 9 && kind <= 15) || kind === 21) {
     const cur = el || t;
     const rect = cur && typeof cur.getBoundingClientRect === "function"
       ? cur.getBoundingClientRect()

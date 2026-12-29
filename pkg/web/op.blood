@@ -71,6 +71,9 @@ pub const EVENT_WHEEL: u8 = 16u8
 pub const EVENT_SCROLL: u8 = 17u8
 pub const EVENT_COPY: u8 = 18u8
 pub const EVENT_SELECT: u8 = 19u8
+pub const EVENT_DBLCLICK: u8 = 20u8
+/// The context menu, as the right button or a long press opens it. Its payload is a pointer's.
+pub const EVENT_CONTEXTMENU: u8 = 21u8
 
 pub const CMD_RAF: u8 = 1u8
 pub const CMD_TIMEOUT: u8 = 2u8
