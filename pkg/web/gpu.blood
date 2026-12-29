@@ -55,6 +55,42 @@ pub const GPU_OP_BIND_ATTRIB_INSTANCED: u8 = 29u8
 pub const GPU_OP_DRAW_ARRAYS_INSTANCED: u8 = 30u8
 pub const GPU_OP_CREATE_TEXTURE_3D_R8: u8 = 31u8
 pub const GPU_OP_BIND_TEXTURE_3D: u8 = 32u8
+pub const GPU_OP_DEPTH: u8 = 33u8
+pub const GPU_OP_STENCIL: u8 = 34u8
+pub const GPU_OP_CLEAR_ALL: u8 = 35u8
+pub const GPU_OP_BIND_ATTRIB_TYPED: u8 = 36u8
+pub const GPU_OP_UNIFORM_3FV: u8 = 37u8
+
+/// What `clear_all` clears.
+pub const GPU_CLEAR_COLOR: u8 = 1u8
+pub const GPU_CLEAR_DEPTH: u8 = 2u8
+pub const GPU_CLEAR_STENCIL: u8 = 4u8
+
+/// The comparisons of `stencil`, as WebGL's `NEVER` to `ALWAYS`.
+pub const GPU_NEVER: u8 = 0u8
+pub const GPU_LESS: u8 = 1u8
+pub const GPU_EQUAL: u8 = 2u8
+pub const GPU_LEQUAL: u8 = 3u8
+pub const GPU_GREATER: u8 = 4u8
+pub const GPU_NOTEQUAL: u8 = 5u8
+pub const GPU_GEQUAL: u8 = 6u8
+pub const GPU_ALWAYS: u8 = 7u8
+
+/// What `stencil` does to the stencil buffer: WebGL's `KEEP`, `ZERO`, `REPLACE`, `INCR`, `DECR`,
+/// `INVERT`, `INCR_WRAP` and `DECR_WRAP`.
+pub const GPU_KEEP: u8 = 0u8
+pub const GPU_ZERO: u8 = 1u8
+pub const GPU_REPLACE: u8 = 2u8
+pub const GPU_INCR: u8 = 3u8
+pub const GPU_DECR: u8 = 4u8
+pub const GPU_INVERT: u8 = 5u8
+pub const GPU_INCR_WRAP: u8 = 6u8
+pub const GPU_DECR_WRAP: u8 = 7u8
+
+/// The types of `bind_attrib_typed`: 32-bit floats, and bytes as integers or scaled to 0..1.
+pub const GPU_FLOAT: u8 = 0u8
+pub const GPU_UNSIGNED_BYTE: u8 = 1u8
+pub const GPU_UNSIGNED_BYTE_NORMALIZED: u8 = 2u8
 
 /// Reusable batch encoder for `BWGL` v1 frames.
 pub struct GpuBuf {
@@ -358,6 +394,75 @@ pub fn GpuBuf.draw_arrays_instanced(mut b: GpuBuf, mode: u8, first: u32, count: 
     b.push_var(first)
     b.push_var(count)
     b.push_var(instances)
+    b.count += 1u32
+}
+
+/// How drawing uses the depth buffer.
+@derive(Copy, Eq, Show)
+pub enum GpuDepth {
+    /// Neither tests nor writes depth.
+    Off
+    /// Draws only what's nearer (`LESS`) than what's there, and keeps the depth that's there.
+    Test
+    /// Tests, and writes the depth of what it draws.
+    TestWrite
+}
+
+/// How drawing uses depth from now on. The canvas needs a depth buffer: `data-bw-gl="depth"` on it.
+pub fn GpuBuf.depth(mut b: GpuBuf, mode: GpuDepth) {
+    b.ops.push_byte(GPU_OP_DEPTH)
+    b.ops.push_byte(if mode == .Off { 0u8 } else { 1u8 })
+    b.ops.push_byte(if mode == .TestWrite { 1u8 } else { 0u8 })
+    b.count += 1u32
+}
+
+/// What the stencil buffer does, the same for front and back faces but where the depth test
+/// passes: `func` and `ref` against the buffer's value, and `front_pass` or `back_pass` written
+/// where both tests pass. The canvas needs a stencil buffer: `data-bw-gl="stencil"` on it.
+pub fn GpuBuf.stencil(mut b: GpuBuf, on: bool, func: u8, ref: u32, fail: u8, depth_fail: u8, front_pass: u8, back_pass: u8) {
+    b.ops.push_byte(GPU_OP_STENCIL)
+    b.ops.push_byte(if on { 1u8 } else { 0u8 })
+    b.ops.push_byte(func)
+    b.push_var(ref)
+    b.ops.push_byte(fail)
+    b.ops.push_byte(depth_fail)
+    b.ops.push_byte(front_pass)
+    b.ops.push_byte(back_pass)
+    b.count += 1u32
+}
+
+/// Clears the buffers that `what` names (`GPU_CLEAR_COLOR`, `GPU_CLEAR_DEPTH`, `GPU_CLEAR_STENCIL`),
+/// the colour to `(r, g, blue, a)`, depth to 1 and stencil to 0.
+pub fn GpuBuf.clear_all(mut b: GpuBuf, what: u8, r: f32, g: f32, blue: f32, a: f32) {
+    b.ops.push_byte(GPU_OP_CLEAR_ALL)
+    b.ops.push_byte(what)
+    b.push_f32(r)
+    b.push_f32(g)
+    b.push_f32(blue)
+    b.push_f32(a)
+    b.count += 1u32
+}
+
+/// `bind_attrib_instanced` for an attribute of `kind` (`GPU_FLOAT`, `GPU_UNSIGNED_BYTE`,
+/// `GPU_UNSIGNED_BYTE_NORMALIZED`); `divisor` 0 for one per vertex.
+pub fn GpuBuf.bind_attrib_typed(mut b: GpuBuf, buf_id: u32, loc: u32, size: u32, kind: u8, stride_bytes: u32, offset_bytes: u32, divisor: u32) {
+    b.ops.push_byte(GPU_OP_BIND_ATTRIB_TYPED)
+    b.push_var(buf_id)
+    b.push_var(loc)
+    b.push_var(size)
+    b.ops.push_byte(kind)
+    b.push_var(stride_bytes)
+    b.push_var(offset_bytes)
+    b.push_var(divisor)
+    b.count += 1u32
+}
+
+/// A `vec3` array uniform, three numbers each.
+pub fn GpuBuf.uniform_3fv(mut b: GpuBuf, name: str, vals: [f32]) {
+    b.ops.push_byte(GPU_OP_UNIFORM_3FV)
+    b.push_str_ref(name)
+    b.push_var(vals.len().to_u32())
+    for x in vals { b.push_f32(x) }
     b.count += 1u32
 }
 

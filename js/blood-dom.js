@@ -39,6 +39,7 @@ const HOST_MEASURE_ALL = 22;
 const HOST_WINDOW_INTERACT = 23;
 const HOST_TEXT_WORDS = 24;
 const HOST_SSE = 25;
+const HOST_FETCH_BYTES = 26;
 
 const TRAP_NAMES = [
   "", "integer_overflow", "division_by_zero", "shift_out_of_bounds", "bounds_check",
@@ -1639,6 +1640,27 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       }
       case 35: { // CMD_TEXT_WORDS
         runTextWords(reqId, td.decode(payload));
+        return;
+      }
+      case 37: { // CMD_FETCH_BYTES: GET, and the body as it came, after a 2-byte status
+        const url = td.decode(payload);
+        const fetchFn = win?.fetch || (typeof fetch !== "undefined" ? fetch : undefined);
+        if (!fetchFn) { notify(HOST_FETCH_ERR, reqId, "fetch unavailable"); return; }
+        const ctl = typeof AbortController === "function" ? new AbortController() : null;
+        if (ctl) fetches.set(reqId, ctl);
+        Promise.resolve(fetchFn.call(win || globalThis, url, ctl ? { signal: ctl.signal } : {}))
+          .then(async (res) => {
+            const body = new Uint8Array(await res.arrayBuffer());
+            const out = new Uint8Array(body.byteLength + 2);
+            out[0] = res.status & 255; out[1] = (res.status >> 8) & 255;
+            out.set(body, 2);
+            if (ctl) fetches.delete(reqId);
+            if (!closed) notify(HOST_FETCH_BYTES, reqId, out);
+          })
+          .catch((err) => {
+            if (ctl) fetches.delete(reqId);
+            if (!closed) notify(HOST_FETCH_ERR, reqId, String(err?.message || err));
+          });
         return;
       }
       case 36: { // CMD_EVENT_SOURCE: `url\nevent,event` opens, empty closes

@@ -44,6 +44,10 @@ pub fn Cmds.timeout<Msg>(mut c: Cmds<Msg>, req_id: u32, ms: u32) {
     c.push_host_str(CMD_TIMEOUT, req_id, payload)
 }
 
+/// GETs `url` and answers its body as bytes, untouched: `HostEvent.FetchBytes` from
+/// `HostEvent.decode_raw`, or `FetchErr`.
+pub fn Cmds.fetch_bytes<Msg>(mut c: Cmds<Msg>, req_id: u32, url: str) { c.push_host_str(CMD_FETCH_BYTES, req_id, url) }
+
 pub fn Cmds.fetch_get<Msg>(mut c: Cmds<Msg>, req_id: u32, url: str) {
     c.fetch_req(req_id, "GET", url, "")
 }
@@ -628,8 +632,22 @@ pub enum HostEvent {
     TextWords(u32, str)
     /// An event of the stream that `Cmds.listen` opened, or its `open` or `error` (`sse.blood`).
     Sse(u32, SseEvent)
+    /// The answer to `Cmds.fetch_bytes`: its status and body as they came (`HostEvent.decode_raw`).
+    FetchBytes(u32, u32, Vec<u8>)
     /// `kind`, `req_id`, and raw payload of a notification this build does not know.
     Unknown(u32, u32, str)
+}
+
+/// `decode` of what `bw_notify` got as it came: binary answers (`HOST_FETCH_BYTES`) whole, the
+/// others as text.
+pub fn HostEvent.decode_raw(kind: u32, req_id: u32, payload: [u8]) -> HostEvent {
+    if kind == HOST_FETCH_BYTES.to_u32() {
+        // A status of two bytes, little-endian, and then the body.
+        if payload.len() < 2 { return HostEvent.FetchErr(req_id, "no status") }
+        let status = payload[0].to_u32() | (payload[1].to_u32() << 8u32)
+        return HostEvent.FetchBytes(req_id, status, payload[2..].to_vec())
+    }
+    HostEvent.decode(kind, req_id, std.text.from_utf8_lossy(payload))
 }
 
 pub fn HostEvent.decode(kind: u32, req_id: u32, payload: str) -> HostEvent {

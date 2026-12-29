@@ -421,3 +421,30 @@ test "server-sent events: the command opens and closes a stream, and its events 
     assert web.HostEvent.decode(web.HOST_SSE.to_u32(), 7u32, "\terror\n2") == web.HostEvent.Sse(7u32, .Failed { state: .Closed })
     assert web.HostEvent.decode(web.HOST_SSE.to_u32(), 7u32, "\terror\n0") == web.HostEvent.Sse(7u32, .Failed { state: .Connecting })
 }
+
+test "gpu: depth, stencil, clearing all, typed attributes and vec3 arrays encode" {
+    let b = web.GpuBuf.new()
+    b.depth(.TestWrite)
+    b.stencil(true, web.GPU_ALWAYS, 1u32, web.GPU_KEEP, web.GPU_KEEP, web.GPU_ZERO, web.GPU_REPLACE)
+    b.clear_all(web.GPU_CLEAR_COLOR | web.GPU_CLEAR_DEPTH | web.GPU_CLEAR_STENCIL, 0.0, 0.0, 0.0, 0.0)
+    b.bind_attrib_typed(3u32, 2u32, 1u32, web.GPU_UNSIGNED_BYTE, 0u32, 0u32, 0u32)
+    b.uniform_3fv("colors", [1.0, 0.5, 0.25])
+    let bytes = b.to_vec()
+    // After the 16-byte header: each op and its operands.
+    assert bytes[16] == web.GPU_OP_DEPTH && bytes[17] == 1u8 && bytes[18] == 1u8
+    assert bytes[19] == web.GPU_OP_STENCIL && bytes[20] == 1u8 && bytes[21] == web.GPU_ALWAYS && bytes[22] == 1u8 && bytes[25] == web.GPU_ZERO && bytes[26] == web.GPU_REPLACE
+    assert bytes[27] == web.GPU_OP_CLEAR_ALL && bytes[28] == 7u8
+    assert bytes[45] == web.GPU_OP_BIND_ATTRIB_TYPED && bytes[46] == 3u8 && bytes[47] == 2u8 && bytes[48] == 1u8 && bytes[49] == web.GPU_UNSIGNED_BYTE
+    assert bytes[53] == web.GPU_OP_UNIFORM_3FV
+}
+
+test "fetch_bytes: a GET whose body comes back as it came" {
+    let c = web.Cmds.new<u8>()
+    c.fetch_bytes(9u32, "/m/1/2/model.stl")
+    assert c.host[0].kind == web.CMD_FETCH_BYTES && std.text.from_utf8_lossy(c.host[0].payload) == "/m/1/2/model.stl"
+    let raw: Vec<u8> = [200u8, 0u8, 0u8, 255u8, 128u8]
+    assert web.HostEvent.decode_raw(web.HOST_FETCH_BYTES.to_u32(), 9u32, raw) == web.HostEvent.FetchBytes(9u32, 200u32, [0u8, 255u8, 128u8])
+    let missing: Vec<u8> = [148u8, 1u8]
+    assert web.HostEvent.decode_raw(web.HOST_FETCH_BYTES.to_u32(), 9u32, missing) == web.HostEvent.FetchBytes(9u32, 404u32, [])
+    assert web.HostEvent.decode_raw(web.HOST_TIMEOUT.to_u32(), 4u32, std.bytes.of_str("").view_of()) == web.HostEvent.Timeout(4u32)
+}
