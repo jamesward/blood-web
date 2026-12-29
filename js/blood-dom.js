@@ -38,10 +38,10 @@ const HOST_CLOCK = 21;
 const HOST_MEASURE_ALL = 22;
 const HOST_WINDOW_INTERACT = 23;
 const HOST_TEXT_WORDS = 24;
-const HOST_SSE = 25;
-const HOST_FETCH_BYTES = 26;
-const HOST_WORKER = 27;
-const HOST_AGENT = 28;
+const HOST_SSE = 26;
+const HOST_FETCH_BYTES = 27;
+const HOST_WORKER = 28;
+const HOST_AGENT = 29;
 
 const TRAP_NAMES = [
   "", "integer_overflow", "division_by_zero", "shift_out_of_bounds", "bounds_check",
@@ -89,7 +89,7 @@ const EVENTS = {
   1: "click", 2: "input", 3: "submit", 4: "change", 5: "keydown", 6: "focus", 7: "blur",
   8: "keyup", 9: "pointerdown", 10: "pointermove", 11: "pointerup", 12: "pointercancel",
   13: "pointerenter", 14: "pointerleave", 15: "lostpointercapture", 16: "wheel",
-  17: "scroll", 18: "copy", 19: "select", 20: "dblclick", 21: "contextmenu",
+  17: "scroll", 18: "copy", 19: "select", 21: "dblclick", 22: "contextmenu",
 };
 const CAPTURE_EVENTS = new Set([6, 7, 13, 14, 17]);
 const RAW_TEXT_TAG = /^(textarea|title|option|style|script)$/i;
@@ -1672,7 +1672,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         runTextWords(reqId, td.decode(payload));
         return;
       }
-      case 37: { // CMD_FETCH_BYTES: GET, and the body as it came, after a 2-byte status
+      case 39: { // CMD_FETCH_BYTES: GET, and the body as it came, after a 2-byte status
         const url = td.decode(payload);
         const fetchFn = win?.fetch || (typeof fetch !== "undefined" ? fetch : undefined);
         if (!fetchFn) { notify(HOST_FETCH_ERR, reqId, "fetch unavailable"); return; }
@@ -1693,7 +1693,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
           });
         return;
       }
-      case 38: { // CMD_WORKER_START: the worker's URL
+      case 40: { // CMD_WORKER_START: the worker's URL
         const old = workers.get(reqId);
         if (old) { workers.delete(reqId); try { old.terminate(); } catch {} }
         const W = win?.Worker || (typeof Worker !== "undefined" ? Worker : undefined);
@@ -1708,7 +1708,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         };
         return;
       }
-      case 39: { // CMD_WORKER_POST: u32 head length, `field\njson`, then the bytes
+      case 41: { // CMD_WORKER_POST: u32 head length, `field\njson`, then the bytes
         const w = workers.get(reqId);
         if (!w || payload.byteLength < 4) return;
         const n = payload[0] | (payload[1] << 8) | (payload[2] << 16) | (payload[3] << 24);
@@ -1724,25 +1724,25 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         } else w.postMessage(msg);
         return;
       }
-      case 40: { // CMD_WORKER_STOP
+      case 42: { // CMD_WORKER_STOP
         const w = workers.get(reqId);
         if (w) { workers.delete(reqId); try { w.terminate(); } catch {} }
         return;
       }
-      case 41: { // CMD_REVOKE_URL
+      case 43: { // CMD_REVOKE_URL
         try { URL.revokeObjectURL(td.decode(payload)); } catch {}
         return;
       }
-      case 42: { // CMD_GO
+      case 44: { // CMD_GO
         try { win?.location?.assign?.(td.decode(payload)); } catch {}
         return;
       }
-      case 43: { // CMD_AGENT
+      case 45: { // CMD_AGENT
         const n = win?.navigator;
         notify(HOST_AGENT, reqId, `${num(n?.maxTouchPoints)}\t${n?.userAgent || ""}`);
         return;
       }
-      case 36: { // CMD_EVENT_SOURCE: `url\nevent,event` opens, empty closes
+      case 38: { // CMD_EVENT_SOURCE: `url\nevent,event` opens, empty closes
         const s = td.decode(payload);
         const old = streams.get(reqId);
         if (old) { streams.delete(reqId); try { old.close(); } catch {} }
