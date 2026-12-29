@@ -116,6 +116,8 @@ pub const CMD_WORKER_START: u8 = 38u8
 pub const CMD_WORKER_POST: u8 = 39u8
 pub const CMD_WORKER_STOP: u8 = 40u8
 pub const CMD_REVOKE_URL: u8 = 41u8
+pub const CMD_GO: u8 = 42u8
+pub const CMD_AGENT: u8 = 43u8
 
 /// Encoder-only `HostCmd` kind (see `OpBuf.cmd_bytes`); it never reaches the wire.
 pub const CMD_BIN_PREFIX: u8 = 0u8
@@ -147,6 +149,7 @@ pub const HOST_TEXT_WORDS: u8 = 24u8
 pub const HOST_SSE: u8 = 25u8
 pub const HOST_FETCH_BYTES: u8 = 26u8
 pub const HOST_WORKER: u8 = 27u8
+pub const HOST_AGENT: u8 = 28u8
 
 /// Reusable batch encoder for `BWOP` v1 frames.
 pub struct OpBuf {

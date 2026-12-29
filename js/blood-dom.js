@@ -41,6 +41,7 @@ const HOST_TEXT_WORDS = 24;
 const HOST_SSE = 25;
 const HOST_FETCH_BYTES = 26;
 const HOST_WORKER = 27;
+const HOST_AGENT = 28;
 
 const TRAP_NAMES = [
   "", "integer_overflow", "division_by_zero", "shift_out_of_bounds", "bounds_check",
@@ -1730,6 +1731,15 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       }
       case 41: { // CMD_REVOKE_URL
         try { URL.revokeObjectURL(td.decode(payload)); } catch {}
+        return;
+      }
+      case 42: { // CMD_GO
+        try { win?.location?.assign?.(td.decode(payload)); } catch {}
+        return;
+      }
+      case 43: { // CMD_AGENT
+        const n = win?.navigator;
+        notify(HOST_AGENT, reqId, `${num(n?.maxTouchPoints)}\t${n?.userAgent || ""}`);
         return;
       }
       case 36: { // CMD_EVENT_SOURCE: `url\nevent,event` opens, empty closes
