@@ -649,8 +649,6 @@ pub enum HostEvent {
     MeasureAll(u32, str)
     WindowInteract(u32, str)
     TextWords(u32, str)
-    /// An event of the stream that `Cmds.listen` opened, or its `open` or `error` (`sse.blood`).
-    Sse(u32, SseEvent)
     /// The answer to `Cmds.fetch_bytes`: its status and body as they came (`HostEvent.decode_raw`).
     FetchBytes(u32, u32, Vec<u8>)
     /// A message from the worker that `Cmds.worker_start` started (`worker.blood`), from `decode_raw`.
@@ -701,7 +699,6 @@ pub fn HostEvent.decode(kind: u32, req_id: u32, payload: str) -> HostEvent {
         HOST_MEASURE_ALL => HostEvent.MeasureAll(req_id, payload.clone()),
         HOST_WINDOW_INTERACT => HostEvent.WindowInteract(req_id, payload.clone()),
         HOST_TEXT_WORDS => HostEvent.TextWords(req_id, payload.clone()),
-        HOST_SSE => HostEvent.Sse(req_id, SseEvent.parse(payload)),
         HOST_AGENT => HostEvent.Agent(req_id, AgentEvent.parse(payload)),
         _ => HostEvent.Unknown(kind, req_id, payload.clone()),
     }

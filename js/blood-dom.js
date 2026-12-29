@@ -38,7 +38,6 @@ const HOST_CLOCK = 21;
 const HOST_MEASURE_ALL = 22;
 const HOST_WINDOW_INTERACT = 23;
 const HOST_TEXT_WORDS = 24;
-const HOST_SSE = 26;
 const HOST_FETCH_BYTES = 27;
 const HOST_WORKER = 28;
 const HOST_AGENT = 29;
@@ -943,7 +942,6 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
   const cleanups = [];
   const subs = new Set();
   const gpuCanvases = new Map(); // selector -> WeakRef(canvas)
-  const streams = new Map(); // reqId -> EventSource
   const workers = new Map(); // reqId -> Worker
 
   const setT = (fn, ms) => (win && typeof win.setTimeout === "function" ? win.setTimeout(fn, ms) : setTimeout(fn, ms));
@@ -1742,29 +1740,6 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         notify(HOST_AGENT, reqId, `${num(n?.maxTouchPoints)}\t${n?.userAgent || ""}`);
         return;
       }
-      case 38: { // CMD_EVENT_SOURCE: `url\nevent,event` opens, empty closes
-        const s = td.decode(payload);
-        const old = streams.get(reqId);
-        if (old) { streams.delete(reqId); try { old.close(); } catch {} }
-        const i = s.indexOf("\n");
-        const url = i < 0 ? s : s.slice(0, i);
-        if (!url) return;
-        const ES = win?.EventSource || (typeof EventSource !== "undefined" ? EventSource : undefined);
-        if (!ES) { notify(HOST_SSE, reqId, "\terror\n2"); return; }
-        const es = new ES(url);
-        streams.set(reqId, es);
-        const names = (i < 0 ? "" : s.slice(i + 1)).split(",").filter(Boolean);
-        for (const name of names.length ? names : ["message"]) {
-          es.addEventListener(name, (e) => { if (!closed && streams.get(reqId) === es) notify(HOST_SSE, reqId, `${name}\n${e.data ?? ""}`); });
-        }
-        es.onopen = () => { if (!closed && streams.get(reqId) === es) notify(HOST_SSE, reqId, "\topen"); };
-        es.onerror = () => {
-          if (closed || streams.get(reqId) !== es) return;
-          if (es.readyState === 2) streams.delete(reqId);
-          notify(HOST_SSE, reqId, `\terror\n${es.readyState}`);
-        };
-        return;
-      }
       default:
         return;
     }
@@ -1806,8 +1781,6 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
     timeoutIds.clear();
     for (const ctl of fetches.values()) { try { ctl.abort(); } catch {} }
     fetches.clear();
-    for (const es of streams.values()) { try { es.close(); } catch {} }
-    streams.clear();
     for (const w of workers.values()) { try { w.terminate(); } catch {} }
     workers.clear();
     for (const ob of observers) {

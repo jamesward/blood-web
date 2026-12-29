@@ -24,7 +24,6 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 | Browser graphics and audio | Canvas 2D, WebGL2, Web Audio, and `AudioWorklet` command buffers |
 | Edge handler | Cloudflare Worker adapter (`web.WorkerReq` / `WorkerAction`) |
 | Pure SPA | `bw_mount` with a keyed reconciler |
-| Server-sent events | `Cmds.listen(req_id, url, events)` opens an `EventSource` in the browser; each named event, and its `open` and `error`, arrive as `HostEvent.Sse`. `Cmds.unlisten` ends it, and so does the island closing |
 
 **Early or partial.** These are helpers with unit tests. You bring the server:
 
@@ -40,7 +39,7 @@ JS measured Dec 29, 2026:
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` | Tier 1 and up | 44,182 B | 15,583 B | **13,997 B** |
+| `blood-dom.min.js` | Tier 1 and up | 43,505 B | 15,390 B | **13,754 B** |
 | `blood-canvas2d.min.js` | Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
 | `blood-gpu.min.js` | WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
 | `blood-audio.min.js` | Web Audio | 11,966 B | 4,342 B | **3,966 B** |
@@ -73,7 +72,6 @@ About 38 KiB of Brotli is the floor for a `View` island (allocator, view builder
   - `island.blood`, `cmd.blood` — `IslandHost<State, Msg>`, typed host commands (fetch, history, focus, timers), and event parsers
   - `safe.blood`, `route.blood` — `SafeHtml`, `SafeUrl`, URL and attribute checks, `Router`, forms, and `check_csrf`
   - `doc.blood`, `stream.blood`, `worker.blood` — documents and SEO, streaming and SSE helpers, Worker protocol
-  - `sse.blood` — `Cmds.listen` and `SseEvent`, server-sent events for islands that run in the browser
   - `canvas2d.blood`, `gpu.blood`, `audio.blood` — command buffers for the matching `js/` files
 - `pkg/web_build/` — static site builder, plus `rewrite_css_urls` for bundled stylesheets
 - `js/` — the runtime, its tests, and `serve.mjs` for local previews
