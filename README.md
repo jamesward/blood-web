@@ -70,6 +70,8 @@ About 38 KiB of Brotli is the floor for a `View` island (allocator, view builder
   - `view.blood`, `html.blood` — `View<Msg>`, HTML and SVG helpers, `Cell`, islands, Tier 1 client ops
   - `diff.blood`, `op.blood` — HTML rendering, keyed `Reconciler<Msg>`, and the `BWOP` binary patch format
   - `island.blood`, `cmd.blood` — `IslandHost<State, Msg>`, typed host commands (fetch, history, focus, timers), and event parsers
+  - `fetch_bytes.blood` — `Cmds.fetch_bytes` and `HostEvent.decode_raw`, binary fetches
+  - `agent.blood` — `Cmds.go` and `Cmds.agent`, leaving the page and what the browser is
   - `safe.blood`, `route.blood` — `SafeHtml`, `SafeUrl`, URL and attribute checks, `Router`, forms, and `check_csrf`
   - `doc.blood`, `stream.blood`, `worker.blood` — documents and SEO, streaming and SSE helpers, Worker protocol
   - `canvas2d.blood`, `gpu.blood`, `audio.blood` — command buffers for the matching `js/` files

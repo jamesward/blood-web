@@ -1,0 +1,21 @@
+/// Leaving the page, and what the browser is: `Cmds.go`, `Cmds.agent` and `AgentEvent`.
+namespace web
+
+/// Leaves the page for `url`, as a link would: another page, or an app's scheme.
+pub fn Cmds.go<Msg>(mut c: Cmds<Msg>, url: str) { c.push_host_str(CMD_GO, 0u32, url) }
+
+/// Asks for the browser's user agent and how many touch points it has: `HostEvent.Agent`.
+pub fn Cmds.agent<Msg>(mut c: Cmds<Msg>, req_id: u32) { c.push_host_str(CMD_AGENT, req_id, "") }
+
+/// What the browser says it is.
+@derive(Eq, Show)
+pub struct AgentEvent {
+    pub user_agent: str
+    pub touch_points: u32
+}
+
+/// Payload: `touch points\tuser agent`.
+pub fn AgentEvent.parse(s: str) -> AgentEvent {
+    let parts = s.split("\t")
+    AgentEvent { touch_points: cmd_u32(parts[0]), user_agent: if parts.len() > 1 { std.text.join(parts[1..].to_vec(), "\t") } else { "" } }
+}

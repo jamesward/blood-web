@@ -1,0 +1,19 @@
+/// Binary fetches: `Cmds.fetch_bytes`, whose answer `HostEvent.decode_raw` decodes.
+namespace web
+
+/// GETs `url` and answers its body as bytes, untouched: `HostEvent.FetchBytes` from
+/// `HostEvent.decode_raw`, or `FetchErr`.
+pub fn Cmds.fetch_bytes<Msg>(mut c: Cmds<Msg>, req_id: u32, url: str) { c.push_host_str(CMD_FETCH_BYTES, req_id, url) }
+
+/// `decode` of what `bw_notify` got as it came: binary answers (`HOST_FETCH_BYTES`, `HOST_WORKER`)
+/// whole, the others as text.
+pub fn HostEvent.decode_raw(kind: u32, req_id: u32, payload: [u8]) -> HostEvent {
+    if kind == HOST_FETCH_BYTES.to_u32() {
+        // A status of two bytes, little-endian, and then the body.
+        if payload.len() < 2 { return HostEvent.FetchErr(req_id, "no status") }
+        let status = payload[0].to_u32() | (payload[1].to_u32() << 8u32)
+        return HostEvent.FetchBytes(req_id, status, payload[2..].to_vec())
+    }
+    if kind == HOST_WORKER.to_u32() { return HostEvent.Worker(req_id, WorkerMessage.parse(payload)) }
+    HostEvent.decode(kind, req_id, std.text.from_utf8_lossy(payload))
+}
