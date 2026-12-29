@@ -409,3 +409,15 @@ test "Cmds.set_attr_sel refuses unsafe attributes and URLs" {
     assert std.text.from_utf8_lossy(cmds.host[0].payload) == "#a\nhref\nhttps://example.com/docs"
     assert std.text.from_utf8_lossy(cmds.host[1].payload) == "#a\ndata-state\nopen"
 }
+
+test "server-sent events: the command opens and closes a stream, and its events decode" {
+    let c = web.Cmds.new<u8>()
+    c.listen(7u32, "/m/1/events?pass=x", ["changed", "now"])
+    c.unlisten(7u32)
+    assert c.host.len() == 2 && c.host[0].kind == web.CMD_EVENT_SOURCE && c.host[0].req_id == 7u32
+    assert std.text.from_utf8_lossy(c.host[0].payload) == "/m/1/events?pass=x\nchanged,now" && c.host[1].payload.is_empty()
+    assert web.HostEvent.decode(web.HOST_SSE.to_u32(), 7u32, "now\n{\"said\":\"Hm\"}\nmore") == web.HostEvent.Sse(7u32, .Message { event: "now", data: "{\"said\":\"Hm\"}\nmore" })
+    assert web.HostEvent.decode(web.HOST_SSE.to_u32(), 7u32, "\topen") == web.HostEvent.Sse(7u32, .Opened)
+    assert web.HostEvent.decode(web.HOST_SSE.to_u32(), 7u32, "\terror\n2") == web.HostEvent.Sse(7u32, .Failed { state: .Closed })
+    assert web.HostEvent.decode(web.HOST_SSE.to_u32(), 7u32, "\terror\n0") == web.HostEvent.Sse(7u32, .Failed { state: .Connecting })
+}
