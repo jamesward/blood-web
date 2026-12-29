@@ -1,0 +1,7 @@
+/// The browser runtime (`js/*.min.js`) as Blood strings, for servers that serve it themselves.
+Package {
+    name: "web_js"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+}

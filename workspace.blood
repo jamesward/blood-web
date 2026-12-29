@@ -2,6 +2,7 @@ Workspace {
     members: [
         "pkg/web",
         "pkg/web_build",
+        "pkg/web_js",
         "examples/counter",
         "examples/todo",
         "examples/crud",
@@ -16,6 +17,7 @@ Workspace {
     default: [
         "pkg/web",
         "pkg/web_build",
+        "pkg/web_js",
         "examples/counter",
         "examples/todo",
         "examples/crud",
