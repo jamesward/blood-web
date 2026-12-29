@@ -40,6 +40,7 @@ const HOST_WINDOW_INTERACT = 23;
 const HOST_TEXT_WORDS = 24;
 const HOST_SSE = 25;
 const HOST_FETCH_BYTES = 26;
+const HOST_WORKER = 27;
 
 const TRAP_NAMES = [
   "", "integer_overflow", "division_by_zero", "shift_out_of_bounds", "bounds_check",
@@ -853,6 +854,33 @@ async function acquireInstance(srcOrBytes) {
 }
 
 // Resolves to null, leaving `root` untouched, when `signal` aborts before the module is ready.
+// A worker's message for an island: its JSON with each ArrayBuffer or typed array as
+// {"at", "len"} in the bytes that follow, and each Blob as an object URL, {"url", "size"}.
+function workerPayload(data) {
+  const parts = [];
+  let total = 0;
+  const walk = (v) => {
+    if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+      const b = v instanceof ArrayBuffer ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+      const at = total;
+      parts.push(b);
+      total += b.byteLength;
+      return { at, len: b.byteLength };
+    }
+    if (typeof Blob !== "undefined" && v instanceof Blob) return { url: URL.createObjectURL(v), size: v.size };
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === "object") { const o = {}; for (const k of Object.keys(v)) o[k] = walk(v[k]); return o; }
+    return v;
+  };
+  const json = new TextEncoder().encode(JSON.stringify(walk(data) ?? null));
+  const out = new Uint8Array(4 + json.byteLength + total);
+  new DataView(out.buffer).setUint32(0, json.byteLength, true);
+  out.set(json, 4);
+  let at = 4 + json.byteLength;
+  for (const b of parts) { out.set(b, at); at += b.byteLength; }
+  return out;
+}
+
 export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resume = false, doc, initialOutCap = 4096, signal } = {}) {
   const { ex, release } = await acquireInstance(srcOrBytes);
   if (signal?.aborted) { release(); return null; }
@@ -915,6 +943,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
   const subs = new Set();
   const gpuCanvases = new Map(); // selector -> WeakRef(canvas)
   const streams = new Map(); // reqId -> EventSource
+  const workers = new Map(); // reqId -> Worker
 
   const setT = (fn, ms) => (win && typeof win.setTimeout === "function" ? win.setTimeout(fn, ms) : setTimeout(fn, ms));
   const clrT = (id) => { if (win && typeof win.clearTimeout === "function") win.clearTimeout(id); else clearTimeout(id); };
@@ -1663,6 +1692,46 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
           });
         return;
       }
+      case 38: { // CMD_WORKER_START: the worker's URL
+        const old = workers.get(reqId);
+        if (old) { workers.delete(reqId); try { old.terminate(); } catch {} }
+        const W = win?.Worker || (typeof Worker !== "undefined" ? Worker : undefined);
+        if (!W) { notify(HOST_WORKER, reqId, workerPayload({ error: "Workers are unavailable here." })); return; }
+        let w;
+        try { w = new W(td.decode(payload)); } catch (err) { notify(HOST_WORKER, reqId, workerPayload({ error: String(err?.message || err) })); return; }
+        workers.set(reqId, w);
+        w.onmessage = (e) => { if (!closed && workers.get(reqId) === w) notify(HOST_WORKER, reqId, workerPayload(e.data)); };
+        w.onerror = (e) => {
+          e?.preventDefault?.();
+          if (!closed && workers.get(reqId) === w) notify(HOST_WORKER, reqId, workerPayload({ error: String(e?.message || "The worker failed.") }));
+        };
+        return;
+      }
+      case 39: { // CMD_WORKER_POST: u32 head length, `field\njson`, then the bytes
+        const w = workers.get(reqId);
+        if (!w || payload.byteLength < 4) return;
+        const n = payload[0] | (payload[1] << 8) | (payload[2] << 16) | (payload[3] << 24);
+        const head = td.decode(payload.subarray(4, 4 + n));
+        const i = head.indexOf("\n");
+        const field = i < 0 ? "" : head.slice(0, i);
+        let msg;
+        try { msg = JSON.parse(i < 0 ? head : head.slice(i + 1)); } catch { return; }
+        if (field) {
+          const bytes = payload.slice(4 + n);
+          msg[field] = bytes.buffer;
+          w.postMessage(msg, [bytes.buffer]);
+        } else w.postMessage(msg);
+        return;
+      }
+      case 40: { // CMD_WORKER_STOP
+        const w = workers.get(reqId);
+        if (w) { workers.delete(reqId); try { w.terminate(); } catch {} }
+        return;
+      }
+      case 41: { // CMD_REVOKE_URL
+        try { URL.revokeObjectURL(td.decode(payload)); } catch {}
+        return;
+      }
       case 36: { // CMD_EVENT_SOURCE: `url\nevent,event` opens, empty closes
         const s = td.decode(payload);
         const old = streams.get(reqId);
@@ -1729,6 +1798,8 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
     fetches.clear();
     for (const es of streams.values()) { try { es.close(); } catch {} }
     streams.clear();
+    for (const w of workers.values()) { try { w.terminate(); } catch {} }
+    workers.clear();
     for (const ob of observers) {
       try { ob.disconnect?.(); } catch {}
     }

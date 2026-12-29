@@ -1,0 +1,65 @@
+/// Web Workers: an island starts one, posts it a message, and hears its messages back.
+/// Payload formats here MUST match `js/blood-dom.js`.
+///
+/// A message to a worker is a JSON object, with bytes as an `ArrayBuffer` in one of its fields. A
+/// message from one is its JSON, in which each `ArrayBuffer` or typed array became
+/// `{"at": n, "len": n}`, a place in `WorkerMessage.bytes`, and each `Blob` an object URL,
+/// `{"url": "blob:…", "size": n}`, to give to a link and then to `Cmds.revoke_url`. A worker
+/// that fails sends `{"error": "…"}`.
+namespace web
+
+/// Starts a worker at `url` (same origin), known as `id` in its messages. Another start with the
+/// same `id` stops the one before; the island's close stops them all.
+pub fn Cmds.worker_start<Msg>(mut c: Cmds<Msg>, id: u32, url: str) { c.push_host_str(CMD_WORKER_START, id, url) }
+
+/// Posts the JSON object `json` to worker `id`, with `bytes` as an `ArrayBuffer` in its field
+/// `field` (none when `field` is empty).
+pub fn Cmds.worker_post<Msg>(mut c: Cmds<Msg>, id: u32, json: str, field: str, bytes: [u8]) {
+    let head = "$field\n$json"
+    let out = std.bytes.Bytes.with_capacity(4 + head.len() + bytes.len())
+    out.push_u32_le(head.len().to_u32())
+    out.push_str(head)
+    out.push_bytes(bytes)
+    c.push_host_bin(CMD_WORKER_POST, id, std.bytes.Bytes.into_vec(move out))
+}
+
+/// Stops worker `id`.
+pub fn Cmds.worker_stop<Msg>(mut c: Cmds<Msg>, id: u32) { c.push_host_str(CMD_WORKER_STOP, id, "") }
+
+/// Lets go of an object URL that a worker's message gave.
+pub fn Cmds.revoke_url<Msg>(mut c: Cmds<Msg>, url: str) { c.push_host_str(CMD_REVOKE_URL, 0u32, url) }
+
+/// A message from a worker: its JSON, and the bytes that its `{"at", "len"}` places are in.
+@derive(Eq, Show)
+pub struct WorkerMessage {
+    pub json: str
+    pub bytes: Vec<u8>
+}
+
+/// A place in `WorkerMessage.bytes`, as the JSON has it.
+@derive(std.Json, Copy, Eq, Show)
+pub struct WorkerBytes {
+    pub at: u64 = 0
+    pub len: u64 = 0
+}
+
+/// An object URL for a `Blob` that a worker sent.
+@derive(std.Json, Eq, Show)
+pub struct WorkerBlob {
+    pub url: str = ""
+    pub size: u64 = 0
+}
+
+/// Payload: the JSON's length (u32, little-endian), the JSON, and the bytes.
+pub fn WorkerMessage.parse(payload: [u8]) -> WorkerMessage {
+    if payload.len() < 4 { return WorkerMessage { json: "{}", bytes: [] } }
+    let n = (payload[0].to_u64() | (payload[1].to_u64() << 8u64) | (payload[2].to_u64() << 16u64) | (payload[3].to_u64() << 24u64))
+    let end = std.num.min(4 + n, payload.len())
+    WorkerMessage { json: std.text.from_utf8_lossy(payload[4..end]).clone(), bytes: payload[end..].to_vec() }
+}
+
+/// The bytes at `b`, none when it's out of range.
+pub fn WorkerMessage.part(m: WorkerMessage, b: WorkerBytes) -> [u8] {
+    if b.at + b.len > m.bytes.len() { return m.bytes[0..0] }
+    m.bytes[b.at..b.at + b.len]
+}

@@ -448,3 +448,24 @@ test "fetch_bytes: a GET whose body comes back as it came" {
     assert web.HostEvent.decode_raw(web.HOST_FETCH_BYTES.to_u32(), 9u32, missing) == web.HostEvent.FetchBytes(9u32, 404u32, [])
     assert web.HostEvent.decode_raw(web.HOST_TIMEOUT.to_u32(), 4u32, std.bytes.of_str("").view_of()) == web.HostEvent.Timeout(4u32)
 }
+
+test "workers: start, post with bytes, stop, and messages with their bytes" {
+    let c = web.Cmds.new<u8>()
+    c.worker_start(5u32, "/slicer.js")
+    let file: Vec<u8> = [1u8, 2u8, 3u8]
+    c.worker_post(5u32, "{\"plate\":0}", "file", file)
+    c.worker_stop(5u32)
+    assert c.host[0].kind == web.CMD_WORKER_START && std.text.from_utf8_lossy(c.host[0].payload) == "/slicer.js"
+    let post = c.host[1].payload
+    assert c.host[1].kind == web.CMD_WORKER_POST && post[0] == 16u8 && std.text.from_utf8_lossy(post[4..20]) == "file\n{\"plate\":0}" && post[20..] == [1u8, 2u8, 3u8]
+    assert c.host[2].kind == web.CMD_WORKER_STOP
+    // From the worker: {"segments": {"at": 0, "len": 2}} and two bytes.
+    let json = "{\"segments\":{\"at\":0,\"len\":2}}"
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_le(json.len().to_u32())
+    raw.push_str(json)
+    raw.push_byte(7u8)
+    raw.push_byte(9u8)
+    let .Worker(id, m) = web.HostEvent.decode_raw(web.HOST_WORKER.to_u32(), 5u32, raw.view_of()) else { return assert false }
+    assert id == 5u32 && m.json == json && m.part(web.WorkerBytes { at: 0, len: 2 }) == [7u8, 9u8] && m.part(web.WorkerBytes { at: 1, len: 5 }).is_empty()
+}
