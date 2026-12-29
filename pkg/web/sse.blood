@@ -1,0 +1,45 @@
+/// Server-sent events: `Cmds.listen` opens an `EventSource`, whose events come back as
+/// `HostEvent.Sse`. Payload formats here MUST match `js/blood-dom.js`.
+namespace web
+
+/// Opens a stream of server-sent events at `url` (same origin), and delivers each event named in
+/// `events` (`message` for unnamed ones) as `HostEvent.Sse(req_id, ..)`. The stream's `open`, and
+/// its `error` with the stream's state, come the same way. Another `listen` with the same
+/// `req_id` replaces the stream; the island's close ends it.
+pub fn Cmds.listen<Msg>(mut c: Cmds<Msg>, req_id: u32, url: str, events: Vec<str>) {
+    let payload = "$url\n${std.text.join(events, ",")}"
+    c.push_host_str(CMD_EVENT_SOURCE, req_id, payload)
+}
+
+/// Ends the stream that `Cmds.listen` opened with `req_id`.
+pub fn Cmds.unlisten<Msg>(mut c: Cmds<Msg>, req_id: u32) { c.push_host_str(CMD_EVENT_SOURCE, req_id, "") }
+
+/// What the browser's `EventSource` said.
+@derive(Copy, Eq, Show)
+pub enum SseState {
+    /// Connecting, or reconnecting after an error.
+    Connecting
+    Open
+    /// It won't reconnect: open the stream again for more.
+    Closed
+}
+
+/// One event of a stream: its name and data, `open` when it connected, or `error` with the
+/// state it's in after the error.
+@derive(Eq, Show)
+pub enum SseEvent {
+    Message { event: str, data: str }
+    Opened
+    Failed { state: SseState }
+}
+
+/// Payload: `event\ndata`, `\topen`, or `\terror\n<readyState>`.
+pub fn SseEvent.parse(s: str) -> SseEvent {
+    if s == "\topen" { return .Opened }
+    if s.starts_with("\terror") {
+        let state = if s.ends_with("\n2") { SseState.Closed } else if s.ends_with("\n1") { SseState.Open } else { SseState.Connecting }
+        return .Failed { state }
+    }
+    let (event, data) = cmd_first_nl(s)
+    .Message { event, data }
+}

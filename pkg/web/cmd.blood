@@ -626,6 +626,8 @@ pub enum HostEvent {
     MeasureAll(u32, str)
     WindowInteract(u32, str)
     TextWords(u32, str)
+    /// An event of the stream that `Cmds.listen` opened, or its `open` or `error` (`sse.blood`).
+    Sse(u32, SseEvent)
     /// `kind`, `req_id`, and raw payload of a notification this build does not know.
     Unknown(u32, u32, str)
 }
@@ -657,6 +659,7 @@ pub fn HostEvent.decode(kind: u32, req_id: u32, payload: str) -> HostEvent {
         HOST_MEASURE_ALL => HostEvent.MeasureAll(req_id, payload.clone()),
         HOST_WINDOW_INTERACT => HostEvent.WindowInteract(req_id, payload.clone()),
         HOST_TEXT_WORDS => HostEvent.TextWords(req_id, payload.clone()),
+        HOST_SSE => HostEvent.Sse(req_id, SseEvent.parse(payload)),
         _ => HostEvent.Unknown(kind, req_id, payload.clone()),
     }
 }
