@@ -83,7 +83,9 @@ pub fn is_safe_url(raw: str) -> bool {
         if b == '/' || b == '?' || b == '#' { return true }
         if b == ':' {
             let sc = std.text.from_utf8_lossy(scheme.view_of())
-            return sc == "https" || sc == "http" || sc == "mailto" || sc == "tel"
+            // A `blob:` URL is one this page made (a file it offers to download): it belongs to
+            // the origin that made it, and no other page can make one of ours.
+            return sc == "https" || sc == "http" || sc == "mailto" || sc == "tel" || sc == "blob"
         }
         scheme.push_byte(to_lower_ascii(b))
     }

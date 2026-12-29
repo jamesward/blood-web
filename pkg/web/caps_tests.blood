@@ -477,3 +477,8 @@ test "go and agent: leave the page, and hear what the browser is" {
     assert c.host[0].kind == web.CMD_GO && c.host[1].kind == web.CMD_AGENT
     assert web.HostEvent.decode(web.HOST_AGENT.to_u32(), 3u32, "5\tMozilla/5.0 (Macintosh)") == web.HostEvent.Agent(3u32, web.AgentEvent { user_agent: "Mozilla/5.0 (Macintosh)", touch_points: 5u32 })
 }
+
+test "safe URLs: a blob: URL that this page made is one; javascript: and data: aren't" {
+    assert web.is_safe_url("blob:https://a.example/0b4e1c") && web.is_safe_url("/m/1") && web.is_safe_url("https://a.example")
+    assert !web.is_safe_url("javascript:alert(1)") && !web.is_safe_url("data:text/html,x") && !web.is_safe_url("vbscript:x")
+}
