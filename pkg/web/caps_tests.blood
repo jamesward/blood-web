@@ -183,6 +183,8 @@ test "HostEvent.decode covers every HOST_* kind" {
     assert web.HostEvent.decode(web.HOST_WINDOW_INTERACT.to_u32(), 13u32, "wheel") == web.HostEvent.WindowInteract(13u32, "wheel")
     let tw = web.HostEvent.decode(web.HOST_TEXT_WORDS.to_u32(), 14u32, "0\t1\t2\t30\t16\thi")
     assert tw == web.HostEvent.TextWords(14u32, "0\t1\t2\t30\t16\thi")
+    let sse = web.HostEvent.decode(web.HOST_EVENT_SOURCE.to_u32(), 15u32, "fill\na\nb")
+    assert sse == web.HostEvent.EventSource(15u32, web.SseEvent { name: "fill", data: "a\nb" })
     assert web.HostEvent.decode(0u32, 1u32, "x") == web.HostEvent.Unknown(0u32, 1u32, "x")
     // 257 must not wrap around to HOST_RAF.
     assert web.HostEvent.decode(257u32, 1u32, "x") == web.HostEvent.Unknown(257u32, 1u32, "x")
@@ -392,6 +394,22 @@ test "IslandHost.mount_with clears stale cmds, runs init, and mounts drawn view"
     assert host.ops.count_opcode(web.OP_CREATE_EL) == 1u32
     assert host.ops.count_opcode(web.OP_CMD) == 1u32
     assert host.cmds.host.is_empty()
+}
+
+test "Cmds.event_source lists the url and event names" {
+    let cmds = web.Cmds.new<M>()
+    cmds.event_source(4u32, "/events", ["message", "fill"])
+    cmds.event_source(5u32, "/status", [])
+    assert cmds.host.len() == 2u64
+    assert cmds.host[0].kind == web.CMD_EVENT_SOURCE && cmds.host[0].req_id == 4u32
+    assert std.text.from_utf8_lossy(cmds.host[0].payload) == "/events\nmessage\nfill"
+    assert std.text.from_utf8_lossy(cmds.host[1].payload) == "/status"
+}
+
+test "Cmds.close_event_source sends the stream's id and no url" {
+    let cmds = web.Cmds.new<M>()
+    cmds.close_event_source(4u32)
+    assert cmds.host.len() == 1u64 && cmds.host[0].kind == web.CMD_EVENT_SOURCE && cmds.host[0].req_id == 4u32 && cmds.host[0].payload.is_empty()
 }
 
 test "Cmds.set_attr_sel refuses unsafe attributes and URLs" {

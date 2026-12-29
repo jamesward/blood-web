@@ -88,6 +88,35 @@ pub fn sse_resync(seq: u64) -> str {
 /// SSE keepalive comment to prevent proxy idle timeouts.
 pub fn sse_keepalive() -> str { ": keepalive\n\n" }
 
+/// Subscribes a client-side app to the server-sent events called `names`; unnamed ones are "message".
+/// Each arrives as `HostEvent.EventSource`, as do "open" and "error". The stream reconnects by itself,
+/// also after an HTTP error, and closes with the island. Another call with the same `req_id`
+/// replaces it, as when the URL holds a token that expired; `Cmds.close_event_source` ends it.
+pub fn Cmds.event_source<Msg>(mut c: Cmds<Msg>, req_id: u32, url: str, names: [str]) {
+    let out = std.bytes.Bytes.with_capacity(url.len())
+    out.push_str(url)
+    for i in 0..names.len() {
+        out.push_byte('\n')
+        out.push_str(names[i])
+    }
+    c.push_host_str(CMD_EVENT_SOURCE, req_id, std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Server-sent event payload: `name\ndata` (split on the first newline)
+@derive(Eq, Show)
+pub struct SseEvent {
+    pub name: str
+    pub data: str
+}
+
+/// Ends the stream that `Cmds.event_source` opened with `req_id`, and any reconnect it was waiting for.
+pub fn Cmds.close_event_source<Msg>(mut c: Cmds<Msg>, req_id: u32) { c.push_host_str(CMD_EVENT_SOURCE, req_id, "") }
+
+pub fn SseEvent.parse(s: str) -> SseEvent {
+    let (name, data) = cmd_first_nl(s)
+    SseEvent { name, data }
+}
+
 /// Server-owned Live session: holds `State` + `Reconciler<Msg>` and emits `bw-op` SSE frames.
 /// Rule: one state, one owner (the server owns `state`; the browser runs only `blood-dom.js`).
 pub struct LiveSession<State, Msg> {

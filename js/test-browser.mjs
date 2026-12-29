@@ -100,6 +100,7 @@ const RUNTIME = `<script type="module" src="/blood-dom.js"></script>`;
 const html = (body, headers = {}) => new Response(body, { headers: { "content-type": "text/html; charset=utf-8", ...headers } });
 const b64 = (f) => Buffer.from(f).toString("base64");
 const liveLog = [];
+const sse = { requests: 0, open: 0 };
 
 function streamed(chunks, headers) {
   const enc = new TextEncoder();
@@ -134,6 +135,18 @@ const routes = {
       [`<template data-bw-fill="one"><div data-bw-hole="inner">nested</div><div data-bw-island="counter" data-bw-src="/counter.wasm" data-bw-on="load" data-bw-state="4">${counterSsr(4)}</div></template>\n<template data-bw-fill="inner"><p id="inner">inner</p></template>`, 0],
       [`</body></html>`, 0],
     ], { "content-security-policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'" });
+  },
+  // Request 1 sends events and drops, 2 gets a proxy's error page, and 3 stays open until the client leaves.
+  "/events": () => {
+    const n = ++sse.requests;
+    if (n === 2) return new Response("bad gateway", { status: 502 });
+    const headers = { "content-type": "text/event-stream" };
+    if (n === 1) return new Response("retry: 50\n\ndata: plain\n\nevent: fill\ndata: a\ndata: b\n\nevent: other\ndata: x\n\n", { headers });
+    sse.open++;
+    return new Response(new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode("event: fill\ndata: back\n\n")); },
+      cancel() { sse.open--; },
+    }), { headers });
   },
   // Drops the connection after id 3; on reconnect replays id 3 (inclusive resume) before sending id 4.
   "/live": (_url, req) => {
@@ -839,6 +852,27 @@ const tests = [
       return { afterInner, afterOuter: got, errors: h.errors };
     });
     eq(r, { afterInner: [], afterOuter: [[0, 17]], errors: [] }, "scroll target-only");
+  }],
+
+  ["event_source delivers named events, reconnects after a 502, and closes with the island", "/blank", async (p) => {
+    await p.run(async ({ h, dom }) => {
+      window.log = [];
+      h.islands.x = {
+        mount: () => [h.cmd(37, 7, "/events\nmessage\nfill")],
+        notify: (kind, value, req) => { log.push([kind, req, value]); },
+      };
+      window.app = await dom.mountWasm(h.mod, document.body.appendChild(h.div()), { entry: "x" });
+      window.errors = h.errors;
+    });
+    await p.until(`log.some((l) => l[2] === "fill\\nback")`, "events after the 502");
+    const values = ["open\n", "message\nplain", "fill\na\nb", "error\n", "error\n", "open\n", "fill\nback"];
+    eq(await p.evaluate("log"), values.map((v) => [25, 7, v]), "events");
+    eq(sse, { requests: 3, open: 1 }, "connections while mounted");
+    await p.evaluate("app.close()");
+    for (let i = 0; i < 40 && sse.open; i++) await sleep(50);
+    await sleep(1200);
+    eq(sse, { requests: 3, open: 0 }, "connections after close");
+    eq(await p.evaluate("errors"), [], "page errors");
   }],
 ];
 
