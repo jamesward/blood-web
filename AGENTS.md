@@ -24,6 +24,6 @@ blood build todo.root -o target/todo.wasm --emit cdylib --target wasm32-unknown-
 blood build crud.root -o target/crud.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
 blood build landing.main -o target/landing-build && ./target/landing-build
 bun js/test.mjs
-# Windows x64 (PowerShell 5.1 or 7; downloads and SHA-256-verifies Blood 0.0.23):
+# Windows x64 (PowerShell 5.1 or 7; downloads and SHA-256-verifies Blood 0.0.26):
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```

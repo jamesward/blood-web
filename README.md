@@ -47,15 +47,15 @@ JS measured Dec 29, 2026:
 | `blood-worklet.min.js` | `AudioWorklet` | 4,685 B | 1,492 B | **1,327 B** |
 | `blood-worker.min.js` | Cloudflare Worker, never sent to browsers | 14,623 B | 5,287 B | **4,788 B** |
 
-WASM built with `blood 0.0.23` and `--opt z`, without `wasm-opt`:
+WASM built with `blood 0.0.26` and `--opt z`, without `wasm-opt`:
 
 | Module | Raw | Gzip (-9) | Brotli (-11) |
 | --- | ---: | ---: | ---: |
-| `counter.wasm` | 125,380 B | 47,759 B | **40,043 B** |
-| `todo.wasm` (keyed list, forms, child component) | 143,726 B | 54,351 B | **45,476 B** |
-| `crud.wasm` (router, auth, forms, 1k-row list) | 209,876 B | 87,664 B | **74,367 B** |
+| `counter.wasm` | 119,111 B | 45,920 B | **38,681 B** |
+| `todo.wasm` (keyed list, forms, child component) | 141,208 B | 53,847 B | **45,536 B** |
+| `crud.wasm` (router, auth, forms, 1k-row list) | 211,057 B | 87,968 B | **75,203 B** |
 
-About 39 KiB of Brotli is the floor for a `View` island (allocator, view builder, and reconciler); islands on a page can share one module, so the floor is paid once. Keep `View` as the default for general UI, SSR, and hydration. For tiny standalone islands (~20 KiB Brotli) or large flat keyed lists, `pkg/web/slots.blood` and `pkg/web/slot_list.blood` (`TplBuilder`, `SlotTpl`, `SlotHost`, `SlotList`, `SlotBranch`) provide a low-level, VDOM-free escape hatch using explicit typed slot handles.
+About 38 KiB of Brotli is the floor for a `View` island (allocator, view builder, and reconciler); islands on a page can share one module, so the floor is paid once. Keep `View` as the default for general UI, SSR, and hydration. For tiny standalone islands (~20 KiB Brotli) or large flat keyed lists, `pkg/web/slots.blood` and `pkg/web/slot_list.blood` (`TplBuilder`, `SlotTpl`, `SlotHost`, `SlotList`, `SlotBranch`) provide a low-level, VDOM-free escape hatch using explicit typed slot handles.
 
 `examples/landing` shows the tiers on one site:
 
@@ -109,10 +109,10 @@ bun js/serve.mjs target/landing-dist 4173
 
 ### Windows x64
 
-Requires LLVM 16+ (`clang.exe`, `lld-link.exe`, and `wasm-ld.exe`), MSVC C++ Build Tools with the Windows SDK, and [Bun](https://bun.sh) for `js/test.mjs` and `js/serve.mjs` (pass `-SkipJs` to skip the JS step). `scripts/build-windows.ps1` works in Windows PowerShell 5.1 and PowerShell 7, downloads and SHA-256-verifies the official Blood `0.0.23` Windows x64 archive (unless `-BloodBin` or `BLOOD_BIN` is set), and keeps `BLOOD_CACHE_DIR` and `--db` outside the checkout:
+Requires LLVM 16+ (`clang.exe`, `lld-link.exe`, and `wasm-ld.exe`), MSVC C++ Build Tools with the Windows SDK, and [Bun](https://bun.sh) for `js/test.mjs` and `js/serve.mjs` (pass `-SkipJs` to skip the JS step). `scripts/build-windows.ps1` works in Windows PowerShell 5.1 and PowerShell 7, downloads and SHA-256-verifies the official Blood `0.0.26` Windows x64 archive (unless `-BloodBin` or `BLOOD_BIN` is set), and keeps `BLOOD_CACHE_DIR` and `--db` outside the checkout:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```
 
-Pass `-LlvmBin <dir>` if LLVM is not in `C:\Program Files\LLVM\bin` or on `PATH`, or `-BloodZip <path>` to reuse a pre-downloaded `blood-0.0.23-windows-x86_64.zip` (still SHA-256-verified).
+Pass `-LlvmBin <dir>` if LLVM is not in `C:\Program Files\LLVM\bin` or on `PATH`, or `-BloodZip <path>` to reuse a pre-downloaded `blood-0.0.26-windows-x86_64.zip` (still SHA-256-verified).
