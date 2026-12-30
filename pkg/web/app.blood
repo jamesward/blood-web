@@ -320,6 +320,7 @@ priv fn run_commit_with_state<S, M, P>(
     }
     emit_effects(mut next_store, aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
     emit_extra_effects(mut next_store, sc.wants_visible, sc.wants_online, cmds, mut ops)
+    emit_browser_effects(mut next_store, sc.browser, cmds, mut ops)
     if app.tick_fn is .Some(_) {
         entry.has_tick = true
         entry.tick_active = true
@@ -413,6 +414,10 @@ priv fn run_event<S: Storable, M: Storable, P>(
         let raw_id = r.u64() ?? 0u64
         let pl = r.bytes() ?? []
         routed = route_subs(app, state, .Worker { id: RequestId { raw: raw_id } }, move pl)
+    } else if is_browser_in(kind) {
+        let key = r.str() ?? ""
+        let pl = r.bytes() ?? []
+        routed = route_subs(app, state, .Browser { kind, key }, move pl)
     } else {
         let _ = std.hot.try_box_put<S>(entry.state_box, move state)
         return []
@@ -439,6 +444,7 @@ priv fn run_event<S: Storable, M: Storable, P>(
         let no_aims: [AimReq; 0] = []
         emit_effects(mut entry.store, no_aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
         emit_extra_effects(mut entry.store, sc.wants_visible, sc.wants_online, cmds, mut ops)
+        emit_browser_effects(mut entry.store, sc.browser, cmds, mut ops)
         if wake_tick {
             entry.tick_active = true
             if !Store.any_moving(entry.store) { ops.need_frame(true) }
@@ -526,6 +532,7 @@ priv fn decode_env(mut r: WireIn, reduced: bool) -> Env {
     let seed_lo = r.u64() ?? 0u64
     let user_agent = r.str() ?? ""
     let touch_points = r.u32() ?? 0u32
+    let tz_offset_min = r.i32() ?? 0i32
     Env {
         now_ms,
         motion,
@@ -536,6 +543,7 @@ priv fn decode_env(mut r: WireIn, reduced: bool) -> Env {
         seed: (seed_hi, seed_lo),
         user_agent,
         touch_points,
+        tz_offset_min,
     }
 }
 

@@ -1,0 +1,303 @@
+/// What an island asks of the browser beyond the DOM: wheel events, canceling an event's default
+/// from its handler, leaving for any link, the title, scrolling, the clipboard, `localStorage`,
+/// media queries, animation frames with the layout, resizes, and the WebGL context.
+/// `js/blood-core.js` and `js/blood-net.js` run them; keep the opcodes in sync.
+namespace web
+
+priv const HOST_CMD_PREVENT: u8 = 32u8
+priv const HOST_CMD_GO: u8 = 33u8
+priv const HOST_CMD_TITLE: u8 = 34u8
+priv const HOST_CMD_SCROLL: u8 = 35u8
+priv const HOST_CMD_COPY: u8 = 36u8
+priv const HOST_CMD_STORE: u8 = 37u8
+
+priv fn mod_bits(shift: bool, ctrl: bool, alt: bool, meta: bool) -> u8 {
+    (if shift { 1u8 } else { 0u8 }) | (if ctrl { 2u8 } else { 0u8 }) | (if alt { 4u8 } else { 0u8 }) | (if meta { 8u8 } else { 0u8 })
+}
+
+// ── Wheel events ─────────────────────────────────────────────────────────────
+
+pub const EV_WHEEL: u8 = 40u8
+
+/// A `wheel` event: how far it scrolls, in `mode`'s units (0 pixels, 1 lines, 2 pages), where
+/// the pointer is (`clientX`, `clientY`), and the modifier keys. A pinch on a trackpad comes as
+/// a wheel event with `ctrl`.
+@derive(Copy, Eq, Show)
+pub struct WheelEvent {
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub mode: u8 = 0u8
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
+}
+
+impl Wire for WheelEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.WheelEvent:v1") }
+    fn put(x: Self, mut out: WireOut) {
+        out.f32(x.dx)
+        out.f32(x.dy)
+        out.u8(x.mode)
+        out.f32(x.x)
+        out.f32(x.y)
+        out.u8(mod_bits(x.shift, x.ctrl, x.alt, x.meta))
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        if src.remaining() < 18u64 { return WheelEvent {} }
+        let dx = src.f32()?
+        let dy = src.f32()?
+        let mode = src.u8()?
+        let x = src.f32()?
+        let y = src.f32()?
+        let m = src.u8()?
+        WheelEvent { dx, dy, mode, x, y, shift: (m & 1u8) != 0u8, ctrl: (m & 2u8) != 0u8, alt: (m & 4u8) != 0u8, meta: (m & 8u8) != 0u8 }
+    }
+}
+
+/// The `wheel` event. `Listen { prevent: true }` keeps the page from scrolling.
+pub const WHEEL: On<WheelEvent> = On { code: 40u8 }
+
+// ── Commands ─────────────────────────────────────────────────────────────────
+
+priv fn cmds_push_browser<M>(mut c: Cmds<M>, kind: u8, key: str, url: str, id: u64, flag: bool) {
+    c.host.push(HostCmd { kind, key: key.clone(), method: "", url: url.clone(), content_type: "", body: [], id, flag })
+}
+
+/// Cancels the default of the DOM event being handled, as `Listen { prevent: true }` would, but
+/// decided by the handler: Enter in a textarea that sends, and not Shift and Enter. It runs while
+/// the event is still being dispatched, and does nothing at any other time.
+pub fn Cmds.prevent_default<M>(mut c: Cmds<M>) { cmds_push_browser(mut c, HOST_CMD_PREVENT, "", "", 0u64, false) }
+
+/// Leaves the page for `url`, as a link would, also for another app's scheme
+/// (`bambustudio://open?file=…`). Unlike `Cmds.load`, which takes only `http:`, `https:` and
+/// relative URLs, it refuses only `javascript:`, `data:`, `vbscript:` and `file:` URLs, and
+/// those with control characters.
+pub fn Cmds.go<M>(mut c: Cmds<M>, url: str) {
+    if !is_safe_go_url(url) { return }
+    cmds_push_browser(mut c, HOST_CMD_GO, "", url.trim(), 0u64, false)
+}
+
+priv fn is_safe_go_url(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() { return false }
+    for i in 0..s.len() { let b = s.byte(i); if b < 32u8 || b == 127u8 { return false } }
+    let scheme = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' { return true }
+        if b == ':' {
+            let sc = std.text.from_utf8_lossy(scheme.view_of())
+            return sc != "javascript" && sc != "data" && sc != "vbscript" && sc != "file"
+        }
+        scheme.push_byte(to_lower_ascii(b))
+    }
+    true
+}
+
+/// Sets `document.title`.
+pub fn Cmds.title<M>(mut c: Cmds<M>, title: str) { cmds_push_browser(mut c, HOST_CMD_TITLE, "", title, 0u64, false) }
+
+/// Scrolls the keyed element `id` into view, as little as it takes (`block: "nearest"`).
+pub fn Cmds.scroll_into_view<M>(mut c: Cmds<M>, id: Id, smooth: bool = false) { cmds_push_browser(mut c, HOST_CMD_SCROLL, "", "", id.raw(), smooth) }
+
+/// Writes `text` to the clipboard (`navigator.clipboard.writeText`).
+pub fn Cmds.copy_text<M>(mut c: Cmds<M>, text: str) { cmds_push_browser(mut c, HOST_CMD_COPY, "", text, 0u64, false) }
+
+/// Keeps `value` in `localStorage` under `key`; `Subs.stored` reads it.
+pub fn Cmds.store<M>(mut c: Cmds<M>, key: str, value: str) { cmds_push_browser(mut c, HOST_CMD_STORE, key, value, 0u64, false) }
+
+/// Takes `key` out of `localStorage`.
+pub fn Cmds.unstore<M>(mut c: Cmds<M>, key: str) { cmds_push_browser(mut c, HOST_CMD_STORE, key, "", 0u64, true) }
+
+priv fn is_browser_cmd(kind: u8) -> bool { kind >= HOST_CMD_PREVENT && kind <= HOST_CMD_STORE }
+
+priv fn emit_browser_cmd(mut ops: OpBuffer, c: HostCmd) {
+    if c.kind == HOST_CMD_PREVENT {
+        ops.body.push_byte(web.internal.OP_CMD_PREVENT)
+    } else if c.kind == HOST_CMD_GO {
+        ops.body.push_byte(web.internal.OP_CMD_GO)
+        ops.push_str(c.url)
+    } else if c.kind == HOST_CMD_TITLE {
+        ops.body.push_byte(web.internal.OP_CMD_TITLE)
+        ops.push_str(c.url)
+    } else if c.kind == HOST_CMD_SCROLL {
+        ops.body.push_byte(web.internal.OP_CMD_SCROLL)
+        ops.body.push_u64_le(c.id)
+        ops.body.push_byte(if c.flag { 1u8 } else { 0u8 })
+    } else if c.kind == HOST_CMD_COPY {
+        ops.body.push_byte(web.internal.OP_CMD_COPY)
+        ops.push_str(c.url)
+    } else if c.kind == HOST_CMD_STORE {
+        ops.body.push_byte(web.internal.OP_CMD_STORE)
+        ops.push_str(c.key)
+        ops.push_str(c.url)
+        ops.body.push_byte(if c.flag { 1u8 } else { 0u8 })
+    } else {
+        return
+    }
+    ops.count += 1u32
+}
+
+// ── Subscriptions ────────────────────────────────────────────────────────────
+
+/// An element's box, in CSS pixels from the window's top left (`getBoundingClientRect`).
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+/// The window's inner size and pixel ratio, and the boxes of the keyed elements asked for.
+@derive(Eq, Show)
+pub struct Layout {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub dpr: f32 = 1.0
+    pub rects: Vec<(Id, Rect)> = []
+}
+
+/// The box of `id`, zero when it isn't on the page.
+pub fn Layout.rect(l: Layout, id: Id) -> Rect {
+    for (k, r) in l.rects { if k == id { return r } }
+    Rect {}
+}
+
+priv fn decode_layout(payload: [u8]) -> Layout {
+    let r = WireIn.new(payload)
+    let width = r.f32() ?? 0.0
+    let height = r.f32() ?? 0.0
+    let dpr = r.f32() ?? 1.0
+    let n = (r.u16() ?? 0u16).to_u64()
+    let rects: Vec<(Id, Rect)> = []
+    for _i in 0..n {
+        let .Ok(k) = try { r.u64()? } else { break }
+        let left = r.f32() ?? 0.0
+        let top = r.f32() ?? 0.0
+        let w = r.f32() ?? 0.0
+        let h = r.f32() ?? 0.0
+        rects.push((Id.from_bits(k), Rect { left, top, width: w, height: h }))
+    }
+    Layout { width, height, dpr: if dpr > 0.0 { dpr } else { 1.0 }, rects }
+}
+
+/// What `listen` declares of these; `Store.browser` keeps what the browser was last told.
+@derive(Eq, Show)
+priv struct BrowserDecls {
+    pub media: Vec<str> = []
+    pub stored: Vec<str> = []
+    pub frame: bool = false
+    pub frame_ids: Vec<u64> = []
+    pub layout: bool = false
+    pub layout_ids: Vec<u64> = []
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, s: str) { if !xs.contains(s) { xs.push(s.clone()) } }
+
+priv fn push_ids(mut xs: Vec<u64>, ids: [Id]) {
+    for id in ids { if !xs.contains(id.raw()) { xs.push(id.raw()) } }
+}
+
+/// Hears whether the media query `query` matches (`matchMedia`): at once, and when that changes.
+pub fn Subs.media<M>(mut sub: Subs<M>, query: str, f: (bool) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Browser { kind, key } && kind == web.internal.IN_MEDIA && key == query {
+            sub.routed.push(f(sub.core.payload.len() > 0u64 && sub.core.payload[0] == 1u8))
+        }
+        return
+    }
+    sub.core.wants_net = true
+    if !sub.core.is_ssr { push_unique_str(mut sub.core.browser.media, query) }
+}
+
+/// Reads `key` of `localStorage` (`.None` when it isn't there): at once, and when another tab
+/// changes it.
+pub fn Subs.stored<M>(mut sub: Subs<M>, key: str, f: (move Option<str>) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Browser { kind, key: k } && kind == web.internal.IN_STORED && k == key {
+            let r = WireIn.new(sub.core.payload)
+            let has = (r.u8() ?? 0u8) == 1u8
+            let value = r.str() ?? ""
+            sub.routed.push(f(if has { .Some(value) } else { .None }))
+        }
+        return
+    }
+    sub.core.wants_net = true
+    if !sub.core.is_ssr { push_unique_str(mut sub.core.browser.stored, key) }
+}
+
+/// Fires at every animation frame while declared, with the layout of the keyed elements `ids`,
+/// measured in that frame. Declare it only while there's something to draw.
+pub fn Subs.frame<M>(mut sub: Subs<M>, ids: [Id], f: (move Layout) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Browser { kind, key: _ } && kind == web.internal.IN_FRAME { sub.routed.push(f(decode_layout(sub.core.payload))) }
+        return
+    }
+    sub.core.wants_net = true
+    if !sub.core.is_ssr { sub.core.browser.frame = true; push_ids(mut sub.core.browser.frame_ids, ids) }
+}
+
+/// Fires with the layout of the keyed elements `ids`: at once, and in the frame after any of them
+/// or the window changes size (`ResizeObserver`, `resize`).
+pub fn Subs.layout<M>(mut sub: Subs<M>, ids: [Id], f: (move Layout) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Browser { kind, key: _ } && kind == web.internal.IN_LAYOUT { sub.routed.push(f(decode_layout(sub.core.payload))) }
+        return
+    }
+    sub.core.wants_net = true
+    if !sub.core.is_ssr { sub.core.browser.layout = true; push_ids(mut sub.core.browser.layout_ids, ids) }
+}
+
+/// Hears that the browser took the WebGL context of a `Cmds.gpu` canvas away (`true`) or gave it
+/// back (`false`). After it comes back, programs, buffers and textures have to be made again.
+pub fn Subs.gpu_context<M>(mut sub: Subs<M>, f: (bool) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Browser { kind, key: _ } && kind == web.internal.IN_GPU_CONTEXT {
+            sub.routed.push(f(sub.core.payload.len() > 0u64 && sub.core.payload[0] == 1u8))
+        }
+    }
+}
+
+priv fn op_cmd_strs(mut ops: OpBuffer, op: u8, list: [str]) {
+    ops.body.push_byte(op)
+    let n = std.num.min(list.len(), 65535u64)
+    ops.body.push_u16_le(n.to_u16())
+    for i in 0..n { ops.push_str(list[i]) }
+    ops.count += 1u32
+}
+
+priv fn op_cmd_ids(mut ops: OpBuffer, op: u8, on: bool, ids: [u64]) {
+    ops.body.push_byte(op)
+    ops.body.push_byte(if on { 1u8 } else { 0u8 })
+    let n = std.num.min(ids.len(), 65535u64)
+    ops.body.push_u16_le(n.to_u16())
+    for i in 0..n { ops.body.push_u64_le(ids[i]) }
+    ops.count += 1u32
+}
+
+/// Tells the browser what changed of the declarations, and runs these commands.
+priv fn emit_browser_effects(mut store: Store, decls: BrowserDecls, cmds: [HostCmd], mut ops: OpBuffer) {
+    let was = store.browser
+    if decls.media != was.media { op_cmd_strs(mut ops, web.internal.OP_CMD_MEDIA_SUB, decls.media) }
+    if decls.stored != was.stored { op_cmd_strs(mut ops, web.internal.OP_CMD_STORED_SUB, decls.stored) }
+    if decls.frame != was.frame || decls.frame_ids != was.frame_ids { op_cmd_ids(mut ops, web.internal.OP_CMD_FRAME_SUB, decls.frame, decls.frame_ids) }
+    if decls.layout != was.layout || decls.layout_ids != was.layout_ids { op_cmd_ids(mut ops, web.internal.OP_CMD_LAYOUT_SUB, decls.layout, decls.layout_ids) }
+    store.browser = decls.clone()
+    for i in 0..cmds.len() { if is_browser_cmd(cmds[i].kind) { emit_browser_cmd(mut ops, cmds[i]) } }
+}
+
+/// Whether `kind` is one of these inputs, which all come as `kind`, a key (`str`) and a payload (`bytes`).
+priv fn is_browser_in(kind: u8) -> bool { kind >= web.internal.IN_STORED && kind <= web.internal.IN_GPU_CONTEXT }
+
+// ── Properties ───────────────────────────────────────────────────────────────
+
+/// Sets the open element's `checked` property (a checkbox or radio button), which the attribute
+/// stops setting once the visitor has clicked it.
+pub fn View.checked<M>(mut v: View<M>, on: bool) { ViewCore.set_bool_prop(mut v.core, "checked", on) }
+
+/// Sets the open `<option>`'s `selected` property.
+pub fn View.selected<M>(mut v: View<M>, on: bool) { ViewCore.set_bool_prop(mut v.core, "selected", on) }

@@ -379,7 +379,108 @@ export function createNet(host, emitTrace) {
     if (w) { workers.delete(id); try { w.terminate(); } catch {} }
   }
 
+  // ── Browser subscriptions (pkg/web/browser.blood): kind, a key, and a payload each ──
+  const IN_STORED = 32, IN_MEDIA = 33, IN_FRAME = 34, IN_LAYOUT = 35;
+  let stored = []; // [key, listener]
+  let media = []; // [query, mql, listener]
+  let frame = null; // { ids, raf }
+  let layout = null; // { ids, ro, onResize, raf }
+
+  function writer(n) {
+    const buf = new Uint8Array(n), dv = new DataView(buf.buffer);
+    let p = 0;
+    return {
+      f32(v) { dv.setFloat32(p, v, true); p += 4; return this; },
+      u16(v) { dv.setUint16(p, v, true); p += 2; return this; },
+      u64(v) { dv.setBigUint64(p, v, true); p += 8; return this; },
+      done: () => buf.subarray(0, p),
+    };
+  }
+
+  function measure(ids) {
+    const w = writer(14 + ids.length * 24);
+    const win = typeof window !== "undefined" ? window : null;
+    w.f32(win?.innerWidth || 0).f32(win?.innerHeight || 0).f32(win?.devicePixelRatio || 1).u16(ids.length);
+    for (const id of ids) {
+      const r = host.nodeByKey(id)?.getBoundingClientRect?.();
+      w.u64(id).f32(r?.left || 0).f32(r?.top || 0).f32(r?.width || 0).f32(r?.height || 0);
+    }
+    return w.done();
+  }
+
+  function sendStored(key) {
+    let v = null;
+    try { v = localStorage.getItem(key); } catch {}
+    const bytes = te.encode(v ?? "");
+    const out = new Uint8Array(5 + bytes.byteLength);
+    out[0] = v === null ? 0 : 1;
+    new DataView(out.buffer).setUint32(1, bytes.byteLength, true);
+    out.set(bytes, 5);
+    host.sendBrowser(IN_STORED, key, out);
+  }
+
+  function setStored(keys, gen) {
+    for (const [, fn] of stored) window.removeEventListener("storage", fn);
+    stored = [];
+    for (const key of keys) {
+      const fn = (e) => { if (e.key === key && host.isCurrentGen(gen)) sendStored(key); };
+      window.addEventListener("storage", fn);
+      stored.push([key, fn]);
+      sendStored(key);
+    }
+  }
+
+  function setMedia(queries, gen) {
+    for (const [, mql, fn] of media) mql.removeEventListener?.("change", fn);
+    media = [];
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    for (const q of queries) {
+      const mql = window.matchMedia(q);
+      const send = () => { if (host.isCurrentGen(gen)) host.sendBrowser(IN_MEDIA, q, new Uint8Array([mql.matches ? 1 : 0])); };
+      mql.addEventListener?.("change", send);
+      media.push([q, mql, send]);
+      send();
+    }
+  }
+
+  function setFrame(on, ids, gen) {
+    if (frame) { cancelAnimationFrame(frame.raf); frame = null; }
+    if (!on || typeof requestAnimationFrame !== "function") return;
+    const f = { ids, raf: 0 };
+    const tick = () => {
+      if (frame !== f || !host.isMounted() || !host.isCurrentGen(gen)) return;
+      f.raf = requestAnimationFrame(tick);
+      host.sendBrowser(IN_FRAME, "", measure(f.ids));
+    };
+    f.raf = requestAnimationFrame(tick);
+    frame = f;
+  }
+
+  function setLayout(on, ids, gen) {
+    if (layout) {
+      layout.ro?.disconnect();
+      window.removeEventListener("resize", layout.onResize);
+      if (layout.raf) cancelAnimationFrame(layout.raf);
+      layout = null;
+    }
+    if (!on || typeof window === "undefined") return;
+    const l = { ids, ro: null, onResize: null, raf: 0 };
+    const send = () => { l.raf = 0; if (layout === l && host.isMounted() && host.isCurrentGen(gen)) host.sendBrowser(IN_LAYOUT, "", measure(l.ids)); };
+    l.onResize = () => { if (!l.raf) l.raf = requestAnimationFrame(send); };
+    window.addEventListener("resize", l.onResize);
+    if (typeof ResizeObserver === "function") {
+      l.ro = new ResizeObserver(l.onResize);
+      for (const id of ids) { const el = host.nodeByKey(id); if (el) l.ro.observe(el); }
+    }
+    layout = l;
+    l.onResize();
+  }
+
   function stopSubs() {
+    setStored([], 0);
+    setMedia([], 0);
+    setFrame(false, [], 0);
+    setLayout(false, [], 0);
     for (const entry of streams.values()) closeStreamEntry(entry);
     streams.clear();
     for (const id of timers.values()) clearTimeout(id);
@@ -398,5 +499,5 @@ export function createNet(host, emitTrace) {
     stopSubs();
   }
 
-  return { runFetch, setFetchTimeout, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setVisibleSub, setOnlineSub, setShortcuts, startWorker, postWorker, stopWorker, stopSubs, stopAll, te };
+  return { runFetch, setFetchTimeout, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setVisibleSub, setOnlineSub, setShortcuts, setStored, setMedia, setFrame, setLayout, startWorker, postWorker, stopWorker, stopSubs, stopAll, te };
 }

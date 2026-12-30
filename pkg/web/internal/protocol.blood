@@ -66,6 +66,18 @@ pub const NS_HTML: u8 = 0u8
 pub const NS_SVG: u8 = 1u8
 pub const NS_MATH: u8 = 2u8
 
+// The fork's browser commands (`browser.blood`), well above upstream's numbers.
+pub const OP_CMD_PREVENT: u8 = 64u8
+pub const OP_CMD_GO: u8 = 65u8
+pub const OP_CMD_TITLE: u8 = 66u8
+pub const OP_CMD_SCROLL: u8 = 67u8
+pub const OP_CMD_COPY: u8 = 68u8
+pub const OP_CMD_STORE: u8 = 69u8
+pub const OP_CMD_STORED_SUB: u8 = 70u8
+pub const OP_CMD_MEDIA_SUB: u8 = 71u8
+pub const OP_CMD_FRAME_SUB: u8 = 72u8
+pub const OP_CMD_LAYOUT_SUB: u8 = 73u8
+
 pub const CAP_CANVAS2D: u8 = 1u8
 pub const CAP_GPU: u8 = 2u8
 pub const CAP_AUDIO: u8 = 3u8
@@ -93,3 +105,9 @@ pub const IN_SHORTCUT: u8 = 8u8
 pub const IN_VISIBLE: u8 = 9u8
 pub const IN_ONLINE: u8 = 10u8
 pub const IN_WORKER: u8 = 11u8
+// The fork's browser inputs (`browser.blood`): kind, a key (`str`) and a payload (`bytes`).
+pub const IN_STORED: u8 = 32u8
+pub const IN_MEDIA: u8 = 33u8
+pub const IN_FRAME: u8 = 34u8
+pub const IN_LAYOUT: u8 = 35u8
+pub const IN_GPU_CONTEXT: u8 = 36u8

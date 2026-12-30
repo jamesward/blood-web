@@ -27,6 +27,7 @@ priv enum SubTarget {
     Visible { on: bool }
     Online { on: bool }
     Worker { id: RequestId }
+    Browser { kind: u8, key: str }
 }
 
 priv struct SubCore {
@@ -43,6 +44,7 @@ priv struct SubCore {
     pub wants_online: bool
     pub wants_net: bool
     pub fetch_claimed: bool
+    pub browser: BrowserDecls
 }
 
 priv fn sub_core_collect(is_ssr: bool) -> SubCore {
@@ -60,6 +62,7 @@ priv fn sub_core_collect(is_ssr: bool) -> SubCore {
         wants_online: false,
         wants_net: false,
         fetch_claimed: false,
+        browser: BrowserDecls {},
     }
 }
 
@@ -78,6 +81,7 @@ priv fn sub_core_route(move target: SubTarget, move payload: Vec<u8>) -> SubCore
         wants_online: false,
         wants_net: false,
         fetch_claimed: false,
+        browser: BrowserDecls {},
     }
 }
 

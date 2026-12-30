@@ -2873,6 +2873,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     frame.set(sb, 24 + ops.length);
 
     const seen = [];
+    const extra = [];
     const root = {
       childNodes: [],
       listeners: new Map(),
@@ -2889,8 +2890,10 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
         if (op === 2) {
           const dv = new DataView(inp.buffer, inp.byteOffset, inp.byteLength);
           const plen = dv.getUint32(14, true);
-          assert.equal(plen, 10);
+          assert.equal(plen, 16);
           seen.push(inp[18 + 9]);
+          // Then pointerId (u32), buttons and the modifier keys.
+          extra.push([dv.getUint32(18 + 10, true), inp[18 + 14], inp[18 + 15]]);
         }
         return new Uint8Array(0);
       },
@@ -2901,6 +2904,8 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
       fire({ target: pad, button: 0, clientX: 1, clientY: 2, pointerType: pt });
     }
     assert.deepEqual(seen, [0, 0, 1, 2, 3, 3]);
+    fire({ target: pad, button: 0, buttons: 3, pointerId: 7, shiftKey: true, metaKey: true, clientX: 1, clientY: 2, pointerType: "pen" });
+    assert.deepEqual(extra.at(-1), [7, 3, 9]);
     inst.unmount();
   } finally {
     if (origDoc === undefined) delete globalThis.document;
@@ -3191,4 +3196,139 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (29/29 groups passed)");
+// 30. blood-core: wheel payloads, pointer capture, Cmds.prevent_default while the event is
+// dispatched, the title, and the GPU context; blood-net: media, storage, frames and layouts.
+{
+  const origDoc = globalThis.document, origWin = globalThis.window, origLs = globalThis.localStorage;
+  const origRaf = globalThis.requestAnimationFrame, origCaf = globalThis.cancelAnimationFrame;
+  const te = new TextEncoder();
+  const frameOf = (ops, strs = "") => {
+    const sb = te.encode(strs);
+    const f = new Uint8Array(24 + ops.length + sb.length);
+    const dv = new DataView(f.buffer);
+    dv.setUint32(0, 0x504f5742, true); dv.setUint16(4, 4, true); dv.setUint16(6, 1, true);
+    dv.setUint32(8, 1, true); dv.setUint32(12, ops.count, true);
+    dv.setUint32(16, ops.length, true); dv.setUint32(20, sb.length, true);
+    f.set(ops, 24); f.set(sb, 24 + ops.length);
+    return f;
+  };
+  const withCount = (bytes, count) => Object.assign(Uint8Array.from(bytes), { count });
+  globalThis.document = {
+    title: "",
+    createElement: (tag) => ({ nodeType: 1, tagName: tag.toUpperCase(), parentNode: null, childNodes: [] }),
+  };
+  try {
+    const sb = "div";
+    const mount = withCount([
+      1, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 1 "div"
+      12, 1, 0, 0, 0, 2, 0, 2, 4, 9, 0, 0, 0, 0, 0, 0, 0, 40, 0, 8, 0, 0, 0, 0, 0, 0, 0, // pointerdown (capture), wheel
+      4, 0, 0, 0, 0, 1, 0, 0, 0, // APPEND 0 1
+    ], 3);
+    // The wheel's answer: CMD_PREVENT, then CMD_TITLE "T".
+    const answer = frameOf(withCount([64, 66, 0, 1], 2), "T");
+    // The pointer's answer: CMD_CAP gpu "#v" with no bytes, whose canvas loses its context.
+    const gpuAnswer = frameOf(withCount([38, 2, 0, 2, 0, 0], 1), "#v");
+    const payloads = [];
+    let lost = null;
+    const root = {
+      childNodes: [], listeners: new Map(),
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); },
+      setAttribute() {}, removeAttribute() {},
+      addEventListener(k, fn) { this.listeners.set(k, fn); }, removeEventListener(k) { this.listeners.delete(k); },
+    };
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op, _id, inp) {
+        if (op === 3) return frameOf(mount, sb);
+        if (op === 2 && inp[0] === 1) {
+          payloads.push(inp.slice(18));
+          return inp[5] === 40 ? answer : gpuAnswer;
+        }
+        if (op === 2 && inp[0] === 36) lost = inp.at(-1);
+        return new Uint8Array(0);
+      },
+    }, 1, "browser");
+    const pad = root.childNodes[0];
+    globalThis.window = { __bw_caps: { gpu: (_el, _data, onContext) => onContext?.(true) } };
+    root.querySelector = () => pad;
+    let captured = null;
+    pad.setPointerCapture = (id) => { captured = id; };
+    root.listeners.get("pointerdown")({ target: pad, button: 0, pointerId: 4, clientX: 1, clientY: 2, pointerType: "mouse" });
+    assert.equal(captured, 4);
+    let prevented = false;
+    root.listeners.get("wheel")({ target: pad, deltaX: 0, deltaY: -3, deltaMode: 1, clientX: 5, clientY: 6, ctrlKey: true, preventDefault() { prevented = true; } });
+    assert.ok(prevented, "CMD_PREVENT cancels the event being dispatched");
+    assert.equal(document.title, "T");
+    const w = payloads.at(-1), wdv = new DataView(w.buffer, w.byteOffset, w.byteLength);
+    assert.equal(w.byteLength, 18);
+    assert.deepEqual([wdv.getFloat32(4, true), w[8], wdv.getFloat32(9, true), wdv.getFloat32(13, true), w[17]], [-3, 1, 5, 6, 2]);
+    // The GPU's context callback reaches the island as IN_GPU_CONTEXT.
+    assert.equal(lost, 1);
+    inst.unmount();
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+  }
+
+  // blood-net: media queries, localStorage, frames and layouts.
+  const sent = [];
+  const listeners = new Map();
+  const mqls = new Map();
+  globalThis.window = {
+    innerWidth: 800, innerHeight: 600, devicePixelRatio: 2,
+    matchMedia(q) {
+      const m = { matches: q.includes("dark"), fns: [], addEventListener(_k, fn) { this.fns.push(fn); }, removeEventListener(_k, fn) { this.fns = this.fns.filter((f) => f !== fn); } };
+      mqls.set(q, m);
+      return m;
+    },
+    addEventListener(k, fn) { listeners.set(k, [...(listeners.get(k) || []), fn]); },
+    removeEventListener(k, fn) { listeners.set(k, (listeners.get(k) || []).filter((f) => f !== fn)); },
+  };
+  const store = new Map([["kept", "{\"a\":1}"]]);
+  globalThis.localStorage = { getItem: (k) => store.get(k) ?? null };
+  const rafs = [];
+  globalThis.requestAnimationFrame = (fn) => { rafs.push(fn); return rafs.length; };
+  globalThis.cancelAnimationFrame = (id) => { rafs[id - 1] = null; };
+  const box = { getBoundingClientRect: () => ({ left: 10, top: 20, width: 300, height: 200 }) };
+  const net = createNet({
+    isMounted: () => true, isCurrentGen: () => true,
+    nodeByKey: (k) => (k === 5n ? box : null),
+    sendBrowser: (kind, key, inner) => sent.push([kind, key, Array.from(inner)]),
+  }, () => {});
+  try {
+    net.setMedia(["(prefers-color-scheme: dark)"], 0);
+    net.setStored(["kept", "gone"], 0);
+    assert.deepEqual(sent.splice(0).map(([k, key, b]) => [k, key, b[0]]), [[33, "(prefers-color-scheme: dark)", 1], [32, "kept", 1], [32, "gone", 0]]);
+    mqls.get("(prefers-color-scheme: dark)").matches = false;
+    mqls.get("(prefers-color-scheme: dark)").fns[0]();
+    store.set("kept", "x");
+    for (const fn of listeners.get("storage")) fn({ key: "kept" });
+    assert.deepEqual(sent.splice(0).map(([k, key, b]) => [k, key, b[0]]), [[33, "(prefers-color-scheme: dark)", 0], [32, "kept", 1]]);
+    net.setFrame(true, [5n, 6n], 0);
+    rafs.shift()();
+    const [kind, , layout] = sent.pop();
+    const ldv = new DataView(Uint8Array.from(layout).buffer);
+    assert.equal(kind, 34);
+    assert.deepEqual([ldv.getFloat32(0, true), ldv.getFloat32(4, true), ldv.getFloat32(8, true), ldv.getUint16(12, true)], [800, 600, 2, 2]);
+    assert.deepEqual([ldv.getBigUint64(14, true), ldv.getFloat32(22, true), ldv.getFloat32(34, true)], [5n, 10, 200]);
+    assert.equal(rafs.filter(Boolean).length, 1, "a frame asks for the next");
+    net.setFrame(false, [], 0);
+    assert.equal(rafs.filter(Boolean).length, 0);
+    net.setLayout(true, [5n], 0);
+    rafs.pop()();
+    assert.equal(sent.pop()[0], 35);
+    for (const fn of listeners.get("resize")) fn();
+    for (const fn of listeners.get("resize")) fn();
+    assert.equal(rafs.filter(Boolean).length, 1, "resizes wait for one frame");
+    net.stopSubs();
+    assert.equal((listeners.get("resize") || []).length + (listeners.get("storage") || []).length, 0);
+    assert.equal(mqls.get("(prefers-color-scheme: dark)").fns.length, 0);
+  } finally {
+    globalThis.window = origWin;
+    if (origLs === undefined) delete globalThis.localStorage; else globalThis.localStorage = origLs;
+    if (origRaf === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = origRaf;
+    if (origCaf === undefined) delete globalThis.cancelAnimationFrame; else globalThis.cancelAnimationFrame = origCaf;
+  }
+}
+
+console.log("ok: test-v4.mjs (30/30 groups passed)");

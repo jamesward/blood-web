@@ -93,6 +93,7 @@ priv struct Store {
     pub active_route: bool
     pub active_visible: bool
     pub active_online: bool
+    pub browser: BrowserDecls
     pub presences: Vec<PresenceList>
     pub cells_box: u64
     pub hydrated: bool
@@ -114,6 +115,7 @@ pub fn Store.new() -> Store {
         active_route: false,
         active_visible: false,
         active_online: false,
+        browser: BrowserDecls {},
         presences: [],
         cells_box: 0u64,
         hydrated: false,

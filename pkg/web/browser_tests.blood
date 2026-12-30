@@ -1,0 +1,149 @@
+/// Unit tests for `browser.blood`: wheel and pointer payloads, the browser commands, and the
+/// browser subscriptions.
+namespace web
+
+test "PointerEvent carries the pointer's id, its buttons and the modifier keys, and reads short payloads" {
+    let ev = PointerEvent { button: 0u8, x: 3.0, y: 4.0, kind: .Pen, id: 7u32, buttons: 3u8, shift: true, meta: true }
+    assert decode<PointerEvent>(encode(ev))? == ev
+    let short = WireOut.new()
+    short.u8(1u8); short.f32(1.0); short.f32(2.0); short.u8(1u8)
+    assert decode_raw<PointerEvent>(short.into_vec())? == PointerEvent { button: 1u8, x: 1.0, y: 2.0, kind: .Touch }
+}
+
+test "WheelEvent round-trips, and WHEEL routes it" {
+    let ev = WheelEvent { dx: 0.0, dy: -120.0, mode: 1u8, x: 10.0, y: 20.0, ctrl: true }
+    assert decode<WheelEvent>(encode(ev))? == ev
+    assert decode_raw<WheelEvent>([1u8, 2u8])? == WheelEvent {}
+    let id = Id.root().child("view").raw()
+    let hid = wire_mix(wire_mix(id, 0u64), EV_WHEEL.to_u64())
+    let v = view_from_core<WheelEvent>(ViewCore.new_route(Store.new(), .Dom { handler_id: hid, ev_code: EV_WHEEL }, encode_raw(ev)))
+    v.div(key: "view") { v => v.on(WHEEL, Listen { prevent: true }) { e => .Some(e) } }
+    assert v.routed == [ev]
+    assert Listen { capture: true }.flags() == 4u8
+}
+
+test "Cmds.go takes other apps' schemes but not script, data or file URLs" {
+    let c = Cmds.new<()>()
+    c.go("bambustudio://open?file=https%3A%2F%2Fa.example%2Fm.3mf")
+    c.go("/m/2")
+    c.go("javascript:alert(1)")
+    c.go("DATA:text/html,x")
+    c.go("file:///etc/passwd")
+    c.go("https://a.example/\na")
+    c.go("")
+    assert c.host.len() == 2u64 && c.host[0].url.starts_with("bambustudio://") && c.host[1].url == "/m/2"
+}
+
+test "the browser commands encode their ops" {
+    let c = Cmds.new<()>()
+    c.prevent_default()
+    c.title("A · hey3d")
+    c.scroll_into_view(Id.from_bits(9u64), true)
+    c.copy_text("source")
+    c.store("k", "v")
+    c.unstore("k")
+    let ops = OpBuffer.new()
+    let none = BrowserDecls {}
+    let st = Store.new()
+    emit_browser_effects(mut st, none, c.host, mut ops)
+    assert ops.count == 6u32
+    let b = ops.body.view_of()
+    assert b[0] == web.internal.OP_CMD_PREVENT && b[1] == web.internal.OP_CMD_TITLE
+    // TITLE: op and the string's (offset, len) varints; SCROLL: op, u64 key and smooth.
+    assert b[4] == web.internal.OP_CMD_SCROLL && b[5] == 9u8 && b[13] == 1u8 && b[14] == web.internal.OP_CMD_COPY
+    assert std.text.from_utf8_lossy(ops.strs.view_of()) == "A · hey3dsourcekvk"
+}
+
+@derive(Eq, Show, Default, Wire)
+priv struct BrowserState {
+    pub due: bool = true
+    pub heard: Vec<str> = []
+}
+
+priv enum BrowserMsg {
+    Dark(bool)
+    Kept(Option<str>)
+    Frame(Layout)
+    Sized(Layout)
+    Lost(bool)
+}
+
+priv fn browser_on(mut s: BrowserState, move m: BrowserMsg, mut _c: Cmds<BrowserMsg>) {
+    match move m {
+        .Dark(on) => s.heard.push("dark:$on"),
+        .Kept(v) => s.heard.push("kept:${v ?? "none"}"),
+        .Frame(l) => { s.due = false; s.heard.push("frame:${l.rect(Id.root().child("view")).width}") },
+        .Sized(l) => s.heard.push("sized:${l.width}x${l.height}@${l.dpr}"),
+        .Lost(on) => s.heard.push("lost:$on"),
+    }
+}
+
+priv fn browser_listen(s: BrowserState, mut sub: Subs<BrowserMsg>) {
+    sub.media("(prefers-color-scheme: dark)") { on => .Dark(on) }
+    sub.stored("hey3d-print") { move v => .Kept(move v) }
+    if s.due { sub.frame([Id.root().child("view")]) { move l => .Frame(move l) } }
+    sub.layout([Id.root().child("view"), Id.root().child("panel")]) { move l => .Sized(move l) }
+    sub.gpu_context { lost => .Lost(lost) }
+}
+
+priv fn browser_draw(_s: BrowserState, mut v: View<BrowserMsg>) { v.div(key: "view") { _v => () } }
+
+priv fn browser_app() -> App<BrowserState, BrowserMsg> {
+    App.new("browser", browser_draw, browser_on).listen(browser_listen)
+}
+
+priv fn layout_bytes(w: f32, h: f32, dpr: f32, rects: [(Id, Rect)]) -> Vec<u8> {
+    let o = WireOut.new()
+    o.f32(w); o.f32(h); o.f32(dpr); o.u16(rects.len().to_u16())
+    for (id, r) in rects { o.u64(id.raw()); o.f32(r.left); o.f32(r.top); o.f32(r.width); o.f32(r.height) }
+    o.into_vec()
+}
+
+test "the browser subscriptions route media, storage, frames, layouts and the GPU context" {
+    let t = TestApp.new(browser_app(), (), Env {})?
+    test_app_route(mut t, .Browser { kind: web.internal.IN_MEDIA, key: "(prefers-color-scheme: dark)" }, [1u8])
+    test_app_route(mut t, .Browser { kind: web.internal.IN_MEDIA, key: "(max-width: 720px)" }, [1u8])
+    let kept = WireOut.new()
+    kept.u8(1u8); kept.str("{\"layer\":\"0.2\"}")
+    test_app_route(mut t, .Browser { kind: web.internal.IN_STORED, key: "hey3d-print" }, kept.into_vec())
+    test_app_route(mut t, .Browser { kind: web.internal.IN_STORED, key: "hey3d-print" }, [0u8, 0u8, 0u8, 0u8, 0u8])
+    let view = Id.root().child("view")
+    test_app_route(mut t, .Browser { kind: web.internal.IN_FRAME, key: "" }, layout_bytes(800.0, 600.0, 2.0, [(view, Rect { width: 640.0, height: 480.0 })]))
+    // Not declared any more: no frame.
+    test_app_route(mut t, .Browser { kind: web.internal.IN_FRAME, key: "" }, layout_bytes(800.0, 600.0, 2.0, []))
+    test_app_route(mut t, .Browser { kind: web.internal.IN_LAYOUT, key: "" }, layout_bytes(800.0, 600.0, 0.0, []))
+    test_app_route(mut t, .Browser { kind: web.internal.IN_GPU_CONTEXT, key: "" }, [1u8])
+    assert t.state().heard == ["dark:true", "kept:{\"layer\":\"0.2\"}", "kept:none", "frame:640.0", "sized:800.0x600.0@1.0", "lost:true"]
+}
+
+test "the browser subscriptions tell the browser only what changed" {
+    let sub = subs_collect<BrowserMsg>(false)
+    browser_listen(BrowserState {}, mut sub)
+    let decls = sub.core.browser.clone()
+    assert decls.media == ["(prefers-color-scheme: dark)"] && decls.stored == ["hey3d-print"] && decls.frame && decls.layout_ids.len() == 2u64
+    let st = Store.new()
+    let no_cmds: [HostCmd; 0] = []
+    let first = OpBuffer.new()
+    emit_browser_effects(mut st, decls, no_cmds, mut first)
+    assert first.count == 4u32
+    let again = OpBuffer.new()
+    emit_browser_effects(mut st, decls, no_cmds, mut again)
+    assert again.count == 0u32
+    let later = subs_collect<BrowserMsg>(false)
+    browser_listen(BrowserState { due: false }, mut later)
+    let off = OpBuffer.new()
+    emit_browser_effects(mut st, later.core.browser, no_cmds, mut off)
+    assert off.count == 1u32 && off.body.view_of()[0] == web.internal.OP_CMD_FRAME_SUB && off.body.view_of()[1] == 0u8
+    // SSR declares nothing.
+    let ssr = subs_collect<BrowserMsg>(true)
+    browser_listen(BrowserState {}, mut ssr)
+    assert ssr.core.browser == BrowserDecls {} && ssr.core.wants_net
+}
+
+test "Env carries the time zone after the touch points" {
+    let w = WireOut.new()
+    w.i64(1i64); w.u8(1u8); w.str("/"); w.str(""); w.str(""); w.u64(1u64); w.u64(2u64)
+    w.str("UA"); w.u32(0u32); w.i32(-60i32)
+    let r = WireIn.new(w.into_vec())
+    assert decode_env(mut r, false).tz_offset_min == -60i32
+}

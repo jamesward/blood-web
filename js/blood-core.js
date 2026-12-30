@@ -35,7 +35,7 @@ const EV_NAMES = {
   1: "click", 2: "pointerdown", 3: "pointermove", 4: "pointerup", 5: "pointercancel",
   6: "pointerover", 7: "pointerout",
   10: "keydown", 11: "keyup", 12: "input", 13: "change",
-  14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick", 38: "contextmenu",
+  14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick", 38: "contextmenu", 40: "wheel",
 };
 
 const TRAP_NAMES = [
@@ -128,8 +128,11 @@ function writeEnv(w) {
     .u64(sdv.getBigUint64(0, true))
     .u64(sdv.getBigUint64(8, true))
     .str(typeof navigator !== "undefined" ? String(navigator.userAgent || "") : "")
-    .u32(typeof navigator !== "undefined" ? (navigator.maxTouchPoints >>> 0) : 0);
+    .u32(typeof navigator !== "undefined" ? (navigator.maxTouchPoints >>> 0) : 0)
+    .u32(new Date().getTimezoneOffset() | 0);
 }
+
+const modBits = (e) => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
 
 const FORM_VAL_RE = /^(INPUT|TEXTAREA|SELECT|OPTION)$/i;
 const CAP_NAMES = ["", "canvas2d", "gpu", "audio"];
@@ -367,7 +370,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     if ((evCode >= 1 && evCode <= 7) || evCode === 37 || evCode === 38) {
       const pt = e.pointerType;
       const pk = pt === "touch" ? 1 : pt === "pen" ? 2 : pt === "mouse" || pt === undefined ? 0 : 3;
-      return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).u8(pk).done();
+      return new Writer(24).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).u8(pk)
+        .u32(e.pointerId >>> 0).u8(e.buttons || 0).u8(modBits(e)).done();
+    }
+    if (evCode === 40) {
+      return new Writer(24).f32(e.deltaX || 0).f32(e.deltaY || 0).u8(e.deltaMode || 0)
+        .f32(e.clientX || 0).f32(e.clientY || 0).u8(modBits(e)).done();
     }
     if (evCode === 10 || evCode === 11) return encodeKeyPayload(e);
     if (evCode === 12 || evCode === 13) {
@@ -387,11 +395,26 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     return EMPTY;
   }
 
+  // The DOM event being dispatched, for `Cmds.prevent_default` (OP_CMD_PREVENT) in its patch.
+  let curEvent = null;
+  const onGpuContext = BW_EXT ? (lost) => { if (mounted) host.sendBrowser(36, "", new Uint8Array([lost ? 1 : 0])); } : null;
+
   function dispatchDom(evCode, name, e, el, id) {
     const pl = encodeDomPayload(evCode, e, el);
     const msg = new Writer(32 + pl.byteLength).u8(1).u32(epoch).u8(evCode).u64(id).bytes(pl).done();
-    const patch = rt.call(ABI.EVENT, islandId, msg, `EVENT:${name}`);
-    if (patch.byteLength) applyPatch(patch, `event:${name}`);
+    const prev = curEvent;
+    curEvent = e;
+    try {
+      const patch = rt.call(ABI.EVENT, islandId, msg, `EVENT:${name}`);
+      if (patch.byteLength) applyPatch(patch, `event:${name}`);
+    } finally {
+      curEvent = prev;
+    }
+  }
+
+  function capturePointer(el, e) {
+    if (e.pointerId === undefined) return;
+    try { el.setPointerCapture?.(e.pointerId); } catch {}
   }
 
   function fireOn(cur, evCode, name, e) {
@@ -404,6 +427,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       const flags = cur.__bf;
       if (flags & 1) e.preventDefault?.();
       if (flags & 2) { e.stopPropagation?.(); stopped = true; }
+      if (flags & 4) capturePointer(cur, e);
       dispatchDom(evCode, name, e, cur, cur.__bs);
     } else {
       const bl = cur.__bl;
@@ -413,6 +437,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             const flags = bl[i + 1];
             if (flags & 1) e.preventDefault?.();
             if (flags & 2) { e.stopPropagation?.(); stopped = true; }
+            if (flags & 4) capturePointer(cur, e);
             dispatchDom(evCode, name, e, cur, bl[i + 2]);
           }
         }
@@ -554,6 +579,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       const msg = new Writer(16 + inner.byteLength).u8(11).u64(id).bytes(inner).done();
       const patch = rt.call(ABI.EVENT, islandId, msg, `WORKER:${id}`);
       if (patch.byteLength) applyPatch(patch, `worker:${id}`);
+    },
+    sendBrowser(kind, key, inner) {
+      const msg = new Writer(16 + key.length * 3 + inner.byteLength).u8(kind).str(key).bytes(inner).done();
+      const patch = rt.call(ABI.EVENT, islandId, msg, `BROWSER:${kind}`);
+      if (patch.byteLength) applyPatch(patch, `browser:${kind}`);
     },
     sendOnline(on) {
       const patch = rt.call(ABI.EVENT, islandId, new Uint8Array([10, on ? 1 : 0]), "ONLINE");
@@ -851,6 +881,30 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         } break;
         case 49: if (BW_EXT) { const id = r.u64(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.stopWorker(id))); } break;
         case 50: if (BW_EXT) { const url = r.str(); pushCmd(() => { try { URL.revokeObjectURL(url); } catch {} }); } break;
+        case 64: if (BW_EXT) curEvent?.preventDefault?.(); break; // CMD_PREVENT, while the event is dispatched
+        case 65: if (BW_EXT) { const url = r.str(); pushCmd(() => { try { location.assign(url); } catch {} }); } break; // CMD_GO
+        case 66: if (BW_EXT) { const t = r.str(); pushCmd(() => { if (typeof document !== "undefined") document.title = t; }); } break;
+        case 67: if (BW_EXT) { // CMD_SCROLL
+          const keyId = r.u64(), smooth = r.u8() === 1;
+          pushCmd(() => keys.get(keyId)?.scrollIntoView?.({ block: "nearest", behavior: smooth ? "smooth" : "auto" }));
+        } break;
+        case 68: if (BW_EXT) { const t = r.str(); pushCmd(() => { try { navigator.clipboard?.writeText(t)?.catch?.(() => {}); } catch {} }); } break;
+        case 69: if (BW_EXT) { // CMD_STORE
+          const k = r.str(), v = r.str(), drop = r.u8() === 1;
+          pushCmd(() => { try { if (drop) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch {} });
+        } break;
+        case 70: case 71: if (BW_EXT) { // CMD_STORED_SUB, CMD_MEDIA_SUB
+          const n = r.u16(), list = [];
+          for (let j = 0; j < n; j++) list.push(r.str());
+          const fn = op === 70 ? "setStored" : "setMedia";
+          if (n > 0 || net || netLoading) pushCmd(() => withNet(curGen, (nm) => nm[fn](list, curGen)));
+        } break;
+        case 72: case 73: if (BW_EXT) { // CMD_FRAME_SUB, CMD_LAYOUT_SUB
+          const on = r.u8() === 1, n = r.u16(), ids = [];
+          for (let j = 0; j < n; j++) ids.push(r.u64());
+          const fn = op === 72 ? "setFrame" : "setLayout";
+          if (on || net || netLoading) pushCmd(() => withNet(curGen, (nm) => nm[fn](on, ids, curGen)));
+        } break;
         case 27: { // CLEAR_ROOT
           nodes = [root];
           root.__bh = 0;
@@ -1037,7 +1091,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             if (kind === 3) fn(data);
             else {
               const el = sel ? (root.querySelector?.(sel) || document.querySelector?.(sel)) : null;
-              if (el) fn(el, data);
+              if (el) fn(el, data, kind === 2 ? onGpuContext : undefined);
             }
           });
         } break;

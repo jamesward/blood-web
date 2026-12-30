@@ -20,7 +20,8 @@ A web framework for [Blood](https://github.com/anomalyco/blood) (`v4`, Blood `0.
 | Fast reconciler | 56 B flat-arena `Tree`, boxed live state (`std.hot`), `BWOP` v4 single-decode UTF-16 string arena, prefix/suffix scan, `O(M log M)` LIS, automatic template cloning, and opt-in `View.memo` |
 | VDOM-free escape hatch | `pkg/web/slots` (`web.slots`): `Template.Builder`, `Template`, `List`, `Branch`, and `web.slots.dispatch` (zero dependency on `View`/`Reconciler`) |
 | Motion, net, and SSE | Dirty-spring motion (`View.spring`, `View.follow`, `View.show`, `View.presence`, `Num`), `Cmds.fetch` (`Request` / `RequestId`), `App.listen` + `Subs` (`response`, `responses`, `events`, `route`, `after`, `every`, `shortcut`, `worker`), opt-in `Remote`, `Query`, `Keyed`, `TestApp` |
-| Browser facts and events | `Env` (path, dark mode, seed, `user_agent`, `touch_points`), `DOUBLE_CLICK` and `CONTEXT_MENU` (`Listen { prevent: true }` keeps the browser's menu shut), `blob:` links |
+| Browser facts and events | `Env` (path, dark mode, seed, `user_agent`, `touch_points`, `tz_offset_min`), `DOUBLE_CLICK`, `CONTEXT_MENU`, `WHEEL`, `PointerEvent` with its `id`, `buttons` and modifier keys, `Listen { capture: true }` (pointer capture), `Cmds.prevent_default` from a handler, `blob:` links |
+| Browser commands and subscriptions | `Cmds.go` (also other apps' schemes), `title`, `scroll_into_view`, `copy_text`, `store`/`unstore` (`localStorage`); `Subs.media`, `stored`, `frame` and `layout` (animation frames and resizes, with `Layout.rect(id)` of keyed elements), `gpu_context`; `View.checked` and `View.selected` |
 | Web Workers | `Cmds.worker_start` / `worker_post` (JSON plus bytes as an `ArrayBuffer`) / `worker_stop` / `revoke_url`, and `Subs.worker` (`WorkerMessage`, `WorkerBytes`, `WorkerBlob`), run by `blood-net.js` |
 | Dev server + HMR | `pkg/web/dev` + `js/blood-dev.js`: state-preserving WASM, CSS, and server hot reload |
 | Graphics, audio, and edge | `Canvas2d`, `GpuBuffer` (depth, stencil, typed attributes; `data-bw-gl` context options), `AudioBuffer` (`Cmds.{canvas2d,gpu,audio}`), and Cloudflare Worker adapter (`web.worker.Request` / `web.worker.Response`) |
@@ -65,7 +66,7 @@ Measured Dec 30, 2026 (`bun scripts/sizes.mjs --wasm-opt`, Blood `0.0.28`, `--op
 
 ## Layout
 
-- `pkg/web/` (`caps: []`, no `unsafe`, native and `wasm32`) — `App`, `View`, `Cmds`, `Wire`, `Store`, `Tree`, `Reconciler`, `View.memo`, `SsrSink`, `OpBuffer` (`BWOP` v4), `U64Map`, `host` (`dispatch` / `dispatch_all` / `dispatch_bare`), `safe`, `canvas2d`, `gpu`, `audio`, `worker` (edge), `webworker` (browser Web Workers)
+- `pkg/web/` (`caps: []`, no `unsafe`, native and `wasm32`) — `App`, `View`, `Cmds`, `Wire`, `Store`, `Tree`, `Reconciler`, `View.memo`, `SsrSink`, `OpBuffer` (`BWOP` v4), `U64Map`, `host` (`dispatch` / `dispatch_all` / `dispatch_bare`), `safe`, `canvas2d`, `gpu`, `audio`, `worker` (edge), `webworker` (browser Web Workers), `browser` (the browser commands and subscriptions above)
 - `pkg/web/slots/` (`caps: []`, no `unsafe`) — standalone VDOM-free `Template.Builder`, `Template`, `List`, `Branch`, `web.slots.dispatch`
 - `pkg/web/http/` — HTTP server helpers (SSR bytes/gzip, precompressed `.br`/`.gz` static files, SSE, CSRF)
 - `pkg/web/dev/` — dev supervisor with WASM, CSS, and server hot reload
