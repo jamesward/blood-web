@@ -147,3 +147,15 @@ test "Env carries the time zone after the touch points" {
     let r = WireIn.new(w.into_vec())
     assert decode_env(mut r, false).tz_offset_min == -60i32
 }
+
+test "TestApp tells what a browser app declares, and delivers the browser's events" {
+    let t = TestApp.new(browser_app(), (), Env {})?
+    assert t.wants_frame() && t.streams().is_empty()
+    t.emit_media("(prefers-color-scheme: dark)", false)
+    t.emit_stored("hey3d-print", .Some("x"))
+    t.emit_frame(Layout { rects: [(Id.root().child("view"), Rect { width: 3.0 })] })
+    assert !t.wants_frame()
+    t.emit_layout(Layout { width: 2.0, height: 1.0 })
+    t.emit_gpu_context(false)
+    assert t.state().heard == ["dark:false", "kept:x", "frame:3.0", "sized:2.0x1.0@1.0", "lost:false"]
+}
