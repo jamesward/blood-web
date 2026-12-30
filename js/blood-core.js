@@ -841,13 +841,13 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 42: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setVisibleSub(on))); } break;
         case 43: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setOnlineSub(on))); } break;
         case 44: if (BW_EXT) { const reqId = r.u64(), ms = r.u32(); pushCmd(() => withNet(curGen, (n) => n.setFetchTimeout(reqId, ms))); } break;
-        case 46: if (BW_EXT) { const id = r.u64(), url = r.str(); pushCmd(() => withNet(curGen, (n) => n.startWorker(id, url))); } break;
-        case 47: if (BW_EXT) {
+        case 47: if (BW_EXT) { const id = r.u64(), url = r.str(); pushCmd(() => withNet(curGen, (n) => n.startWorker(id, url))); } break;
+        case 48: if (BW_EXT) {
           const id = r.u64(), field = r.str(), json = r.str(), data = r.bytes().slice();
           pushCmd(() => withNet(curGen, (n) => n.postWorker(id, field, json, data)));
         } break;
-        case 48: if (BW_EXT) { const id = r.u64(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.stopWorker(id))); } break;
-        case 49: if (BW_EXT) { const url = r.str(); pushCmd(() => { try { URL.revokeObjectURL(url); } catch {} }); } break;
+        case 49: if (BW_EXT) { const id = r.u64(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.stopWorker(id))); } break;
+        case 50: if (BW_EXT) { const url = r.str(); pushCmd(() => { try { URL.revokeObjectURL(url); } catch {} }); } break;
         case 27: { // CLEAR_ROOT
           nodes = [root];
           root.__bh = 0;

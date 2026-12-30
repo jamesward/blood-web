@@ -55,10 +55,11 @@ pub const OP_CMD_VISIBLE_SUB: u8 = 42u8
 pub const OP_CMD_ONLINE_SUB: u8 = 43u8
 pub const OP_CMD_FETCH_TIMEOUT: u8 = 44u8
 pub const OP_SET_PATH: u8 = 45u8
-pub const OP_CMD_WORKER_START: u8 = 46u8
-pub const OP_CMD_WORKER_POST: u8 = 47u8
-pub const OP_CMD_WORKER_STOP: u8 = 48u8
-pub const OP_CMD_REVOKE_URL: u8 = 49u8
+// 46 is upstream's OP_CREATE_EL_NS (anomalyco/blood-web fix/svg-namespace).
+pub const OP_CMD_WORKER_START: u8 = 47u8
+pub const OP_CMD_WORKER_POST: u8 = 48u8
+pub const OP_CMD_WORKER_STOP: u8 = 49u8
+pub const OP_CMD_REVOKE_URL: u8 = 50u8
 
 pub const CAP_CANVAS2D: u8 = 1u8
 pub const CAP_GPU: u8 = 2u8
