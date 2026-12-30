@@ -520,6 +520,8 @@ priv fn decode_env(mut r: WireIn, reduced: bool) -> Env {
     let hash = r.str() ?? ""
     let seed_hi = r.u64() ?? 0u64
     let seed_lo = r.u64() ?? 0u64
+    let user_agent = r.str() ?? ""
+    let touch_points = r.u32() ?? 0u32
     Env {
         now_ms,
         motion,
@@ -528,6 +530,8 @@ priv fn decode_env(mut r: WireIn, reduced: bool) -> Env {
         query,
         hash,
         seed: (seed_hi, seed_lo),
+        user_agent,
+        touch_points,
     }
 }
 

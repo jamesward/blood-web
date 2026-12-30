@@ -126,7 +126,9 @@ function writeEnv(w) {
     .str(loc?.search || "")
     .str(loc?.hash || "")
     .u64(sdv.getBigUint64(0, true))
-    .u64(sdv.getBigUint64(8, true));
+    .u64(sdv.getBigUint64(8, true))
+    .str(typeof navigator !== "undefined" ? String(navigator.userAgent || "") : "")
+    .u32(typeof navigator !== "undefined" ? (navigator.maxTouchPoints >>> 0) : 0);
 }
 
 const FORM_VAL_RE = /^(INPUT|TEXTAREA|SELECT|OPTION)$/i;

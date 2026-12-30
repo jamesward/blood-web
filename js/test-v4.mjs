@@ -1201,8 +1201,12 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     const path = rStr(), query = rStr(), hash = rStr();
     const seedHi = dv.getBigUint64(p, true); p += 8;
     const seedLo = dv.getBigUint64(p, true); p += 8;
-    return { name, reduced, nowMs, dark, path, query, hash, seedHi, seedLo };
+    const userAgent = rStr();
+    const touchPoints = dv.getUint32(p, true); p += 4;
+    return { name, reduced, nowMs, dark, path, query, hash, seedHi, seedLo, userAgent, touchPoints };
   };
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { value: { userAgent: "Mozilla/5.0 (iPad)", maxTouchPoints: 5 }, configurable: true });
   try {
     const opens = [];
     const mkRoot = () => ({ childNodes: [], setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {} });
@@ -1222,11 +1226,15 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.ok(o1.nowMs >= t0);
     assert.ok(o1.seedHi !== 0n || o1.seedLo !== 0n);
     assert.ok(o1.seedHi !== o2.seedHi || o1.seedLo !== o2.seedLo, "each mount gets a fresh 128-bit seed");
+    assert.equal(o1.userAgent, "Mozilla/5.0 (iPad)");
+    assert.equal(o1.touchPoints, 5);
     i1.unmount();
     i2.unmount();
   } finally {
     globalThis.window = origWin;
     globalThis.location = origLoc;
+    if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+    else delete globalThis.navigator;
   }
 }
 

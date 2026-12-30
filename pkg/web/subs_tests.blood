@@ -467,3 +467,19 @@ test "Response.headers bounds, Response.header case-insensitivity, and Query ide
     q.refresh(mut c)
     assert c.host.len() == 1u64 && c.host[0u64].timeout_ms == 9000u32
 }
+
+test "Env carries the user agent and touch points after the seed, and defaults when they're absent" {
+    let w = WireOut.new()
+    write_test_env(mut w, 1i64, true, "/", "", "", 1u64, 2u64)
+    w.str("Mozilla/5.0 (iPad)")
+    w.u32(5u32)
+    let r = WireIn.new(w.into_vec())
+    let env = decode_env(mut r, false)
+    assert env.user_agent == "Mozilla/5.0 (iPad)" && env.touch_points == 5u32 && env.seed == (1u64, 2u64)
+
+    let old = WireOut.new()
+    write_test_env(mut old, 1i64, true, "/", "", "", 1u64, 2u64)
+    let r2 = WireIn.new(old.into_vec())
+    let env2 = decode_env(mut r2, false)
+    assert env2.user_agent == "" && env2.touch_points == 0u32
+}
