@@ -549,6 +549,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       const patch = rt.call(ABI.EVENT, islandId, new Uint8Array([9, on ? 1 : 0]), "VISIBLE");
       if (patch.byteLength) applyPatch(patch, "visible");
     },
+    sendWorker(id, json, data) {
+      const inner = new Writer(16 + json.length + data.byteLength).str(json).bytes(data).done();
+      const msg = new Writer(16 + inner.byteLength).u8(11).u64(id).bytes(inner).done();
+      const patch = rt.call(ABI.EVENT, islandId, msg, `WORKER:${id}`);
+      if (patch.byteLength) applyPatch(patch, `worker:${id}`);
+    },
     sendOnline(on) {
       const patch = rt.call(ABI.EVENT, islandId, new Uint8Array([10, on ? 1 : 0]), "ONLINE");
       if (patch.byteLength) applyPatch(patch, "online");
@@ -835,6 +841,13 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 42: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setVisibleSub(on))); } break;
         case 43: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setOnlineSub(on))); } break;
         case 44: if (BW_EXT) { const reqId = r.u64(), ms = r.u32(); pushCmd(() => withNet(curGen, (n) => n.setFetchTimeout(reqId, ms))); } break;
+        case 46: if (BW_EXT) { const id = r.u64(), url = r.str(); pushCmd(() => withNet(curGen, (n) => n.startWorker(id, url))); } break;
+        case 47: if (BW_EXT) {
+          const id = r.u64(), field = r.str(), json = r.str(), data = r.bytes().slice();
+          pushCmd(() => withNet(curGen, (n) => n.postWorker(id, field, json, data)));
+        } break;
+        case 48: if (BW_EXT) { const id = r.u64(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.stopWorker(id))); } break;
+        case 49: if (BW_EXT) { const url = r.str(); pushCmd(() => { try { URL.revokeObjectURL(url); } catch {} }); } break;
         case 27: { // CLEAR_ROOT
           nodes = [root];
           root.__bh = 0;

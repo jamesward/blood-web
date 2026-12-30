@@ -1,4 +1,4 @@
-// blood-net.js — fetch, SSE (EventSource), timers, and client-side routing for blood-web v4.
+// blood-net.js — fetch, SSE (EventSource), timers, client-side routing, and Web Workers for blood-web v4.
 const te = new TextEncoder();
 
 export function createNet(host, emitTrace) {
@@ -7,6 +7,7 @@ export function createNet(host, emitTrace) {
   const fetches = new Map(); // reqId (BigInt) -> { ac, timer, timedOut }
   const streams = new Map(); // key -> { es, timer, closed }
   const timers = new Map();  // key -> timeoutId
+  const workers = new Map(); // id (BigInt) -> Worker
   let routeOn = false;
   let visibleOn = false;
   let onlineOn = false;
@@ -314,6 +315,70 @@ export function createNet(host, emitTrace) {
     host.sendRoute(parsed.pathname + parsed.search);
   }
 
+  // A worker's message: its JSON with each ArrayBuffer or typed array as {"at", "len"} in the
+  // bytes that follow, and each Blob as an object URL, {"url", "size"}.
+  function workerMessage(data) {
+    const parts = [];
+    let total = 0;
+    const walk = (v) => {
+      if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+        const b = v instanceof ArrayBuffer ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+        const at = total;
+        parts.push(b);
+        total += b.byteLength;
+        return { at, len: b.byteLength };
+      }
+      if (typeof Blob !== "undefined" && v instanceof Blob) return { url: URL.createObjectURL(v), size: v.size };
+      if (Array.isArray(v)) return v.map(walk);
+      if (v && typeof v === "object") { const o = {}; for (const k of Object.keys(v)) o[k] = walk(v[k]); return o; }
+      return v;
+    };
+    const json = JSON.stringify(walk(data) ?? null);
+    const out = new Uint8Array(total);
+    let at = 0;
+    for (const b of parts) { out.set(b, at); at += b.byteLength; }
+    return [json, out];
+  }
+
+  function sendWorker(id, w, data) {
+    if (workers.get(id) !== w || !host.isMounted()) return;
+    const [json, bytes] = workerMessage(data);
+    host.sendWorker(id, json, bytes);
+  }
+
+  function startWorker(id, url) {
+    stopWorker(id);
+    const W = typeof Worker !== "undefined" ? Worker : undefined;
+    if (!W) { host.sendWorker(id, JSON.stringify({ error: "Workers are unavailable here." }), new Uint8Array(0)); return; }
+    let w;
+    try { w = new W(url); } catch (err) {
+      host.sendWorker(id, JSON.stringify({ error: String(err?.message || err) }), new Uint8Array(0));
+      return;
+    }
+    workers.set(id, w);
+    w.onmessage = (e) => sendWorker(id, w, e.data);
+    w.onerror = (e) => {
+      e?.preventDefault?.();
+      sendWorker(id, w, { error: String(e?.message || "The worker failed.") });
+    };
+  }
+
+  function postWorker(id, field, json, data) {
+    const w = workers.get(id);
+    if (!w) return;
+    let msg;
+    try { msg = JSON.parse(json); } catch { return; }
+    if (field && msg && typeof msg === "object") {
+      msg[field] = data.buffer;
+      w.postMessage(msg, [data.buffer]);
+    } else w.postMessage(msg);
+  }
+
+  function stopWorker(id) {
+    const w = workers.get(id);
+    if (w) { workers.delete(id); try { w.terminate(); } catch {} }
+  }
+
   function stopSubs() {
     for (const entry of streams.values()) closeStreamEntry(entry);
     streams.clear();
@@ -328,8 +393,10 @@ export function createNet(host, emitTrace) {
   function stopAll() {
     for (const entry of fetches.values()) { clearFetchEntry(entry); entry.ac.abort(); }
     fetches.clear();
+    for (const w of workers.values()) { try { w.terminate(); } catch {} }
+    workers.clear();
     stopSubs();
   }
 
-  return { runFetch, setFetchTimeout, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setVisibleSub, setOnlineSub, setShortcuts, stopSubs, stopAll, te };
+  return { runFetch, setFetchTimeout, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setVisibleSub, setOnlineSub, setShortcuts, startWorker, postWorker, stopWorker, stopSubs, stopAll, te };
 }

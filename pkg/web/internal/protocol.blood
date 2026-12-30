@@ -55,6 +55,10 @@ pub const OP_CMD_VISIBLE_SUB: u8 = 42u8
 pub const OP_CMD_ONLINE_SUB: u8 = 43u8
 pub const OP_CMD_FETCH_TIMEOUT: u8 = 44u8
 pub const OP_SET_PATH: u8 = 45u8
+pub const OP_CMD_WORKER_START: u8 = 46u8
+pub const OP_CMD_WORKER_POST: u8 = 47u8
+pub const OP_CMD_WORKER_STOP: u8 = 48u8
+pub const OP_CMD_REVOKE_URL: u8 = 49u8
 
 pub const CAP_CANVAS2D: u8 = 1u8
 pub const CAP_GPU: u8 = 2u8
@@ -82,3 +86,4 @@ pub const IN_ROUTE: u8 = 6u8
 pub const IN_SHORTCUT: u8 = 8u8
 pub const IN_VISIBLE: u8 = 9u8
 pub const IN_ONLINE: u8 = 10u8
+pub const IN_WORKER: u8 = 11u8

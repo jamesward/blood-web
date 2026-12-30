@@ -1,0 +1,87 @@
+/// Unit tests for browser Web Workers (`Cmds.worker_*`, `Subs.worker`).
+namespace web
+
+@derive(Eq, Show, Default, Wire)
+priv struct SlicerState {
+    pub worker: u64 = 0u64
+    pub got: Vec<str> = []
+}
+
+priv enum SlicerMsg {
+    Got(WorkerMessage)
+}
+
+priv fn slicer_mount(mut s: SlicerState, _env: Env, mut c: Cmds<SlicerMsg>) {
+    let _ = c.fetch(Request.get("/plate"))
+    let id = c.worker_start("/slicer.js")
+    c.worker_post(id, "{\"plate\":0}", "file", [1u8, 2u8, 3u8])
+    s.worker = id.raw()
+}
+
+priv fn slicer_on(mut s: SlicerState, move m: SlicerMsg, mut _c: Cmds<SlicerMsg>) {
+    match move m {
+        .Got(w) => {
+            let seg = std.json.decode<WorkerBytes>(w.json) ?? WorkerBytes {}
+            s.got.push("${w.json}:${w.part(seg).len()}")
+        },
+    }
+}
+
+priv fn slicer_listen(s: SlicerState, mut sub: Subs<SlicerMsg>) {
+    sub.worker(RequestId { raw: s.worker }) { move m => .Got(move m) }
+}
+
+priv fn slicer_draw(_s: SlicerState, mut v: View<SlicerMsg>) { v.div { _v => () } }
+
+priv fn slicer_app() -> App<SlicerState, SlicerMsg> {
+    App.new("slicer", slicer_draw, slicer_on).on_mount(slicer_mount).listen(slicer_listen)
+}
+
+test "Cmds.worker_start shares the RequestId counter, and the commands encode their ops" {
+    let c = Cmds.new<()>()
+    let f = c.fetch(Request.get("/a"))
+    let w = c.worker_start("/slicer.js")
+    assert w.raw() == f.raw() + 1u64
+    c.worker_post(w, "{\"plate\":0}", "file", [7u8, 9u8])
+    c.worker_post(w, "{}")
+    c.worker_stop(w)
+    c.revoke_url("blob:https://a.example/1")
+    let ops = OpBuffer.new()
+    for i in 1u64..c.host.len() {
+        assert is_worker_cmd(c.host[i].kind)
+        emit_worker_cmd(mut ops, c.host[i])
+    }
+    assert !is_worker_cmd(c.host[0].kind)
+    assert ops.count == 5u32
+    let body = ops.body.view_of()
+    assert body[0] == web.internal.OP_CMD_WORKER_START
+    // START: op, u64 id, and the URL's (offset, len) varints.
+    assert body[11] == web.internal.OP_CMD_WORKER_POST
+    assert ops.bins.view_of() == [7u8, 9u8]
+    assert (ops.flags & web.internal.FLAG_HAS_BIN) != 0u16
+    assert std.text.from_utf8_lossy(ops.strs.view_of()) == "/slicer.jsfile{\"plate\":0}{}blob:https://a.example/1"
+}
+
+test "Subs.worker hears only its worker, with the bytes that came" {
+    let t = TestApp.new(slicer_app(), (), Env {})?
+    let id = t.state().worker
+    assert id == 2u64
+    let msg = WireOut.new()
+    msg.str("{\"at\":1,\"len\":2}")
+    msg.bytes([5u8, 6u8, 7u8])
+    test_app_route(mut t, .Worker { id: RequestId { raw: id } }, msg.into_vec())
+    let other = WireOut.new()
+    other.str("{}")
+    other.bytes([])
+    test_app_route(mut t, .Worker { id: RequestId { raw: 99u64 } }, other.into_vec())
+    test_app_route(mut t, .Worker { id: RequestId { raw: id } }, [])
+    assert t.state().got == ["{\"at\":1,\"len\":2}:2", "{}:0"]
+}
+
+test "WorkerMessage.part is empty out of range, and never overflows" {
+    let m = WorkerMessage { json: "{}", bytes: [1u8, 2u8, 3u8] }
+    assert m.part(WorkerBytes { at: 1, len: 2 }) == [2u8, 3u8]
+    assert m.part(WorkerBytes { at: 2, len: 5 }).is_empty()
+    assert m.part(WorkerBytes { at: 4, len: 0 }).is_empty()
+    assert m.part(WorkerBytes { at: std.u64.MAX, len: 2 }).is_empty()
+}

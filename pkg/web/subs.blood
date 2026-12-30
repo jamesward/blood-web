@@ -1,6 +1,6 @@
 /// Declarative, non-DOM subscriptions (`Subs<M>`) driven by `App.listen`.
 /// Never stored in `std.hot`; rebuilt transiently to collect descriptors after commit
-/// and to route `IN_FETCH`, `IN_SSE`, `IN_TIMER`, `IN_ROUTE`, and `IN_SHORTCUT`
+/// and to route `IN_FETCH`, `IN_SSE`, `IN_TIMER`, `IN_ROUTE`, `IN_SHORTCUT`, and `IN_WORKER`
 /// without re-running `draw`.
 namespace web
 
@@ -26,6 +26,7 @@ priv enum SubTarget {
     Route
     Visible { on: bool }
     Online { on: bool }
+    Worker { id: RequestId }
 }
 
 priv struct SubCore {

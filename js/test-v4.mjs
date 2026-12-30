@@ -2908,4 +2908,62 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (27/27 groups passed)");
+// 28. blood-net: Web Workers start, post bytes, answer with their bytes and Blobs, and stop.
+{
+  const origWorker = globalThis.Worker;
+  const made = [];
+  globalThis.Worker = class {
+    constructor(url) { this.url = url; this.posted = []; made.push(this); }
+    postMessage(msg, transfer) { this.posted.push([msg, transfer]); }
+    terminate() { this.terminated = true; }
+  };
+  const heard = [];
+  const net = createNet({
+    isMounted: () => true,
+    isCurrentGen: () => true,
+    sendWorker: (id, json, bytes) => heard.push([id, json, Array.from(bytes)]),
+  }, () => {});
+  try {
+    net.startWorker(5n, "/slicer.js");
+    assert.equal(made[0].url, "/slicer.js");
+    net.postWorker(5n, "file", '{"plate":0}', new Uint8Array([1, 2, 3]));
+    const [msg, transfer] = made[0].posted[0];
+    assert.equal(msg.plate, 0);
+    assert.deepEqual(Array.from(new Uint8Array(msg.file)), [1, 2, 3]);
+    assert.equal(transfer[0], msg.file);
+    net.postWorker(5n, "", "{}", new Uint8Array(0));
+    assert.deepEqual(made[0].posted[1], [{}, undefined]);
+    made[0].onmessage({ data: { segments: new Uint8Array([7, 9]), more: [new ArrayBuffer(1)], file: new Blob(["abc"]) } });
+    const [id, json, bytes] = heard[0];
+    const got = JSON.parse(json);
+    assert.equal(id, 5n);
+    assert.deepEqual(got.segments, { at: 0, len: 2 });
+    assert.deepEqual(got.more, [{ at: 2, len: 1 }]);
+    assert.equal(got.file.size, 3);
+    assert.ok(got.file.url.startsWith("blob:"));
+    URL.revokeObjectURL(got.file.url);
+    assert.deepEqual(bytes, [7, 9, 0]);
+    let prevented = false;
+    made[0].onerror({ message: "boom", preventDefault: () => { prevented = true; } });
+    assert.ok(prevented);
+    assert.equal(JSON.parse(heard[1][1]).error, "boom");
+    // The same id replaces its worker; the old one's late messages are dropped.
+    net.startWorker(5n, "/slicer2.js");
+    assert.ok(made[0].terminated);
+    made[0].onmessage({ data: { late: true } });
+    assert.equal(heard.length, 2);
+    // HMR that keeps the state keeps workers; stopAll ends them.
+    net.stopSubs();
+    assert.ok(!made[1].terminated);
+    net.stopWorker(6n);
+    net.stopAll();
+    assert.ok(made[1].terminated);
+    net.postWorker(5n, "", "{}", new Uint8Array(0));
+    assert.equal(made[1].posted.length, 0);
+  } finally {
+    if (origWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = origWorker;
+  }
+}
+
+console.log("ok: test-v4.mjs (28/28 groups passed)");

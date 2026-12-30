@@ -409,6 +409,10 @@ priv fn run_event<S: Storable, M: Storable, P>(
     } else if kind == web.internal.IN_ONLINE {
         let on = (r.u8() ?? 0u8) == 1u8
         routed = route_subs(app, state, .Online { on }, [])
+    } else if kind == web.internal.IN_WORKER {
+        let raw_id = r.u64() ?? 0u64
+        let pl = r.bytes() ?? []
+        routed = route_subs(app, state, .Worker { id: RequestId { raw: raw_id } }, move pl)
     } else {
         let _ = std.hot.try_box_put<S>(entry.state_box, move state)
         return []
