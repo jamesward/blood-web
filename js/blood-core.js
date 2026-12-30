@@ -893,6 +893,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           const k = r.str(), v = r.str(), drop = r.u8() === 1;
           pushCmd(() => { try { if (drop) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch {} });
         } break;
+        case 74: if (BW_EXT) { // CMD_STYLE
+          const keyId = r.u64(), prop = r.str(), val = r.str();
+          pushCmd(() => { const st = keys.get(keyId)?.style; if (st) { if (val === "") st.removeProperty(prop); else st.setProperty(prop, val); } });
+        } break;
         case 70: case 71: if (BW_EXT) { // CMD_STORED_SUB, CMD_MEDIA_SUB
           const n = r.u16(), list = [];
           for (let j = 0; j < n; j++) list.push(r.str());

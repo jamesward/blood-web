@@ -3220,12 +3220,12 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   try {
     const sb = "div";
     const mount = withCount([
-      1, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 1 "div"
+      1, 1, 0, 0, 0, 0, 3, 8, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 1 "div", key 8
       12, 1, 0, 0, 0, 2, 0, 2, 4, 9, 0, 0, 0, 0, 0, 0, 0, 40, 0, 8, 0, 0, 0, 0, 0, 0, 0, // pointerdown (capture), wheel
       4, 0, 0, 0, 0, 1, 0, 0, 0, // APPEND 0 1
     ], 3);
-    // The wheel's answer: CMD_PREVENT, then CMD_TITLE "T".
-    const answer = frameOf(withCount([64, 66, 0, 1], 2), "T");
+    // The wheel's answer: CMD_PREVENT, CMD_TITLE "T", and CMD_STYLE of key 8 (the div): "color" "red".
+    const answer = frameOf(withCount([64, 66, 0, 1, 74, 8, 0, 0, 0, 0, 0, 0, 0, 1, 5, 6, 3], 3), "Tcolorred");
     // The pointer's answer: CMD_CAP gpu "#v" with no bytes, whose canvas loses its context.
     const gpuAnswer = frameOf(withCount([38, 2, 0, 2, 0, 0], 1), "#v");
     const payloads = [];
@@ -3249,6 +3249,8 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
       },
     }, 1, "browser");
     const pad = root.childNodes[0];
+    const styled = [];
+    pad.style = { setProperty: (k, v) => styled.push(k, v), removeProperty() {} };
     globalThis.window = { __bw_caps: { gpu: (_el, _data, onContext) => onContext?.(true) } };
     root.querySelector = () => pad;
     let captured = null;
@@ -3259,6 +3261,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     root.listeners.get("wheel")({ target: pad, deltaX: 0, deltaY: -3, deltaMode: 1, clientX: 5, clientY: 6, ctrlKey: true, preventDefault() { prevented = true; } });
     assert.ok(prevented, "CMD_PREVENT cancels the event being dispatched");
     assert.equal(document.title, "T");
+    assert.deepEqual(styled, ["color", "red"]);
     const w = payloads.at(-1), wdv = new DataView(w.buffer, w.byteOffset, w.byteLength);
     assert.equal(w.byteLength, 18);
     assert.deepEqual([wdv.getFloat32(4, true), w[8], wdv.getFloat32(9, true), wdv.getFloat32(13, true), w[17]], [-3, 1, 5, 6, 2]);

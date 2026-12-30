@@ -77,6 +77,7 @@ pub const OP_CMD_STORED_SUB: u8 = 70u8
 pub const OP_CMD_MEDIA_SUB: u8 = 71u8
 pub const OP_CMD_FRAME_SUB: u8 = 72u8
 pub const OP_CMD_LAYOUT_SUB: u8 = 73u8
+pub const OP_CMD_STYLE: u8 = 74u8
 
 pub const CAP_CANVAS2D: u8 = 1u8
 pub const CAP_GPU: u8 = 2u8

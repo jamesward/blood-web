@@ -10,6 +10,7 @@ priv const HOST_CMD_TITLE: u8 = 34u8
 priv const HOST_CMD_SCROLL: u8 = 35u8
 priv const HOST_CMD_COPY: u8 = 36u8
 priv const HOST_CMD_STORE: u8 = 37u8
+priv const HOST_CMD_STYLE: u8 = 38u8
 
 priv fn mod_bits(shift: bool, ctrl: bool, alt: bool, meta: bool) -> u8 {
     (if shift { 1u8 } else { 0u8 }) | (if ctrl { 2u8 } else { 0u8 }) | (if alt { 4u8 } else { 0u8 }) | (if meta { 8u8 } else { 0u8 })
@@ -112,7 +113,12 @@ pub fn Cmds.store<M>(mut c: Cmds<M>, key: str, value: str) { cmds_push_browser(m
 /// Takes `key` out of `localStorage`.
 pub fn Cmds.unstore<M>(mut c: Cmds<M>, key: str) { cmds_push_browser(mut c, HOST_CMD_STORE, key, "", 0u64, true) }
 
-priv fn is_browser_cmd(kind: u8) -> bool { kind >= HOST_CMD_PREVENT && kind <= HOST_CMD_STORE }
+/// Sets the CSS property `prop` of the keyed element `id` to `value` (`style.setProperty`; empty
+/// removes it), which a strict CSP's `style-src` allows where a `style` attribute isn't. For what
+/// moves every frame, as a label beside a point of a 3D view, without drawing the page again.
+pub fn Cmds.style<M>(mut c: Cmds<M>, id: Id, prop: str, value: str) { cmds_push_browser(mut c, HOST_CMD_STYLE, prop, value, id.raw(), false) }
+
+priv fn is_browser_cmd(kind: u8) -> bool { kind >= HOST_CMD_PREVENT && kind <= HOST_CMD_STYLE }
 
 priv fn emit_browser_cmd(mut ops: OpBuffer, c: HostCmd) {
     if c.kind == HOST_CMD_PREVENT {
@@ -135,6 +141,11 @@ priv fn emit_browser_cmd(mut ops: OpBuffer, c: HostCmd) {
         ops.push_str(c.key)
         ops.push_str(c.url)
         ops.body.push_byte(if c.flag { 1u8 } else { 0u8 })
+    } else if c.kind == HOST_CMD_STYLE {
+        ops.body.push_byte(web.internal.OP_CMD_STYLE)
+        ops.body.push_u64_le(c.id)
+        ops.push_str(c.key)
+        ops.push_str(c.url)
     } else {
         return
     }
