@@ -1,0 +1,16 @@
+namespace web.js
+
+test "web.js: the strings are the minified runtime, as js/ has it" {
+    provide { std.sys.Host } {
+        assert web.js.TAP == std.sys.Fs.read_text("js/blood-tap.min.js")?
+        assert web.js.BOOT == std.sys.Fs.read_text("js/blood-boot.min.js")?
+        assert web.js.BOOT_PROD == std.sys.Fs.read_text("js/blood-boot-prod.min.js")?
+        assert web.js.BOOT_SLOTS_PURE == std.sys.Fs.read_text("js/blood-boot-slots-pure.min.js")?
+        assert web.js.MOTION == std.sys.Fs.read_text("js/blood-motion.min.js")?
+        assert web.js.NET == std.sys.Fs.read_text("js/blood-net.min.js")?
+        assert web.js.CANVAS2D == std.sys.Fs.read_text("js/blood-canvas2d.min.js")?
+        assert web.js.GPU == std.sys.Fs.read_text("js/blood-gpu.min.js")?
+        assert web.js.AUDIO == std.sys.Fs.read_text("js/blood-audio.min.js")?
+        assert web.js.WORKLET == std.sys.Fs.read_text("js/blood-worklet.min.js")?
+    }
+}

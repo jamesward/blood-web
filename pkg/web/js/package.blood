@@ -1,0 +1,9 @@
+/// The browser runtime (`js/*.min.js`) as Blood strings, for servers that serve it themselves.
+/// `BOOT` and `BOOT_PROD` import `./blood-motion.min.js` and `./blood-net.min.js` lazily, so serve
+/// `MOTION` and `NET` under those names next to them.
+Package {
+    name: "web.js"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+}
