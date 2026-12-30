@@ -2966,4 +2966,229 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (28/28 groups passed)");
+// 29. blood-core: OP_CREATE_EL_NS (46) SVG/MathML namespaces, SVGAnimatedString className, and SVG adoption.
+{
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const MATH_NS = "http://www.w3.org/1998/Math/MathML";
+  const XHTML_NS = "http://www.w3.org/1999/xhtml";
+  const origDoc = globalThis.document;
+  const te = new TextEncoder();
+
+  const mkEl = (tag, ns = XHTML_NS) => {
+    const isHtml = ns === XHTML_NS;
+    const el = {
+      nodeType: 1,
+      namespaceURI: ns,
+      localName: isHtml ? tag.toLowerCase() : tag,
+      tagName: isHtml ? tag.toUpperCase() : tag,
+      parentNode: null,
+      childNodes: [],
+      attrs: new Map(),
+      listeners: new Map(),
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; },
+      insertBefore(c, b) {
+        c.parentNode = this;
+        const i = b ? this.childNodes.indexOf(b) : -1;
+        if (i >= 0) this.childNodes.splice(i, 0, c);
+        else this.childNodes.push(c);
+        return c;
+      },
+      removeChild(c) {
+        const i = this.childNodes.indexOf(c);
+        if (i >= 0) this.childNodes.splice(i, 1);
+        c.parentNode = null;
+      },
+      setAttribute(k, v) { this.attrs.set(k, String(v)); },
+      getAttribute(k) { return this.attrs.get(k) ?? null; },
+      removeAttribute(k) { this.attrs.delete(k); },
+      addEventListener(k, fn) { this.listeners.set(k, fn); },
+      removeEventListener(k, fn) { if (this.listeners.get(k) === fn) this.listeners.delete(k); },
+    };
+    if (ns === SVG_NS) {
+      // Real SVGElement.className is a read-only SVGAnimatedString; assigning throws TypeError in strict mode.
+      Object.defineProperty(el, "className", {
+        get() { const v = this.attrs.get("class") ?? ""; return { baseVal: v, animVal: v }; },
+        set() { throw new TypeError("Cannot set property className of #<SVGElement> which has only a getter"); },
+      });
+    } else {
+      el.className = "";
+    }
+    return el;
+  };
+
+  const mkEnc = () => {
+    const ops = [];
+    let strs = "";
+    let count = 0;
+    const u8 = (v) => ops.push(v & 255);
+    const u16 = (v) => { u8(v); u8(v >> 8); };
+    const u32 = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+    const u64 = (v) => { const b = BigInt(v); u32(Number(b & 0xffffffffn)); u32(Number((b >> 32n) & 0xffffffffn)); };
+    const v32 = (v) => { let x = v >>> 0; while (x >= 128) { u8((x & 127) | 128); x >>>= 7; } u8(x); };
+    const str = (s) => { const off = strs.length; strs += s; v32(off); v32(s.length); };
+    return {
+      op(c) { count++; u8(c); },
+      u8, u16, u32, u64, str,
+      el(h, tag, key = 0) { this.op(1); u32(h); str(tag); u64(key); },
+      elNs(h, ns, tag, key = 0) { this.op(46); u32(h); u8(ns); str(tag); u64(key); },
+      attr(h, k, v) { this.op(8); u32(h); str(k); str(v); },
+      delAttr(h, k) { this.op(9); u32(h); str(k); },
+      append(p, c) { this.op(4); u32(p); u32(c); },
+      adoptEl(h, p, ci, tag, key = 0) { this.op(13); u32(h); u32(p); u32(ci); str(tag); u64(key); },
+      done(epoch = 1) {
+        const sb = te.encode(strs);
+        const out = new Uint8Array(24 + ops.length + sb.length);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, 0x504f5742, true);
+        dv.setUint16(4, 4, true);
+        dv.setUint16(6, 1, true);
+        dv.setUint32(8, epoch, true);
+        dv.setUint32(12, count, true);
+        dv.setUint32(16, ops.length, true);
+        dv.setUint32(20, sb.length, true);
+        out.set(ops, 24);
+        out.set(sb, 24 + ops.length);
+        return out;
+      },
+    };
+  };
+
+  globalThis.document = {
+    createElement: (tag) => mkEl(tag, XHTML_NS),
+    createElementNS: (ns, tag) => mkEl(tag, ns),
+    createTextNode: (s) => ({ nodeType: 3, nodeValue: s, parentNode: null }),
+  };
+
+  try {
+    // (a) Fresh mount: SVG, SVG <title>, case-sensitive <linearGradient>, <foreignObject> -> HTML <div> -> nested <svg>, MathML.
+    const m = mkEnc();
+    m.elNs(1, 1, "svg", 42);
+    m.attr(1, "class", "spark");
+    m.attr(1, "viewBox", "0 0 80 20");
+    m.attr(1, "preserveAspectRatio", "none");
+    m.elNs(2, 1, "title");
+    m.append(1, 2);
+    m.elNs(3, 1, "linearGradient");
+    m.attr(3, "gradientUnits", "userSpaceOnUse");
+    m.append(1, 3);
+    m.elNs(4, 1, "g");
+    m.elNs(5, 1, "path");
+    m.attr(5, "class", "line");
+    m.attr(5, "d", "M0 10 L80 2");
+    m.attr(5, "pathLength", "1");
+    m.op(12); m.u32(5); m.u16(1); m.u8(1); m.u8(0); m.u64(7); // click handler on <path>
+    m.append(4, 5);
+    m.append(1, 4);
+    m.elNs(6, 1, "foreignObject");
+    m.el(7, "div");
+    m.attr(7, "class", "tip");
+    m.elNs(8, 1, "svg");
+    m.append(7, 8);
+    m.append(6, 7);
+    m.append(1, 6);
+    m.append(0, 1);
+    m.elNs(9, 2, "math");
+    m.elNs(10, 2, "mi");
+    m.append(9, 10);
+    m.append(0, 9);
+
+    const p2 = mkEnc();
+    p2.attr(1, "class", "spark active");
+    p2.delAttr(5, "class");
+    const patch2 = p2.done(2);
+
+    const root = mkEl("div");
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op) { return op === 3 ? m.done(1) : (op === 2 ? patch2 : new Uint8Array(0)); },
+    }, 1, "svg-mount");
+
+    const [svg, math] = root.childNodes;
+    const [title, grad, g, fo] = svg.childNodes;
+    const [path] = g.childNodes;
+    const [htmlDiv] = fo.childNodes;
+    const [nestedSvg] = htmlDiv.childNodes;
+    const [mi] = math.childNodes;
+
+    for (const n of [svg, title, grad, g, path, fo, nestedSvg]) {
+      assert.equal(n.namespaceURI, SVG_NS, n.tagName);
+    }
+    assert.equal(grad.tagName, "linearGradient");
+    assert.equal(fo.tagName, "foreignObject");
+    assert.equal(htmlDiv.namespaceURI, XHTML_NS);
+    assert.equal(htmlDiv.tagName, "DIV");
+    assert.equal(htmlDiv.className, "tip");
+    assert.equal(math.namespaceURI, MATH_NS);
+    assert.equal(mi.namespaceURI, MATH_NS);
+
+    assert.equal(svg.getAttribute("class"), "spark");
+    assert.equal(svg.className.baseVal, "spark");
+    assert.equal(svg.getAttribute("viewBox"), "0 0 80 20");
+    assert.equal(svg.getAttribute("preserveAspectRatio"), "none");
+    assert.equal(grad.getAttribute("gradientUnits"), "userSpaceOnUse");
+    assert.equal(path.getAttribute("class"), "line");
+    assert.equal(path.getAttribute("pathLength"), "1");
+
+    // Updating and removing class on SVGElement uses setAttribute / removeAttribute without throwing.
+    root.listeners.get("click")({ target: path });
+    assert.equal(svg.getAttribute("class"), "spark active");
+    assert.equal(path.getAttribute("class"), null);
+    inst.unmount();
+
+    // (b) Hydration adoption of case-sensitive SVG tags preserves exact node identity (no fallback COMMIT).
+    const ssrRoot = mkEl("div");
+    const ssrSvg = mkEl("svg", SVG_NS);
+    const ssrGrad = mkEl("linearGradient", SVG_NS);
+    const ssrClip = mkEl("clipPath", SVG_NS);
+    const ssrFo = mkEl("foreignObject", SVG_NS);
+    const ssrDiv = mkEl("div", XHTML_NS);
+    ssrFo.appendChild(ssrDiv);
+    ssrSvg.appendChild(ssrGrad);
+    ssrSvg.appendChild(ssrClip);
+    ssrSvg.appendChild(ssrFo);
+    ssrRoot.appendChild(ssrSvg);
+
+    const ad = mkEnc();
+    ad.adoptEl(1, 0, 0, "svg");
+    ad.adoptEl(2, 1, 0, "linearGradient");
+    ad.adoptEl(3, 1, 1, "clipPath");
+    ad.adoptEl(4, 1, 2, "foreignObject");
+    ad.adoptEl(5, 4, 0, "div");
+    ad.op(12); ad.u32(1); ad.u16(1); ad.u8(1); ad.u8(0); ad.u64(11);
+
+    const addPath = mkEnc();
+    addPath.elNs(6, 1, "path");
+    addPath.attr(6, "class", "dyn");
+    addPath.append(1, 6);
+    const addPathFrame = addPath.done(2);
+
+    let commitCalls = 0;
+    const hInst = mountIsland(ssrRoot, {
+      wasmBytes: 0,
+      call(op) {
+        if (op === 6) return ad.done(1);
+        if (op === 3) { commitCalls++; return new Uint8Array(0); }
+        if (op === 2) return addPathFrame;
+        return new Uint8Array(0);
+      },
+    }, 2, "svg-adopt");
+
+    assert.equal(commitCalls, 0);
+    assert.equal(ssrRoot.childNodes[0], ssrSvg);
+    assert.equal(ssrSvg.childNodes[0], ssrGrad);
+    assert.equal(ssrSvg.childNodes[1], ssrClip);
+    assert.equal(ssrSvg.childNodes[2], ssrFo);
+    assert.equal(ssrFo.childNodes[0], ssrDiv);
+
+    ssrRoot.listeners.get("click")({ target: ssrSvg });
+    const dynPath = ssrSvg.childNodes[3];
+    assert.equal(dynPath.namespaceURI, SVG_NS);
+    assert.equal(dynPath.getAttribute("class"), "dyn");
+    hInst.unmount();
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+  }
+}
+
+console.log("ok: test-v4.mjs (29/29 groups passed)");

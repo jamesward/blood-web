@@ -141,6 +141,15 @@ pub fn OpBuffer.create_el_b(mut b: OpBuffer, h: u32, tag: [u8], key_id: u64) {
     b.count += 1u32
 }
 
+pub fn OpBuffer.create_el_ns_b(mut b: OpBuffer, h: u32, ns: u8, tag: [u8], key_id: u64) {
+    b.body.push_byte(web.internal.OP_CREATE_EL_NS)
+    b.body.push_u32_le(h)
+    b.body.push_byte(ns)
+    b.push_str_bytes(tag)
+    b.body.push_u64_le(key_id)
+    b.count += 1u32
+}
+
 pub fn OpBuffer.create_text(mut b: OpBuffer, h: u32, text: str) {
     b.body.push_byte(web.internal.OP_CREATE_TEXT)
     b.body.push_u32_le(h)

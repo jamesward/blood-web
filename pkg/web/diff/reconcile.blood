@@ -69,9 +69,20 @@ pub fn Reconciler.take_spare(mut r: Reconciler) -> Tree {
 
 priv struct DiffCtx {
     next_id: u32
+    ns: u8
     tpls: TplCache
     memos: MemoStore
     subs: Vec<Option<MemoSub>>
+}
+
+priv fn elem_ns(parent_ns: u8, t: Tree, tag: StrSpan) -> u8 {
+    if Tree.span_eq_str(t, tag, "svg") { web.internal.NS_SVG }
+    else if Tree.span_eq_str(t, tag, "math") { web.internal.NS_MATH }
+    else { parent_ns }
+}
+
+priv fn child_ns(ns: u8, t: Tree, tag: StrSpan) -> u8 {
+    if ns == web.internal.NS_SVG && Tree.span_eq_str(t, tag, "foreignObject") { web.internal.NS_HTML } else { ns }
 }
 
 priv fn alloc_id(mut ctx: DiffCtx) -> u32 {
@@ -110,7 +121,7 @@ priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
     if n.kind is .Memo {
         return memo_create_detached(mut tree, idx, use_tpl, mut ctx, mut ops)
     }
-    if use_tpl && (n.kind is .Elem) {
+    if use_tpl && ctx.ns == web.internal.NS_HTML && (n.kind is .Elem) {
         if tpl_lookup_or_define(mut ctx.tpls, tree, idx, mut ops) is .Some(hit) {
             let base = ctx.next_id
             ctx.next_id += hit.node_count
@@ -128,7 +139,9 @@ priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
         .Text => ops.create_text_b(h, tree.strs.view_of()[tlo..thi]),
         .RawHtml => ops.create_html_b(h, tree.strs.view_of()[tlo..thi]),
         .Elem => {
-            ops.create_el_b(h, tree.strs.view_of()[tlo..thi], n.key_id)
+            let ns = elem_ns(ctx.ns, tree, n.text)
+            if ns == web.internal.NS_HTML { ops.create_el_b(h, tree.strs.view_of()[tlo..thi], n.key_id) }
+            else { ops.create_el_ns_b(h, ns, tree.strs.view_of()[tlo..thi], n.key_id) }
             let ao = n.attr_off.to_u64()
             let al = n.attr_len.to_u64()
             for i in 0..al {
@@ -144,6 +157,8 @@ priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
                 op_set_handlers(mut ops, h, tree.handlers.view_of()[ho..(ho + hl)])
             }
             if n.first_child != NO_NODE {
+                let prev_ns = ctx.ns
+                ctx.ns = child_ns(ns, tree, n.text)
                 let child_tpl = n.child_count >= 4u32
                 let ch = n.first_child
                 while ch != NO_NODE {
@@ -153,6 +168,7 @@ priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
                     ops.append(h, cd)
                     ch = next
                 }
+                ctx.ns = prev_ns
             }
             // Apply controlled props after children so `<select>.value` matches appended `<option>`s.
             if n.extra_idx != NO_NODE {
@@ -421,7 +437,10 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
 
             // Children (zero-alloc intrusive walk!)
             if on.child_count > 0u32 || nn.child_count > 0u32 {
+                let prev_ns = ctx.ns
+                ctx.ns = child_ns(elem_ns(prev_ns, new_t, nn.text), new_t, nn.text)
                 diff_children(old_t, on.first_child, on.child_count, mut new_t, nn.first_child, nn.child_count, h, mut ctx, mut ops)
+                ctx.ns = prev_ns
             }
         },
     }
@@ -699,6 +718,7 @@ pub fn Reconciler.adopt_with_memos(mut r: Reconciler, move next: Tree, move subs
     ops.clear(r.epoch)
     let ctx = DiffCtx {
         next_id: 1u32,
+        ns: web.internal.NS_HTML,
         tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
         memos: MemoStore.new(),
         subs: move subs,
@@ -737,6 +757,7 @@ pub fn Reconciler.commit_with_memos(mut r: Reconciler, move next: Tree, move sub
         }
         let ctx = DiffCtx {
             next_id: r.next_dom_id,
+            ns: web.internal.NS_HTML,
             tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
             memos: std.mem.replace(mut r.memos, MemoStore.new()),
             subs: move subs,
@@ -753,6 +774,7 @@ pub fn Reconciler.commit_with_memos(mut r: Reconciler, move next: Tree, move sub
     }
     let ctx = DiffCtx {
         next_id: r.next_dom_id,
+        ns: web.internal.NS_HTML,
         tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
         memos: std.mem.replace(mut r.memos, MemoStore.new()),
         subs: move subs,

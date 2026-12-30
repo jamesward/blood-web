@@ -642,9 +642,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       const op = r.u8();
       if (frag && op !== 36 && op !== 7 && op !== 8 && op !== 9 && op !== 12 && op !== 37) flushFrag();
       switch (op) {
-        case 1: if (BW_VDOM) { // CREATE_EL
-          const h = r.u32(), tag = r.str(), keyId = r.u64();
-          const el = document.createElement(tag);
+        case 1:
+        case 46: if (BW_VDOM) { // CREATE_EL / CREATE_EL_NS (ns: 1=SVG, 2=MathML)
+          const h = r.u32(), ns = op === 46 ? r.u8() : 0, tag = r.str(), keyId = r.u64();
+          const el = ns
+            ? document.createElementNS(ns === 1 ? "http://www.w3.org/2000/svg" : "http://www.w3.org/1998/Math/MathML", tag)
+            : document.createElement(tag);
           trackNode(h, el);
           if (keyId !== 0n) setKey(el, keyId);
           created++;

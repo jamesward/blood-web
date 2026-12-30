@@ -129,6 +129,7 @@ priv fn count_op(patch: [u8], want: u8) -> u32 {
         let op = r.u8() ?? 255u8
         if op == want { hits += 1u32 }
         if op == web.internal.OP_CREATE_EL { let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u64() ?? 0u64 }
+        else if op == web.internal.OP_CREATE_EL_NS { let _ = r.u32() ?? 0u32; let _ = r.u8() ?? 0u8; skip_sref(mut r); let _ = r.u64() ?? 0u64 }
         else if op == web.internal.OP_CREATE_TEXT || op == web.internal.OP_CREATE_HTML || op == web.internal.OP_SET_TEXT || op == web.internal.OP_DEL_ATTR || op == web.internal.OP_DEF_TEMPLATE {
             let _ = r.u32() ?? 0u32; skip_sref(mut r)
         }
