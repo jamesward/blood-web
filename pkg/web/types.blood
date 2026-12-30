@@ -579,6 +579,7 @@ pub const EV_FOCUS_IN: u8 = 14u8
 pub const EV_FOCUS_OUT: u8 = 15u8
 pub const EV_SUBMIT: u8 = 36u8
 pub const EV_DBL_CLICK: u8 = 37u8
+pub const EV_CONTEXT_MENU: u8 = 38u8
 
 pub const CLICK: On<PointerEvent> = On { code: 1u8 }
 pub const POINTER_DOWN: On<PointerEvent> = On { code: 2u8 }
@@ -597,6 +598,9 @@ pub const CHANGE: On<InputEvent> = On { code: 13u8 }
 pub const FOCUS_IN: On<FocusEvent> = On { code: 14u8 }
 pub const FOCUS_OUT: On<FocusEvent> = On { code: 15u8 }
 pub const DOUBLE_CLICK: On<PointerEvent> = On { code: 37u8 }
+/// The context menu, as the right button or a long press opens it. `Listen { prevent: true }`
+/// keeps the browser's own menu from opening.
+pub const CONTEXT_MENU: On<PointerEvent> = On { code: 38u8 }
 
 /// Motion units and bindable CSS properties.
 @derive(Copy, Eq, Show)

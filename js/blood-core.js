@@ -35,7 +35,7 @@ const EV_NAMES = {
   1: "click", 2: "pointerdown", 3: "pointermove", 4: "pointerup", 5: "pointercancel",
   6: "pointerover", 7: "pointerout",
   10: "keydown", 11: "keyup", 12: "input", 13: "change",
-  14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick",
+  14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick", 38: "contextmenu",
 };
 
 const TRAP_NAMES = [
@@ -362,7 +362,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   }
 
   function encodeDomPayload(evCode, e, el) {
-    if ((evCode >= 1 && evCode <= 7) || evCode === 37) {
+    if ((evCode >= 1 && evCode <= 7) || evCode === 37 || evCode === 38) {
       const pt = e.pointerType;
       const pk = pt === "touch" ? 1 : pt === "pen" ? 2 : pt === "mouse" || pt === undefined ? 0 : 3;
       return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).u8(pk).done();
