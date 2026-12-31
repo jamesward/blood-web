@@ -70,6 +70,8 @@ test "recording into the store, stopping an upload, the call's stats and the tab
     c.read_tab("t", "knock")
     c.open_tab("https://example.com/file")
     c.persist_storage()
+    c.clock("now", 250u32)
+    c.guard_leaving("bye", true)
     assert c.host[0].url.contains("\"store\":\"take/1/\"")
     assert c.host[1].id == MD_STOP_UPLOAD && c.host[1].key == "u"
     assert c.host[2].id == MD_STATS && c.host[2].key == "call"
@@ -77,6 +79,7 @@ test "recording into the store, stopping an upload, the call's stats and the tab
     assert c.host[4].url.contains("\"value\":null")
     assert c.host[5].id == MD_TAB_GET && c.host[5].key == "t"
     assert c.host[6].id == MD_OPEN_TAB && c.host[7].id == MD_PERSIST
+    assert c.host[8].id == MD_CLOCK && c.host[8].url == "{\"every_ms\":250}" && c.host[9].key == "bye"
 }
 
 test "the events of uploads, stats and the tab decode" {

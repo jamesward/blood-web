@@ -10,7 +10,7 @@ const MD = {
   PUT: 10, GET: 11, DROP: 12, LIST: 13, UPLOAD: 14, LOCK: 15, UNLOCK: 16,
   STOP_UPLOAD: 17,
   PEER: 20, PEER_CLOSE: 21, PEER_SEND: 22, OFFER: 23, ANSWER: 24, ACCEPT: 25, STATS: 26,
-  BEACON: 30, GUARD: 31, WAKE: 32, PING: 33, PERSIST: 34, TAB_PUT: 35, TAB_GET: 36, OPEN_TAB: 37,
+  BEACON: 30, GUARD: 31, WAKE: 32, PING: 33, PERSIST: 34, TAB_PUT: 35, TAB_GET: 36, OPEN_TAB: 37, CLOCK: 38,
 };
 
 /** The page's clock, in microseconds. It never jumps, unlike `Date.now()`. */
@@ -44,7 +44,8 @@ export function createMedia(host) {
   const uploads = new Map(); // key -> XMLHttpRequest
   let audio = null;
   let levels = null; // { key, streams, nodes: Map<stream, AnalyserNode>, timer }
-  let beacon = null, guard = null, wake = null, wakeWanted = false;
+  let beacon = null, guard = null, guardKey = "", wake = null, wakeWanted = false;
+  const clocks = new Map(); // key -> interval
   let db = null;
 
   const send = (key, obj, bytes = EMPTY) => {
@@ -435,7 +436,12 @@ export function createMedia(host) {
   // ── The page ─────────────────────────────────────────────────────────────
 
   function onLeave() { if (beacon) navigator.sendBeacon(beacon); }
-  function onUnload(e) { e.preventDefault(); e.returnValue = ""; }
+  function onUnload(e) {
+    e.preventDefault();
+    e.returnValue = "";
+    // After the browser's question: whoever reads it chose to stay.
+    if (guardKey) setTimeout(() => send(guardKey, { kind: "leaving" }));
+  }
 
   async function holdWake() {
     if (!wakeWanted || wake || document.visibilityState !== "visible") return;
@@ -497,6 +503,7 @@ export function createMedia(host) {
         if (beacon) addEventListener("pagehide", onLeave);
         break;
       case MD.GUARD:
+        guardKey = key;
         if (j.on && !guard) { guard = onUnload; addEventListener("beforeunload", guard); }
         if (!j.on && guard) { removeEventListener("beforeunload", guard); guard = null; }
         break;
@@ -506,6 +513,11 @@ export function createMedia(host) {
         if (wakeWanted) { document.addEventListener("visibilitychange", onVisible); holdWake(); } else { wake?.release?.(); wake = null; }
         break;
       case MD.PING: ping(key, j.name); break;
+      case MD.CLOCK:
+        clearInterval(clocks.get(key));
+        clocks.delete(key);
+        if (j.every_ms > 0) clocks.set(key, setInterval(() => send(key, { kind: "tick" }), j.every_ms));
+        break;
     }
   }
 
@@ -514,6 +526,8 @@ export function createMedia(host) {
     for (const r of recorders.values()) { try { if (r.rec.state !== "inactive") r.rec.stop(); } catch {} }
     recorders.clear();
     for (const k of [...uploads.keys()]) stopUpload(k);
+    for (const t of clocks.values()) clearInterval(t);
+    clocks.clear();
     for (const e of ["pointerdown", "keydown"]) removeEventListener(e, resumeAudio, true);
     for (const k of [...peers.keys()]) peerClose(k);
     for (const k of [...streams.keys()]) close(k);

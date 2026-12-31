@@ -35,7 +35,7 @@ export const run = (sub, key, json = {}, bytes = new Uint8Array(0)) => media.run
 export const MD = { DEVICES: 1, OPEN: 2, CLOSE: 3, SHOW: 4, LEVELS: 5, MIX: 6, RECORD: 7, STOP: 8, TYPES: 9,
   PUT: 10, GET: 11, DROP: 12, LIST: 13, UPLOAD: 14, LOCK: 15, UNLOCK: 16,
   STOP_UPLOAD: 17, PEER: 20, PEER_CLOSE: 21, PEER_SEND: 22, OFFER: 23, ANSWER: 24, ACCEPT: 25, STATS: 26,
-  PING: 33, TAB_PUT: 35, TAB_GET: 36 };
+  PING: 33, TAB_PUT: 35, TAB_GET: 36, CLOCK: 38 };
 export const chunk = (prefix, at) => prefix + String(at).padStart(16, "0");
 
 /** The first event not yet taken for key whose kind is kind (or "failed", which throws). */
@@ -274,6 +274,18 @@ const tests = [
       h.run(h.MD.TAB_PUT, "", { name: "knock", value: null });
       h.run(h.MD.TAB_GET, "t", { name: "knock" });
       h.eq((await h.next("t", "tab")).found, false, "removed");
+    });
+  }],
+  ["a clock that ticks with the page's time", async (p) => {
+    await p.run(async (h) => {
+      h.run(h.MD.CLOCK, "c", { every_ms: 50 });
+      const a = await h.next("c", "tick");
+      const b = await h.next("c", "tick");
+      h.run(h.MD.CLOCK, "c", { every_ms: 0 });
+      await h.sleep(200);
+      const n = h.events.filter((e) => e.key === "c").length;
+      await h.sleep(200);
+      h.eq([b.now - a.now >= 30000, h.events.filter((e) => e.key === "c").length], [true, n], "ticks, then stops");
     });
   }],
   ["locks: one holder at a time", async (p) => {

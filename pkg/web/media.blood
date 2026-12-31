@@ -45,6 +45,7 @@ priv const MD_PERSIST: u64 = 34u64
 priv const MD_TAB_PUT: u64 = 35u64
 priv const MD_TAB_GET: u64 = 36u64
 priv const MD_OPEN_TAB: u64 = 37u64
+priv const MD_CLOCK: u64 = 38u64
 
 priv fn media_cmd<M>(mut c: Cmds<M>, sub: u64, key: str, json: str, bytes: [u8] = []) {
     c.host.push(HostCmd { kind: HOST_CMD_MEDIA, key: key.clone(), method: "", url: json.clone(), content_type: "", body: bytes.to_vec(), id: sub, flag: false })
@@ -449,8 +450,13 @@ pub fn Cmds.beacon_on_leave<M>(mut c: Cmds<M>, url: str) { media_cmd(mut c, MD_B
 @derive(std.Json, Eq, Show)
 priv struct Beacon { url: str }
 
-/// While `on`, asks the visitor before they leave the page (`beforeunload`).
-pub fn Cmds.guard_leaving<M>(mut c: Cmds<M>, on: bool) { media_cmd(mut c, MD_GUARD, "", if on { "{\"on\":true}" } else { "{\"on\":false}" }) }
+/// While `on`, asks the visitor before they leave the page (`beforeunload`). `key` gets
+/// `"leaving"` after the browser asked, when the visitor stayed.
+pub fn Cmds.guard_leaving<M>(mut c: Cmds<M>, key: str, on: bool) { media_cmd(mut c, MD_GUARD, key, if on { "{\"on\":true}" } else { "{\"on\":false}" }) }
+
+/// Sends `key` a `"tick"`, with the page's clock (`MediaEvent.now`), every `every_ms`, and stops
+/// for 0. WebAssembly has no clock of its own: an island that waits or measures time uses this.
+pub fn Cmds.clock<M>(mut c: Cmds<M>, key: str, every_ms: u32) { media_cmd(mut c, MD_CLOCK, key, "{\"every_ms\":${every_ms}}") }
 
 /// While `on`, keeps the screen from going dark (`navigator.wakeLock`), where the browser lets it.
 pub fn Cmds.wake_lock<M>(mut c: Cmds<M>, on: bool) { media_cmd(mut c, MD_WAKE, "", if on { "{\"on\":true}" } else { "{\"on\":false}" }) }
