@@ -46,6 +46,7 @@ priv const MD_TAB_PUT: u64 = 35u64
 priv const MD_TAB_GET: u64 = 36u64
 priv const MD_OPEN_TAB: u64 = 37u64
 priv const MD_CLOCK: u64 = 38u64
+priv const MD_DROP_TRACKS: u64 = 39u64
 
 priv fn media_cmd<M>(mut c: Cmds<M>, sub: u64, key: str, json: str, bytes: [u8] = []) {
     c.host.push(HostCmd { kind: HOST_CMD_MEDIA, key: key.clone(), method: "", url: json.clone(), content_type: "", body: bytes.to_vec(), id: sub, flag: false })
@@ -187,6 +188,13 @@ pub struct MediaFailure {
 
 /// Opens what `wanted` asks for as the stream `key`, in place of any stream of that key.
 pub fn Cmds.open_media<M>(mut c: Cmds<M>, key: str, wanted: MediaWanted) { media_cmd(mut c, MD_OPEN, key, std.json.encode(wanted)) }
+
+/// Stops the stream `key`'s tracks of `kind`, `"audio"` or `"video"`, and keeps the rest: to ask for
+/// a camera and a microphone at once, so that the browser asks only once, and keep only the camera.
+pub fn Cmds.drop_tracks<M>(mut c: Cmds<M>, key: str, kind: str) { media_cmd(mut c, MD_DROP_TRACKS, key, std.json.encode(Kinded { kind: kind.clone() })) }
+
+@derive(std.Json, Eq, Show)
+priv struct Kinded { kind: str }
 
 /// Closes the stream `key`, and lets go of its devices.
 pub fn Cmds.close_media<M>(mut c: Cmds<M>, key: str) { media_cmd(mut c, MD_CLOSE, key, "{}") }

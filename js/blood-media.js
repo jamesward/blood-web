@@ -10,7 +10,7 @@ const MD = {
   PUT: 10, GET: 11, DROP: 12, LIST: 13, UPLOAD: 14, LOCK: 15, UNLOCK: 16,
   STOP_UPLOAD: 17,
   PEER: 20, PEER_CLOSE: 21, PEER_SEND: 22, OFFER: 23, ANSWER: 24, ACCEPT: 25, STATS: 26,
-  BEACON: 30, GUARD: 31, WAKE: 32, PING: 33, PERSIST: 34, TAB_PUT: 35, TAB_GET: 36, OPEN_TAB: 37, CLOCK: 38,
+  BEACON: 30, GUARD: 31, WAKE: 32, PING: 33, PERSIST: 34, TAB_PUT: 35, TAB_GET: 36, OPEN_TAB: 37, CLOCK: 38, DROP_TRACKS: 39,
 };
 
 /** The page's clock, in microseconds. It never jumps, unlike `Date.now()`. */
@@ -471,6 +471,12 @@ export function createMedia(host) {
       case MD.DEVICES: go(devices(key)); break;
       case MD.OPEN: go(open(key, j)); break;
       case MD.CLOSE: close(key); break;
+      case MD.DROP_TRACKS: {
+        const st = streams.get(key);
+        for (const t of st?.getTracks() ?? []) if (t.kind === j.kind) { t.stop(); st.removeTrack(t); }
+        if (st) refresh(key);
+        break;
+      }
       case MD.SHOW: show(key, j); break;
       case MD.LEVELS: measure(key, j.streams || []); break;
       case MD.MIX: mix(key, j.streams || []); refresh(key); break;

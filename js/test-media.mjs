@@ -35,7 +35,7 @@ export const run = (sub, key, json = {}, bytes = new Uint8Array(0)) => media.run
 export const MD = { DEVICES: 1, OPEN: 2, CLOSE: 3, SHOW: 4, LEVELS: 5, MIX: 6, RECORD: 7, STOP: 8, TYPES: 9,
   PUT: 10, GET: 11, DROP: 12, LIST: 13, UPLOAD: 14, LOCK: 15, UNLOCK: 16,
   STOP_UPLOAD: 17, PEER: 20, PEER_CLOSE: 21, PEER_SEND: 22, OFFER: 23, ANSWER: 24, ACCEPT: 25, STATS: 26,
-  PING: 33, TAB_PUT: 35, TAB_GET: 36, CLOCK: 38 };
+  PING: 33, TAB_PUT: 35, TAB_GET: 36, CLOCK: 38, DROP_TRACKS: 39 };
 export const chunk = (prefix, at) => prefix + String(at).padStart(16, "0");
 
 /** The first event not yet taken for key whose kind is kind (or "failed", which throws). */
@@ -152,6 +152,12 @@ const tests = [
       h.run(h.MD.OPEN, "cam", { video: { width: 320, height: 240, fps: 15 } });
       const cam = (await h.next("cam", "opened")).tracks[0];
       h.eq([cam.kind, cam.width, cam.height], ["video", 320, 240], "camera");
+      h.run(h.MD.OPEN, "both", { audio: {}, video: { width: 320, height: 240 } });
+      h.eq((await h.next("both", "opened")).tracks.map((t) => t.kind).sort(), ["audio", "video"], "both");
+      h.run(h.MD.SHOW, "both", { id: "8" });
+      h.run(h.MD.DROP_TRACKS, "both", { kind: "audio" });
+      const both = document.querySelector('[data-k="8"]').srcObject;
+      h.eq(both.getTracks().map((t) => t.kind), ["video"], "only the camera is left");
       h.run(h.MD.SHOW, "cam", { id: "7" });
       const v = document.querySelector('[data-k="7"]');
       for (let i = 0; i < 60 && !v.videoWidth; i++) await h.sleep(50);
