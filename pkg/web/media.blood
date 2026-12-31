@@ -29,16 +29,22 @@ priv const MD_LIST: u64 = 13u64
 priv const MD_UPLOAD: u64 = 14u64
 priv const MD_LOCK: u64 = 15u64
 priv const MD_UNLOCK: u64 = 16u64
+priv const MD_STOP_UPLOAD: u64 = 17u64
 priv const MD_PEER: u64 = 20u64
 priv const MD_PEER_CLOSE: u64 = 21u64
 priv const MD_PEER_SEND: u64 = 22u64
 priv const MD_OFFER: u64 = 23u64
 priv const MD_ANSWER: u64 = 24u64
 priv const MD_ACCEPT: u64 = 25u64
+priv const MD_STATS: u64 = 26u64
 priv const MD_BEACON: u64 = 30u64
 priv const MD_GUARD: u64 = 31u64
 priv const MD_WAKE: u64 = 32u64
 priv const MD_PING: u64 = 33u64
+priv const MD_PERSIST: u64 = 34u64
+priv const MD_TAB_PUT: u64 = 35u64
+priv const MD_TAB_GET: u64 = 36u64
+priv const MD_OPEN_TAB: u64 = 37u64
 
 priv fn media_cmd<M>(mut c: Cmds<M>, sub: u64, key: str, json: str, bytes: [u8] = []) {
     c.host.push(HostCmd { kind: HOST_CMD_MEDIA, key: key.clone(), method: "", url: json.clone(), content_type: "", body: bytes.to_vec(), id: sub, flag: false })
@@ -229,31 +235,54 @@ pub fn Cmds.mix<M>(mut c: Cmds<M>, key: str, streams: [str]) {
 pub enum Tracks { Audio, Video, Both }
 
 /// How to record: the first of `types` that the browser records, the bit rates, and how often a
-/// chunk comes, in milliseconds.
+/// chunk comes, in milliseconds. With a `store` prefix, each chunk goes into the store, under
+/// `chunk_name(store, at)`, instead of to the island.
 @derive(Eq, Show)
 pub struct RecordOptions {
     pub types: Vec<str> = []
     pub audio_bps: u64 = 0u64
     pub video_bps: u64 = 0u64
     pub slice_ms: u32 = 1000u32
+    pub store: str = ""
 }
 
 @derive(std.Json, Eq, Show)
-priv struct RecordJson { stream: str, tracks: str, types: Vec<str>, audio_bps: u64, video_bps: u64, slice_ms: u32 }
+priv struct RecordJson { stream: str, tracks: str, types: Vec<str>, audio_bps: u64, video_bps: u64, slice_ms: u32, store: str }
 
 /// Records the stream `stream` as the recorder `key`. It gets `"started"`, with `Started`, then a
-/// `"chunk"` with its bytes every `slice_ms`, in order, and `"stopped"` after the last chunk.
+/// `"chunk"` every `slice_ms`, in order, and `"stopped"` after the last chunk. A chunk comes with its
+/// bytes, or, with `options.store`, with `Chunk` once it's on disk; `"unstored"`, with
+/// `MediaFailure`, says that one couldn't be kept yet (a full disk), and it's tried again every 2 s.
 /// `"failed"` comes with `MediaFailure` when it can't start, or stops by itself.
 pub fn Cmds.record<M>(mut c: Cmds<M>, key: str, stream: str, tracks: Tracks, options: RecordOptions) {
     let which = match tracks { .Audio => "audio", .Video => "video", .Both => "both" }
     let json = RecordJson {
         stream: stream.clone(), tracks: which, types: options.types.clone(),
-        audio_bps: options.audio_bps, video_bps: options.video_bps, slice_ms: options.slice_ms,
+        audio_bps: options.audio_bps, video_bps: options.video_bps, slice_ms: options.slice_ms, store: options.store.clone(),
     }
     media_cmd(mut c, MD_RECORD, key, std.json.encode(json))
 }
 
-/// `"started"`: the type it records in, and when it started.
+/// `"chunk"` of a recording into the store: its name, where it starts in the recording, and its size.
+@derive(std.Json, Eq, Show)
+pub struct Chunk {
+    pub name: str = ""
+    pub at: u64 = 0u64
+    pub size: u64 = 0u64
+}
+
+/// The name of the chunk of the recording under `prefix` that starts at byte `at`: names sort as
+/// the bytes go, which `Cmds.store_upload` needs.
+pub fn chunk_name(prefix: str, at: u64) -> str {
+    let digits = "$at"
+    let out = prefix.clone()
+    for _ in digits.len()..16u64 { out.push("0") }
+    out.push(digits)
+    out
+}
+
+/// `"started"`: the type it records in, and when it started: just before the recorder was asked
+/// to, which is up to 60 ms before it says so.
 @derive(std.Json, Eq, Show)
 pub struct Started {
     pub mime: str = ""
@@ -314,9 +343,10 @@ pub struct Stored {
 @derive(std.Json, Eq, Show)
 pub struct Listed { pub items: Vec<Stored> = [] }
 
-/// Sends bytes `from` up to `to` of what's under the names that start with `prefix`, taken one
-/// after the other in order, as the body of a `PUT` to `url`, without them coming to the island:
-/// a part of a recording, to a presigned URL. `key` gets `"uploaded"`, with `Uploaded`.
+/// Sends bytes `from` up to `to` of the recording under `prefix`, whose chunks are named by
+/// `chunk_name`, as the body of a `PUT` to `url`, without them coming to the island: a part of a
+/// recording, to a presigned URL. Only the chunks that hold them are read. `key` gets
+/// `"uploading"`, with `Uploading`, as it goes, then `"uploaded"`, with `Uploaded`.
 pub fn Cmds.store_upload<M>(mut c: Cmds<M>, key: str, prefix: str, from: u64, to: u64, url: str, timeout_ms: u32 = 600_000u32) {
     media_cmd(mut c, MD_UPLOAD, key, std.json.encode(Upload { prefix: prefix.clone(), from, to, url: url.clone(), timeout_ms }))
 }
@@ -324,13 +354,24 @@ pub fn Cmds.store_upload<M>(mut c: Cmds<M>, key: str, prefix: str, from: u64, to
 @derive(std.Json, Eq, Show)
 priv struct Upload { prefix: str, from: u64, to: u64, url: str, timeout_ms: u32 }
 
-/// `"uploaded"`: the answer's status, 0 when there was none (no network, or a timeout), and how many
-/// bytes went.
+/// `"uploaded"`: the answer's status, 0 when there was none (no network, a timeout, or
+/// `Cmds.stop_upload`, which sets `stopped`), and how many bytes it had.
 @derive(Copy, std.Json, Eq, Show)
 pub struct Uploaded {
     pub status: u16 = 0u16
     pub bytes: u64 = 0u64
+    pub stopped: bool = false
 }
+
+/// `"uploading"`: how many bytes have left, at most 4 times a second.
+@derive(Copy, std.Json, Eq, Show)
+pub struct Uploading { pub loaded: u64 = 0u64 }
+
+/// Stops the upload `key`: it gets `"uploaded"` with `stopped`.
+pub fn Cmds.stop_upload<M>(mut c: Cmds<M>, key: str) { media_cmd(mut c, MD_STOP_UPLOAD, key, "{}") }
+
+/// Asks the browser not to clear the store when the disk fills up (`navigator.storage.persist`).
+pub fn Cmds.persist_storage<M>(mut c: Cmds<M>) { media_cmd(mut c, MD_PERSIST, "", "{}") }
 
 /// Takes the lock `name` (`navigator.locks`), only if no tab has it: `key` gets `"lock"`, with
 /// `Lock`. The tab keeps it until `Cmds.unlock` or until it's closed.
@@ -384,6 +425,17 @@ pub fn Cmds.peer_answer<M>(mut c: Cmds<M>, key: str, sdp: str) { media_cmd(mut c
 /// Takes the other side's answer `sdp` to our offer.
 pub fn Cmds.peer_accept<M>(mut c: Cmds<M>, key: str, sdp: str) { media_cmd(mut c, MD_ACCEPT, key, std.json.encode(Description { sdp: sdp.clone() })) }
 
+/// Asks how the call of the peer `key` is: it gets `"stats"`, with `CallStats`.
+pub fn Cmds.peer_stats<M>(mut c: Cmds<M>, key: str) { media_cmd(mut c, MD_STATS, key, "{}") }
+
+/// `"stats"`: the round trip, in seconds (-1 when the browser doesn't know yet), and the largest
+/// share of packets that the other side says it lost.
+@derive(Copy, std.Json, Eq, Show)
+pub struct CallStats {
+    pub rtt: f64 = -1.0
+    pub loss: f64 = 0.0
+}
+
 /// `"offer"` and `"answer"`: the session description.
 @derive(std.Json, Eq, Show)
 pub struct Description { pub sdp: str = "" }
@@ -415,3 +467,26 @@ pub struct Pong {
     pub status: u16 = 0u16
     pub body: str = ""
 }
+
+/// Keeps `value` under `name` for this tab only (`sessionStorage`): it outlives a reload, not the
+/// tab. `.None` removes it.
+pub fn Cmds.keep_in_tab<M>(mut c: Cmds<M>, name: str, value: Option<str>) {
+    media_cmd(mut c, MD_TAB_PUT, "", std.json.encode(TabValue { name: name.clone(), value: value.clone() }))
+}
+
+@derive(std.Json, Eq, Show)
+priv struct TabValue { name: str, value: Option<str> }
+
+/// Reads what this tab keeps under `name`: `key` gets `"tab"`, with `InTab`.
+pub fn Cmds.read_tab<M>(mut c: Cmds<M>, key: str, name: str) { media_cmd(mut c, MD_TAB_GET, key, std.json.encode(Named { name: name.clone() })) }
+
+/// `"tab"`: whether the tab keeps `name`, and its value.
+@derive(std.Json, Eq, Show)
+pub struct InTab {
+    pub name: str = ""
+    pub found: bool = false
+    pub value: str = ""
+}
+
+/// Opens `url` in a new tab, leaving this page as it is: to download a file while recording.
+pub fn Cmds.open_tab<M>(mut c: Cmds<M>, url: str) { media_cmd(mut c, MD_OPEN_TAB, "", std.json.encode(Named { name: url.clone() })) }

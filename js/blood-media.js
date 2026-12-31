@@ -8,13 +8,16 @@ const IN_MEDIA_EVENT = 37;
 const MD = {
   DEVICES: 1, OPEN: 2, CLOSE: 3, SHOW: 4, LEVELS: 5, MIX: 6, RECORD: 7, STOP: 8, TYPES: 9,
   PUT: 10, GET: 11, DROP: 12, LIST: 13, UPLOAD: 14, LOCK: 15, UNLOCK: 16,
-  PEER: 20, PEER_CLOSE: 21, PEER_SEND: 22, OFFER: 23, ANSWER: 24, ACCEPT: 25,
-  BEACON: 30, GUARD: 31, WAKE: 32, PING: 33,
+  STOP_UPLOAD: 17,
+  PEER: 20, PEER_CLOSE: 21, PEER_SEND: 22, OFFER: 23, ANSWER: 24, ACCEPT: 25, STATS: 26,
+  BEACON: 30, GUARD: 31, WAKE: 32, PING: 33, PERSIST: 34, TAB_PUT: 35, TAB_GET: 36, OPEN_TAB: 37,
 };
 
 /** The page's clock, in microseconds. It never jumps, unlike `Date.now()`. */
 const nowUs = () => Math.round((performance.timeOrigin + performance.now()) * 1000);
 const after = (a, b) => (b === "" ? a + "\uffff" : b);
+/** A chunk's name in the store: its recording's prefix and where it starts, so that names sort as the bytes go. */
+const chunkName = (prefix, at) => prefix + String(at).padStart(16, "0");
 
 /** `{json}` then `bytes`, each with its length, as `WireIn.str` and `WireIn.bytes` read them. */
 function payload(json, bytes) {
@@ -38,6 +41,7 @@ export function createMedia(host) {
   const peers = new Map(); // key -> { pc, send }
   const locks = new Map(); // key -> release()
   const watching = new Set(); // keys that hear device changes
+  const uploads = new Map(); // key -> XMLHttpRequest
   let audio = null;
   let levels = null; // { key, streams, nodes: Map<stream, AnalyserNode>, timer }
   let beacon = null, guard = null, wake = null, wakeWanted = false;
@@ -45,9 +49,18 @@ export function createMedia(host) {
 
   const send = (key, obj, bytes = EMPTY) => {
     if (!host.isMounted()) return;
-    host.sendBrowser(IN_MEDIA_EVENT, key, payload(JSON.stringify({ ...obj, now: nowUs() }), bytes));
+    host.sendBrowser(IN_MEDIA_EVENT, key, payload(JSON.stringify({ now: nowUs(), ...obj }), bytes));
   };
-  const ctx = () => { audio ??= new AudioContext(); audio.resume?.().catch?.(() => {}); return audio; };
+  // Browsers only let sound play, and levels move, once someone has clicked or typed something.
+  const resumeAudio = () => { audio?.resume?.().catch?.(() => {}); };
+  const ctx = () => {
+    if (!audio) {
+      audio = new AudioContext();
+      for (const e of ["pointerdown", "keydown"]) addEventListener(e, resumeAudio, true);
+    }
+    resumeAudio();
+    return audio;
+  };
 
   // ── Devices and streams ──────────────────────────────────────────────────
 
@@ -181,12 +194,27 @@ export function createMedia(host) {
       rec = new MediaRecorder(new MediaStream(tracks), { mimeType: mime, audioBitsPerSecond: j.audio_bps || undefined, videoBitsPerSecond: j.video_bps || undefined });
     } catch (e) { send(key, failure(e)); return; }
     // Chunks go in the order they come: reading one takes longer than the next may take to arrive.
-    const entry = { rec, chain: Promise.resolve() };
+    const entry = { rec, chain: Promise.resolve(), at: 0 };
     recorders.set(key, entry);
-    rec.addEventListener("start", () => send(key, { kind: "started", mime }));
+    // Not when the recorder says it has started: it says so only once it has something to write, up to 60 ms later.
+    const began = nowUs();
+    rec.addEventListener("start", () => send(key, { kind: "started", mime, now: began }));
     rec.addEventListener("dataavailable", (e) => {
       if (!e.data.size) return;
-      entry.chain = entry.chain.then(async () => send(key, { kind: "chunk" }, new Uint8Array(await e.data.arrayBuffer())));
+      entry.chain = entry.chain.then(async () => {
+        const bytes = new Uint8Array(await e.data.arrayBuffer());
+        if (!j.store) { send(key, { kind: "chunk" }, bytes); return; }
+        // Kept before it's said: one that can't be is tried again, since letting it go would break everything after it.
+        const name = chunkName(j.store, entry.at);
+        for (;;) {
+          try { await tx("readwrite", (s) => { s.put(bytes.buffer, name); return {}; }); break; } catch (err) {
+            send(key, { ...failure(err), kind: "unstored" });
+            await new Promise((r) => setTimeout(r, 2000));
+          }
+        }
+        send(key, { kind: "chunk", name, at: entry.at, size: bytes.byteLength });
+        entry.at += bytes.byteLength;
+      });
     });
     rec.addEventListener("error", (e) => send(key, failure(e.error ?? e)));
     rec.addEventListener("stop", () => {
@@ -253,28 +281,55 @@ export function createMedia(host) {
     } catch (e) { send(key, failure(e)); }
   }
 
-  /** PUTs bytes `from` up to `to` of what's under `prefix`, one value after another, reading only the values that hold them. */
+  /**
+   * PUTs bytes `from` up to `to` of the recording under `prefix`, whose chunks are named by where they start (`chunkName`), reading only
+   * the chunks that hold them.
+   */
   async function upload(key, j) {
     const parts = await tx("readonly", (s) => {
       const out = { value: [] };
-      let at = 0;
-      s.openCursor(range(j.prefix)).onsuccess = (e) => {
-        const c = e.target.result;
-        if (!c || at >= j.to) return;
-        const v = c.value, end = at + v.byteLength;
-        if (end > j.from) out.value.push(new Uint8Array(v).subarray(Math.max(0, j.from - at), Math.min(v.byteLength, j.to - at)));
-        at = end;
-        c.continue();
+      // The chunk that `from` is in starts at or before it.
+      s.openKeyCursor(IDBKeyRange.bound(j.prefix, chunkName(j.prefix, j.from)), "prev").onsuccess = (first) => {
+        const start = first.target.result?.key ?? j.prefix;
+        let at = start.length > j.prefix.length ? Number(start.slice(j.prefix.length)) : 0;
+        s.openCursor(IDBKeyRange.bound(start, after(j.prefix, ""), false, true)).onsuccess = (e) => {
+          const c = e.target.result;
+          if (!c || at >= j.to) return;
+          const v = c.value, end = at + v.byteLength;
+          if (end > j.from) out.value.push(new Uint8Array(v).subarray(Math.max(0, j.from - at), Math.min(v.byteLength, j.to - at)));
+          at = end;
+          c.continue();
+        };
       };
       return out;
     });
     const body = new Blob(parts);
-    let status = 0;
-    try {
-      const answer = await fetch(j.url, { method: "PUT", body, signal: AbortSignal.timeout(j.timeout_ms || 600000) });
-      status = answer.status;
-    } catch {}
-    send(key, { kind: "uploaded", status, bytes: body.size });
+    // Not `fetch`, which doesn't say how far it is.
+    const status = await new Promise((done) => {
+      const put = new XMLHttpRequest();
+      uploads.set(key, put);
+      let told = 0;
+      put.open("PUT", j.url);
+      put.timeout = j.timeout_ms || 600000;
+      put.upload.onprogress = (e) => {
+        if (Date.now() - told < 250) return;
+        told = Date.now();
+        send(key, { kind: "uploading", loaded: e.loaded });
+      };
+      put.onload = () => done(put.status);
+      put.onerror = put.ontimeout = put.onabort = () => done(0);
+      put.send(body);
+    });
+    const stopped = uploads.get(key)?.stopped ?? false;
+    uploads.delete(key);
+    send(key, { kind: "uploaded", status, bytes: body.size, stopped });
+  }
+
+  function stopUpload(key) {
+    const put = uploads.get(key);
+    if (!put) return;
+    put.stopped = true;
+    put.abort();
   }
 
   function lock(key, name) {
@@ -362,6 +417,21 @@ export function createMedia(host) {
     } catch (e) { send(key, failure(e)); }
   }
 
+  /** How the call is: its delay in seconds (-1 when unknown), and the share of packets that the other side lost. */
+  async function stats(key) {
+    const p = peers.get(key);
+    if (!p) return;
+    let rtt = -1, loss = 0;
+    for (const s of (await p.pc.getStats()).values()) {
+      if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded" && s.currentRoundTripTime !== undefined) rtt = s.currentRoundTripTime;
+      if (s.type === "remote-inbound-rtp") {
+        loss = Math.max(loss, s.fractionLost ?? 0);
+        if (rtt < 0 && s.roundTripTime !== undefined) rtt = s.roundTripTime;
+      }
+    }
+    send(key, { kind: "stats", rtt, loss });
+  }
+
   // ── The page ─────────────────────────────────────────────────────────────
 
   function onLeave() { if (beacon) navigator.sendBeacon(beacon); }
@@ -404,6 +474,19 @@ export function createMedia(host) {
       case MD.PUT: case MD.GET: case MD.DROP: case MD.LIST: case MD.UPLOAD: storeOp(sub, key, j, bytes); break;
       case MD.LOCK: lock(key, j.name); break;
       case MD.UNLOCK: unlock(key); break;
+      case MD.STOP_UPLOAD: stopUpload(key); break;
+      case MD.STATS: go(stats(key)); break;
+      case MD.PERSIST: go(navigator.storage?.persist?.()); break;
+      case MD.TAB_PUT:
+        try { if (j.value === undefined || j.value === null) sessionStorage.removeItem(j.name); else sessionStorage.setItem(j.name, j.value); } catch {}
+        break;
+      case MD.TAB_GET: {
+        let value = null;
+        try { value = sessionStorage.getItem(j.name); } catch {}
+        send(key, { kind: "tab", name: j.name, found: value !== null, value: value ?? "" });
+        break;
+      }
+      case MD.OPEN_TAB: { const a = document.createElement("a"); a.href = j.name; a.target = "_blank"; a.rel = "noopener"; a.click(); break; }
       case MD.PEER: peer(key, j); break;
       case MD.PEER_CLOSE: peerClose(key); break;
       case MD.PEER_SEND: { const p = peers.get(key); if (p) { p.send = j; go(sendTracks(p)); } } break;
@@ -430,6 +513,8 @@ export function createMedia(host) {
   function stopAll() {
     for (const r of recorders.values()) { try { if (r.rec.state !== "inactive") r.rec.stop(); } catch {} }
     recorders.clear();
+    for (const k of [...uploads.keys()]) stopUpload(k);
+    for (const e of ["pointerdown", "keydown"]) removeEventListener(e, resumeAudio, true);
     for (const k of [...peers.keys()]) peerClose(k);
     for (const k of [...streams.keys()]) close(k);
     measure("", []);

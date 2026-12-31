@@ -53,3 +53,60 @@ test "a meter shows -60 dB to full scale" {
     assert meter_of(1.0) == 1.0 && meter_of(0.0) == 0.0
     assert meter_of(0.001) < 0.01 && meter_of(0.1) > 0.6 && meter_of(0.1) < 0.7
 }
+
+test "a chunk's name sorts as the bytes go" {
+    assert chunk_name("t/", 0u64) == "t/0000000000000000"
+    assert chunk_name("t/", 1234u64) == "t/0000000000001234"
+    assert chunk_name("t/", 999u64) < chunk_name("t/", 1000u64)
+}
+
+test "recording into the store, stopping an upload, the call's stats and the tab's values go on the wire" {
+    let c = Cmds.new<()>()
+    c.record("r", "mic", .Audio, RecordOptions { types: ["audio/webm"], store: "take/1/" })
+    c.stop_upload("u")
+    c.peer_stats("call")
+    c.keep_in_tab("knock", .Some("{\"id\":\"k\"}"))
+    c.keep_in_tab("gone", .None)
+    c.read_tab("t", "knock")
+    c.open_tab("https://example.com/file")
+    c.persist_storage()
+    assert c.host[0].url.contains("\"store\":\"take/1/\"")
+    assert c.host[1].id == MD_STOP_UPLOAD && c.host[1].key == "u"
+    assert c.host[2].id == MD_STATS && c.host[2].key == "call"
+    assert c.host[3].id == MD_TAB_PUT && c.host[3].url.contains("\"value\":\"{\\\"id\\\":\\\"k\\\"}\"")
+    assert c.host[4].url.contains("\"value\":null")
+    assert c.host[5].id == MD_TAB_GET && c.host[5].key == "t"
+    assert c.host[6].id == MD_OPEN_TAB && c.host[7].id == MD_PERSIST
+}
+
+test "the events of uploads, stats and the tab decode" {
+    let e = MediaEvent { key: "u", kind: "uploaded", json: "{\"kind\":\"uploaded\",\"status\":200,\"bytes\":5,\"stopped\":true}" }
+    assert e.as<Uploaded>()? == Uploaded { status: 200u16, bytes: 5u64, stopped: true }
+    let s = MediaEvent { key: "c", kind: "stats", json: "{\"rtt\":0.04,\"loss\":0.25}" }
+    assert s.as<CallStats>()? == CallStats { rtt: 0.04, loss: 0.25 }
+    let unknown = MediaEvent { key: "c", kind: "stats", json: "{}" }
+    assert unknown.as<CallStats>()?.rtt < 0.0
+    let t = MediaEvent { key: "t", kind: "tab", json: "{\"name\":\"knock\",\"found\":true,\"value\":\"x\"}" }
+    assert t.as<InTab>()? == InTab { name: "knock", found: true, value: "x" }
+    let ch = MediaEvent { key: "r", kind: "chunk", json: "{\"name\":\"t/0000000000000000\",\"at\":0,\"size\":9}" }
+    assert ch.as<Chunk>()?.size == 9u64
+}
+
+@derive(Eq, Show, Default, Wire)
+priv struct HeardState { pub heard: Vec<str> = [] }
+
+priv enum HeardMsg { Got(MediaEvent) }
+
+priv fn heard_on(mut s: HeardState, move m: HeardMsg, mut _c: Cmds<HeardMsg>) {
+    match move m { .Got(e) => s.heard.push("${e.key}:${e.kind}:${e.json}:${e.bytes.len()}") }
+}
+
+priv fn heard_draw(_s: HeardState, mut v: View<HeardMsg>) { v.div() { _v => () } }
+
+test "TestApp delivers media events with their key, kind, JSON and bytes" {
+    let app = App.new("heard", heard_draw, heard_on).listen { _s, mut sub => sub.media_events { move e => .Got(move e) } }
+    let t = TestApp.new(app, (), Env {})?
+    t.emit_media_event("mic", "opened", "{\"tracks\":[]}")
+    t.emit_media_event("r", "chunk", "", [1u8, 2u8])
+    assert t.state().heard == ["mic:opened:{\"kind\":\"opened\",\"tracks\":[]}:0", "r:chunk:{\"kind\":\"chunk\"}:2"]
+}

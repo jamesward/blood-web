@@ -37,6 +37,16 @@ pub fn TestApp.emit_media<S: Storable, M: Storable>(mut t: TestApp<S, M>, query:
     test_app_route(mut t, .Browser { kind: web.internal.IN_MEDIA, key: query.clone() }, [if on { 1u8 } else { 0u8 }])
 }
 
+/// Delivers what a media command of `key` got back (`Subs.media_events`): its `kind`, the rest of
+/// its JSON as `json` (an object, or `""`), and any bytes.
+pub fn TestApp.emit_media_event<S: Storable, M: Storable>(mut t: TestApp<S, M>, key: str, kind: str, json: str = "", bytes: [u8] = []) {
+    let body = if json.is_empty() || json == "{}" { "{\"kind\":${std.json.encode(kind)}}" } else { "{\"kind\":${std.json.encode(kind)},${json.strip_prefix("{") ?? json}" }
+    let o = WireOut.new()
+    o.str(body)
+    o.bytes(bytes)
+    test_app_route(mut t, .Browser { kind: web.internal.IN_MEDIA_EVENT, key: key.clone() }, o.into_vec())
+}
+
 /// Delivers what `localStorage` has under `key` (`Subs.stored`).
 pub fn TestApp.emit_stored<S: Storable, M: Storable>(mut t: TestApp<S, M>, key: str, value: Option<str>) {
     let o = WireOut.new()

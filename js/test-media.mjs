@@ -34,7 +34,9 @@ export const media = createMedia(host);
 export const run = (sub, key, json = {}, bytes = new Uint8Array(0)) => media.run(sub, key, JSON.stringify(json), bytes);
 export const MD = { DEVICES: 1, OPEN: 2, CLOSE: 3, SHOW: 4, LEVELS: 5, MIX: 6, RECORD: 7, STOP: 8, TYPES: 9,
   PUT: 10, GET: 11, DROP: 12, LIST: 13, UPLOAD: 14, LOCK: 15, UNLOCK: 16,
-  PEER: 20, PEER_CLOSE: 21, PEER_SEND: 22, OFFER: 23, ANSWER: 24, ACCEPT: 25, PING: 33 };
+  STOP_UPLOAD: 17, PEER: 20, PEER_CLOSE: 21, PEER_SEND: 22, OFFER: 23, ANSWER: 24, ACCEPT: 25, STATS: 26,
+  PING: 33, TAB_PUT: 35, TAB_GET: 36 };
+export const chunk = (prefix, at) => prefix + String(at).padStart(16, "0");
 
 /** The first event not yet taken for key whose kind is kind (or "failed", which throws). */
 const taken = new Set();
@@ -68,6 +70,10 @@ const server = Bun.serve({
     if (url.pathname === "/harness.js") return new Response(HARNESS, js);
     if (url.pathname === "/put" && req.method === "PUT") {
       puts.push([...new Uint8Array(await req.arrayBuffer())]);
+      return new Response(null, { status: 200 });
+    }
+    if (url.pathname === "/slow" && req.method === "PUT") {
+      await sleep(3000);
       return new Response(null, { status: 200 });
     }
     if (url.pathname === "/ping") return new Response("pong");
@@ -126,6 +132,11 @@ async function openPage(send) {
   // `fn` runs in the page with the harness exports in scope as `h`.
   const run = (fn) => evaluate(`(async () => { const h = await import("/harness.js"); return (${fn})(h); })()`);
   return { run, close: () => send("Target.closeTarget", { targetId }) };
+}
+
+function h_eq(got, want, what) {
+  const g = JSON.stringify(got), w = JSON.stringify(want);
+  if (g !== w) throw new Error(`${what}: expected ${w}, got ${g}`);
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────────────────────────────
@@ -192,34 +203,78 @@ const tests = [
       for (let i = 1; i < evs.length; i++) if (evs[i].now < evs[i - 1].now) throw new Error("the clock went back");
     });
   }],
-  ["the store: put, list, get, upload a range, drop", async (p) => {
+  ["the store: put, list, get, upload a range across chunks, drop", async (p) => {
     const r = await p.run(async (h) => {
       h.run(h.MD.DROP, "s", { prefix: "take/" });
       await h.next("s", "dropped");
-      h.run(h.MD.PUT, "s", { name: "take/0001" }, new Uint8Array([1, 2, 3, 4]));
+      h.run(h.MD.PUT, "s", { name: h.chunk("take/", 0) }, new Uint8Array([1, 2, 3, 4]));
       await h.next("s", "stored");
-      h.run(h.MD.PUT, "s", { name: "take/0002" }, new Uint8Array([5, 6, 7, 8, 9]));
+      h.run(h.MD.PUT, "s", { name: h.chunk("take/", 4) }, new Uint8Array([5, 6, 7, 8, 9]));
+      await h.next("s", "stored");
+      h.run(h.MD.PUT, "s", { name: h.chunk("take/", 9) }, new Uint8Array([10, 11]));
       await h.next("s", "stored");
       h.run(h.MD.PUT, "s", { name: "takeX" }, new Uint8Array([0]));
       await h.next("s", "stored");
       h.run(h.MD.LIST, "s", { prefix: "take/" });
-      h.eq((await h.next("s", "listed")).items, [{ name: "take/0001", size: 4 }, { name: "take/0002", size: 5 }], "listed");
-      h.run(h.MD.GET, "s", { name: "take/0002" });
+      h.eq((await h.next("s", "listed")).items.map((i) => i.size), [4, 5, 2], "listed");
+      h.run(h.MD.GET, "s", { name: h.chunk("take/", 4) });
       const got = await h.next("s", "got");
       h.eq([got.found, [...got.raw]], [true, [5, 6, 7, 8, 9]], "got");
       h.run(h.MD.GET, "s", { name: "take/none" });
       h.eq((await h.next("s", "got")).found, false, "missing");
-      h.run(h.MD.UPLOAD, "s", { prefix: "take/", from: 2, to: 7, url: "/put" });
+      h.run(h.MD.UPLOAD, "s", { prefix: "take/", from: 6, to: 10, url: "/put" });
       const up = await h.next("s", "uploaded");
+      h.run(h.MD.UPLOAD, "s", { prefix: "take/", from: 0, to: 3, url: "/put" });
+      await h.next("s", "uploaded");
       h.run(h.MD.UPLOAD, "s", { prefix: "take/", from: 0, to: 9, url: "http://127.0.0.1:1/put", timeout_ms: 2000 });
       const down = await h.next("s", "uploaded");
+      h.run(h.MD.UPLOAD, "u", { prefix: "take/", from: 0, to: 11, url: "/slow" });
+      await h.sleep(300);
+      h.run(h.MD.STOP_UPLOAD, "u");
+      const stopped = await h.next("u", "uploaded");
       h.run(h.MD.DROP, "s", { prefix: "take/" });
       await h.next("s", "dropped");
       h.run(h.MD.LIST, "s", { prefix: "take" });
-      return { up: [up.status, up.bytes], down: down.status, left: (await h.next("s", "listed")).items };
+      return { up: [up.status, up.bytes], down: down.status, stopped: [stopped.status, stopped.stopped], left: (await h.next("s", "listed")).items };
     });
-    if (JSON.stringify(r) !== JSON.stringify({ up: [200, 5], down: 0, left: [{ name: "takeX", size: 1 }] })) throw new Error(JSON.stringify(r));
-    if (JSON.stringify(puts) !== JSON.stringify([[3, 4, 5, 6, 7]])) throw new Error("uploaded " + JSON.stringify(puts));
+    h_eq(r, { up: [200, 4], down: 0, stopped: [0, true], left: [{ name: "takeX", size: 1 }] }, "store");
+    h_eq(puts, [[7, 8, 9, 10], [1, 2, 3]], "uploaded");
+  }],
+  ["recording into the store, then uploading it whole", async (p) => {
+    const r = await p.run(async (h) => {
+      h.run(h.MD.DROP, "s", { prefix: "rec/" });
+      await h.next("s", "dropped");
+      h.run(h.MD.OPEN, "mic", { audio: {} });
+      await h.next("mic", "opened");
+      const asked = performance.timeOrigin * 1000 + performance.now() * 1000;
+      h.run(h.MD.RECORD, "r", { stream: "mic", tracks: "audio", types: ["audio/webm;codecs=opus"], slice_ms: 100, store: "rec/" });
+      const started = await h.next("r", "started");
+      await h.sleep(700);
+      h.run(h.MD.STOP, "r");
+      await h.next("r", "stopped");
+      const chunks = h.events.filter((e) => e.key === "r" && e.kind === "chunk");
+      let at = 0;
+      for (const c of chunks) { h.eq([c.name, c.at, c.raw.length], [h.chunk("rec/", at), at, 0], "a chunk is named by where it starts"); at += c.size; }
+      h.run(h.MD.LIST, "s", { prefix: "rec/" });
+      const sizes = (await h.next("s", "listed")).items.reduce((n, i) => n + i.size, 0);
+      h.run(h.MD.UPLOAD, "s", { prefix: "rec/", from: 0, to: at, url: "/put" });
+      const up = await h.next("s", "uploaded");
+      return { early: started.now - asked, total: at, sizes, sent: up.bytes, chunks: chunks.length };
+    });
+    if (!(r.early >= 0 && r.early < 50000)) throw new Error("started at " + r.early);
+    if (r.chunks < 3 || r.sizes !== r.total || r.sent !== r.total) throw new Error(JSON.stringify(r));
+    h_eq(puts.at(-1).slice(0, 4), [0x1a, 0x45, 0xdf, 0xa3], "a WebM file");
+  }],
+  ["values kept for the tab", async (p) => {
+    await p.run(async (h) => {
+      h.run(h.MD.TAB_PUT, "", { name: "knock", value: "{\"id\":1}" });
+      h.run(h.MD.TAB_GET, "t", { name: "knock" });
+      const got = await h.next("t", "tab");
+      h.eq([got.found, got.value, sessionStorage.getItem("knock")], [true, "{\"id\":1}", "{\"id\":1}"], "kept");
+      h.run(h.MD.TAB_PUT, "", { name: "knock", value: null });
+      h.run(h.MD.TAB_GET, "t", { name: "knock" });
+      h.eq((await h.next("t", "tab")).found, false, "removed");
+    });
   }],
   ["locks: one holder at a time", async (p) => {
     await p.run(async (h) => {
@@ -255,6 +310,9 @@ const tests = [
       h.eq(v.videoWidth, 320, "the guest sees the host");
       const heard = (key) => h.events.filter((e) => e.key === key && e.kind === "remote").map((e) => e.track).sort();
       h.eq([heard("guest"), heard("host")], [["audio", "video"], ["audio", "video"]], "remote tracks");
+      h.run(h.MD.STATS, "host");
+      const stats = await h.next("host", "stats");
+      if (!(stats.rtt >= 0 && stats.rtt < 1 && stats.loss === 0)) throw new Error("stats: " + JSON.stringify(stats));
       h.run(h.MD.PEER_CLOSE, "guest");
       h.eq(v.srcObject, null, "closed call");
     });
