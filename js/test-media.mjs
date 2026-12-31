@@ -35,7 +35,7 @@ export const run = (sub, key, json = {}, bytes = new Uint8Array(0)) => media.run
 export const MD = { DEVICES: 1, OPEN: 2, CLOSE: 3, SHOW: 4, LEVELS: 5, MIX: 6, RECORD: 7, STOP: 8, TYPES: 9,
   PUT: 10, GET: 11, DROP: 12, LIST: 13, UPLOAD: 14, LOCK: 15, UNLOCK: 16,
   STOP_UPLOAD: 17, PEER: 20, PEER_CLOSE: 21, PEER_SEND: 22, OFFER: 23, ANSWER: 24, ACCEPT: 25, STATS: 26,
-  PING: 33, TAB_PUT: 35, TAB_GET: 36, CLOCK: 38, DROP_TRACKS: 39 };
+  PING: 33, TAB_PUT: 35, TAB_GET: 36, CLOCK: 38, DROP_TRACKS: 39, DECODE: 40, STORE_URL: 42 };
 export const chunk = (prefix, at) => prefix + String(at).padStart(16, "0");
 
 /** The first event not yet taken for key whose kind is kind (or "failed", which throws). */
@@ -292,6 +292,44 @@ const tests = [
       const n = h.events.filter((e) => e.key === "c").length;
       await h.sleep(200);
       h.eq([b.now - a.now >= 30000, h.events.filter((e) => e.key === "c").length], [true, n], "ticks, then stops");
+    });
+  }],
+  ["decoding Opus a batch at a time, and a file made from the store", async (p) => {
+    await p.run(async (h) => {
+      // A second of a 440 Hz tone, as Opus packets.
+      const packets = [];
+      const enc = new AudioEncoder({ output: (c) => { const b = new Uint8Array(c.byteLength); c.copyTo(b); packets.push({ at: c.timestamp, data: b }); }, error: (e) => { throw e; } });
+      enc.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1, bitrate: 128000 });
+      const all = new Float32Array(48000);
+      for (let i = 0; i < all.length; i++) all[i] = 0.5 * Math.sin((2 * Math.PI * 440 * i) / 48000);
+      enc.encode(new AudioData({ format: "f32", sampleRate: 48000, numberOfFrames: all.length, numberOfChannels: 1, timestamp: 0, data: all }));
+      await enc.flush();
+      const wire = (list) => {
+        const n = list.reduce((k, q) => k + 12 + q.data.length, 0), out = new Uint8Array(n), dv = new DataView(out.buffer);
+        let at = 0;
+        for (const q of list) { dv.setUint32(at, q.data.length, true); dv.setBigInt64(at + 4, BigInt(q.at), true); out.set(q.data, at + 12); at += 12 + q.data.length; }
+        return out;
+      };
+      const half = Math.floor(packets.length / 2);
+      h.run(40, "d", { codec: "opus", sample_rate: 48000, channels: 1, last: false }, wire(packets.slice(0, half)));
+      const a = await h.next("d", "decoded");
+      h.run(40, "d", { codec: "opus", sample_rate: 48000, channels: 1, last: true }, wire(packets.slice(half)));
+      const b = await h.next("d", "decoded");
+      const frames = [...a.frames, ...b.frames];
+      h.eq([a.done, b.done, frames.length], [false, true, packets.length], "a batch, then the last");
+      const got = new Float32Array([...a.raw, ...b.raw].length / 4);
+      new Uint8Array(got.buffer).set([...a.raw, ...b.raw]);
+      h.eq(got.length, frames.reduce((x, y) => x + y, 0), "samples");
+      const peak = got.slice(4800, 43200).reduce((m, x) => Math.max(m, Math.abs(x)), 0);
+      if (!(peak > 0.4 && peak < 0.6)) throw new Error("peak " + peak);
+      h.run(h.MD.PUT, "s", { name: h.chunk("wav/", 0) }, new TextEncoder().encode("RIFF"));
+      await h.next("s", "stored");
+      h.run(h.MD.PUT, "s", { name: h.chunk("wav/", 4) }, new TextEncoder().encode("WAVE"));
+      await h.next("s", "stored");
+      h.run(42, "u", { prefix: "wav/", type: "audio/wav" });
+      const { url } = await h.next("u", "url");
+      const file = await (await fetch(url)).blob();
+      h.eq([file.type, await file.text()], ["audio/wav", "RIFFWAVE"], "the file");
     });
   }],
   ["locks: one holder at a time", async (p) => {

@@ -10,7 +10,7 @@ const MD = {
   PUT: 10, GET: 11, DROP: 12, LIST: 13, UPLOAD: 14, LOCK: 15, UNLOCK: 16,
   STOP_UPLOAD: 17,
   PEER: 20, PEER_CLOSE: 21, PEER_SEND: 22, OFFER: 23, ANSWER: 24, ACCEPT: 25, STATS: 26,
-  BEACON: 30, GUARD: 31, WAKE: 32, PING: 33, PERSIST: 34, TAB_PUT: 35, TAB_GET: 36, OPEN_TAB: 37, CLOCK: 38, DROP_TRACKS: 39,
+  BEACON: 30, GUARD: 31, WAKE: 32, PING: 33, PERSIST: 34, TAB_PUT: 35, TAB_GET: 36, OPEN_TAB: 37, CLOCK: 38, DROP_TRACKS: 39, DECODE: 40, DECODE_FILE: 41, STORE_URL: 42,
 };
 
 /** The page's clock, in microseconds. It never jumps, unlike `Date.now()`. */
@@ -42,6 +42,8 @@ export function createMedia(host) {
   const locks = new Map(); // key -> release()
   const watching = new Set(); // keys that hear device changes
   const uploads = new Map(); // key -> XMLHttpRequest
+  const decoders = new Map(); // key -> { dec, out: [Float32Array], frames: [n], failed }
+  const urls = new Set(); // blob: URLs made from the store
   let audio = null;
   let levels = null; // { key, streams, nodes: Map<stream, AnalyserNode>, timer }
   let beacon = null, guard = null, guardKey = "", wake = null, wakeWanted = false;
@@ -344,6 +346,94 @@ export function createMedia(host) {
 
   function unlock(key) { locks.get(key)?.(); locks.delete(key); }
 
+  /** A `blob:` URL of everything under `prefix`, in order, as a file of `type`. */
+  async function storeUrl(key, j) {
+    const parts = await tx("readonly", (s) => {
+      const out = { value: [] };
+      s.openCursor(range(j.prefix)).onsuccess = (e) => {
+        const c = e.target.result;
+        if (!c) return;
+        out.value.push(c.value);
+        c.continue();
+      };
+      return out;
+    });
+    const url = URL.createObjectURL(new Blob(parts, { type: j.type || "application/octet-stream" }));
+    urls.add(url);
+    send(key, { kind: "url", url });
+  }
+
+  // ── Decoding ─────────────────────────────────────────────────────────────
+
+  /** Samples as bytes: f32, little-endian, mono. */
+  const sampleBytes = (all) => {
+    const n = all.reduce((k, a) => k + a.length, 0);
+    const out = new Float32Array(n);
+    let at = 0;
+    for (const a of all) { out.set(a, at); at += a.length; }
+    return new Uint8Array(out.buffer);
+  };
+
+  /**
+   * Decodes packets of one stream (WebCodecs `AudioDecoder`), mixed down to mono. The decoder stays open between calls of the same key,
+   * so that a long recording goes a batch at a time, until `last`. Each packet is [u32 length][i64 microseconds][bytes].
+   */
+  async function decodePackets(key, j, bytes) {
+    let d = decoders.get(key);
+    if (!d) {
+      if (typeof AudioDecoder === "undefined") { send(key, { kind: "failed", name: "NotSupportedError", message: "this browser has no AudioDecoder" }); return; }
+      d = { out: [], frames: [], failed: null, asked: 0 };
+      d.dec = new AudioDecoder({
+        error: (e) => { d.failed = e; },
+        output: (a) => {
+          const n = a.numberOfFrames, mono = new Float32Array(n), one = new Float32Array(n);
+          for (let c = 0; c < a.numberOfChannels; c++) {
+            a.copyTo(one, { planeIndex: c, format: "f32-planar" });
+            for (let i = 0; i < n; i++) mono[i] += one[i] / a.numberOfChannels;
+          }
+          a.close();
+          d.out.push(mono);
+          d.frames.push(n);
+        },
+      });
+      d.dec.configure({ codec: j.codec, sampleRate: j.sample_rate, numberOfChannels: j.channels || 1 });
+      decoders.set(key, d);
+    }
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let n = 0;
+    for (let at = 0; at + 12 <= bytes.byteLength;) {
+      const len = dv.getUint32(at, true);
+      const us = Number(dv.getBigInt64(at + 4, true));
+      d.dec.decode(new EncodedAudioChunk({ type: "key", timestamp: us, data: bytes.subarray(at + 12, at + 12 + len) }));
+      at += 12 + len;
+      n++;
+    }
+    d.asked += n;
+    // Not `flush` between batches, which would start the decoder again: one packet of Opus gives one output.
+    if (j.last) await d.dec.flush().catch((e) => { d.failed ??= e; });
+    else {
+      const until = Date.now() + 5000;
+      while (!d.failed && (d.frames.length < n || d.dec.decodeQueueSize > 0) && Date.now() < until) await new Promise((r) => setTimeout(r, 1));
+    }
+    if (d.failed) { decoders.delete(key); try { d.dec.close(); } catch {} send(key, failure(d.failed)); return; }
+    const frames = d.frames, out = d.out;
+    d.frames = [];
+    d.out = [];
+    if (j.last) { decoders.delete(key); try { d.dec.close(); } catch {} }
+    send(key, { kind: "decoded", frames, done: !!j.last }, sampleBytes(out));
+  }
+
+  /** Decodes a whole file (`decodeAudioData`), as Safari's MP4, and sends its first channel a few seconds at a time. */
+  async function decodeFile(key, j, bytes) {
+    const sound = await new OfflineAudioContext(1, 1, j.sample_rate || 48000).decodeAudioData(bytes.slice().buffer);
+    const all = sound.getChannelData(0), step = 10 * sound.sampleRate;
+    for (let at = 0; at < all.length || at === 0; at += step) {
+      const part = all.slice(at, at + step);
+      send(key, { kind: "decoded", frames: [part.length], done: at + step >= all.length }, new Uint8Array(part.buffer));
+      if (at + step >= all.length) break;
+    }
+  }
+
   // ── A call ───────────────────────────────────────────────────────────────
 
   function peer(key, j) {
@@ -471,6 +561,9 @@ export function createMedia(host) {
       case MD.DEVICES: go(devices(key)); break;
       case MD.OPEN: go(open(key, j)); break;
       case MD.CLOSE: close(key); break;
+      case MD.DECODE: go(decodePackets(key, j, bytes)); break;
+      case MD.DECODE_FILE: go(decodeFile(key, j, bytes)); break;
+      case MD.STORE_URL: go(storeUrl(key, j)); break;
       case MD.DROP_TRACKS: {
         const st = streams.get(key);
         for (const t of st?.getTracks() ?? []) if (t.kind === j.kind) { t.stop(); st.removeTrack(t); }
@@ -532,6 +625,10 @@ export function createMedia(host) {
     for (const r of recorders.values()) { try { if (r.rec.state !== "inactive") r.rec.stop(); } catch {} }
     recorders.clear();
     for (const k of [...uploads.keys()]) stopUpload(k);
+    for (const d of decoders.values()) { try { d.dec.close(); } catch {} }
+    decoders.clear();
+    for (const u of urls) URL.revokeObjectURL(u);
+    urls.clear();
     for (const t of clocks.values()) clearInterval(t);
     clocks.clear();
     for (const e of ["pointerdown", "keydown"]) removeEventListener(e, resumeAudio, true);

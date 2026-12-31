@@ -115,3 +115,16 @@ test "TestApp delivers media events with their key, kind, JSON and bytes" {
     t.emit_media_event("r", "chunk", "", [1u8, 2u8])
     assert t.state().heard == ["mic:opened:{\"kind\":\"opened\",\"tracks\":[]}:0", "r:chunk:{\"kind\":\"chunk\"}:2"]
 }
+
+test "packets to decode go as length, time and bytes; samples come back as f32" {
+    let c = Cmds.new<()>()
+    c.decode("d", Codec {}, [Packet { at_us: 20_000, data: [7u8, 8u8] }], true)
+    c.store_url("u", "wav/1/", "audio/wav")
+    assert c.host[0].id == MD_DECODE && c.host[0].url.contains("\"last\":true") && c.host[0].url.contains("\"codec\":\"opus\"")
+    assert c.host[0].body == [2u8, 0u8, 0u8, 0u8, 32u8, 78u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 7u8, 8u8]
+    assert c.host[1].id == MD_STORE_URL && c.host[1].url.contains("\"type\":\"audio/wav\"")
+    let half: f32 = 0.5
+    let b = half.to_bits()
+    let e = MediaEvent { key: "d", kind: "decoded", json: "{}", bytes: [(b & 255).to_u8(), ((b >> 8) & 255).to_u8(), ((b >> 16) & 255).to_u8(), (b >> 24).to_u8()] }
+    assert samples_of(e) == [0.5]
+}

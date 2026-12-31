@@ -47,6 +47,9 @@ priv const MD_TAB_GET: u64 = 36u64
 priv const MD_OPEN_TAB: u64 = 37u64
 priv const MD_CLOCK: u64 = 38u64
 priv const MD_DROP_TRACKS: u64 = 39u64
+priv const MD_DECODE: u64 = 40u64
+priv const MD_DECODE_FILE: u64 = 41u64
+priv const MD_STORE_URL: u64 = 42u64
 
 priv fn media_cmd<M>(mut c: Cmds<M>, sub: u64, key: str, json: str, bytes: [u8] = []) {
     c.host.push(HostCmd { kind: HOST_CMD_MEDIA, key: key.clone(), method: "", url: json.clone(), content_type: "", body: bytes.to_vec(), id: sub, flag: false })
@@ -504,3 +507,77 @@ pub struct InTab {
 
 /// Opens `url` in a new tab, leaving this page as it is: to download a file while recording.
 pub fn Cmds.open_tab<M>(mut c: Cmds<M>, url: str) { media_cmd(mut c, MD_OPEN_TAB, "", std.json.encode(Named { name: url.clone() })) }
+
+// ── Decoding ─────────────────────────────────────────────────────────────────
+
+/// A packet of encoded sound, and when it plays, in microseconds.
+@derive(Eq, Show)
+pub struct Packet {
+    pub at_us: i64
+    pub data: Vec<u8>
+}
+
+/// How to decode: the codec as WebCodecs names it (`"opus"`), and the stream's rate and channels.
+@derive(std.Json, Eq, Show)
+pub struct Codec {
+    pub codec: str = "opus"
+    pub sample_rate: u32 = 48_000u32
+    pub channels: u32 = 1u32
+}
+
+@derive(std.Json, Eq, Show)
+priv struct DecodeJson { codec: str, sample_rate: u32, channels: u32, last: bool }
+
+/// Decodes `packets` of one stream (`AudioDecoder`), mixed down to mono, a batch at a time: the
+/// decoder `key` stays open for the next batch until one that's `last`. `key` gets `"decoded"`,
+/// with `Decoded` and the samples (`samples_of`). A long recording goes in batches so that its
+/// sound never has to be in memory at once.
+pub fn Cmds.decode<M>(mut c: Cmds<M>, key: str, codec: Codec, packets: [Packet], last: bool) {
+    let b = std.bytes.Bytes.new()
+    for p in packets {
+        b.push_u32_le(p.data.len().to_u32())
+        b.push_u64_le(p.at_us.to_u64())
+        b.push_bytes(p.data)
+    }
+    let json = DecodeJson { codec: codec.codec.clone(), sample_rate: codec.sample_rate, channels: codec.channels, last }
+    media_cmd(mut c, MD_DECODE, key, std.json.encode(json), std.bytes.Bytes.into_vec(move b))
+}
+
+/// Decodes a whole file the browser knows how to read (`decodeAudioData`), as a recording in MP4:
+/// `key` gets its first channel as `"decoded"`, ten seconds at a time, the last with `done`.
+pub fn Cmds.decode_file<M>(mut c: Cmds<M>, key: str, sample_rate: u32, file: [u8]) {
+    media_cmd(mut c, MD_DECODE_FILE, key, "{\"sample_rate\":${sample_rate}}", file)
+}
+
+/// `"decoded"`: how many samples each packet gave, and whether that was the last batch.
+@derive(std.Json, Eq, Show)
+pub struct Decoded {
+    pub frames: Vec<u64> = []
+    pub done: bool = false
+}
+
+/// The samples of a `"decoded"` event.
+pub fn samples_of(e: MediaEvent) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let n = e.bytes.len() / 4
+    for i in 0..n {
+        let at = i * 4
+        let bits = e.bytes[at].to_u32() | (e.bytes[at + 1].to_u32() << 8) | (e.bytes[at + 2].to_u32() << 16) | (e.bytes[at + 3].to_u32() << 24)
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+/// Makes a `blob:` URL of everything in the store under `prefix`, one after the other in order, as
+/// a file of `type`: `key` gets `"url"`, with `Url`. Link to it with `download` to save it. The URL
+/// lasts until the island goes.
+pub fn Cmds.store_url<M>(mut c: Cmds<M>, key: str, prefix: str, type: str) {
+    media_cmd(mut c, MD_STORE_URL, key, std.json.encode(Typed { prefix: prefix.clone(), type: type.clone() }))
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Typed { prefix: str, type: str }
+
+/// `"url"`: the `blob:` URL.
+@derive(std.Json, Eq, Show)
+pub struct Url { pub url: str = "" }
