@@ -302,7 +302,7 @@ priv fn emit_browser_effects(mut store: Store, decls: BrowserDecls, cmds: [HostC
 }
 
 /// Whether `kind` is one of these inputs, which all come as `kind`, a key (`str`) and a payload (`bytes`).
-priv fn is_browser_in(kind: u8) -> bool { kind >= web.internal.IN_STORED && kind <= web.internal.IN_GPU_CONTEXT }
+priv fn is_browser_in(kind: u8) -> bool { kind >= web.internal.IN_STORED && kind <= web.internal.IN_MEDIA_EVENT }
 
 // ── Properties ───────────────────────────────────────────────────────────────
 

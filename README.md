@@ -16,12 +16,13 @@ A web framework for [Blood](https://github.com/anomalyco/blood) (`v4`, Blood `0.
 | Static sites | `web.build.Site`: hashed assets, Tier 0/1/2 script tags, sitemap, `robots.txt`, `_headers`, `build-manifest.json` |
 | Direct-to-bytes SSR + HTTP | `web.page_bytes` / `web.page` (`SsrSink`), `web.http` (gzip SSR, precompressed `.br`/`.gz` static serving, SSE, CSRF) |
 | Zero-marker hydration | `View.island` renders with the island's own `draw`; the client adopts server DOM nodes in place |
-| Automatic tiers | Tier 0: **0 B JS, 0 B WASM**. Tier 1 (tabs, copy, toggle, theme): `blood-tap.min.js`, **0 B WASM**. Tier 2: `blood-boot.min.js` + lazy `motion`/`net` chunks + WASM |
+| Automatic tiers | Tier 0: **0 B JS, 0 B WASM**. Tier 1 (tabs, copy, toggle, theme): `blood-tap.min.js`, **0 B WASM**. Tier 2: `blood-boot.min.js` + lazy `motion`/`net`/`media` chunks + WASM |
 | Fast reconciler | 56 B flat-arena `Tree`, boxed live state (`std.hot`), `BWOP` v4 single-decode UTF-16 string arena, prefix/suffix scan, `O(M log M)` LIS, automatic template cloning, and opt-in `View.memo` |
 | VDOM-free escape hatch | `pkg/web/slots` (`web.slots`): `Template.Builder`, `Template`, `List`, `Branch`, and `web.slots.dispatch` (zero dependency on `View`/`Reconciler`) |
 | Motion, net, and SSE | Dirty-spring motion (`View.spring`, `View.follow`, `View.show`, `View.presence`, `Num`), `Cmds.fetch` (`Request` / `RequestId`), `App.listen` + `Subs` (`response`, `responses`, `events`, `route`, `after`, `every`, `shortcut`, `worker`), opt-in `Remote`, `Query`, `Keyed`, `TestApp` |
 | Browser facts and events | `Env` (path, dark mode, seed, `user_agent`, `touch_points`, `tz_offset_min`), `DOUBLE_CLICK`, `CONTEXT_MENU`, `WHEEL`, `PointerEvent` with its `id`, `buttons` and modifier keys, `Listen { capture: true }` (pointer capture), `Cmds.prevent_default` from a handler, `blob:` links |
 | Browser commands and subscriptions | `Cmds.go` (also other apps' schemes), `title`, `scroll_into_view`, `copy_text`, `store`/`unstore` (`localStorage`), `style` (a keyed element's CSS property, under a strict CSP); `Subs.media`, `stored`, `frame` and `layout` (animation frames and resizes, with `Layout.rect(id)` of keyed elements), `gpu_context`; `View.checked` and `View.selected` |
+| Microphones, cameras and calls | `Cmds.devices`, `open_media`, `show_media`, `levels`, `mix`, `record` (`MediaRecorder`), `store_put`/`get`/`list`/`drop`/`upload` (bytes in IndexedDB, uploaded by range), `lock`, `peer`/`peer_offer`/`peer_answer`/`peer_accept` (WebRTC), `beacon_on_leave`, `guard_leaving`, `wake_lock`, `ping`; `Subs.media_events` (`MediaEvent`), run by the lazy `blood-media.js` |
 | Web Workers | `Cmds.worker_start` / `worker_post` (JSON plus bytes as an `ArrayBuffer`) / `worker_stop` / `revoke_url`, and `Subs.worker` (`WorkerMessage`, `WorkerBytes`, `WorkerBlob`), run by `blood-net.js` |
 | Dev server + HMR | `pkg/web/dev` + `js/blood-dev.js`: state-preserving WASM, CSS, and server hot reload |
 | Graphics, audio, and edge | `Canvas2d`, `GpuBuffer` (depth, stencil, typed attributes; `data-bw-gl` context options), `AudioBuffer` (`Cmds.{canvas2d,gpu,audio}`), and Cloudflare Worker adapter (`web.worker.Request` / `web.worker.Response`) |
@@ -39,6 +40,7 @@ Measured Dec 30, 2026 (`bun scripts/sizes.mjs --wasm-opt`, Blood `0.0.28`, `--op
 | `blood-boot.min.js` | Tier 2 (single-request boot + core) | 31,223 B | 11,536 B | **10,407 B** |
 | `blood-motion.min.js` | Lazy, when an island uses motion | 2,283 B | 1,022 B | **917 B** |
 | `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes/workers | 7,798 B | 3,056 B | **2,780 B** |
+| `blood-media.min.js` | Lazy, when an island uses microphones, cameras, recording or calls | 11,199 B | 4,450 B | **3,985 B** |
 | `blood-canvas2d.min.js` | Optional Canvas 2D | 5,564 B | 1,994 B | **1,793 B** |
 | `blood-gpu.min.js` | Optional WebGL2 | 10,156 B | 3,328 B | **2,992 B** |
 | `blood-audio.min.js` | Optional Web Audio | 11,966 B | 4,311 B | **3,962 B** |
@@ -72,7 +74,7 @@ Measured Dec 30, 2026 (`bun scripts/sizes.mjs --wasm-opt`, Blood `0.0.28`, `--op
 - `pkg/web/dev/` — dev supervisor with WASM, CSS, and server hot reload
 - `pkg/web/build/` — static site builder (`Site`) and `rewrite_css_urls`
 - `pkg/web/js/` (`caps: []`) — `web.js`: the minified browser runtime as Blood strings, for a server that serves it from its own binary (`scripts/embed-js.sh` writes it)
-- `js/` — dependency-free runtime, minified bundles, `test-v4.mjs`, `test-worker.mjs`, `test.mjs`, and `serve.mjs` (legacy v1 `blood-dom.js` remains on disk alongside `examples/blood-lang`)
+- `js/` — dependency-free runtime, minified bundles, `test-v4.mjs`, `test-worker.mjs`, `test.mjs`, `test-media.mjs`, and `serve.mjs` (legacy v1 `blood-dom.js` remains on disk alongside `examples/blood-lang`)
 - `examples/`
   - `counter/`, `todo/` (package `todo_mini`), `crud/` — standalone islands and SPA examples
   - `landing/` — multi-page static site using Tiers 0, 1, and 2
@@ -105,7 +107,7 @@ Package {
 - **Build:** use the Blood version this commit pins in `workspace.blood`, and the same `blood build ... --target wasm32-unknown-unknown` flags as [below](#build--test). `examples/counter` is a small package to start from.
 - **Update:** to move to another commit, change `rev` and run `blood pkg lock`. To follow `dev` instead, run `blood pkg add https://github.com/anomalyco/blood-web.git --branch dev --path pkg/web`; `package.lock` still pins one commit until you run `blood pkg update web`.
 - **Slots:** for `web.slots`, use `--path pkg/web/slots --name web.slots`.
-- **JS runtime:** the dependency doesn't include `js/`. Copy the `js/*.min.js` files you need from the same commit, and keep `blood-motion.min.js` and `blood-net.min.js` next to `blood-boot.min.js`, which loads them by relative URL. Or depend on `pkg/web/js` (`--path pkg/web/js --name web.js`) and serve `web.js.BOOT`, `web.js.MOTION`, `web.js.NET`, and the rest from your server's binary under the same names.
+- **JS runtime:** the dependency doesn't include `js/`. Copy the `js/*.min.js` files you need from the same commit, and keep `blood-motion.min.js`, `blood-net.min.js` and `blood-media.min.js` next to `blood-boot.min.js`, which loads them by relative URL. Or depend on `pkg/web/js` (`--path pkg/web/js --name web.js`) and serve `web.js.BOOT`, `web.js.MOTION`, `web.js.NET`, `web.js.MEDIA`, and the rest from your server's binary under the same names.
 
 ## Build & test
 
@@ -129,6 +131,7 @@ blood build landing.main -o target/landing-build
 bun scripts/build-js.mjs
 sh scripts/embed-js.sh  # after rebuilding, so pkg/web/js matches js/*.min.js
 bun js/test-v4.mjs && bun js/test-worker.mjs && bun js/test.mjs
+bun js/test-media.mjs  # headless Chrome, fake microphone and camera
 bun scripts/sizes.mjs --wasm-opt
 bun js/serve.mjs target/landing-dist 4173
 ```

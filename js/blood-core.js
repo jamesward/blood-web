@@ -48,6 +48,8 @@ let motionMod = null;
 let motionModP = null;
 let netMod = null;
 let netModP = null;
+let mediaMod = null;
+let mediaModP = null;
 
 const loadMotionMod = BW_EXT ? () => {
   if (motionMod) return Promise.resolve(motionMod);
@@ -61,12 +63,19 @@ const loadNetMod = BW_EXT ? () => {
   return netModP;
 } : null;
 
+const loadMediaMod = BW_EXT ? () => {
+  if (mediaMod) return Promise.resolve(mediaMod);
+  if (!mediaModP) mediaModP = import("./blood-media.js").then((m) => (mediaMod = m));
+  return mediaModP;
+} : null;
+
 /** Preloads optional runtime chunks named by a comma-separated `data-bw-feat` attribute. */
 export function preloadFeatures(feat) {
   if (BW_EXT && feat) {
     const ps = [];
     if (feat.includes("motion")) ps.push(loadMotionMod());
     if (feat.includes("net")) ps.push(loadNetMod());
+    if (feat.includes("media")) ps.push(loadMediaMod());
     if (ps.length) return Promise.all(ps);
   }
   return Promise.resolve();
@@ -627,6 +636,24 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     }
   } : null;
 
+  let media = BW_EXT && mediaMod ? mediaMod.createMedia(host) : null;
+  let mediaQ = [];
+  let mediaLoading = false;
+  const withMedia = BW_EXT ? function withMedia(curGen, fn) {
+    if (media) { fn(media); return; }
+    if (mediaMod) { media = mediaMod.createMedia(host); fn(media); return; }
+    mediaQ.push([curGen, fn]);
+    if (!mediaLoading) {
+      mediaLoading = true;
+      loadMediaMod().then((m) => {
+        media = m.createMedia(host);
+        const q = mediaQ;
+        mediaQ = [];
+        for (const [g, f] of q) if (g === gen) f(media);
+      });
+    }
+  } : null;
+
   function applyPatch(bytes, reason, quiet = false) {
     const byteLen = bytes.byteLength;
     if (byteLen < 24) return { ok: true, adopted: 0, created: 0, ops: 0 };
@@ -892,6 +919,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 69: if (BW_EXT) { // CMD_STORE
           const k = r.str(), v = r.str(), drop = r.u8() === 1;
           pushCmd(() => { try { if (drop) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch {} });
+        } break;
+        case 75: if (BW_EXT) { // CMD_MEDIA: a sub-command, a key, its JSON and bytes (`media.blood`)
+          const sub = r.u8(), key = r.str(), json = r.str(), data = r.bytes().slice();
+          pushCmd(() => withMedia(curGen, (m) => m.run(sub, key, json, data)));
         } break;
         case 74: if (BW_EXT) { // CMD_STYLE
           const keyId = r.u64(), prop = r.str(), val = r.str();
@@ -1334,7 +1365,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     motionQ = [];
     netQ = [];
     motion?.stop();
-    if (status === 2) net?.stopAll();
+    if (status === 2) { net?.stopAll(); media?.stopAll(); mediaQ = []; }
     else net?.stopSubs();
     templates.clear();
     rt = nextRt;
@@ -1367,6 +1398,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       netQ = [];
       motion?.stop();
       net?.stopAll();
+      mediaQ = [];
+      media?.stopAll();
     }
     detachDelegated();
     nodes = [];

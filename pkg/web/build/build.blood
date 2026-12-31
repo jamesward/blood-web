@@ -72,7 +72,7 @@ pub struct Site {
     /// Tier 1 declarative runtime (`blood-tap.min.js`, falling back to `blood-tap.js`).
     pub tap_file: str
     /// Tier 2 single-request boot+core bundle (`blood-boot.min.js`). Sibling
-    /// `blood-motion.min.js` and `blood-net.min.js` are content-hashed into `assets/` when present and referenced
+    /// `blood-motion.min.js`, `blood-net.min.js` and `blood-media.min.js` are content-hashed into `assets/` when present and referenced
     /// and their relative `import(...)` specifiers inside `blood-boot` are rewritten before hashing.
     pub runtime_file: str
     pub emit_sitemap: bool
@@ -461,9 +461,10 @@ priv fn write_site_into(
     let lazy_js_total = ByteSize {}
     if needs_boot && !s.runtime_file.is_empty() && std.sys.Fs.exists(s.runtime_file)? {
         let raw_boot = std.sys.Fs.read(s.runtime_file)?
-        let sibs: [(str, str); 2] = [
+        let sibs: [(str, str); 3] = [
             ("blood-motion.min.js", "blood-motion.js"),
             ("blood-net.min.js", "blood-net.js"),
+            ("blood-media.min.js", "blood-media.js"),
         ]
         let rewrites: Vec<(str, str)> = []
         let boot_utf8: Result<str, std.Malformed> = try { std.text.from_utf8_slice(raw_boot)? }

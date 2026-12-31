@@ -148,6 +148,7 @@ jobs:
           bun js/test-v4.mjs
           bun js/test-worker.mjs
           bun js/test.mjs
+          bun js/test-media.mjs
 
       - name: Cross-target IR check (aarch64-apple-darwin)
         shell: bash

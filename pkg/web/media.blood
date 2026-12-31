@@ -1,0 +1,417 @@
+/// What an island asks of the browser for sound and video, and to keep and send what it records:
+/// the microphones and cameras (`getUserMedia`), what they hear (levels, and a mix of several),
+/// recording them (`MediaRecorder`), a store for bytes that outlives the page (IndexedDB), locks
+/// between tabs (Web Locks), a call with another browser (WebRTC), what happens when the page is
+/// left (`sendBeacon`, `beforeunload`), keeping the screen on (Wake Lock), and timed requests.
+///
+/// Each command names what it's about with a key that the island chooses: a stream, a recorder, a
+/// peer, or a request. What comes back comes to `Subs.media_events` as a `MediaEvent` with that
+/// key: its `kind`, its JSON (with the page's clock, `now`, in microseconds) and any bytes. Media
+/// stays in the browser, by key; only what's recorded crosses over, as bytes. `js/blood-media.js`,
+/// loaded the first time an island uses one of these, runs them. Keep the codes in sync with it.
+namespace web
+
+priv const HOST_CMD_MEDIA: u8 = 40u8
+
+priv const MD_DEVICES: u64 = 1u64
+priv const MD_OPEN: u64 = 2u64
+priv const MD_CLOSE: u64 = 3u64
+priv const MD_SHOW: u64 = 4u64
+priv const MD_LEVELS: u64 = 5u64
+priv const MD_MIX: u64 = 6u64
+priv const MD_RECORD: u64 = 7u64
+priv const MD_STOP: u64 = 8u64
+priv const MD_TYPES: u64 = 9u64
+priv const MD_PUT: u64 = 10u64
+priv const MD_GET: u64 = 11u64
+priv const MD_DROP: u64 = 12u64
+priv const MD_LIST: u64 = 13u64
+priv const MD_UPLOAD: u64 = 14u64
+priv const MD_LOCK: u64 = 15u64
+priv const MD_UNLOCK: u64 = 16u64
+priv const MD_PEER: u64 = 20u64
+priv const MD_PEER_CLOSE: u64 = 21u64
+priv const MD_PEER_SEND: u64 = 22u64
+priv const MD_OFFER: u64 = 23u64
+priv const MD_ANSWER: u64 = 24u64
+priv const MD_ACCEPT: u64 = 25u64
+priv const MD_BEACON: u64 = 30u64
+priv const MD_GUARD: u64 = 31u64
+priv const MD_WAKE: u64 = 32u64
+priv const MD_PING: u64 = 33u64
+
+priv fn media_cmd<M>(mut c: Cmds<M>, sub: u64, key: str, json: str, bytes: [u8] = []) {
+    c.host.push(HostCmd { kind: HOST_CMD_MEDIA, key: key.clone(), method: "", url: json.clone(), content_type: "", body: bytes.to_vec(), id: sub, flag: false })
+}
+
+priv fn is_media_cmd(kind: u8) -> bool { kind == HOST_CMD_MEDIA }
+
+priv fn emit_media_cmd(mut ops: OpBuffer, c: HostCmd) {
+    ops.body.push_byte(web.internal.OP_CMD_MEDIA)
+    ops.body.push_byte(c.id.to_u8())
+    ops.push_str(c.key)
+    ops.push_str(c.url)
+    ops.push_bin(c.body)
+    ops.count += 1u32
+}
+
+// ── What comes back ──────────────────────────────────────────────────────────
+
+/// What a command's key got back: `kind` says what, `json` the rest, `bytes` what was recorded or
+/// read from the store.
+@derive(Eq, Show)
+pub struct MediaEvent {
+    pub key: str
+    pub kind: str
+    pub json: str
+    pub bytes: Vec<u8> = []
+}
+
+/// The JSON, as `T`; `T`'s fields that aren't in it take their defaults.
+pub fn MediaEvent.as<T: std.Json>(e: MediaEvent) -> T fails { std.json.Bad } { std.json.decode<T>(e.json)? }
+
+/// The page's clock when it happened, in microseconds (`performance.timeOrigin + performance.now()`).
+pub fn MediaEvent.now(e: MediaEvent) -> i64 {
+    let n: Option<Now> = try std.json.decode<Now>(e.json)
+    if n is .Some(x) { x.now } else { 0i64 }
+}
+
+@derive(std.Json, Copy, Eq, Show)
+priv struct Now { now: i64 = 0i64 }
+
+@derive(std.Json, Eq, Show)
+priv struct Kind { kind: str = "" }
+
+priv fn decode_media_payload(key: str, payload: [u8]) -> MediaEvent {
+    let r = WireIn.new(payload)
+    let json = r.str() ?? "{}"
+    let bytes = r.bytes() ?? []
+    let k: Option<Kind> = try std.json.decode<Kind>(json)
+    let kind = if k is .Some(x) { x.kind.clone() } else { "" }
+    MediaEvent { key: key.clone(), kind, json, bytes }
+}
+
+/// Hears everything that the commands of this module get back, whatever their key.
+pub fn Subs.media_events<M>(mut sub: Subs<M>, f: (move MediaEvent) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Browser { kind, key } && kind == web.internal.IN_MEDIA_EVENT {
+            sub.routed.push(f(decode_media_payload(key, sub.core.payload)))
+        }
+    }
+}
+
+// ── Devices and streams ──────────────────────────────────────────────────────
+
+/// A microphone, a camera or a speaker (`enumerateDevices`). The labels are empty until the page
+/// was given one of them.
+@derive(std.Json, Eq, Show)
+pub struct Device {
+    /// `"audioinput"`, `"videoinput"` or `"audiooutput"`.
+    pub kind: str = ""
+    pub id: str = ""
+    pub label: str = ""
+    pub group: str = ""
+}
+
+/// `"devices"`: `{"devices": [Device…]}`.
+@derive(std.Json, Eq, Show)
+pub struct Devices { pub devices: Vec<Device> = [] }
+
+/// Asks which devices there are. `key` gets `"devices"`, now and whenever they change.
+pub fn Cmds.devices<M>(mut c: Cmds<M>, key: str) { media_cmd(mut c, MD_DEVICES, key, "{}") }
+
+/// A microphone as recordings want it by default: one channel, 48 kHz, and none of the processing
+/// for calls, which makes voices worse and recordings harder to line up.
+@derive(std.Json, Eq, Show)
+pub struct AudioWanted {
+    /// `""`: the browser's choice.
+    pub device: str = ""
+    pub channels: u32 = 1u32
+    pub sample_rate: u32 = 48_000u32
+    pub echo_cancellation: bool = false
+    pub noise_suppression: bool = false
+    pub auto_gain: bool = false
+}
+
+/// A camera, at the best it gives up to these.
+@derive(std.Json, Eq, Show)
+pub struct VideoWanted {
+    pub device: str = ""
+    pub width: u32 = 1920u32
+    pub height: u32 = 1080u32
+    pub fps: u32 = 30u32
+}
+
+/// What to open, a microphone, a camera or both, as one stream.
+@derive(std.Json, Eq, Show)
+pub struct MediaWanted {
+    pub audio: Option<AudioWanted> = .None
+    pub video: Option<VideoWanted> = .None
+}
+
+/// A track of an open stream, and what the browser actually gave (`getSettings`).
+@derive(std.Json, Eq, Show)
+pub struct Track {
+    /// `"audio"` or `"video"`.
+    pub kind: str = ""
+    pub device: str = ""
+    pub label: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub sample_rate: u32 = 0u32
+    /// `"on"`, `"off"`, or `""` where the browser doesn't say.
+    pub echo_cancellation: str = ""
+    pub noise_suppression: str = ""
+    pub auto_gain: str = ""
+}
+
+/// `"opened"`: `{"tracks": [Track…]}`. `"failed"` comes instead, with `MediaFailure`, and
+/// `"ended"`, `{"track": "audio"}`, when a device goes away.
+@derive(std.Json, Eq, Show)
+pub struct Opened { pub tracks: Vec<Track> = [] }
+
+/// `"failed"`: the DOM exception's name (`NotAllowedError`, `NotFoundError`, `NotReadableError`,
+/// `OverconstrainedError`, …) and message.
+@derive(std.Json, Eq, Show)
+pub struct MediaFailure {
+    pub name: str = ""
+    pub message: str = ""
+}
+
+/// Opens what `wanted` asks for as the stream `key`, in place of any stream of that key.
+pub fn Cmds.open_media<M>(mut c: Cmds<M>, key: str, wanted: MediaWanted) { media_cmd(mut c, MD_OPEN, key, std.json.encode(wanted)) }
+
+/// Closes the stream `key`, and lets go of its devices.
+pub fn Cmds.close_media<M>(mut c: Cmds<M>, key: str) { media_cmd(mut c, MD_CLOSE, key, "{}") }
+
+/// Shows the stream `stream` in the keyed `<video>` element `id` (`srcObject`), and nothing when
+/// `stream` is empty. A peer's stream is `"<peer>:remote"`.
+pub fn Cmds.show_media<M>(mut c: Cmds<M>, id: Id, stream: str) {
+    media_cmd(mut c, MD_SHOW, stream, "{\"id\":\"${id.raw()}\"}")
+}
+
+/// Measures how loud each stream of `streams` is, every 100 ms: `key` gets `"levels"`, with
+/// `Levels`. No streams stops it.
+pub fn Cmds.levels<M>(mut c: Cmds<M>, key: str, streams: [str]) {
+    media_cmd(mut c, MD_LEVELS, key, std.json.encode(Streams { streams: streams.to_vec() }))
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Streams { streams: Vec<str> = [] }
+
+/// A stream's loudest sample since the last time, from 0 to 1.
+@derive(std.Json, Eq, Show)
+pub struct Level {
+    pub stream: str = ""
+    pub peak: f64 = 0.0
+}
+
+/// `"levels"`: `{"levels": [Level…]}`.
+@derive(std.Json, Eq, Show)
+pub struct Levels { pub levels: Vec<Level> = [] }
+
+/// A peak as a meter shows it: -60 dB to full scale, from 0 to 1.
+pub fn meter_of(peak: f64) -> f64 {
+    let db_scaled = 1.0 + std.f64.log10(peak + 0.000000001) / 3.0
+    if db_scaled < 0.0 { 0.0 } else if db_scaled > 1.0 { 1.0 } else { db_scaled }
+}
+
+/// The sound of `streams`, mixed, as the stream `key`. Mixing again with other streams keeps the
+/// same track, so what sends it goes on.
+pub fn Cmds.mix<M>(mut c: Cmds<M>, key: str, streams: [str]) {
+    media_cmd(mut c, MD_MIX, key, std.json.encode(Streams { streams: streams.to_vec() }))
+}
+
+// ── Recording ────────────────────────────────────────────────────────────────
+
+/// Which tracks of a stream to record.
+@derive(Copy, Eq, Show)
+pub enum Tracks { Audio, Video, Both }
+
+/// How to record: the first of `types` that the browser records, the bit rates, and how often a
+/// chunk comes, in milliseconds.
+@derive(Eq, Show)
+pub struct RecordOptions {
+    pub types: Vec<str> = []
+    pub audio_bps: u64 = 0u64
+    pub video_bps: u64 = 0u64
+    pub slice_ms: u32 = 1000u32
+}
+
+@derive(std.Json, Eq, Show)
+priv struct RecordJson { stream: str, tracks: str, types: Vec<str>, audio_bps: u64, video_bps: u64, slice_ms: u32 }
+
+/// Records the stream `stream` as the recorder `key`. It gets `"started"`, with `Started`, then a
+/// `"chunk"` with its bytes every `slice_ms`, in order, and `"stopped"` after the last chunk.
+/// `"failed"` comes with `MediaFailure` when it can't start, or stops by itself.
+pub fn Cmds.record<M>(mut c: Cmds<M>, key: str, stream: str, tracks: Tracks, options: RecordOptions) {
+    let which = match tracks { .Audio => "audio", .Video => "video", .Both => "both" }
+    let json = RecordJson {
+        stream: stream.clone(), tracks: which, types: options.types.clone(),
+        audio_bps: options.audio_bps, video_bps: options.video_bps, slice_ms: options.slice_ms,
+    }
+    media_cmd(mut c, MD_RECORD, key, std.json.encode(json))
+}
+
+/// `"started"`: the type it records in, and when it started.
+@derive(std.Json, Eq, Show)
+pub struct Started {
+    pub mime: str = ""
+    pub now: i64 = 0i64
+}
+
+/// Stops the recorder `key`, after its last chunk.
+pub fn Cmds.stop_recording<M>(mut c: Cmds<M>, key: str) { media_cmd(mut c, MD_STOP, key, "{}") }
+
+/// Asks which of `types` the browser records (`MediaRecorder.isTypeSupported`): `key` gets
+/// `"types"`, with `Recordable`.
+pub fn Cmds.recordable<M>(mut c: Cmds<M>, key: str, types: [str]) {
+    media_cmd(mut c, MD_TYPES, key, std.json.encode(Recordable { types: types.to_vec() }))
+}
+
+/// `"types"`: those it records, in the order asked.
+@derive(std.Json, Eq, Show)
+pub struct Recordable { pub types: Vec<str> = [] }
+
+// ── The store ────────────────────────────────────────────────────────────────
+
+/// Keeps `bytes` under `name` in the page's store (IndexedDB), on disk before `key` gets
+/// `"stored"`. Names sort as strings: a recording's chunks, named by their place with leading
+/// zeros, come back in order.
+pub fn Cmds.store_put<M>(mut c: Cmds<M>, key: str, name: str, bytes: [u8]) {
+    media_cmd(mut c, MD_PUT, key, std.json.encode(Named { name: name.clone() }), bytes)
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Named { name: str }
+
+/// Reads `name`: `key` gets `"got"`, with `Got` and the bytes.
+pub fn Cmds.store_get<M>(mut c: Cmds<M>, key: str, name: str) { media_cmd(mut c, MD_GET, key, std.json.encode(Named { name: name.clone() })) }
+
+/// `"got"`: whether `name` was there.
+@derive(std.Json, Eq, Show)
+pub struct Got {
+    pub name: str = ""
+    pub found: bool = false
+}
+
+/// Drops every name that starts with `prefix`: `key` gets `"dropped"` once it's done.
+pub fn Cmds.store_drop<M>(mut c: Cmds<M>, key: str, prefix: str) { media_cmd(mut c, MD_DROP, key, std.json.encode(Prefixed { prefix: prefix.clone() })) }
+
+@derive(std.Json, Eq, Show)
+priv struct Prefixed { prefix: str }
+
+/// Lists the names that start with `prefix`, in order, with their sizes: `key` gets `"listed"`.
+pub fn Cmds.store_list<M>(mut c: Cmds<M>, key: str, prefix: str) { media_cmd(mut c, MD_LIST, key, std.json.encode(Prefixed { prefix: prefix.clone() })) }
+
+@derive(std.Json, Eq, Show)
+pub struct Stored {
+    pub name: str = ""
+    pub size: u64 = 0u64
+}
+
+/// `"listed"`: `{"items": [Stored…]}`.
+@derive(std.Json, Eq, Show)
+pub struct Listed { pub items: Vec<Stored> = [] }
+
+/// Sends bytes `from` up to `to` of what's under the names that start with `prefix`, taken one
+/// after the other in order, as the body of a `PUT` to `url`, without them coming to the island:
+/// a part of a recording, to a presigned URL. `key` gets `"uploaded"`, with `Uploaded`.
+pub fn Cmds.store_upload<M>(mut c: Cmds<M>, key: str, prefix: str, from: u64, to: u64, url: str, timeout_ms: u32 = 600_000u32) {
+    media_cmd(mut c, MD_UPLOAD, key, std.json.encode(Upload { prefix: prefix.clone(), from, to, url: url.clone(), timeout_ms }))
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Upload { prefix: str, from: u64, to: u64, url: str, timeout_ms: u32 }
+
+/// `"uploaded"`: the answer's status, 0 when there was none (no network, or a timeout), and how many
+/// bytes went.
+@derive(Copy, std.Json, Eq, Show)
+pub struct Uploaded {
+    pub status: u16 = 0u16
+    pub bytes: u64 = 0u64
+}
+
+/// Takes the lock `name` (`navigator.locks`), only if no tab has it: `key` gets `"lock"`, with
+/// `Lock`. The tab keeps it until `Cmds.unlock` or until it's closed.
+pub fn Cmds.lock<M>(mut c: Cmds<M>, key: str, name: str) { media_cmd(mut c, MD_LOCK, key, std.json.encode(Named { name: name.clone() })) }
+
+/// Lets go of the lock that `key` took.
+pub fn Cmds.unlock<M>(mut c: Cmds<M>, key: str) { media_cmd(mut c, MD_UNLOCK, key, "{}") }
+
+/// `"lock"`: whether this tab has it now.
+@derive(std.Json, Eq, Show)
+pub struct Lock {
+    pub name: str = ""
+    pub held: bool = false
+}
+
+// ── A call ───────────────────────────────────────────────────────────────────
+
+/// Opens the peer connection `key` with these STUN or TURN servers (`stun:host:port`). Its other
+/// side's sound and video come as the stream `"<key>:remote"`. `key` gets `"peer"`, with `Peer`,
+/// whenever its connection's state changes, and `"remote"` when a track of the other side comes.
+pub fn Cmds.peer<M>(mut c: Cmds<M>, key: str, ice: [str]) { media_cmd(mut c, MD_PEER, key, std.json.encode(Ice { ice: ice.to_vec() })) }
+
+@derive(std.Json, Eq, Show)
+priv struct Ice { ice: Vec<str> = [] }
+
+/// `"peer"`: `"new"`, `"connecting"`, `"connected"`, `"disconnected"`, `"failed"` or `"closed"`.
+@derive(std.Json, Eq, Show)
+pub struct Peer { pub state: str = "" }
+
+/// Closes the peer connection `key`.
+pub fn Cmds.peer_close<M>(mut c: Cmds<M>, key: str) { media_cmd(mut c, MD_PEER_CLOSE, key, "{}") }
+
+/// Sends the audio track of the stream `audio` and the video track of `video` on the peer `key`,
+/// in place of what it sent (none for `""`), with its video at most `max_video_bps`. It takes
+/// effect at once, also during a call.
+pub fn Cmds.peer_send<M>(mut c: Cmds<M>, key: str, audio: str, video: str, max_video_bps: u64 = 0u64) {
+    media_cmd(mut c, MD_PEER_SEND, key, std.json.encode(Send { audio: audio.clone(), video: video.clone(), max_video_bps }))
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Send { audio: str, video: str, max_video_bps: u64 }
+
+/// Makes an offer, with sound and video both ways, and every way to reach this side in it, so one
+/// message carries it: `key` gets `"offer"`, with `Description`.
+pub fn Cmds.peer_offer<M>(mut c: Cmds<M>, key: str) { media_cmd(mut c, MD_OFFER, key, "{}") }
+
+/// Answers the other side's offer `sdp`, sending what `Cmds.peer_send` set: `key` gets `"answer"`,
+/// with `Description`.
+pub fn Cmds.peer_answer<M>(mut c: Cmds<M>, key: str, sdp: str) { media_cmd(mut c, MD_ANSWER, key, std.json.encode(Description { sdp: sdp.clone() })) }
+
+/// Takes the other side's answer `sdp` to our offer.
+pub fn Cmds.peer_accept<M>(mut c: Cmds<M>, key: str, sdp: str) { media_cmd(mut c, MD_ACCEPT, key, std.json.encode(Description { sdp: sdp.clone() })) }
+
+/// `"offer"` and `"answer"`: the session description.
+@derive(std.Json, Eq, Show)
+pub struct Description { pub sdp: str = "" }
+
+// ── The page ─────────────────────────────────────────────────────────────────
+
+/// Sends an empty `POST` to `url` (`navigator.sendBeacon`) when the page is left, and nothing for
+/// `""`: to say that someone left, as they leave.
+pub fn Cmds.beacon_on_leave<M>(mut c: Cmds<M>, url: str) { media_cmd(mut c, MD_BEACON, "", std.json.encode(Beacon { url: url.clone() })) }
+
+@derive(std.Json, Eq, Show)
+priv struct Beacon { url: str }
+
+/// While `on`, asks the visitor before they leave the page (`beforeunload`).
+pub fn Cmds.guard_leaving<M>(mut c: Cmds<M>, on: bool) { media_cmd(mut c, MD_GUARD, "", if on { "{\"on\":true}" } else { "{\"on\":false}" }) }
+
+/// While `on`, keeps the screen from going dark (`navigator.wakeLock`), where the browser lets it.
+pub fn Cmds.wake_lock<M>(mut c: Cmds<M>, on: bool) { media_cmd(mut c, MD_WAKE, "", if on { "{\"on\":true}" } else { "{\"on\":false}" }) }
+
+/// A `GET` of `url`, timed by the page's clock as closely as the browser allows: `key` gets
+/// `"pong"`, with `Pong`. For comparing this clock with a server's.
+pub fn Cmds.ping<M>(mut c: Cmds<M>, key: str, url: str) { media_cmd(mut c, MD_PING, key, std.json.encode(Named { name: url.clone() })) }
+
+/// `"pong"`: when it was sent and when the answer came, in microseconds, and the answer.
+@derive(std.Json, Eq, Show)
+pub struct Pong {
+    pub sent: i64 = 0i64
+    pub received: i64 = 0i64
+    pub status: u16 = 0u16
+    pub body: str = ""
+}

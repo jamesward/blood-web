@@ -78,6 +78,8 @@ pub const OP_CMD_MEDIA_SUB: u8 = 71u8
 pub const OP_CMD_FRAME_SUB: u8 = 72u8
 pub const OP_CMD_LAYOUT_SUB: u8 = 73u8
 pub const OP_CMD_STYLE: u8 = 74u8
+// `media.blood`: a sub-command (`u8`), a key, its JSON, and bytes.
+pub const OP_CMD_MEDIA: u8 = 75u8
 
 pub const CAP_CANVAS2D: u8 = 1u8
 pub const CAP_GPU: u8 = 2u8
@@ -112,3 +114,5 @@ pub const IN_MEDIA: u8 = 33u8
 pub const IN_FRAME: u8 = 34u8
 pub const IN_LAYOUT: u8 = 35u8
 pub const IN_GPU_CONTEXT: u8 = 36u8
+// `media.blood`: what a media command's key gets back, as the payload's JSON and bytes.
+pub const IN_MEDIA_EVENT: u8 = 37u8

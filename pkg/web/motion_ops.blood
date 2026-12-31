@@ -305,6 +305,8 @@ priv fn emit_effects(
             emit_page_nav_cmd(mut ops, c)
         } else if is_worker_cmd(c.kind) {
             emit_worker_cmd(mut ops, c)
+        } else if is_media_cmd(c.kind) {
+            emit_media_cmd(mut ops, c)
         }
     }
 

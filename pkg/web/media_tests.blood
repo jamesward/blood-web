@@ -1,0 +1,55 @@
+/// Unit tests for `media.blood`: what its commands put on the wire, and what its events decode to.
+namespace web
+
+priv fn media_ops(c: Cmds<()>) -> OpBuffer {
+    let ops = OpBuffer.new()
+    for h in c.host { if is_media_cmd(h.kind) { emit_media_cmd(mut ops, h) } }
+    ops
+}
+
+test "media commands carry their sub-command, key, JSON and bytes, and nothing else does" {
+    let c = Cmds.new<()>()
+    c.open_media("mic", MediaWanted { audio: .Some(AudioWanted { device: "d1" }) })
+    c.record("take/1", "mic", .Audio, RecordOptions { types: ["audio/webm;codecs=opus"], audio_bps: 256_000u64 })
+    c.store_put("put", "chunk/1/0000000000000000", [1u8, 2u8, 3u8])
+    c.title("not media")
+    assert c.host.len() == 4u64
+    assert c.host[0].kind == HOST_CMD_MEDIA && c.host[0].id == MD_OPEN && c.host[0].key == "mic"
+    assert c.host[0].url.contains("\"device\":\"d1\"") && c.host[0].url.contains("\"echo_cancellation\":false")
+    assert c.host[1].id == MD_RECORD && c.host[1].url.contains("\"tracks\":\"audio\"") && c.host[1].url.contains("\"stream\":\"mic\"")
+    assert c.host[2].id == MD_PUT && c.host[2].body == [1u8, 2u8, 3u8]
+    assert !is_media_cmd(c.host[3].kind)
+    let ops = media_ops(c)
+    assert ops.count == 3u32
+    assert ops.body.byte(0) == web.internal.OP_CMD_MEDIA && ops.body.byte(1) == MD_OPEN.to_u8()
+}
+
+test "a media event decodes its kind, JSON, bytes and clock" {
+    let out = WireOut.new()
+    out.str("{\"kind\":\"chunk\",\"now\":1234567}")
+    out.bytes([9u8, 8u8])
+    let e = decode_media_payload("take/1", out.into_vec())
+    assert e.key == "take/1" && e.kind == "chunk" && e.bytes == [9u8, 8u8] && e.now() == 1234567i64
+    let bad = decode_media_payload("x", [1u8])
+    assert bad.kind == "" && bad.json == "{}" && bad.now() == 0i64
+}
+
+test "Subs.media_events routes only media events, with their key" {
+    let out = WireOut.new()
+    out.str("{\"kind\":\"levels\",\"levels\":[{\"stream\":\"mic\",\"peak\":0.5}]}")
+    out.bytes([])
+    let pl = out.into_vec()
+    let s = subs_route<MediaEvent>(.Browser { kind: web.internal.IN_MEDIA_EVENT, key: "meters" }, pl.clone())
+    s.media_events { move e => e }
+    assert s.routed.len() == 1u64 && s.routed[0].key == "meters"
+    let levels = s.routed[0].as<Levels>()?
+    assert levels.levels == [Level { stream: "mic", peak: 0.5 }]
+    let other = subs_route<MediaEvent>(.Browser { kind: web.internal.IN_STORED, key: "meters" }, pl)
+    other.media_events { move e => e }
+    assert other.routed.is_empty()
+}
+
+test "a meter shows -60 dB to full scale" {
+    assert meter_of(1.0) == 1.0 && meter_of(0.0) == 0.0
+    assert meter_of(0.001) < 0.01 && meter_of(0.1) > 0.6 && meter_of(0.1) < 0.7
+}

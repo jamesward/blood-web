@@ -8,7 +8,7 @@ out=pkg/web/js/runtime.blood
 {
     echo "/// The browser runtime, minified (\`js/*.min.js\`), written by \`scripts/embed-js.sh\`. Don't edit."
     echo "namespace web.js"
-    for f in tap boot boot-prod boot-slots-pure motion net canvas2d gpu audio worklet; do
+    for f in tap boot boot-prod boot-slots-pure motion net media canvas2d gpu audio worklet; do
         src="js/blood-$f.min.js"
         if grep -q '"##' "$src"; then echo "$src holds \"##" >&2; exit 1; fi
         name=$(echo "$f" | tr a-z- A-Z_)
