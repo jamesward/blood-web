@@ -1,0 +1,106 @@
+/// Browser Web Workers (not the edge `web.worker` contract): an island starts one with
+/// `Cmds.worker_start`, posts it messages with `Cmds.worker_post`, and hears its messages back
+/// through `Subs.worker` in `App.listen`. They go over `OP_CMD_HOST` and `IN_HOST`, and
+/// `js/blood-host.js` runs them. The fork's (`jamesward/blood-web`): its host commands and replies
+/// are numbered from 64, above upstream's.
+///
+/// A message to a worker is a JSON object, with bytes as an `ArrayBuffer` in one of its fields.
+/// A message from one is its JSON, in which each `ArrayBuffer` or typed array became
+/// `{"at": n, "len": n}`, a place in `WorkerMessage.bytes`, and each `Blob` an object URL,
+/// `{"url": "blob:…", "size": n}`, to give to a link and then to `Cmds.revoke_url`. A worker
+/// that fails sends `{"error": "…"}`.
+namespace web
+
+priv const HC_WORKER_START: u8 = 64u8
+priv const HC_WORKER_POST: u8 = 65u8
+priv const HC_WORKER_STOP: u8 = 66u8
+priv const HC_REVOKE_URL: u8 = 67u8
+priv const HK_WORKER: u8 = 64u8
+
+/// Starts a worker at `url` (same origin) and returns the id that its messages come with.
+/// Worker ids share the `RequestId` counter with `Cmds.fetch`. An HMR swap, or the island's close,
+/// stops them all.
+pub fn Cmds.worker_start<M>(mut c: Cmds<M>, url: str) -> RequestId {
+    let raw = if c.next_req == 0u64 { 1u64 } else { c.next_req }
+    let nxt = raw.wrapping_add(1u64)
+    c.next_req = if nxt == 0u64 { 1u64 } else { nxt }
+    let w = WireOut.with_capacity(12u64 + url.len())
+    w.u64(raw)
+    w.str(url)
+    push_host_cmd(mut c, HC_WORKER_START, w.into_vec())
+    RequestId { raw }
+}
+
+/// Posts the JSON object `json` to worker `id`, with `bytes` as an `ArrayBuffer` in its field
+/// `field` (none when `field` is empty).
+pub fn Cmds.worker_post<M>(mut c: Cmds<M>, id: RequestId, json: str, field: str = "", bytes: [u8] = []) {
+    let w = WireOut.with_capacity(20u64 + field.len() + json.len() + bytes.len())
+    w.u64(id.raw)
+    w.str(field)
+    w.str(json)
+    w.bytes(bytes)
+    push_host_cmd(mut c, HC_WORKER_POST, w.into_vec())
+}
+
+/// Stops worker `id`.
+pub fn Cmds.worker_stop<M>(mut c: Cmds<M>, id: RequestId) {
+    let w = WireOut.with_capacity(8u64)
+    w.u64(id.raw)
+    push_host_cmd(mut c, HC_WORKER_STOP, w.into_vec())
+}
+
+/// Lets go of an object URL that a worker's message gave.
+pub fn Cmds.revoke_url<M>(mut c: Cmds<M>, url: str) {
+    let w = WireOut.with_capacity(4u64 + url.len())
+    w.str(url)
+    push_host_cmd(mut c, HC_REVOKE_URL, w.into_vec())
+}
+
+/// A message from a worker: its JSON, and the bytes that its `{"at", "len"}` places are in.
+@derive(Eq, Show)
+pub struct WorkerMessage {
+    pub json: str
+    pub bytes: Vec<u8>
+}
+
+/// A place in `WorkerMessage.bytes`, as the JSON has it.
+@derive(std.Json, Copy, Eq, Show)
+pub struct WorkerBytes {
+    pub at: u64 = 0
+    pub len: u64 = 0
+}
+
+/// An object URL for a `Blob` that a worker sent.
+@derive(std.Json, Eq, Show)
+pub struct WorkerBlob {
+    pub url: str = ""
+    pub size: u64 = 0
+}
+
+/// The bytes at `b`, none when it's out of range.
+pub fn WorkerMessage.part(m: WorkerMessage, b: WorkerBytes) -> [u8] {
+    if b.at > m.bytes.len() || b.len > m.bytes.len() - b.at { return m.bytes[0..0] }
+    m.bytes[b.at..b.at + b.len]
+}
+
+/// Payload: the JSON (`str`) and the bytes (`bytes`), as `WireIn` reads them.
+priv fn decode_worker_payload(payload: [u8]) -> WorkerMessage {
+    let r = WireIn.new(payload)
+    let json = r.str() ?? "{}"
+    let bytes = r.bytes() ?? []
+    WorkerMessage { json, bytes }
+}
+
+/// The key that worker `id`'s messages come with.
+priv fn worker_key(id: RequestId) -> str { "${id.raw}" }
+
+/// Receives the messages of the worker that `Cmds.worker_start` returned `id` for.
+pub fn Subs.worker<M>(mut sub: Subs<M>, id: RequestId, f: (move WorkerMessage) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_WORKER, worker_key(id)) {
+            sub.routed.push(f(decode_worker_payload(sub.core.payload)))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}

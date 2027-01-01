@@ -37,6 +37,7 @@ const EV_NAMES = BW_EXT ? {
   10: "keydown", 11: "keyup", 12: "input", 13: "change",
   14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick",
   38: "close", 39: "toggle", 40: "scroll", 41: "contextmenu",
+  64: "wheel", // the fork's
 } : {
   1: "click", 2: "pointerdown", 3: "pointermove", 4: "pointerup", 5: "pointercancel",
   6: "pointerover", 7: "pointerout",
@@ -141,7 +142,11 @@ function writeEnv(w) {
     .str(loc?.search || "")
     .str(loc?.hash || "")
     .u64(sdv.getBigUint64(0, true))
-    .u64(sdv.getBigUint64(8, true));
+    .u64(sdv.getBigUint64(8, true))
+    // The fork's: what the browser is, and its time zone.
+    .str(typeof navigator !== "undefined" ? String(navigator.userAgent || "") : "")
+    .u32(typeof navigator !== "undefined" ? (navigator.maxTouchPoints >>> 0) : 0)
+    .u32(new Date().getTimezoneOffset() | 0);
 }
 
 const FORM_VAL_RE = /^(INPUT|TEXTAREA|SELECT|OPTION)$/i;
@@ -424,6 +429,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         return new Writer(16)
           .f32(el?.scrollTop || 0).f32(el?.scrollLeft || 0)
           .f32(el?.scrollHeight || 0).f32(el?.clientHeight || 0).done();
+      }
+      if (evCode === 64) { // the fork's WHEEL
+        const cx = e.clientX || 0, cy = e.clientY || 0, rc = el?.getBoundingClientRect?.();
+        const mods = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+        return new Writer(32).f32(e.deltaX || 0).f32(e.deltaY || 0).u8(e.deltaMode || 0)
+          .f32(cx).f32(cy).u8(mods).f32(rc ? cx - rc.left : 0).f32(rc ? cy - rc.top : 0).done();
       }
     }
     return EMPTY;

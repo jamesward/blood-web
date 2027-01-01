@@ -1,0 +1,101 @@
+/// The fork's (`jamesward/blood-web`) additions that upstream has no counterpart for: element
+/// `wheel` events that can keep the page from scrolling, leaving the page for another app's
+/// scheme (`Cmds.go`), and the `checked` and `selected` properties. Numbered from 64 (the event
+/// code and the host command), above upstream's; `js/blood-core.js` and `js/blood-host.js` run them.
+namespace web
+
+priv const HC_GO: u8 = 68u8
+
+priv fn wheel_mods(x: WheelEvent) -> u8 {
+    (if x.shift { 1u8 } else { 0u8 }) | (if x.ctrl { 2u8 } else { 0u8 }) | (if x.alt { 4u8 } else { 0u8 }) | (if x.meta { 8u8 } else { 0u8 })
+}
+
+// ── Wheel events ─────────────────────────────────────────────────────────────
+
+pub const EV_WHEEL: u8 = 64u8
+
+/// A `wheel` event: how far it scrolls, in `mode`'s units (0 pixels, 1 lines, 2 pages), where
+/// the pointer is (`clientX`, `clientY`, and from the element's top left), and the modifier keys.
+/// A pinch on a trackpad comes as a wheel event with `ctrl`.
+@derive(Copy, Eq, Show)
+pub struct WheelEvent {
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub mode: u8 = 0u8
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub local_x: f32 = 0.0
+    pub local_y: f32 = 0.0
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
+}
+
+impl Wire for WheelEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.WheelEvent:v2") }
+    fn put(x: Self, mut out: WireOut) {
+        out.f32(x.dx)
+        out.f32(x.dy)
+        out.u8(x.mode)
+        out.f32(x.x)
+        out.f32(x.y)
+        out.u8(wheel_mods(x))
+        out.f32(x.local_x)
+        out.f32(x.local_y)
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        if src.remaining() < 18u64 { return WheelEvent {} }
+        let dx = src.f32()?
+        let dy = src.f32()?
+        let mode = src.u8()?
+        let x = src.f32()?
+        let y = src.f32()?
+        let m = src.u8()?
+        let local_x = if src.remaining() >= 8u64 { src.f32()? } else { 0.0 }
+        let local_y = if src.remaining() >= 4u64 { src.f32()? } else { 0.0 }
+        WheelEvent { dx, dy, mode, x, y, local_x, local_y, shift: (m & 1u8) != 0u8, ctrl: (m & 2u8) != 0u8, alt: (m & 4u8) != 0u8, meta: (m & 8u8) != 0u8 }
+    }
+}
+
+/// The element's `wheel` event. `Listen { prevent: true }` keeps the page from scrolling.
+pub const WHEEL: On<WheelEvent> = On { code: 64u8 }
+
+// ── Leaving the page ─────────────────────────────────────────────────────────
+
+/// Leaves the page for `url`, as a link would, also for another app's scheme
+/// (`bambustudio://open?file=…`). Unlike `Cmds.load`, which takes only `http:`, `https:` and
+/// relative URLs, it refuses only `javascript:`, `data:`, `vbscript:` and `file:` URLs, and
+/// those with control characters.
+pub fn Cmds.go<M>(mut c: Cmds<M>, url: str) {
+    if !is_safe_go_url(url) { return }
+    let w = WireOut.with_capacity(4u64 + url.len())
+    w.str(url.trim())
+    push_host_cmd(mut c, HC_GO, w.into_vec())
+}
+
+priv fn is_safe_go_url(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() { return false }
+    for i in 0..s.len() { let b = s.byte(i); if b < 32u8 || b == 127u8 { return false } }
+    let scheme = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' { return true }
+        if b == ':' {
+            let sc = std.text.from_utf8_lossy(scheme.view_of())
+            return sc != "javascript" && sc != "data" && sc != "vbscript" && sc != "file"
+        }
+        scheme.push_byte(to_lower_ascii(b))
+    }
+    true
+}
+
+// ── Properties ───────────────────────────────────────────────────────────────
+
+/// Sets the open element's `checked` property (a checkbox or radio button), which the attribute
+/// stops setting once the visitor has clicked it.
+pub fn View.checked<M>(mut v: View<M>, on: bool) { ViewCore.set_bool_prop(mut v.core, "checked", on) }
+
+/// Sets the open `<option>`'s `selected` property.
+pub fn View.selected<M>(mut v: View<M>, on: bool) { ViewCore.set_bool_prop(mut v.core, "selected", on) }

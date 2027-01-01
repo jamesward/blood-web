@@ -154,3 +154,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```
 
 Pass `-LlvmBin <dir>` if LLVM is not in `C:\Program Files\LLVM\bin` or on `PATH`, or `-BloodZip <path>` to reuse a pre-downloaded `blood-0.0.30-windows-x86_64.zip` (still SHA-256-verified).
+
+## This fork
+
+`jamesward/blood-web` adds what `jamesward/hey3d` needs on top of `anomalyco/blood-web`: browser Web Workers (`Cmds.worker_start`, `Subs.worker`), element `WHEEL` events, `Cmds.go` for other apps' schemes, `View.checked` and `View.selected`, `Env.user_agent`, `touch_points` and `tz_offset_min`, `blob:` links, depth and stencil in `GpuBuffer`, `TestApp` helpers for `blood-host.js`, and `pkg/web/js` (`web.js`), the capability runtimes (`canvas2d`, `gpu`, `audio`, `worklet`) as Blood strings beside `web.runtime`. `AGENTS.md` ("The fork") says how it stays in step with upstream.

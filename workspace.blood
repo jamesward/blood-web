@@ -12,6 +12,7 @@ Workspace {
         "pkg/web/docs",
         "pkg/web/docs/search",
         "pkg/web/runtime",
+        "pkg/web/js",
         "pkg/web/sync",
         "pkg/web/auth",
         "pkg/web/auth/sql",

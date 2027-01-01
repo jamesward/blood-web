@@ -1,0 +1,134 @@
+/// Tests for the fork's additions: wheel events, `Cmds.go`, workers, blob links, the GPU's depth and
+/// stencil, and what `Env` says of the browser.
+namespace web
+
+test "BWGL: depth, stencil, clearing all, typed attributes and vec3 arrays encode" {
+    let b = GpuBuffer.new()
+    b.depth(.TestWrite)
+    b.stencil(true, GPU_ALWAYS, 1u32, GPU_KEEP, GPU_KEEP, GPU_ZERO, GPU_REPLACE)
+    b.clear_all(GPU_CLEAR_COLOR | GPU_CLEAR_DEPTH | GPU_CLEAR_STENCIL, 0.0, 0.0, 0.0, 0.0)
+    b.bind_attrib_typed(3u32, 2u32, 1u32, GPU_UNSIGNED_BYTE, 0u32, 0u32, 0u32)
+    b.uniform_3fv("colors", [1.0, 0.5, 0.25])
+    assert b.count == 5u32
+    let bytes = b.to_vec()
+    // After the 16-byte header: each op and its operands.
+    assert bytes[16] == GPU_OP_DEPTH && bytes[17] == 1u8 && bytes[18] == 1u8
+    assert bytes[19] == GPU_OP_STENCIL && bytes[20] == 1u8 && bytes[21] == GPU_ALWAYS && bytes[22] == 1u8 && bytes[25] == GPU_ZERO && bytes[26] == GPU_REPLACE
+    assert bytes[27] == GPU_OP_CLEAR_ALL && bytes[28] == 7u8
+    assert bytes[45] == GPU_OP_BIND_ATTRIB_TYPED && bytes[46] == 3u8 && bytes[47] == 2u8 && bytes[48] == 1u8 && bytes[49] == GPU_UNSIGNED_BYTE
+    assert bytes[53] == GPU_OP_UNIFORM_3FV
+    assert bytes.len() == b.encoded_len()
+}
+
+test "is_safe_url: a blob: URL that this page made is one; javascript: and data: aren't" {
+    assert is_safe_url("blob:https://a.example/0b4e1c") && is_safe_url("BLOB:https://a.example/x")
+    assert is_safe_url("/m/1") && is_safe_url("https://a.example") && is_safe_url("mailto:a@b.c")
+    assert !is_safe_url("javascript:alert(1)") && !is_safe_url("data:text/html,x") && !is_safe_url("vbscript:x")
+}
+
+test "Env carries the user agent, touch points and time zone after the seed, and defaults when they're absent" {
+    let w = WireOut.new()
+    write_test_env(mut w, 1i64, true, "/", "", "", 1u64, 2u64)
+    w.str("Mozilla/5.0 (iPad)")
+    w.u32(5u32)
+    w.i32(-60i32)
+    let r = WireIn.new(w.into_vec())
+    let env = decode_env(mut r, false)
+    assert env.user_agent == "Mozilla/5.0 (iPad)" && env.touch_points == 5u32 && env.tz_offset_min == -60i32 && env.seed == (1u64, 2u64)
+    let old = WireOut.new()
+    write_test_env(mut old, 1i64, true, "/", "", "", 1u64, 2u64)
+    let r2 = WireIn.new(old.into_vec())
+    let env2 = decode_env(mut r2, false)
+    assert env2.user_agent == "" && env2.touch_points == 0u32 && env2.tz_offset_min == 0i32
+}
+
+test "WheelEvent round-trips, and reads the payload without the element's place" {
+    let e = WheelEvent { dx: 1.0, dy: -3.0, mode: 1u8, x: 10.0, y: 20.0, local_x: 4.0, local_y: 5.0, ctrl: true }
+    assert decode_raw<WheelEvent>(encode_raw(e))? == e
+    let short = WireOut.new()
+    short.f32(0.0); short.f32(2.0); short.u8(0u8); short.f32(1.0); short.f32(2.0); short.u8(8u8)
+    let s = decode_raw<WheelEvent>(short.into_vec())?
+    assert s.dy == 2.0 && s.meta && s.local_x == 0.0
+}
+
+test "Cmds.go takes another app's scheme and refuses scripts, data and control characters" {
+    let c = Cmds.new<()>()
+    c.go("bambustudio://open?file=https%3A%2F%2Fa.example%2Fm.3mf")
+    c.go("/m/1")
+    c.go("javascript:alert(1)")
+    c.go("DATA:text/html,x")
+    c.go("file:///etc/passwd")
+    c.go("https://a.example/\u{1}x")
+    assert c.host.len() == 2u64
+    assert c.host[0u64].kind == HOST_CMD_EXT && c.host[0u64].id == HC_GO.to_u64()
+}
+
+@derive(Eq, Show, Default, Wire)
+priv struct SlicerState {
+    pub worker: u64 = 0u64
+    pub got: Vec<str> = []
+}
+
+priv enum SlicerMsg {
+    Got(WorkerMessage)
+}
+
+priv fn slicer_mount(mut s: SlicerState, _env: Env, mut c: Cmds<SlicerMsg>) {
+    let _ = c.fetch(Request.get("/plate"))
+    let id = c.worker_start("/slicer.js")
+    c.worker_post(id, "{\"plate\":0}", "file", [1u8, 2u8, 3u8])
+    s.worker = id.raw()
+}
+
+priv fn slicer_on(mut s: SlicerState, move m: SlicerMsg, mut _c: Cmds<SlicerMsg>) {
+    match move m {
+        .Got(w) => {
+            let seg = std.json.decode<WorkerBytes>(w.json) ?? WorkerBytes {}
+            s.got.push("${w.json}:${w.part(seg).len()}")
+        },
+    }
+}
+
+priv fn slicer_listen(s: SlicerState, mut sub: Subs<SlicerMsg>) {
+    sub.worker(RequestId { raw: s.worker }) { move m => .Got(move m) }
+}
+
+priv fn slicer_draw(_s: SlicerState, mut v: View<SlicerMsg>) { v.div { _v => () } }
+
+priv fn slicer_app() -> App<SlicerState, SlicerMsg> {
+    App.new("slicer", slicer_draw, slicer_on).on_mount(slicer_mount).listen(slicer_listen)
+}
+
+test "Cmds.worker_start shares the RequestId counter, and the worker commands go to the host" {
+    let c = Cmds.new<()>()
+    let f = c.fetch(Request.get("/a"))
+    let w = c.worker_start("/slicer.js")
+    assert w.raw() == f.raw() + 1u64
+    c.worker_post(w, "{\"plate\":0}", "file", [7u8, 9u8])
+    c.worker_stop(w)
+    c.revoke_url("blob:https://a.example/1")
+    assert c.host.len() == 5u64
+    let subs = [c.host[i].id for i in 1u64..5u64]
+    assert subs == [HC_WORKER_START.to_u64(), HC_WORKER_POST.to_u64(), HC_WORKER_STOP.to_u64(), HC_REVOKE_URL.to_u64()]
+    for i in 1u64..5u64 { assert c.host[i].kind == HOST_CMD_EXT }
+    let post = WireIn.new(c.host[2u64].body)
+    assert post.u64()? == w.raw() && post.str()? == "file" && post.str()? == "{\"plate\":0}" && post.bytes()? == [7u8, 9u8]
+}
+
+test "Subs.worker hears only its worker, with the bytes that came" {
+    let t = TestApp.new(slicer_app(), (), Env {})?
+    let id = RequestId { raw: t.state().worker }
+    assert id.raw() == 2u64
+    t.emit_worker(id, WorkerMessage { json: "{\"at\":1,\"len\":2}", bytes: [5u8, 6u8, 7u8] })
+    t.emit_worker(RequestId { raw: 99u64 }, WorkerMessage { json: "{}", bytes: [] })
+    t.emit_worker(id, WorkerMessage { json: "{}", bytes: [] })
+    assert t.state().got == ["{\"at\":1,\"len\":2}:2", "{}:0"]
+}
+
+test "WorkerMessage.part is empty out of range, and never overflows" {
+    let m = WorkerMessage { json: "{}", bytes: [1u8, 2u8, 3u8] }
+    assert m.part(WorkerBytes { at: 1, len: 2 }) == [2u8, 3u8]
+    assert m.part(WorkerBytes { at: 2, len: 5 }).is_empty()
+    assert m.part(WorkerBytes { at: 4, len: 0 }).is_empty()
+    assert m.part(WorkerBytes { at: std.u64.MAX, len: 2 }).is_empty()
+}

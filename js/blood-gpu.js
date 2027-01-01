@@ -34,6 +34,11 @@ const OP_BIND_ATTRIB_INSTANCED = 29;
 const OP_DRAW_ARRAYS_INSTANCED = 30;
 const OP_CREATE_TEXTURE_3D_R8 = 31;
 const OP_BIND_TEXTURE_3D = 32;
+const OP_DEPTH = 33;
+const OP_STENCIL = 34;
+const OP_CLEAR_ALL = 35;
+const OP_BIND_ATTRIB_TYPED = 36;
+const OP_UNIFORM_3FV = 37;
 
 const BLEND_NONE = 0;
 const BLEND_ALPHA = 1;
@@ -52,6 +57,21 @@ void main() {
 
 const td = new TextDecoder("utf-8");
 const CONTEXT_OPTS = { antialias: false, depth: false, premultipliedAlpha: true };
+// A canvas asks for more with `data-bw-gl`: `depth`, `stencil`, `antialias`, `opaque`, `straight`
+// (alpha that isn't premultiplied).
+function contextOpts(canvas) {
+  const want = new Set(String(canvas?.dataset?.bwGl || "").split(/\s+/).filter(Boolean));
+  return {
+    ...CONTEXT_OPTS,
+    depth: want.has("depth"),
+    stencil: want.has("stencil"),
+    antialias: want.has("antialias"),
+    alpha: !want.has("opaque"),
+    premultipliedAlpha: !want.has("straight"),
+  };
+}
+const FUNCS = [0x0200, 0x0201, 0x0202, 0x0203, 0x0204, 0x0205, 0x0206, 0x0207]; // NEVER..ALWAYS
+const STENCIL_OPS = [0x1E00, 0, 0x1E01, 0x1E02, 0x1E03, 0x150A, 0x8507, 0x8508]; // KEEP ZERO REPLACE INCR DECR INVERT INCR_WRAP DECR_WRAP
 const states = new WeakMap();
 
 function createGpuState(canvas, gl, onContextEvent) {
@@ -84,7 +104,7 @@ function createGpuState(canvas, gl, onContextEvent) {
     st.onContextEvent?.(true);
   });
   canvas.addEventListener("webglcontextrestored", () => {
-    const next = canvas.getContext("webgl2", CONTEXT_OPTS) || st.gl;
+    const next = canvas.getContext("webgl2", contextOpts(canvas)) || st.gl;
     st.gl = next;
     resetObjects(st);
     st.onContextEvent?.(false);
@@ -188,7 +208,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
   if (st) {
     st.onContextEvent = onContextEvent;
   } else {
-    const gl = canvas.getContext("webgl2", CONTEXT_OPTS);
+    const gl = canvas.getContext("webgl2", contextOpts(canvas));
     if (!gl) {
       if (canvas.dataset) canvas.dataset.bwGpu = "none";
       return 0;
@@ -463,6 +483,41 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       for (let k = 0; k < n; k++) vals[k] = f();
       const e = currentEntry(st);
       if (e) gl.uniform1fv(uniformLoc(e, name), vals);
+    } else if (op === OP_DEPTH) {
+      const test = bytes[p++], write = bytes[p++];
+      if (test) { gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); } else gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(!!write);
+    } else if (op === OP_STENCIL) {
+      const on = bytes[p++], func = bytes[p++], ref = u();
+      const fail = bytes[p++], zfail = bytes[p++], front = bytes[p++], back = bytes[p++];
+      if (!on) { gl.disable(gl.STENCIL_TEST); } else {
+        gl.enable(gl.STENCIL_TEST);
+        gl.stencilFunc(FUNCS[func] ?? gl.ALWAYS, ref, 255);
+        const so = k => STENCIL_OPS[k] ?? gl.KEEP;
+        gl.stencilOpSeparate(gl.FRONT, so(fail), so(zfail), so(front));
+        gl.stencilOpSeparate(gl.BACK, so(fail), so(zfail), so(back));
+      }
+    } else if (op === OP_CLEAR_ALL) {
+      const what = bytes[p++];
+      gl.clearColor(f(), f(), f(), f());
+      gl.clearDepth(1);
+      gl.clearStencil(0);
+      gl.clear((what & 1 ? gl.COLOR_BUFFER_BIT : 0) | (what & 2 ? gl.DEPTH_BUFFER_BIT : 0) | (what & 4 ? gl.STENCIL_BUFFER_BIT : 0));
+    } else if (op === OP_BIND_ATTRIB_TYPED) {
+      const bufId = u(), loc = u(), size = u(), kind = bytes[p++], stride = u(), offset = u(), divisor = u();
+      const entry = st.buffers.get(bufId);
+      if (entry) {
+        gl.bindVertexArray(null);
+        gl.bindBuffer(gl.ARRAY_BUFFER, entry.buf);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, size, kind === 0 ? gl.FLOAT : gl.UNSIGNED_BYTE, kind === 2, stride, offset);
+        gl.vertexAttribDivisor(loc, divisor);
+      }
+    } else if (op === OP_UNIFORM_3FV) {
+      const name = strRef(), n = u(), vals = new Float32Array(n);
+      for (let k = 0; k < n; k++) vals[k] = f();
+      const e = currentEntry(st);
+      if (e) gl.uniform3fv(uniformLoc(e, name), vals);
     } else if (op === OP_UNIFORM_4FV) {
       const name = strRef(), n = u(), vals = new Float32Array(n);
       for (let k = 0; k < n; k++) vals[k] = f();

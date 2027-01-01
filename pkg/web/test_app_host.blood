@@ -1,0 +1,156 @@
+/// The fork's (`jamesward/blood-web`) `TestApp` for the browser's side of `blood-host.js`: what the
+/// app declares and asks for, and the browser's answers to deliver to it, as `js/blood-host.js`
+/// sends them.
+namespace web
+
+priv fn first_str(b: [u8]) -> str {
+    let r = WireIn.new(b)
+    r.str() ?? ""
+}
+
+priv fn test_app_decls<S, M>(t: TestApp<S, M>) -> SubCore {
+    let .Some(lf) = t.listen_fn else { return sub_core_collect(false) }
+    let sub = subs_collect<M>(false)
+    lf(t.state, mut sub)
+    let Subs { core, routed: _, fallback: _ } = sub
+    core
+}
+
+/// The server-sent event streams that `listen` declares now: their keys and URLs.
+pub fn TestApp.streams<S, M>(t: TestApp<S, M>) -> Vec<(str, str)> {
+    [(d.key.clone(), d.url.clone()) for d in test_app_decls(t).sse_decls]
+}
+
+/// The media queries that `listen` declares now (`Subs.media`).
+pub fn TestApp.media_queries<S, M>(t: TestApp<S, M>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in test_app_decls(t).host_decls { if d.kind == HK_MEDIA { out.push(first_str(d.spec)) } }
+    out
+}
+
+/// The keys of every `Cmds.request_frame` so far, in order.
+pub fn TestApp.frames_asked<S, M>(t: TestApp<S, M>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (op, body) in t.host_cmds { if op == HC_RAF_ONCE { out.push(first_str(body)) } }
+    out
+}
+
+/// The keys of every `Cmds.measure` so far, in order.
+pub fn TestApp.measures_asked<S, M>(t: TestApp<S, M>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (op, body) in t.host_cmds { if op == HC_MEASURE { out.push(first_str(body)) } }
+    out
+}
+
+/// The keys of every `Cmds.storage_get` so far, in order.
+pub fn TestApp.storage_asked<S, M>(t: TestApp<S, M>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (op, body) in t.host_cmds {
+        if op == HC_STORAGE_GET {
+            let r = WireIn.new(body)
+            let _kind = r.u8() ?? 0u8
+            out.push(r.str() ?? "")
+        }
+    }
+    out
+}
+
+/// Every `Cmds.storage_set` so far: its key and value.
+pub fn TestApp.storage_sets<S, M>(t: TestApp<S, M>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (op, body) in t.host_cmds {
+        if op == HC_STORAGE_SET {
+            let r = WireIn.new(body)
+            let _kind = r.u8() ?? 0u8
+            let k = r.str() ?? ""
+            out.push((k, r.str() ?? ""))
+        }
+    }
+    out
+}
+
+/// The URLs of every `Cmds.worker_start` so far, in order.
+pub fn TestApp.workers_started<S, M>(t: TestApp<S, M>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (op, body) in t.host_cmds {
+        if op == HC_WORKER_START {
+            let r = WireIn.new(body)
+            let _id = r.u64() ?? 0u64
+            out.push(r.str() ?? "")
+        }
+    }
+    out
+}
+
+/// The JSON of every `Cmds.worker_post` so far, in order.
+pub fn TestApp.worker_posts<S, M>(t: TestApp<S, M>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (op, body) in t.host_cmds {
+        if op == HC_WORKER_POST {
+            let r = WireIn.new(body)
+            let _id = r.u64() ?? 0u64
+            let _field = r.str() ?? ""
+            out.push(r.str() ?? "")
+        }
+    }
+    out
+}
+
+/// Delivers a message from worker `id` (`Subs.worker`).
+pub fn TestApp.emit_worker<S: Storable, M: Storable>(mut t: TestApp<S, M>, id: RequestId, m: WorkerMessage) {
+    let o = WireOut.new()
+    o.str(m.json)
+    o.bytes(m.bytes)
+    test_app_route(mut t, .Host { kind: HK_WORKER, key: worker_key(id) }, o.into_vec())
+}
+
+/// Delivers whether media query `query` matches (`Subs.media`, declared outside `Subs.scope`).
+pub fn TestApp.emit_media<S: Storable, M: Storable>(mut t: TestApp<S, M>, query: str, on: bool) {
+    test_app_route(mut t, .Host { kind: HK_MEDIA, key: scoped_key("", query) }, [if on { 1u8 } else { 0u8 }])
+}
+
+/// Delivers the size of the element that `Subs.resize(key, …)` watches (outside `Subs.scope`).
+pub fn TestApp.emit_resize<S: Storable, M: Storable>(mut t: TestApp<S, M>, key: str, r: ResizeEvent) {
+    let o = WireOut.new()
+    o.f32(r.width); o.f32(r.height); o.f32(r.dpr)
+    test_app_route(mut t, .Host { kind: HK_RESIZE, key: scoped_key("", key) }, o.into_vec())
+}
+
+/// Delivers the window's size (`Subs.window_resize`).
+pub fn TestApp.emit_window_resize<S: Storable, M: Storable>(mut t: TestApp<S, M>, r: ResizeEvent) {
+    let o = WireOut.new()
+    o.f32(r.width); o.f32(r.height); o.f32(r.dpr)
+    test_app_route(mut t, .Host { kind: HK_WIN_RESIZE, key: scoped_key("", "") }, o.into_vec())
+}
+
+/// Answers `Cmds.measure(key, …)` (`Subs.measured`): the element's rectangle, or none.
+pub fn TestApp.emit_measured<S: Storable, M: Storable>(mut t: TestApp<S, M>, key: str, rect: Option<Rect>) {
+    let o = WireOut.new()
+    match rect {
+        .Some(r) => { o.u8(1u8); o.f32(r.left); o.f32(r.top); o.f32(r.width); o.f32(r.height) },
+        .None => o.u8(0u8),
+    }
+    test_app_route(mut t, .Host { kind: HK_MEASURE, key: key.clone() }, o.into_vec())
+}
+
+/// Answers `Cmds.request_frame(key)` (`Subs.frame`).
+pub fn TestApp.emit_frame<S: Storable, M: Storable>(mut t: TestApp<S, M>, key: str, f: FrameEvent) {
+    let o = WireOut.new()
+    o.f64(f.now_ms); o.f32(f.dt_ms); o.f32(f.dpr); o.f32(f.vw); o.f32(f.vh); o.f32(f.scroll_y)
+    test_app_route(mut t, .Host { kind: HK_RAF_ONCE, key: key.clone() }, o.into_vec())
+}
+
+/// Answers `Cmds.storage_get(key)` (`Subs.storage`).
+pub fn TestApp.emit_storage<S: Storable, M: Storable>(mut t: TestApp<S, M>, key: str, value: Option<str>) {
+    let o = WireOut.new()
+    match value {
+        .Some(v) => { o.u8(1u8); o.str(v) },
+        .None => o.u8(0u8),
+    }
+    test_app_route(mut t, .Host { kind: HK_STORAGE, key: key.clone() }, o.into_vec())
+}
+
+/// Tells that the WebGL context of the `Cmds.gpu` canvas `selector` was lost or restored (`Subs.gpu_context`).
+pub fn TestApp.emit_gpu_context<S: Storable, M: Storable>(mut t: TestApp<S, M>, selector: str, lost: bool) {
+    test_app_route(mut t, .Host { kind: HK_GPU_CONTEXT, key: selector.clone() }, [if lost { 1u8 } else { 0u8 }])
+}

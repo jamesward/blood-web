@@ -177,6 +177,12 @@ pub struct Env {
     /// Fresh 128-bit random seed `(hi, lo)` supplied by the host (`crypto.getRandomValues`)
     /// on every `HOST_OPEN` and `HOST_RESTORE` schema reset. Zero in SSR and default `Env {}`.
     pub seed: (u64, u64) = web.internal.zero_seed()
+    /// The fork's: `navigator.userAgent`. Empty in SSR and default `Env {}`.
+    pub user_agent: str = ""
+    /// The fork's: `navigator.maxTouchPoints`, 0 for a mouse-only device. Zero in SSR.
+    pub touch_points: u32 = 0u32
+    /// The fork's: `Date.getTimezoneOffset()`, minutes from UTC, positive west of it. Zero in SSR.
+    pub tz_offset_min: i32 = 0i32
 }
 
 pub fn web.internal.zero_seed() -> (u64, u64) { (0u64, 0u64) }

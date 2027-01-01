@@ -1,0 +1,10 @@
+namespace web.js
+
+test "web.js: the strings are the minified capability runtimes, as js/ has them" {
+    provide { std.sys.Host } {
+        assert web.js.CANVAS2D == std.sys.Fs.read_text("js/blood-canvas2d.min.js")?
+        assert web.js.GPU == std.sys.Fs.read_text("js/blood-gpu.min.js")?
+        assert web.js.AUDIO == std.sys.Fs.read_text("js/blood-audio.min.js")?
+        assert web.js.WORKLET == std.sys.Fs.read_text("js/blood-worklet.min.js")?
+    }
+}

@@ -427,12 +427,10 @@ priv fn run_event<S: Storable, M: Storable, P>(
     let had_msg = !routed.is_empty()
     let all_skip = drain_messages(app, mut state, mut entry.store, mut entry.pending_cmds, move routed, !local_dirty)
     let wake_tick = had_msg && (app.tick_fn is .Some(_)) && !entry.tick_active
-    if all_skip && entry.pending_cmds.is_empty() && !timer_rearm && !wake_tick {
-        let _ = std.hot.try_box_put<S>(entry.state_box, move state)
-        return []
-    }
     if all_skip && !local_dirty {
-        // Emit pending commands / re-armed repeating timers / tick wake without re-running `draw`.
+        // Emit `listen` changes / pending commands / re-armed repeating timers / tick wake without
+        // re-running `draw`.
+        let no_work = entry.pending_cmds.is_empty() && !timer_rearm && !wake_tick
         let sc = collect_subs(app, state)
         let cmds = std.mem.replace(mut entry.pending_cmds, [])
         let ops = std.mem.replace(mut entry.ops, OpBuffer.new())
@@ -445,7 +443,9 @@ priv fn run_event<S: Storable, M: Storable, P>(
             entry.tick_active = true
             if !Store.any_moving(entry.store) { ops.need_frame(true) }
         }
-        let encoded = if ops.is_empty() { [] } else { ops.encode() }
+        // A moving spring already has its frame loop, so its `OP_NEED_FRAME` alone is not a change.
+        let only_frame = no_work && ops.count == 1u32 && Store.any_moving(entry.store)
+        let encoded = if ops.is_empty() || only_frame { [] } else { ops.encode() }
         entry.ops = move ops
         let _ = std.hot.try_box_put<S>(entry.state_box, move state)
         return encoded
@@ -525,6 +525,10 @@ priv fn decode_env(mut r: WireIn, reduced: bool) -> Env {
     let hash = r.str() ?? ""
     let seed_hi = r.u64() ?? 0u64
     let seed_lo = r.u64() ?? 0u64
+    // The fork's, after upstream's: what the browser is, and its time zone.
+    let user_agent = r.str() ?? ""
+    let touch_points = r.u32() ?? 0u32
+    let tz_offset_min = r.i32() ?? 0i32
     Env {
         now_ms,
         motion,
@@ -533,6 +537,9 @@ priv fn decode_env(mut r: WireIn, reduced: bool) -> Env {
         query,
         hash,
         seed: (seed_hi, seed_lo),
+        user_agent,
+        touch_points,
+        tz_offset_min,
     }
 }
 

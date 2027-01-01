@@ -467,3 +467,75 @@ test "Response.headers bounds, Response.header case-insensitivity, and Query ide
     q.refresh(mut c)
     assert c.host.len() == 1u64 && c.host[0u64].timeout_ms == 9000u32
 }
+
+// ── Messages that skip the draw still sync what `listen` declares ────────────
+
+@derive(Copy, Eq, Show, Default, Wire)
+priv struct QuietState {
+    pub waiting: bool = false
+    pub moved: bool = false
+}
+
+@derive(Copy)
+priv enum QuietMsg { Wait, Stop, Same, Move }
+
+priv fn quiet_on(mut s: QuietState, move m: QuietMsg, mut c: Cmds<QuietMsg>) {
+    match m {
+        .Wait => s.waiting = true,
+        .Stop => s.waiting = false,
+        .Same => (),
+        .Move => { s.moved = true; return },
+    }
+    c.skip_draw()
+}
+
+priv fn quiet_listen(s: QuietState, mut sub: Subs<QuietMsg>) {
+    sub.shortcut("w", .Wait)
+    sub.shortcut("s", .Stop)
+    sub.shortcut("n", .Same)
+    sub.shortcut("m", .Move)
+    if s.waiting {
+        sub.after("wait", std.time.millis(100), .Stop)
+        sub.visible { _on => .Same }
+    }
+}
+
+priv fn quiet_draw(s: QuietState, mut v: View<QuietMsg>) {
+    let x = v.spring("x", if s.moved { 100.0 } else { 0.0 })
+    v.div { v => v.bind(.X(.Px), x) }
+}
+
+priv fn quiet_app() -> App<QuietState, QuietMsg> { App.new("quiet", quiet_draw, quiet_on).listen(quiet_listen) }
+
+priv fn call_quiet(op: u32, h: u64, input: [u8]) -> Vec<u8> {
+    let buf: [u8; 8192] = [0u8; 8192]
+    let n = web.host.dispatch(quiet_app(), op, h, 1u32, input, mut buf)
+    buf[0u64..n].to_vec()
+}
+
+test "a message that skips the draw sends listen changes, and nothing when listen is unchanged" {
+    let empty: [u8; 0] = []
+    let scratch: [u8; 16] = [0u8; 16]
+    let hdr = web.internal.BWOP_HEADER_LEN
+    let h = web.host.dispatch(quiet_app(), web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let ow = WireOut.new()
+    ow.str("quiet"); ow.u8(0u8); ow.bytes(empty)
+    let _ = call_quiet(web.internal.HOST_OPEN, h, ow.into_vec())
+    let _ = call_quiet(web.internal.HOST_COMMIT, h, empty)
+
+    // Unchanged, added, unchanged, removed.
+    assert call_quiet(web.internal.HOST_EVENT, h, shortcut_event("n")).is_empty()
+    let added = call_quiet(web.internal.HOST_EVENT, h, shortcut_event("w"))
+    assert added.len() > hdr && added[hdr] == web.internal.OP_CMD_TIMER
+    assert call_quiet(web.internal.HOST_EVENT, h, shortcut_event("n")).is_empty()
+    let removed = call_quiet(web.internal.HOST_EVENT, h, shortcut_event("s"))
+    assert removed.len() > hdr && removed[hdr] == web.internal.OP_CMD_TIMER_CANCEL
+
+    // While a spring moves, an unchanged message stays silent and a changed one is still sent.
+    assert !call_quiet(web.internal.HOST_EVENT, h, shortcut_event("m")).is_empty()
+    assert call_quiet(web.internal.HOST_EVENT, h, shortcut_event("n")).is_empty()
+    let moving = call_quiet(web.internal.HOST_EVENT, h, shortcut_event("w"))
+    assert moving.len() > hdr && moving[hdr] == web.internal.OP_CMD_TIMER
+
+    let _ = call_quiet(web.internal.HOST_CLOSE, h, empty)
+}

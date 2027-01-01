@@ -719,6 +719,78 @@ export function createHost(host) {
   let pkEpoch = 0;
   let wordState = null;
   let disposed = false;
+  // ── The fork's (jamesward/blood-web) browser Web Workers and `Cmds.go` (HC 64..68, HK 64) ──
+  const workers = new Map(); // id (BigInt) -> Worker
+
+  // A worker's message: its JSON with each ArrayBuffer or typed array as {"at", "len"} in the
+  // bytes that follow, and each Blob as an object URL, {"url", "size"}.
+  function workerMessage(data) {
+    const parts = [];
+    let total = 0;
+    const walk = (v) => {
+      if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+        const b = v instanceof ArrayBuffer ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+        const at = total;
+        parts.push(b);
+        total += b.byteLength;
+        return { at, len: b.byteLength };
+      }
+      if (typeof Blob !== "undefined" && v instanceof Blob) return { url: URL.createObjectURL(v), size: v.size };
+      if (Array.isArray(v)) return v.map(walk);
+      if (v && typeof v === "object") { const o = {}; for (const k of Object.keys(v)) o[k] = walk(v[k]); return o; }
+      return v;
+    };
+    const json = JSON.stringify(walk(data) ?? null);
+    const out = new Uint8Array(total);
+    let at = 0;
+    for (const b of parts) { out.set(b, at); at += b.byteLength; }
+    return [json, out];
+  }
+
+  function sendWorker(id, w, data) {
+    if (workers.get(id) !== w || disposed || (host.isMounted && !host.isMounted())) return;
+    const [json, bytes] = workerMessage(data);
+    host.sendHost(64, String(id), new W(8 + json.length * 3 + bytes.byteLength).str(json).bytes(bytes).done());
+  }
+
+  function workerFailed(id, why) {
+    host.sendHost(64, String(id), new W(32 + why.length * 3).str(JSON.stringify({ error: why })).bytes(new Uint8Array(0)).done());
+  }
+
+  function startWorker(id, url) {
+    stopWorker(id);
+    const Ctor = typeof Worker !== "undefined" ? Worker : undefined;
+    if (!Ctor) { workerFailed(id, "Workers are unavailable here."); return; }
+    let w;
+    try { w = new Ctor(url); } catch (err) { workerFailed(id, String(err?.message || err)); return; }
+    workers.set(id, w);
+    w.onmessage = (e) => sendWorker(id, w, e.data);
+    w.onerror = (e) => {
+      e?.preventDefault?.();
+      sendWorker(id, w, { error: String(e?.message || "The worker failed.") });
+    };
+  }
+
+  function postWorker(id, field, json, data) {
+    const w = workers.get(id);
+    if (!w) return;
+    let msg;
+    try { msg = JSON.parse(json); } catch { return; }
+    if (field && msg && typeof msg === "object") {
+      msg[field] = data.buffer;
+      w.postMessage(msg, [data.buffer]);
+    } else w.postMessage(msg);
+  }
+
+  function stopWorker(id) {
+    const w = workers.get(id);
+    if (w) { workers.delete(id); try { w.terminate(); } catch {} }
+  }
+
+  function stopWorkers() {
+    for (const w of workers.values()) { try { w.terminate(); } catch {} }
+    workers.clear();
+  }
 
   function queryAll(sel, isDoc) {
     const scope = isDoc ? (typeof document !== "undefined" ? document : null) : host.root;
@@ -1748,10 +1820,17 @@ export function createHost(host) {
         sock?.close(code, reason);
         break;
       }
+      // The fork's commands (`pkg/web/webworker.blood`, `pkg/web/extras.blood`).
+      case 64: { const id = r.u64(), url = r.str(); startWorker(id, url); break; } // HC_WORKER_START
+      case 65: { const id = r.u64(), field = r.str(), json = r.str(), data = r.bytes().slice(); postWorker(id, field, json, data); break; } // HC_WORKER_POST
+      case 66: { stopWorker(r.u64()); break; } // HC_WORKER_STOP
+      case 67: { const url = r.str(); try { URL.revokeObjectURL(url); } catch {} break; } // HC_REVOKE_URL
+      case 68: { const url = r.str(); try { location.assign(url); } catch {} break; } // HC_GO
     }
   }
 
   function stopSubs() {
+    stopWorkers();
     for (const entry of subs.values()) {
       entry.closed = true;
       entry.stop?.();

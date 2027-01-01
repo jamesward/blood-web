@@ -15,6 +15,8 @@ pub struct TestApp<S, M> {
     priv navigations: Vec<(str, bool)>
     priv loads: Vec<str>
     priv reloads: u64
+    /// The fork's: the `blood-host.js` commands (`Cmds.request_frame`, `Cmds.measure`, …) as `(sub-op, payload)`.
+    priv host_cmds: Vec<(u8, Vec<u8>)>
 }
 
 priv fn parse_method(m: str) -> Method {
@@ -63,6 +65,8 @@ priv fn test_app_record<S, M>(mut t: TestApp<S, M>, move pending: Vec<HostCmd>) 
             t.loads.push(move hc.url)
         } else if hc.kind == HOST_CMD_RELOAD {
             t.reloads += 1u64
+        } else if hc.kind == HOST_CMD_EXT {
+            t.host_cmds.push((hc.id.to_u8(), move hc.body))
         }
     }
 }
@@ -154,6 +158,7 @@ pub fn TestApp.new<S: Storable, M: Storable, P: Default>(
         navigations: [],
         loads: [],
         reloads: 0u64,
+        host_cmds: [],
     }
     if app.mount_fn is .Some(mf) {
         let cmds = cmds_with_next_req<M>(t.store.next_req)

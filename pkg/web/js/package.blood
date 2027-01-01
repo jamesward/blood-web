@@ -1,0 +1,9 @@
+/// The opt-in capability runtimes (`js/blood-{canvas2d,gpu,audio,worklet}.min.js`) as Blood strings,
+/// for servers that serve them themselves. `web.runtime` has the boot bundles and their lazy chunks;
+/// these are the ones it leaves out. This package is the fork's (`jamesward/blood-web`).
+Package {
+    name: "web.js"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+}
