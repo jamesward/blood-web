@@ -431,12 +431,9 @@ priv fn run_event<S: Storable, M: Storable, P>(
     let had_msg = !routed.is_empty()
     let all_skip = drain_messages(app, mut state, mut entry.store, mut entry.pending_cmds, move routed, !local_dirty)
     let wake_tick = had_msg && (app.tick_fn is .Some(_)) && !entry.tick_active
-    if all_skip && entry.pending_cmds.is_empty() && !timer_rearm && !wake_tick {
-        let _ = std.hot.try_box_put<S>(entry.state_box, move state)
-        return []
-    }
     if all_skip && !local_dirty {
-        // Emit pending commands / re-armed repeating timers / tick wake without re-running `draw`.
+        // Emit pending commands / re-armed repeating timers / tick wake without re-running `draw`,
+        // and what `listen` declares now: a message that skips the draw can still change it.
         let sc = collect_subs(app, state)
         let cmds = std.mem.replace(mut entry.pending_cmds, [])
         let ops = std.mem.replace(mut entry.ops, OpBuffer.new())
