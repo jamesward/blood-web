@@ -7,11 +7,41 @@
 /// serializing the derived `Overlay` cache.
 namespace web.sync
 
+priv fn show_redacted_headers(headers: [(str, str)], mut s: str) {
+    s.push("[")
+    for i in 0..headers.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push("(")
+        std.Show.show(headers[i].0, mut s)
+        s.push(", \"<redacted>\")")
+    }
+    s.push("]")
+}
+
 /// Configuration for `web.sync.Room`.
-@derive(Copy, Eq, Show)
+@derive(Eq)
 pub struct Options {
     pub config: sync.RoomConfig = sync.RoomConfig {}
     pub request_timeout: std.time.Duration = std.time.seconds(15)
+    /// Extra HTTP headers attached to outgoing push and pull requests (e.g. `Authorization`).
+    /// `Content-Type` entries (case-insensitive) are skipped on both push and pull requests
+    /// (avoiding duplicate headers on JSON `POST` and unnecessary CORS preflight on `GET`).
+    /// Note: browser `EventSource` (SSE) does not send custom headers, so bearer-only apps fall
+    /// back to polling unless authenticated another way (e.g. cookies). Header values are
+    /// redacted in `Show` output.
+    pub headers: Vec<(str, str)> = []
+}
+
+impl std.Show for Options {
+    fn show(x: Self, mut s: str) {
+        s.push("Options { config: ")
+        std.Show.show(x.config, mut s)
+        s.push(", request_timeout: ")
+        std.Show.show(x.request_timeout, mut s)
+        s.push(", headers: ")
+        show_redacted_headers(x.headers, mut s)
+        s.push(" }")
+    }
 }
 
 /// Transport message routed through `Room.listen` and handled by `Room.step`.
@@ -78,11 +108,12 @@ priv fn classify_net_error(e: web.NetError) -> sync.Error {
 
 /// Stateful `blood-web` wrapper around `sync.Room<S, Op, Event>`.
 /// Contains no closures or `fn` pointers (`std.Storable` + `web.Wire`).
-@derive(Eq, Show)
+@derive(Eq)
 pub struct Room<S, Op, Event = Op> {
     priv base_url: str
     priv timeout_ms: u32
     priv config: sync.RoomConfig
+    priv headers: Vec<(str, str)>
     priv inner: sync.Room<S, Op, Event>
     priv push_req: Option<(sync.AttemptId, web.RequestId)>
     priv pull_req: Option<(sync.AttemptId, web.RequestId)>
@@ -90,27 +121,73 @@ pub struct Room<S, Op, Event = Op> {
     priv timers: Vec<TimerSlot>
     priv timer_seq: u64
     priv started: bool
+    priv persist_rev: u64
+    priv saved_rev: u64
+    priv has_server_state: bool
+    priv has_local_edits: bool
+    priv restored: bool
+    priv persist_blocked: bool
+    priv entity_seed: sync.ClientId
+    priv entity_counter: u64
 }
 
-/// Creates a room seeded from SSR state at `base_seq` (with a zero placeholder `ClientId`
-/// until `Room.mount` supplies the browser's 128-bit `Env.seed`).
+impl<S: std.Show, Op: std.Show, Event: std.Show> std.Show for Room<S, Op, Event> {
+    fn show(x: Self, mut s: str) {
+        s.push("Room { base_url: ")
+        std.Show.show(x.base_url, mut s)
+        s.push(", timeout_ms: ")
+        std.Show.show(x.timeout_ms, mut s)
+        s.push(", config: ")
+        std.Show.show(x.config, mut s)
+        s.push(", headers: ")
+        show_redacted_headers(x.headers, mut s)
+        s.push(", inner: ")
+        std.Show.show(x.inner, mut s)
+        s.push(", push_req: ")
+        std.Show.show(x.push_req, mut s)
+        s.push(", pull_req: ")
+        std.Show.show(x.pull_req, mut s)
+        s.push(", live_attempt: ")
+        std.Show.show(x.live_attempt, mut s)
+        s.push(", timers: ")
+        std.Show.show(x.timers, mut s)
+        s.push(", timer_seq: ")
+        std.Show.show(x.timer_seq, mut s)
+        s.push(", started: ")
+        std.Show.show(x.started, mut s)
+        s.push(" }")
+    }
+}
+
+/// Creates a room seeded from SSR state at `base_seq` and lineage `gen` (with a zero placeholder
+/// `ClientId` until `Room.mount` supplies the browser's 128-bit `Env.seed`).
 pub fn Room.seeded<S, Op, Event>(
     base_url: str,
     move initial: S,
     base_seq: u64 = 0u64,
+    gen: u64 = 0u64,
     o: Options = Options {},
 ) -> Room<S, Op, Event> {
     Room {
         base_url: base_url.clone(),
         timeout_ms: clamp_timeout_ms(o.request_timeout),
         config: o.config,
-        inner: sync.Room.seeded<S, Op, Event>(sync.ClientId.new(0u64, 0u64), move initial, base_seq, o.config),
+        headers: o.headers.clone(),
+        inner: sync.Room.seeded<S, Op, Event>(sync.ClientId.new(0u64, 0u64), move initial, base_seq, o.config, gen),
         push_req: .None,
         pull_req: .None,
         live_attempt: .None,
         timers: [],
         timer_seq: 1u64,
         started: false,
+        persist_rev: 0u64,
+        saved_rev: 0u64,
+        has_server_state: false,
+        has_local_edits: false,
+        restored: false,
+        persist_blocked: false,
+        entity_seed: sync.ClientId.new(0u64, 0u64),
+        entity_counter: 0u64,
     }
 }
 
@@ -139,6 +216,25 @@ priv fn take_timer_slot(mut timers: Vec<TimerSlot>, kind: sync.TimerKind, seq: u
     false
 }
 
+priv fn is_content_type(name: str) -> bool {
+    let want = "content-type"
+    if name.len() != want.len() { return false }
+    for i in 0u64..want.len() {
+        if web.to_lower_ascii(name.byte(i)) != want.byte(i) { return false }
+    }
+    true
+}
+
+priv fn attach_headers(move req: web.Request, headers: [(str, str)]) -> web.Request {
+    let out = move req
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if is_content_type(k) { continue }
+        out = out.with_header(k, v)
+    }
+    out
+}
+
 priv fn apply_step<S, Op: std.Json, Event, M>(
     mut r: Room<S, Op, Event>,
     move st: sync.Step<Op>,
@@ -150,15 +246,16 @@ priv fn apply_step<S, Op: std.Json, Event, M>(
         match move eff {
             .Push { attempt, request } => {
                 if r.push_req is .Some((_, old_id)) { c.abort(old_id) }
-                let req = web.Request.post_json(r.base_url, request).with_timeout(wait)
+                let req = attach_headers(web.Request.post_json(r.base_url, request).with_timeout(wait), r.headers)
                 let id = c.fetch(move req)
                 r.push_req = .Some((attempt, id))
             },
             .Pull { attempt, request } => {
                 if r.pull_req is .Some((_, old_id)) { c.abort(old_id) }
                 let snap = if request.force_snapshot { "1" } else { "0" }
-                let url = "${r.base_url}?since=${request.since}&client=${request.client.to_hex()}&schema=${request.schema}&snapshot=${snap}"
-                let req = web.Request.get(url).with_timeout(wait)
+                let gen_q = if request.gen > 0u64 { "&gen=${request.gen}" } else { "" }
+                let url = "${r.base_url}?since=${request.since}&client=${request.client.to_hex()}&schema=${request.schema}&snapshot=${snap}${gen_q}"
+                let req = attach_headers(web.Request.get(url).with_timeout(wait), r.headers)
                 let id = c.fetch(move req)
                 r.pull_req = .Some((attempt, id))
             },
@@ -180,7 +277,40 @@ priv fn client_id_from_env(env: web.Env) -> sync.ClientId {
     sync.ClientId.new(env.seed.0, env.seed.1)
 }
 
-/// Initializes the room's 128-bit `ClientId` from `env.seed` and starts push/pull/poke sync.
+/// Derives a non-zero `ClientId` distinct from `avoid` for post-restore rotation.
+/// Uses `seed` directly when `salt == 0` and it is already non-zero and distinct from `avoid`.
+@overflow(wrap)
+priv fn derive_fresh_client_id(seed: sync.ClientId, avoid: sync.ClientId, salt: u64) -> sync.ClientId {
+    if salt == 0u64 && !seed.is_zero() && seed != avoid {
+        return seed
+    }
+    let ctr: u64 = salt
+    loop {
+        ctr += 1u64
+        let hi = sync.splitmix64(seed.hi ^ avoid.hi ^ ctr)
+        let lo = sync.splitmix64(seed.lo ^ avoid.lo ^ (ctr * 0x9e37_79b9_7f4a_7c15u64))
+        let cand = sync.ClientId.new(hi, lo)
+        if !cand.is_zero() && cand != avoid {
+            return cand
+        }
+    }
+}
+
+/// Seeds the per-mount 128-bit `EntityId` generator from `env.seed` without starting sync.
+/// Useful when deferring `Room.mount` until an async `Room.load_cmd` completes and allocating
+/// entity IDs in the meantime. Calling `Room.mount` later with the same `env.seed` preserves the
+/// counter.
+pub fn Room.seed<S, Op, Event>(mut r: Room<S, Op, Event>, env: web.Env) {
+    let cid = client_id_from_env(env)
+    if r.entity_seed != cid {
+        r.entity_seed = cid
+        r.entity_counter = 0u64
+    }
+}
+
+/// Initializes the room's 128-bit `ClientId` (when not already restored with unsent pending ops)
+/// and per-mount `EntityId` seed from `env.seed`, preserving any pending ops queued before mount,
+/// and starts push/pull/poke sync.
 /// Call from `App.on_mount` (which also runs with a fresh `env.seed` on HMR schema reset).
 pub fn Room.mount<S: std.Clone, Op: std.Clone + std.Storable + std.Json, Event, M>(
     mut r: Room<S, Op, Event>,
@@ -189,26 +319,45 @@ pub fn Room.mount<S: std.Clone, Op: std.Clone + std.Storable + std.Json, Event, 
 ) -> Vec<sync.Outcome<Op>> {
     if r.started { return [] }
     let cid = client_id_from_env(env)
-    let base = r.inner.to_snapshot().base
-    let seq = r.inner.base_seq()
-    let cfg = r.config
-    r.inner = sync.Room.seeded<S, Op, Event>(cid, move base, seq, cfg)
+    if r.entity_seed != cid {
+        r.entity_seed = cid
+        r.entity_counter = 0u64
+    }
+    if r.inner.client_id().is_zero() {
+        r.inner.set_initial_client_id(cid)
+    } else if r.inner.restored_max_op_id() > 0u64 || r.inner.is_awaiting_reconcile() {
+        r.inner.set_next_client_id(derive_fresh_client_id(cid, r.inner.client_id(), 0u64))
+    }
     r.started = true
     let st = r.inner.start()
     apply_step(mut r, move st, mut c)
 }
 
-/// Derives a collision-free 128-bit `EntityId` from `(client_id, counter)` with zero `Random` cap.
+/// Derives a collision-free 128-bit `EntityId` from this mount's fresh `(entity_seed, counter)`
+/// with zero `Random` cap. Never reuses a restored snapshot's `client_id` or counter, so IDs
+/// cannot collide with entities created after the last save or in another tab.
+///
+/// Call `Room.mount` (or `Room.seed`) before `next_entity_id`; before seeding, `entity_seed` is
+/// the zero placeholder `(0, 0)`.
 pub fn Room.next_entity_id<S, Op, Event>(mut r: Room<S, Op, Event>) -> sync.EntityId {
-    r.inner.next_entity_id()
+    r.entity_counter += 1u64
+    sync.EntityId.derive(r.entity_seed, r.entity_counter)
 }
 
-/// Applies `op` optimistically and emits a `Push` if none is currently in flight.
+/// Applies `op` optimistically. When mounted, seeded, and not awaiting post-restore
+/// reconciliation, emits a `Push` if none is currently in flight; before `Room.mount` (or while
+/// `client_id` is `(0, 0)`), queues `op` locally without sending any network request.
 pub fn Room.submit<S: std.Clone + std.Storable, Op: sync.Apply<S> + std.Clone + std.Storable + std.Json, Event, M>(
     mut r: Room<S, Op, Event>,
     move op: Op,
     mut c: web.Cmds<M>,
 ) -> (sync.OpId, Vec<sync.Outcome<Op>>) {
+    r.has_local_edits = true
+    r.persist_rev = r.persist_rev.saturating_add(1u64)
+    if !r.started || r.inner.client_id().is_zero() {
+        let id = r.inner.enqueue(move op)
+        return (id, [])
+    }
     let (id, st) = r.inner.submit(move op)
     let outs = apply_step(mut r, move st, mut c)
     (id, move outs)
@@ -228,12 +377,20 @@ pub fn Room.step<S: std.Clone + std.Storable + std.Json, Op: sync.Apply<S> + std
     move msg: Msg,
     mut c: web.Cmds<M>,
 ) -> Vec<sync.Outcome<Op>> {
+    let step_prev_rev = r.persist_rev
+    let step_prev_cid = r.inner.client_id()
+    let step_prev_rmax = r.inner.restored_max_op_id()
     let st: sync.Step<Op> = match move msg {
         .PushReply { attempt, result } => {
             if r.push_req is .Some((a, _)) && a == attempt { r.push_req = .None }
             match move result {
                 .Ok(resp) => match resp.json<sync.PushResponse>() {
-                    .Ok(pr) => r.inner.on_push_ok(attempt, pr),
+                    .Ok(pr) => {
+                        let matched = r.inner.in_flight_push_id() == .Some(attempt)
+                        let s = r.inner.on_push_ok(attempt, pr)
+                        if matched { r.persist_rev = r.persist_rev.saturating_add(1u64) }
+                        s
+                    },
                     .Err(_) => r.inner.on_push_err(attempt, .BadResponse),
                 },
                 // Synthetic Aborted arrives on HMR RESTORE when a fetch was lost: re-pump immediately.
@@ -252,7 +409,39 @@ pub fn Room.step<S: std.Clone + std.Storable + std.Json, Op: sync.Apply<S> + std
             if r.pull_req is .Some((a, _)) && a == attempt { r.pull_req = .None }
             match move result {
                 .Ok(resp) => match resp.json<sync.PullResponse<S, Event>>() {
-                    .Ok(pr) => r.inner.on_pull_ok(attempt, move pr),
+                    .Ok(pr) => {
+                        let matched = r.inner.in_flight_pull_id() == .Some(attempt)
+                        let applied = matched && r.inner.will_apply_pull(pr)
+                        let prev_seq = r.inner.base_seq()
+                        let prev_gen = r.inner.gen()
+                        let prev_pend = r.inner.pending_len()
+                        let prev_pulled = r.inner.pulled_through()
+                        let prev_pushed = r.inner.pushed_through()
+                        let prev_need_snap = r.inner.needs_snapshot()
+                        let prev_next_op = r.inner.next_op_id()
+                        let prev_await = r.inner.is_awaiting_reconcile()
+                        let prev_cid = r.inner.client_id()
+                        let prev_rmax = r.inner.restored_max_op_id()
+                        let s = r.inner.on_pull_ok(attempt, move pr)
+                        if applied {
+                            r.has_server_state = true
+                        }
+                        if matched && (
+                            r.inner.base_seq() != prev_seq
+                            || r.inner.gen() != prev_gen
+                            || r.inner.pending_len() != prev_pend
+                            || r.inner.pulled_through() != prev_pulled
+                            || r.inner.pushed_through() != prev_pushed
+                            || r.inner.needs_snapshot() != prev_need_snap
+                            || r.inner.next_op_id() != prev_next_op
+                            || r.inner.is_awaiting_reconcile() != prev_await
+                            || r.inner.client_id() != prev_cid
+                            || r.inner.restored_max_op_id() != prev_rmax
+                        ) {
+                            r.persist_rev = r.persist_rev.saturating_add(1u64)
+                        }
+                        s
+                    },
                     .Err(_) => r.inner.on_pull_err(attempt, .BadResponse),
                 },
                 .Err(.Aborted) => {
@@ -288,10 +477,24 @@ pub fn Room.step<S: std.Clone + std.Storable + std.Json, Op: sync.Apply<S> + std
             }
         },
         .Online(on) => {
-            if on { r.inner.retry_now() } else { sync.Step.empty<Op>() }
+            if on && r.started { r.inner.retry_now() } else { sync.Step.empty<Op>() }
         },
     }
+    bump_if_rotated(mut r, step_prev_rev, step_prev_cid, step_prev_rmax)
     apply_step(mut r, move st, mut c)
+}
+
+priv fn bump_if_rotated<S, Op, Event>(
+    mut r: Room<S, Op, Event>,
+    prev_rev: u64,
+    prev_cid: sync.ClientId,
+    prev_rmax: u64,
+) {
+    if r.persist_rev == prev_rev
+        && (r.inner.client_id() != prev_cid || r.inner.restored_max_op_id() != prev_rmax)
+    {
+        r.persist_rev = r.persist_rev.saturating_add(1u64)
+    }
 }
 
 /// Explicitly reconciles active `RequestId`s after an HMR state-preserving swap.
@@ -312,7 +515,11 @@ pub fn Room.restore<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
     }
     r.live_attempt = .None
     r.timers.clear()
+    let prev_rev = r.persist_rev
+    let prev_cid = r.inner.client_id()
+    let prev_rmax = r.inner.restored_max_op_id()
     let st = r.inner.restore(keep)
+    bump_if_rotated(mut r, prev_rev, prev_cid, prev_rmax)
     apply_step(mut r, move st, mut c)
 }
 
@@ -330,6 +537,13 @@ pub fn Room.reset<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
     if r.pull_req is .Some((_, id)) { c.abort(id); r.pull_req = .None }
     r.timers.clear()
     r.started = true
+    r.has_server_state = false
+    r.has_local_edits = false
+    r.restored = false
+    r.persist_blocked = false
+    r.entity_seed = cid
+    r.entity_counter = 0u64
+    r.persist_rev = r.persist_rev.saturating_add(1u64)
     apply_step(mut r, move st, mut c)
 }
 
@@ -338,8 +552,20 @@ pub fn Room.retry_now<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
     mut r: Room<S, Op, Event>,
     mut c: web.Cmds<M>,
 ) -> Vec<sync.Outcome<Op>> {
+    if !r.started { return [] }
+    let prev_rev = r.persist_rev
+    let prev_cid = r.inner.client_id()
+    let prev_rmax = r.inner.restored_max_op_id()
     let st = r.inner.retry_now()
+    bump_if_rotated(mut r, prev_rev, prev_cid, prev_rmax)
     apply_step(mut r, move st, mut c)
+}
+
+/// Replaces the extra HTTP headers attached to subsequent push and pull requests (for example to
+/// refresh an `Authorization: Bearer` token after a `401` before calling [[Room.resume]]) without
+/// discarding the outbox.
+pub fn Room.set_headers<S, Op, Event>(mut r: Room<S, Op, Event>, move headers: Vec<(str, str)>) {
+    r.headers = move headers
 }
 
 /// Resumes after `Status.AuthPaused` (e.g. once an auth token is refreshed).
@@ -347,7 +573,12 @@ pub fn Room.resume<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
     mut r: Room<S, Op, Event>,
     mut c: web.Cmds<M>,
 ) -> Vec<sync.Outcome<Op>> {
+    if !r.started { return [] }
+    let prev_rev = r.persist_rev
+    let prev_cid = r.inner.client_id()
+    let prev_rmax = r.inner.restored_max_op_id()
     let st = r.inner.resume()
+    bump_if_rotated(mut r, prev_rev, prev_cid, prev_rmax)
     apply_step(mut r, move st, mut c)
 }
 
@@ -367,7 +598,8 @@ pub fn Room.listen<S, Op, Event, M>(
         }
         if r.live_attempt is .Some(attempt) {
             let url = "${r.base_url}/live"
-            cs.events("live", url, events: ["poke", "ping"]) { move ev =>
+            let key = "live:${attempt.raw}"
+            cs.events(key, url, events: ["poke", "ping"]) { move ev =>
                 .Live { attempt, event: move ev }
             }
         }
@@ -388,6 +620,7 @@ pub fn Room.base<S, Op, Event>(r: Room<S, Op, Event>) -> view S from { r } { r.i
 pub fn Room.status<S, Op, Event>(r: Room<S, Op, Event>) -> sync.Status { r.inner.status() }
 pub fn Room.is_live_open<S, Op, Event>(r: Room<S, Op, Event>) -> bool { r.inner.is_live_open() }
 pub fn Room.pending_len<S, Op, Event>(r: Room<S, Op, Event>) -> u64 { r.inner.pending_len() }
+pub fn Room.gen<S, Op, Event>(r: Room<S, Op, Event>) -> u64 { r.inner.gen() }
 pub fn Room.base_seq<S, Op, Event>(r: Room<S, Op, Event>) -> u64 { r.inner.base_seq() }
 pub fn Room.client_id<S, Op, Event>(r: Room<S, Op, Event>) -> sync.ClientId { r.inner.client_id() }
 pub fn Room.push_request<S, Op, Event>(r: Room<S, Op, Event>) -> Option<web.RequestId> {

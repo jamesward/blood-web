@@ -98,7 +98,7 @@ test "tier 2 emits blood-boot and content-hashes motion and net siblings" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("js")?
         std.sys.write_text("js/blood-tap.min.js", "export const tap=1;")?
-        std.sys.write_text("js/blood-boot.min.js", "import('./blood-motion.min.js');import(\"./blood-net.min.js\");")?
+        std.sys.write_text("js/blood-boot-prod.min.js", "import('./blood-motion.min.js');import(\"./blood-net.min.js\");")?
         std.sys.write_text("js/blood-motion.min.js", "export const m=1;")?
         std.sys.write_text("js/blood-net.min.js", "export const n=1;")?
 
@@ -332,7 +332,7 @@ test "Site.build rejects unsafe routes, raw files, and assets before creating ou
 test "Site.build writes to real host paths with spaces and keeps manifest paths on /" {
     provide { std.sys.Host } {
         let flavor = std.path.host_flavor()
-        let tmp = std.r#test.TempDir.with_prefix("blood-web")?
+        let tmp = std.test.TempDir.with_prefix("blood-web")?
         let root = tmp.path()
         defer tmp.close_quiet()
 
@@ -495,18 +495,59 @@ test "rewrite_css_urls rebases matching url() targets only" {
 }
 
 test "render_entry and write_entry generate bw_call entries for all modes" {
-    let app_src = render_entry(EntryOptions { ns: "todo.wasm", target: "todo.ui.app()" })
+    let app_opts = EntryOptions { ns: "todo.wasm", target: "todo.ui.app()" }
+    assert app_opts.profile == .Prod
+    assert !app_opts.motion
+    assert app_opts.runtime_kind() == .Prod
+    let app_src = render_entry(app_opts)?
     assert app_src.contains("namespace todo.wasm")
     assert app_src.contains("@export(\"bw_call\")")
-    assert app_src.contains("web.host.dispatch(todo.ui.app(), op, h, arg, input, mut out)")
+    assert app_src.contains("web.host.dispatch_prod(todo.ui.app(), op, h, arg, input, mut out)")
 
-    let bare_src = render_entry(EntryOptions { ns: "counter", target: "app()", mode: .Bare })
+    let app_motion_opts = EntryOptions { ns: "todo.wasm", target: "todo.ui.app()", motion: true }
+    let app_motion_src = render_entry(app_motion_opts)?
+    assert app_motion_src.contains("web.host.dispatch_prod(todo.ui.app(), op, h, arg, input, mut out, true)")
+
+    let app_dev_opts = EntryOptions { ns: "todo.wasm", target: "todo.ui.app()", profile: .Dev, motion: true }
+    assert app_dev_opts.runtime_kind() == .Dev
+    let app_dev_src = render_entry(app_dev_opts)?
+    assert app_dev_src.contains("web.host.dispatch(todo.ui.app(), op, h, arg, input, mut out)")
+
+    let bare_opts = EntryOptions { ns: "counter", target: "app()", mode: .Bare }
+    assert bare_opts.runtime_kind() == .Prod
+    let bare_src = render_entry(bare_opts)?
     assert bare_src.contains("web.host.dispatch_bare(app(), op, h, arg, input, mut out)")
 
-    let multi_src = render_entry(EntryOptions { ns: "site.wasm", target: "site.mounts", mode: .Mounts })
-    assert multi_src.contains("web.host.dispatch_all(site.mounts, op, h, arg, input, mut out)")
+    let bare_dev_opts = EntryOptions { ns: "counter", target: "app()", mode: .Bare, profile: .Dev }
+    assert bare_dev_opts.runtime_kind() == .Prod
+    assert render_entry(bare_dev_opts)?.contains("web.host.dispatch_bare(app(), op, h, arg, input, mut out)")
 
-    let pkg_src = render_entry_package("todo.wasm", "todo.ui")
+    let multi_opts = EntryOptions { ns: "site.wasm", target: "site.mounts", mode: .Mounts }
+    assert multi_opts.runtime_kind() == .Prod
+    let multi_src = render_entry(multi_opts)?
+    assert multi_src.contains("web.host.dispatch_all_prod(site.mounts, op, h, arg, input, mut out)")
+
+    let multi_motion_opts = EntryOptions { ns: "site.wasm", target: "site.mounts", mode: .Mounts, motion: true }
+    let multi_motion_src = render_entry(multi_motion_opts)?
+    assert multi_motion_src.contains("web.host.dispatch_all_prod(site.mounts, op, h, arg, input, mut out, true)")
+
+    let multi_dev_opts = EntryOptions { ns: "site.wasm", target: "site.mounts", mode: .Mounts, profile: .Dev, motion: true }
+    assert multi_dev_opts.runtime_kind() == .Dev
+    let multi_dev_src = render_entry(multi_dev_opts)?
+    assert multi_dev_src.contains("web.host.dispatch_all(site.mounts, op, h, arg, input, mut out)")
+
+    let st = SlotsTarget {
+        state: "counter.State",
+        msg: "counter.Msg",
+        init: "counter.init",
+        mount: "counter.mount",
+        on_event: "counter.on_event",
+    }
+    let slots_dev_opts = EntryOptions { ns: "counter.wasm", mode: .Slots(st), profile: .Dev }
+    assert slots_dev_opts.runtime_kind() == .SlotsPure
+    assert render_entry(slots_dev_opts)?.contains("web.slots.dispatch<counter.State, counter.Msg>(")
+
+    let pkg_src = render_entry_package("todo.wasm", "todo.ui")?
     assert pkg_src.contains("name: \"todo.wasm\"")
     assert pkg_src.contains("Dep { name: \"todo.ui\" }")
 

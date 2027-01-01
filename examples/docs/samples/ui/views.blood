@@ -1,0 +1,203 @@
+/// Examples for the Views page.
+namespace samples.views
+
+// docs:start card
+pub struct Task { pub title: str, pub done: bool }
+
+/// A component is a function that takes a view and draws into it.
+pub fn task_card(t: Task, mut v: web.View<()>) {
+    v.section(class: "card") { v =>
+        v.h2 { v => v.text(t.title) }
+        v.p { v => v.text(if t.done { "Finished" } else { "Still to do" }) }
+    }
+}
+// docs:end card
+
+// docs:start control
+pub fn task_list(tasks: [Task], mut v: web.View<()>) {
+    if tasks.is_empty() {
+        v.p { v => v.text("Nothing to do.") }
+        return
+    }
+    v.ul { v =>
+        for t in tasks {
+            v.li { v => v.text(t.title) }
+        }
+    }
+}
+// docs:end control
+
+// docs:start elements
+pub fn elements(n: u64, mut v: web.View<()>) {
+    v.section(id: "news", class: "card") { v => //!hl
+        v.h2 { v => v.text("Latest") }
+    }
+    v.cls("div", "row row-${n}") { v => v.text("One class, any tag") } //!hl
+    v.cls_text("p", "note", "One class and only text inside") //!hl
+    v.el("dialog", id: "help", label: "Help") { v => //!hl
+        v.attr("closedby", "any")
+        v.text("Any tag, any attribute")
+    }
+    v.void_tag("hr") //!hl
+}
+// docs:end elements
+
+// docs:start links
+pub fn actions(id: u64, mut v: web.View<Msg>) {
+    v.link("/tasks/${id}") { v => v.text("Open") }
+    v.button("done", "Mark done", .Done(id), label: "Mark this task done")
+    v.button_with("remove", .Remove(id), class: "danger") { v =>
+        v.span(class: "icon", decorative: true) { v => v.text("×") }
+        v.text("Remove")
+    }
+}
+// docs:end links
+
+pub enum Msg {
+    Done(u64)
+    Remove(u64)
+    Book(Booking)
+    Search(str)
+    OnlyOpen(bool)
+    Password(str)
+}
+
+// docs:start form
+pub struct Booking { pub name: str, pub email: str, pub guests: u32 }
+
+impl web.FromForm for Booking {
+    fn from_form(form: web.Form) -> Self {
+        Booking {
+            name: form.get("name") ?? "",
+            email: form.get("email") ?? "",
+            guests: std.num.parse_u32(form.get("guests") ?? "") ?? 1,
+        }
+    }
+}
+
+pub fn book_a_table(mut v: web.View<Msg>) {
+    v.typed_form("book", "/bookings", { move booking => .Book(booking) }) { v => //!hl
+        v.input("name", "Name", required: true, autocomplete: "name")
+        v.input("email", "Email", kind: .Email, required: true)
+        v.input("guests", "Guests", kind: .Number, value: "2")
+        v.submit("Book a table")
+    }
+}
+// docs:end form
+
+// docs:start fields
+pub fn filters(query: str, only_open: bool, mut v: web.View<Msg>) {
+    v.label { v =>
+        v.text("Search")
+        v.field("query", "Search", query, kind: .Search) { move t => .Search(t) }
+    }
+    v.label { v =>
+        v.checkbox("open", "Only open tasks", only_open) { on => .OnlyOpen(on) }
+        v.text("Only open tasks")
+    }
+}
+// docs:end fields
+
+// docs:start error
+pub fn choose_password(text: str, problem: str, mut v: web.View<Msg>) {
+    let help = v.child_id("password-help") //!hl
+    v.label { v =>
+        v.text("Password")
+        v.field(
+            "password", "Password", text, kind: .Password, error: problem, hint: help, //!hl
+        ) { move t => .Password(t) }
+    }
+    let help_id = help.dom_id() //!hl
+    v.p(id: help_id) { v =>
+        v.text(if problem.is_empty() { "At least 8 characters." } else { problem })
+    }
+}
+// docs:end error
+
+// docs:start svg
+pub fn check_icon(mut v: web.View<()>) {
+    v.el("svg", class: "icon", decorative: true) { v =>
+        v.attr("viewBox", "0 0 16 16")
+        v.tag("path") { v => v.attr("d", "M3 8.5l3 3 7-7") }
+    }
+}
+// docs:end svg
+
+// docs:start document
+pub fn home() -> str {
+    let head = web.Head {
+        title: "Tasks",
+        description: "A small task list.",
+        styles: ["/app.css"],
+        icons: web.Icons { svg: "/favicon.svg" },
+        manifest: "/app.webmanifest",
+    }
+    web.page(head) { v =>
+        v.main { v =>
+            v.h1 { v => v.text("Tasks") }
+        }
+    }
+}
+// docs:end document
+
+// docs:start safety
+pub fn safety(mut v: web.View<()>) {
+    v.text("<script>alert(1)</script>")
+    v.link("javascript:alert(1)") { v => v.text("Bad link") }
+    v.p { v => v.attr("onclick", "alert(1)") }
+}
+// docs:end safety
+
+// docs:start trusted
+pub fn article(markup: str, mut v: web.View<()>) {
+    v.html(web.Html.trusted(markup))
+}
+// docs:end trusted
+
+// docs:start classname
+pub fn row(n: u64, mut v: web.View<()>) {
+    v.li(id: "latest") { v =>
+        v.class("row-${n}")
+        v.text("Both a computed class and an id")
+    }
+}
+// docs:end classname
+
+test "safety escapes text and drops scripts" {
+    let html = web.render_html { v => safety(mut v) }
+    assert html == "&lt;script&gt;alert(1)&lt;/script&gt;<a>Bad link</a><p></p>"
+}
+
+test "elements carry their classes" {
+    let html = web.render_html { v => elements(3, mut v) }
+    assert html.contains("<div class=\"row row-3\">One class, any tag</div>")
+    assert html.contains("<p class=\"note\">One class and only text inside</p>")
+}
+
+test "a submitted form arrives as a Booking" {
+    let t = web.TestApp.new(web.App.new("book", draw_booking, on_booking), ())?
+    assert t.submit("book", [("name", "Ada"), ("email", "ada@app.test"), ("guests", "4")])
+    let .Some(got) = t.state().booking else { assert false; return }
+    assert got.name == "Ada" && got.guests == 4
+
+    // Without WebAssembly the browser posts the same fields itself.
+    let html = t.render_html()
+    assert html.contains("<form method=\"post\" action=\"/bookings\">")
+    assert html.contains("<label>Guests<input type=\"number\" name=\"guests\" value=\"2\"></label>")
+}
+
+@derive(Default)
+priv struct Bookings { pub booking: Option<Booking> }
+
+priv fn draw_booking(_s: Bookings, mut v: web.View<Msg>) { book_a_table(mut v) }
+
+priv fn on_booking(mut s: Bookings, move msg: Msg, mut _c: web.Cmds<Msg>) {
+    if move msg is .Book(b) { s.booking = .Some(move b) }
+}
+
+test "a mistake is tied to its field" {
+    let html = web.render_view<Msg>() { v => choose_password("abc", "Too short.", mut v) }
+    let id = web.Id.root().child("password-help").dom_id()
+    assert html.contains("aria-invalid=\"true\" aria-describedby=\"${id}\"")
+    assert html.contains("<p id=\"${id}\">Too short.</p>")
+}

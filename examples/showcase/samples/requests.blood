@@ -1,0 +1,18 @@
+/// Requests for the tests of the server samples.
+namespace showcase.samples
+
+/// Reads a request the way a server does. It comes from a page on the same site, and `body` is JSON.
+pub fn request(head: str, body: str = "") -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("${head}\r\nHost: example.test\r\nOrigin: https://example.test\r\n")
+    if !body.is_empty() { rx.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n") }
+    rx.push_str("\r\n${body}")
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 4096) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}
+
+/// A response's status and text.
+pub fn said(r: http.Response) -> (u16, str) { (r.status, std.text.from_utf8_lossy(r.body.as_bytes())) }

@@ -1,0 +1,13 @@
+/// Benchmarks behind the showcase's numbers. Run them with `blood bench -k showcase.bench`.
+Package {
+    name: "showcase.bench"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "sync" }
+        Dep { name: "bench_table" }
+        Dep { name: "showcase.ui" }
+    ]
+}

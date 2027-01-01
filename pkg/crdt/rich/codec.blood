@@ -1,0 +1,411 @@
+/// Compact, self-verifying `BCRR` v1 binary codec wrapping verbatim `BCRD` v1 payloads.
+///
+/// Format layout:
+/// - Magic `BCRR` (4 bytes), version `1` (1 byte), flags `0` (1 byte)
+/// - Embedded `BCRD` v1 slice: `bcrd_len: uleb32`, raw bytes (`0` when no text ops)
+/// - Metadata agent table: `num_agents: uleb32`, then `(len: uleb32, UTF-8)` (no duplicates)
+/// - Marks: `num_marks: uleb32`, each `(lamport: uleb64, agent: uleb32, seq: uleb32,
+///   start: anchor, end: anchor, kind: u8, key: str, value: tagged)`
+/// - Block ops: `num_blocks: uleb32`, each `(lamport: uleb64, agent: uleb32, seq: uleb32,
+///   anchor: anchor, kind: tagged)`
+/// - Trailer: CRC32 (4 bytes LE) over all preceding bytes
+namespace crdt.rich
+
+priv const BCRR_MAGIC_0: u8 = 0x42
+priv const BCRR_MAGIC_1: u8 = 0x43
+priv const BCRR_MAGIC_2: u8 = 0x52
+priv const BCRR_MAGIC_3: u8 = 0x52
+priv const BCRR_VERSION: u8 = 1
+
+@derive(Copy, Eq)
+priv struct Cursor {
+    off: u64
+    end: u64
+}
+
+@inline
+priv fn write_u32_leb(mut out: Vec<u8>, v: u32) {
+    let x: u32 = v
+    while x >= 0x80 {
+        out.push(((x & 0x7f) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+@inline
+priv fn write_u64_leb(mut out: Vec<u8>, v: u64) {
+    let x: u64 = v
+    while x >= 0x80 {
+        out.push(((x & 0x7f) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+@inline
+priv fn write_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    write_u32_leb(mut out, bs.len().to_u32())
+    out.push_bytes(bs)
+}
+
+@inline
+priv fn read_u8(bs: [u8], mut c: Cursor) -> Result<u8, crdt.Error> {
+    if c.off >= c.end { return .Err(.UnexpectedEof) }
+    let b: u8 = bs[c.off]
+    c.off += 1
+    .Ok(b)
+}
+
+@inline
+priv fn read_u32_leb(bs: [u8], mut c: Cursor) -> Result<u32, crdt.Error> {
+    let res: u32 = 0
+    let shift: u32 = 0
+    for step: u64 in 0..5 {
+        if c.off >= c.end { return .Err(.UnexpectedEof) }
+        let b: u8 = bs[c.off]
+        c.off += 1
+        if step == 4 && b > 0x0f { return .Err(.InvalidVarint) }
+        res = res | (((b & 0x7f).to_u32()) << shift)
+        if b < 0x80 { return .Ok(res) }
+        shift += 7
+    }
+    .Err(.InvalidVarint)
+}
+
+@inline
+priv fn read_u64_leb(bs: [u8], mut c: Cursor) -> Result<u64, crdt.Error> {
+    let res: u64 = 0
+    let shift: u64 = 0
+    for step: u64 in 0..10 {
+        if c.off >= c.end { return .Err(.UnexpectedEof) }
+        let b: u8 = bs[c.off]
+        c.off += 1
+        if step == 9 && b > 0x01 { return .Err(.InvalidVarint) }
+        res = res | (((b & 0x7f).to_u64()) << shift)
+        if b < 0x80 { return .Ok(res) }
+        shift += 7
+    }
+    .Err(.InvalidVarint)
+}
+
+priv fn read_str(bs: [u8], mut c: Cursor) -> Result<str, crdt.Error> {
+    let slen: u64 = read_u32_leb(bs, mut c)?.to_u64()
+    if slen > c.end - c.off { return .Err(.UnexpectedEof) }
+    let s: str = std.text.from_utf8_slice(bs[c.off..(c.off + slen)]) catch {
+        std.Malformed { .. } => return .Err(.InvalidUtf8)
+    }
+    c.off += slen
+    .Ok(move s)
+}
+
+priv fn intern_agent(local_agent: u32, mut remap: Vec<u32>, mut used: Vec<u32>) -> u32 {
+    let ai: u64 = local_agent.to_u64()
+    let cur: u32 = remap[ai]
+    if cur != crdt.NONE_U32 { return cur }
+    let idx: u32 = used.len().to_u32()
+    remap.set(ai, idx) ?? ()
+    used.push(local_agent)
+    idx
+}
+
+priv fn intern_anchor(a: crdt.Anchor, mut remap: Vec<u32>, mut used: Vec<u32>) {
+    if a.id is .Some(rv) {
+        let _ = intern_agent(rv.agent, mut remap, mut used)
+    }
+}
+
+priv fn write_anchor(mut out: Vec<u8>, a: crdt.Anchor, remap: [u32]) {
+    let .Some(rv) = a.id else {
+        let tag: u8 = match a.bias {
+            .Before => 0,
+            .After => 1,
+        }
+        out.push(tag)
+        return
+    }
+    let tag: u8 = match a.bias {
+        .Before => 2,
+        .After => 3,
+    }
+    out.push(tag)
+    write_u32_leb(mut out, remap[rv.agent.to_u64()])
+    write_u32_leb(mut out, rv.seq)
+}
+
+priv fn read_anchor(bs: [u8], mut c: Cursor, num_agents: u32) -> Result<crdt.Anchor, crdt.Error> {
+    let tag: u8 = read_u8(bs, mut c)?
+    match tag {
+        0 => .Ok(crdt.Anchor.start()),
+        1 => .Ok(crdt.Anchor.end()),
+        2 | 3 => {
+            let ai: u32 = read_u32_leb(bs, mut c)?
+            if ai >= num_agents { return .Err(.InvalidAgent) }
+            let seq: u32 = read_u32_leb(bs, mut c)?
+            if seq > crdt.MAX_LV { return .Err(.Overflow) }
+            let rv: crdt.RawVersion = crdt.RawVersion { agent: ai, seq }
+            if tag == 2 { .Ok(crdt.Anchor.before(rv)) } else { .Ok(crdt.Anchor.after(rv)) }
+        }
+        _ => .Err(.InvalidOp),
+    }
+}
+
+priv fn write_mark_value(mut out: Vec<u8>, v: MarkValue) {
+    match v {
+        .Clear => out.push(0),
+        .Bool(b) => out.push(if b { 2 } else { 1 }),
+        .Str(s) => {
+            out.push(3)
+            write_str(mut out, s)
+        }
+    }
+}
+
+priv fn read_mark_value(bs: [u8], mut c: Cursor) -> Result<MarkValue, crdt.Error> {
+    let tag: u8 = read_u8(bs, mut c)?
+    match tag {
+        0 => .Ok(.Clear),
+        1 => .Ok(.Bool(false)),
+        2 => .Ok(.Bool(true)),
+        3 => {
+            let s: str = read_str(bs, mut c)?
+            .Ok(.Str(move s))
+        }
+        _ => .Err(.InvalidOp),
+    }
+}
+
+priv fn write_block_kind(mut out: Vec<u8>, k: BlockKind) {
+    match k {
+        .Paragraph => out.push(0),
+        .Heading(lvl) => {
+            out.push(1)
+            out.push(lvl)
+        }
+        .BulletItem => out.push(2),
+        .OrderedItem => out.push(3),
+        .Quote => out.push(4),
+        .CodeBlock => out.push(5),
+        .Todo { checked } => out.push(if checked { 7 } else { 6 }),
+    }
+}
+
+priv fn read_block_kind(bs: [u8], mut c: Cursor) -> Result<BlockKind, crdt.Error> {
+    let tag: u8 = read_u8(bs, mut c)?
+    match tag {
+        0 => .Ok(.Paragraph),
+        1 => {
+            let lvl: u8 = read_u8(bs, mut c)?
+            if lvl < 1 || lvl > 6 { return .Err(.InvalidOp) }
+            .Ok(.Heading(lvl))
+        }
+        2 => .Ok(.BulletItem),
+        3 => .Ok(.OrderedItem),
+        4 => .Ok(.Quote),
+        5 => .Ok(.CodeBlock),
+        6 => .Ok(.Todo { checked: false }),
+        7 => .Ok(.Todo { checked: true }),
+        _ => .Err(.InvalidOp),
+    }
+}
+
+/// Validated, pre-merge `BCRR` v1 payload whose `agent` fields index into `agents`.
+pub struct DecodedBcrr {
+    pub bcrd_start: u64
+    pub bcrd_end: u64
+    pub agents: Vec<str>
+    pub marks: Vec<Mark>
+    pub blocks: Vec<BlockOp>
+}
+
+/// Encodes a `BCRR` v1 frame containing `bcrd_bytes` plus the selected `marks` and `blocks`.
+pub fn encode_bcrr(
+    doc: crdt.Doc,
+    bcrd_bytes: [u8],
+    marks: [Mark],
+    mark_idxs: [u64],
+    blocks: [BlockOp],
+    block_idxs: [u64],
+) -> Vec<u8> {
+    let remap: Vec<u32> = Vec.filled<u32>(doc.agent_count(), crdt.NONE_U32)
+    let used: Vec<u32> = Vec.new<u32>()
+    for i: u64 in 0..mark_idxs.len() {
+        let m: Mark = marks[mark_idxs[i]].clone()
+        let _ = intern_agent(m.id.agent, mut remap, mut used)
+        intern_anchor(m.start, mut remap, mut used)
+        intern_anchor(m.end, mut remap, mut used)
+    }
+    for i: u64 in 0..block_idxs.len() {
+        let b: BlockOp = blocks[block_idxs[i]]
+        let _ = intern_agent(b.id.agent, mut remap, mut used)
+        intern_anchor(b.anchor, mut remap, mut used)
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(bcrd_bytes.len() + 32)
+    out.push(BCRR_MAGIC_0)
+    out.push(BCRR_MAGIC_1)
+    out.push(BCRR_MAGIC_2)
+    out.push(BCRR_MAGIC_3)
+    out.push(BCRR_VERSION)
+    out.push(0)
+
+    write_u32_leb(mut out, bcrd_bytes.len().to_u32())
+    if bcrd_bytes.len() > 0 {
+        out.push_bytes(bcrd_bytes)
+    }
+
+    write_u32_leb(mut out, used.len().to_u32())
+    for i: u64 in 0..used.len() {
+        write_str(mut out, doc.agent_name(used[i]))
+    }
+
+    let rv: [u32] = remap.view_of()
+    write_u32_leb(mut out, mark_idxs.len().to_u32())
+    for i: u64 in 0..mark_idxs.len() {
+        let m: Mark = marks[mark_idxs[i]].clone()
+        write_u64_leb(mut out, m.id.lamport)
+        write_u32_leb(mut out, rv[m.id.agent.to_u64()])
+        write_u32_leb(mut out, m.id.seq)
+        write_anchor(mut out, m.start, rv)
+        write_anchor(mut out, m.end, rv)
+        out.push(m.kind.to_tag())
+        write_str(mut out, m.key)
+        write_mark_value(mut out, m.value)
+    }
+
+    write_u32_leb(mut out, block_idxs.len().to_u32())
+    for i: u64 in 0..block_idxs.len() {
+        let b: BlockOp = blocks[block_idxs[i]]
+        write_u64_leb(mut out, b.id.lamport)
+        write_u32_leb(mut out, rv[b.id.agent.to_u64()])
+        write_u32_leb(mut out, b.id.seq)
+        write_anchor(mut out, b.anchor, rv)
+        write_block_kind(mut out, b.kind)
+    }
+
+    let crc: u32 = std.hash.crc32(out.view_of())
+    out.push((crc & 0xff).to_u8())
+    out.push(((crc >> 8) & 0xff).to_u8())
+    out.push(((crc >> 16) & 0xff).to_u8())
+    out.push(((crc >> 24) & 0xff).to_u8())
+    out
+}
+
+/// Strictly parses and validates a `BCRR` v1 frame without mutating any document.
+/// Verifies magic, version, flags, CRC32, bounds, UTF-8, unique agents, valid tags,
+/// internal `(agent, seq)` consistency, and absence of trailing bytes.
+pub fn decode_bcrr(bytes: [u8]) -> Result<DecodedBcrr, crdt.Error> {
+    let n: u64 = bytes.len()
+    if n < 10 { return .Err(.UnexpectedEof) }
+    if bytes[0] != BCRR_MAGIC_0 || bytes[1] != BCRR_MAGIC_1 || bytes[2] != BCRR_MAGIC_2 || bytes[3] != BCRR_MAGIC_3 {
+        return .Err(.InvalidMagic)
+    }
+    if bytes[4] != BCRR_VERSION || bytes[5] != 0 {
+        return .Err(.UnsupportedVersion)
+    }
+    let payload_end: u64 = n - 4
+    let expected_crc: u32 = std.bytes.load_u32_le(bytes, payload_end)
+    let actual_crc: u32 = std.hash.crc32(bytes[0..payload_end])
+    if actual_crc != expected_crc {
+        return .Err(.InvalidChecksum)
+    }
+
+    let c: Cursor = Cursor { off: 6, end: payload_end }
+    let bcrd_len: u64 = read_u32_leb(bytes, mut c)?.to_u64()
+    if bcrd_len > c.end - c.off { return .Err(.UnexpectedEof) }
+    let bcrd_start: u64 = c.off
+    let bcrd_end: u64 = c.off + bcrd_len
+    c.off = bcrd_end
+
+    let num_agents_u32: u32 = read_u32_leb(bytes, mut c)?
+    let num_agents: u64 = num_agents_u32.to_u64()
+    if num_agents > c.end - c.off { return .Err(.UnexpectedEof) }
+    let agents: Vec<str> = Vec.with_capacity<str>(num_agents)
+    let seen_agents: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    for _i: u64 in 0..num_agents {
+        let name: str = read_str(bytes, mut c)?
+        if seen_agents.get_view(name) is .Some(_) { return .Err(.DuplicateAgent) }
+        let _ = seen_agents.insert(name.clone(), 0u32)
+        agents.push(move name)
+    }
+
+    let num_marks: u64 = read_u32_leb(bytes, mut c)?.to_u64()
+    // Each encoded mark requires at least 8 bytes.
+    if num_marks > (c.end - c.off) / 8 { return .Err(.UnexpectedEof) }
+    let marks: Vec<Mark> = Vec.with_capacity<Mark>(num_marks)
+    let seen_marks: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for _i: u64 in 0..num_marks {
+        let lamport: u64 = read_u64_leb(bytes, mut c)?
+        if lamport == std.u64.MAX { return .Err(.Overflow) }
+        let ai: u32 = read_u32_leb(bytes, mut c)?
+        if ai >= num_agents_u32 { return .Err(.InvalidAgent) }
+        let seq: u32 = read_u32_leb(bytes, mut c)?
+        if seq > crdt.MAX_LV { return .Err(.Overflow) }
+        let start: crdt.Anchor = read_anchor(bytes, mut c, num_agents_u32)?
+        let end: crdt.Anchor = read_anchor(bytes, mut c, num_agents_u32)?
+        let kind: MarkKind = MarkKind.from_tag(read_u8(bytes, mut c)?)?
+        let key: str = read_str(bytes, mut c)?
+        let value: MarkValue = read_mark_value(bytes, mut c)?
+        let cand: Mark = Mark {
+            id: OpId { lamport, agent: ai, seq },
+            start,
+            end,
+            kind,
+            key: move key,
+            value: move value,
+        }
+        let op_key: u64 = (ai.to_u64() << 32) | seq.to_u64()
+        match seen_marks.get_view(op_key) {
+            .Some(idx) => {
+                if marks[idx] != cand { return .Err(.ConflictingOp) }
+            },
+            .None => {
+                let _ = seen_marks.insert(op_key, marks.len())
+                marks.push(move cand)
+            },
+        }
+    }
+
+    let num_blocks: u64 = read_u32_leb(bytes, mut c)?.to_u64()
+    // Each encoded block op requires at least 5 bytes.
+    if num_blocks > (c.end - c.off) / 5 { return .Err(.UnexpectedEof) }
+    let blocks: Vec<BlockOp> = Vec.with_capacity<BlockOp>(num_blocks)
+    let seen_blocks: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for _i: u64 in 0..num_blocks {
+        let lamport: u64 = read_u64_leb(bytes, mut c)?
+        if lamport == std.u64.MAX { return .Err(.Overflow) }
+        let ai: u32 = read_u32_leb(bytes, mut c)?
+        if ai >= num_agents_u32 { return .Err(.InvalidAgent) }
+        let seq: u32 = read_u32_leb(bytes, mut c)?
+        if seq > crdt.MAX_LV { return .Err(.Overflow) }
+        let anchor: crdt.Anchor = read_anchor(bytes, mut c, num_agents_u32)?
+        if !(anchor.is_start() || (anchor.id.is_some() && anchor.bias is .After)) {
+            return .Err(.InvalidOp)
+        }
+        let kind: BlockKind = read_block_kind(bytes, mut c)?
+        let op_key: u64 = (ai.to_u64() << 32) | seq.to_u64()
+        if seen_marks.get_view(op_key) is .Some(_) {
+            return .Err(.ConflictingOp)
+        }
+        let cand: BlockOp = BlockOp { id: OpId { lamport, agent: ai, seq }, anchor, kind }
+        match seen_blocks.get_view(op_key) {
+            .Some(idx) => {
+                if blocks[idx] != cand { return .Err(.ConflictingOp) }
+            },
+            .None => {
+                let _ = seen_blocks.insert(op_key, blocks.len())
+                blocks.push(cand)
+            },
+        }
+    }
+
+    if c.off != c.end { return .Err(.TrailingBytes) }
+    .Ok(DecodedBcrr {
+        bcrd_start,
+        bcrd_end,
+        agents: move agents,
+        marks: move marks,
+        blocks: move blocks,
+    })
+}

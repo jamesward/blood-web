@@ -1,0 +1,17 @@
+/// `llms.txt`: what the site is, a cheat sheet, then every page with a Markdown link.
+namespace web.docs
+
+pub fn llms_txt(site: Site, pages: [Page], cheatsheet: str) -> str {
+    let out = "# ${site.name}\n\n> ${site.description}\n"
+    if !cheatsheet.is_empty() { out.push("\n${cheatsheet.trim()}\n") }
+    for g in site.groups {
+        out.push("\n## ${g.title}\n\n")
+        for slug in g.slugs {
+            for p in pages {
+                if p.slug == slug { out.push("- [${p.title}](${site.origin}${site.url(p.markdown_path())}): ${p.description}\n") }
+            }
+        }
+    }
+    if !site.repo.is_empty() { out.push("\n## Source\n\n- [Repository](${site.repo})\n") }
+    out
+}

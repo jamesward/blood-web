@@ -1,0 +1,115 @@
+/// How it works: the browser's first draw meets the HTML that is already there.
+namespace docs.site
+
+/// The counter's three elements, in order.
+priv const PARTS: [(str, str, str); 3] = [
+    ("button", "−", ".Add(-1)"), ("span", "0", "s.count"), ("button", "+", ".Add(1)"),
+]
+
+priv const ADOPT_REWIND: i64 = 900
+
+/// The code runs and draws the same three parts.
+priv fn drawn_at(i: i64) -> i64 { 1_800 + i * 130 }
+
+/// Then each part finds its element, one after another.
+priv fn adopts(i: i64) -> web.docs.diagram.Send { web.docs.diagram.Send { at: 2_800 + i * 700, flight: 440 } }
+
+priv fn adopt(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("adopt", 8_600)
+    web.docs.diagram.stage(mut f, 212, 298, mut v) { wide, f, v =>
+        if wide { adopt_wide(mut f, mut v) } else { adopt_narrow(mut f, mut v) }
+    }
+    f
+}
+
+priv fn adopt_wide(mut f: web.docs.diagram.Film, mut v: web.View<()>) {
+    web.docs.diagram.say("head", 0, 46, "On the page", mut v)
+    web.docs.diagram.say("dim", 0, 64, "HTML from the server", mut v)
+    web.docs.diagram.say("head", 0, 182, "First draw", mut v)
+    web.docs.diagram.say("dim", 0, 200, "in the browser", mut v)
+    page_wakes(mut f, web.docs.diagram.Box { x: 166, y: 0, w: 528, h: 98 }, mut v)
+    for i in 0i64..3 {
+        let x = i * 181 + 249
+        let way = [web.docs.diagram.Spot { x, y: 160 }, web.docs.diagram.Spot { x, y: 82 }]
+        web.docs.diagram.mid("mono small soft", x, 41, "<${PARTS[i.to_u64()].0}>", mut v)
+        adopted(mut f, i, web.docs.diagram.Box { x: x - 36, y: 52, w: 72, h: 30 }, mut v)
+        drawn(mut f, i, web.docs.diagram.Box { x: x - 83, y: 160, w: 166, h: 52 }, way, mut v)
+        web.docs.diagram.signal(mut f, [adopts(i)], way, mut v)
+        matched(mut f, i, web.docs.diagram.Spot { x, y: 129 }, mut v)
+    }
+    web.docs.diagram.say("dim", 265, 133, "same place, same tag", mut v)
+    adopt_score(mut f, web.docs.diagram.Spot { x: 0, y: 118 }, mut v)
+}
+
+priv fn adopt_narrow(mut f: web.docs.diagram.Film, mut v: web.View<()>) {
+    web.docs.diagram.say("head", 0, 11, "On the page", mut v)
+    web.docs.diagram.say("dim", 0, 28, "HTML from the server", mut v)
+    web.docs.diagram.say("head", 196, 11, "First draw", mut v)
+    web.docs.diagram.say("dim", 196, 28, "in the browser", mut v)
+    page_wakes(mut f, web.docs.diagram.Box { x: 0, y: 42, w: 146, h: 216 }, mut v)
+    for i in 0i64..3 {
+        let y = i * 62 + 97
+        let way = [web.docs.diagram.Spot { x: 196, y }, web.docs.diagram.Spot { x: 134, y }]
+        web.docs.diagram.say("mono small soft", 12, y + 4, "<${PARTS[i.to_u64()].0}>", mut v)
+        adopted(mut f, i, web.docs.diagram.Box { x: 78, y: y - 15, w: 56, h: 30 }, mut v)
+        drawn(mut f, i, web.docs.diagram.Box { x: 196, y: y - 25, w: 128, h: 50 }, way, mut v)
+        web.docs.diagram.signal(mut f, [adopts(i)], way, mut v)
+        matched(mut f, i, web.docs.diagram.Spot { x: 171, y }, mut v)
+    }
+    adopt_score(mut f, web.docs.diagram.Spot { x: 0, y: 274 }, mut v)
+}
+
+/// The page. Its light goes on with the first element that the code has.
+priv fn page_wakes(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, mut v: web.View<()>) {
+    web.docs.diagram.tab(mut f, b, "Counter", mut v)
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.returns(ADOPT_REWIND, adopts(0).lands())], mut v)
+        web.docs.diagram.light(true, web.docs.diagram.light_of(b), mut v)
+    }
+}
+
+/// An element from the server. It stays where it is, and stands out once the browser's code has it.
+priv fn adopted(mut f: web.docs.diagram.Film, i: i64, b: web.docs.diagram.Box, mut v: web.View<()>) {
+    let is_button = i != 1
+    // The span has no border yet. As the signal gets close, its light brings one out.
+    let _ = f.pane(b, web.docs.diagram.CONTROL)
+    if is_button { web.docs.diagram.frame("control", b, web.docs.diagram.CONTROL, mut v) }
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.returns(ADOPT_REWIND, adopts(i).lands())], mut v)
+        web.docs.diagram.frame(if is_button { "awake" } else { "held" }, b, web.docs.diagram.CONTROL, mut v)
+    }
+    web.docs.diagram.mid("face number", b.cx(), b.cy() + 5, PARTS[i.to_u64()].1, mut v)
+}
+
+/// The same part, as `draw` describes it.
+priv fn drawn(mut f: web.docs.diagram.Film, i: i64, b: web.docs.diagram.Box, way: [web.docs.diagram.Spot], mut v: web.View<()>) {
+    let (tag, face, does) = PARTS[i.to_u64()]
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.returns(ADOPT_REWIND, drawn_at(i))], mut v)
+        web.docs.diagram.hero(mut f, b, web.docs.diagram.CARD, mut v)
+        web.docs.diagram.wire(way, mut v)
+        web.docs.diagram.plug(mut f, way, mut v)
+        web.docs.diagram.mid("mono strong", b.cx(), b.y + 22, "${tag} \"${face}\"", mut v)
+        web.docs.diagram.mid("mono small soft", b.cx(), b.y + 39, does, mut v)
+    }
+}
+
+/// The part and the element turned out to be the same one.
+priv fn matched(mut f: web.docs.diagram.Film, i: i64, middle: web.docs.diagram.Spot, mut v: web.View<()>) {
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.returns(ADOPT_REWIND, adopts(i).lands())], mut v)
+        let b = web.docs.diagram.Box { x: middle.x - 8, y: middle.y - 8, w: 17, h: 17 }
+        web.docs.diagram.fill("gap", b, web.docs.diagram.CONTROL, mut v)
+        web.docs.diagram.frame("badge good", b, web.docs.diagram.CONTROL, mut v)
+        web.docs.diagram.verdict(true, middle, mut v)
+    }
+}
+
+priv fn adopt_score(mut f: web.docs.diagram.Film, corner: web.docs.diagram.Spot, mut v: web.View<()>) {
+    let b = web.docs.diagram.Box { x: corner.x, y: corner.y, w: 98, h: 22 }
+    let counts: Vec<(i64, str)> = [(ADOPT_REWIND + 200, "0 taken over")]
+    for i in 0i64..3 { counts.push((adopts(i).lands(), "${i + 1} taken over")) }
+    web.docs.diagram.frame("badge good", b, web.docs.diagram.CONTROL, mut v)
+    web.docs.diagram.reads(mut f, "middle", "small number good", web.docs.diagram.Spot { x: b.cx(), y: b.cy() + 4 }, "3 taken over", counts, mut v)
+    web.docs.diagram.say("small number soft", b.right() + 9, b.cy() + 4, "0 created", mut v)
+}

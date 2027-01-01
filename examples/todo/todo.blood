@@ -103,7 +103,7 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: web.Cmds<Msg>) {
         .Remove(id) => {
             for i in 0..s.items.len() {
                 if s.items[i].id == id {
-                    let _ = try { s.items.remove(i)? }
+                    let _removed = try { let _ = s.items.remove(i)?; true } catch { std.NotFound { .. } => false }
                     break
                 }
             }
@@ -126,7 +126,7 @@ priv fn filter_btn(active: Filter, target: Filter, key: str, label: str, mut v: 
 }
 
 pub fn draw_filter_bar(active: Filter, mut v: web.View<Msg>) {
-    v.div(class: "todo__filters") { v =>
+    v.cls("div", "todo__filters") { v =>
         filter_btn(active, .All, "f-all", "All", mut v)
         filter_btn(active, .Active, "f-active", "Active", mut v)
         filter_btn(active, .Done, "f-done", "Done", mut v)
@@ -134,7 +134,7 @@ pub fn draw_filter_bar(active: Filter, mut v: web.View<Msg>) {
 }
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
-    v.div(class: "todo") { v =>
+    v.cls("div", "todo") { v =>
         v.form("add", "/todos", { move f => .Add(move f) }) { v =>
             v.class("todo__form")
             v.field("title", "New task", s.draft,
@@ -144,7 +144,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
             ) { move val => .Draft(move val) }
             v.submit("Add", class: "todo__add")
         }
-        v.ul(class: "todo__list") { v =>
+        v.cls("ul", "todo__list") { v =>
             for i in 0..s.items.len() {
                 let it = s.items[i]
                 let show = match s.filter {
@@ -157,22 +157,20 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                 let row_key = "t-${id}"
                 let row_cls = if it.done { "todo__item is-done" } else { "todo__item" }
                 v.li(key: row_key, class: row_cls) { v =>
-                    v.label(class: "todo__label") { v =>
+                    v.cls("label", "todo__label") { v =>
                         v.checkbox("chk", it.title, it.done) { _checked => .Toggle(id) }
-                        v.span { v => v.text(it.title) }
+                        v.cls_text("span", "", it.title)
                     }
                     v.button("del", "×", .Remove(id), class: "todo__del", label: "Remove task")
                 }
             }
         }
-        v.div(class: "todo__foot") { v =>
+        v.cls("div", "todo__foot") { v =>
             let left: u64 = 0u64
             for i in 0..s.items.len() {
                 if !s.items[i].done { left += 1u64 }
             }
-            v.span(class: "todo__count") { v =>
-                v.text("${left} left")
-            }
+            v.cls_text("span", "todo__count", "${left} left")
             draw_filter_bar(s.filter, mut v)
         }
     }

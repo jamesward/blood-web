@@ -1,0 +1,224 @@
+/// Colors source code when the site is built, so no page ships a highlighter.
+/// Every character of the source survives, escaped, inside at most one `tk-` span.
+namespace showcase.site
+
+@derive(Copy, Eq, Show)
+pub enum Lang { Blood, Shell, Html }
+
+@derive(Copy, Eq)
+priv enum Tone { Plain, Key, Type, Variant, Attr, Call, Str, Num, Note, Op }
+
+priv fn Tone.class(t: Tone) -> str {
+    match t {
+        .Plain => "", .Key => "tk-key", .Type => "tk-type", .Variant => "tk-variant", .Attr => "tk-attr",
+        .Call => "tk-fn", .Str => "tk-str", .Num => "tk-num", .Note => "tk-note", .Op => "tk-op",
+    }
+}
+
+priv fn is_keyword(w: str) -> bool {
+    match w {
+        "namespace" | "pub" | "priv" | "fn" | "struct" | "enum" | "trait" | "impl" | "service" | "const" | "let" | "mut" => true,
+        "move" | "if" | "else" | "match" | "for" | "in" | "while" | "return" | "break" | "continue" | "is" | "needs" => true,
+        "fails" | "provide" | "try" | "catch" | "fail" | "test" | "assert" | "true" | "false" | "view" | "loop" => true,
+        _ => false,
+    }
+}
+
+priv fn is_primitive(w: str) -> bool {
+    match w {
+        "str" | "bool" | "u8" | "u16" | "u32" | "u64" | "i32" | "i64" | "f32" | "f64" | "bytes" | "char" => true,
+        _ => false,
+    }
+}
+
+/// How far the source has been written, and which span is open.
+priv struct Painter {
+    priv src: str
+    priv at: u64
+    priv open: Tone
+    priv out: std.bytes.Bytes
+}
+
+priv fn Painter.done(p: Painter) -> bool { p.at >= p.src.len() }
+
+/// The byte `ahead` of the current one, or 0 past the end.
+priv fn Painter.peek(p: Painter, ahead: u64) -> u8 {
+    if p.at + ahead < p.src.len() { p.src.byte(p.at + ahead) } else { 0u8 }
+}
+
+/// Writes the source up to `end` in one tone. Neighbours of the same tone share a span.
+priv fn Painter.paint(mut p: Painter, end: u64, tone: Tone) {
+    let stop = std.num.min(end, p.src.len())
+    if stop <= p.at { return }
+    if tone != p.open {
+        if !(p.open is .Plain) { p.out.push_str("</span>") }
+        if !(tone is .Plain) { p.out.push_str("<span class=\"${tone.class()}\">") }
+        p.open = tone
+    }
+    web.push_escaped(mut p.out, p.src[p.at..stop])
+    p.at = stop
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' }
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_word(c: u8) -> bool { is_upper(c) || is_digit(c) || (c >= 'a' && c <= 'z') || c == '_' }
+
+/// The first position from the current one whose byte fails `keep`.
+priv fn Painter.scan(p: Painter, from: u64, keep: u8 -> bool) -> u64 {
+    let end = p.at + from
+    while end < p.src.len() && keep(p.src.byte(end)) { end += 1u64 }
+    end
+}
+
+priv fn Painter.spaces(mut p: Painter) -> bool {
+    if !is_space(p.peek(0u64)) { return false }
+    let tone = p.open
+    p.paint(p.scan(1u64, is_space), tone)
+    true
+}
+
+/// A string up to its closing quote. Blood code inside `${...}` is colored as code.
+priv fn text(mut p: Painter, quote: u8, code: bool) {
+    p.paint(p.at + 1u64, .Str)
+    while !p.done() {
+        let c = p.peek(0u64)
+        if c == quote { p.paint(p.at + 1u64, .Str); return }
+        if c == '\\' || (code && c == '$' && p.peek(1u64) == '$') { p.paint(p.at + 2u64, .Str); continue }
+        if code && c == '$' && p.peek(1u64) == '{' {
+            p.paint(p.at + 2u64, .Op)
+            blood(mut p, true)
+            p.paint(p.at + 1u64, .Op)
+            continue
+        }
+        p.paint(p.scan(1u64) { b => b != quote && b != '\\' && b != '$' }, .Str)
+    }
+}
+
+priv fn word(mut p: Painter) {
+    let end = p.scan(1u64, is_word)
+    let w = p.src[p.at..end].clone()
+    let after_dot = p.at > 0u64 && p.src.byte(p.at - 1u64) == '.'
+    let next = if end < p.src.len() { p.src.byte(end) } else { 0u8 }
+    let tone: Tone = if is_upper(w.byte(0u64)) {
+        if w.len() > 1u64 && w == std.text.ascii_upper_str(w) { .Num } else { .Type }
+    } else if !after_dot && is_keyword(w) {
+        .Key
+    } else if !after_dot && is_primitive(w) {
+        .Type
+    } else if next == '(' || next == '<' {
+        .Call
+    } else {
+        .Plain
+    }
+    p.paint(end, tone)
+}
+
+/// Blood source to the end, or to the brace that closes a `${` when `nested`.
+priv fn blood(mut p: Painter, nested: bool) {
+    let depth: u64 = 0u64
+    while !p.done() {
+        if p.spaces() { continue }
+        let c = p.peek(0u64)
+        let before = if p.at > 0u64 { p.src.byte(p.at - 1u64) } else { ' ' }
+        if c == '/' && p.peek(1u64) == '/' {
+            p.paint(p.scan(2u64) { b => b != '\n' }, .Note)
+        } else if c == '"' {
+            text(mut p, '"', true)
+        } else if c == '\'' {
+            text(mut p, '\'', false)
+        } else if c == '@' {
+            p.paint(p.scan(1u64, is_word), .Attr)
+        } else if is_digit(c) {
+            p.paint(p.scan(1u64, is_word), .Num)
+        } else if is_word(c) {
+            word(mut p)
+        } else if c == '.' && is_upper(p.peek(1u64)) && !is_word(before) && before != ')' && before != ']' {
+            p.paint(p.scan(1u64, is_word), .Variant)
+        } else {
+            if nested && c == '}' && depth == 0u64 { return }
+            if c == '{' { depth += 1u64 }
+            if c == '}' && depth > 0u64 { depth -= 1u64 }
+            p.paint(p.at + 1u64, .Op)
+        }
+    }
+}
+
+/// Shell commands: the program each one runs, flags, strings, and comments.
+priv fn shell(mut p: Painter) {
+    let program = true
+    while !p.done() {
+        let c = p.peek(0u64)
+        if is_space(c) {
+            if c == '\n' { program = p.at == 0u64 || p.src.byte(p.at - 1u64) != '\\' }
+            let tone = p.open
+            p.paint(p.at + 1u64, tone)
+        } else if c == '#' {
+            p.paint(p.scan(1u64) { b => b != '\n' }, .Note)
+        } else if c == '"' || c == '\'' {
+            text(mut p, c, false)
+            program = false
+        } else if c == '&' || c == '|' || c == ';' || c == '\\' {
+            program = program || c != '\\'
+            p.paint(p.at + 1u64, .Op)
+        } else {
+            let end = p.scan(1u64) { b => !is_space(b) && b != ';' && b != '"' }
+            p.paint(end, if program { .Call } else if c == '-' { .Attr } else { .Plain })
+            program = false
+        }
+    }
+}
+
+/// HTML: tags, attributes, and their values. Text keeps the page's own color.
+priv fn html(mut p: Painter) {
+    while !p.done() {
+        if p.peek(0u64) != '<' { p.paint(p.scan(0u64) { b => b != '<' }, .Plain); continue }
+        p.paint(p.at + (if p.peek(1u64) == '/' || p.peek(1u64) == '!' { 2u64 } else { 1u64 }), .Op)
+        p.paint(p.scan(0u64, is_word), .Key)
+        while !p.done() && p.peek(0u64) != '>' {
+            if p.spaces() { continue }
+            if p.peek(0u64) == '"' { text(mut p, '"', false); continue }
+            if p.peek(0u64) == '=' { p.paint(p.at + 1u64, .Op); continue }
+            p.paint(p.scan(1u64) { b => b != '=' && b != '>' && !is_space(b) }, .Attr)
+        }
+        p.paint(p.at + 1u64, .Op)
+    }
+}
+
+pub fn highlight(lang: Lang, src: str) -> web.Html {
+    let p = Painter { src: src.clone(), at: 0u64, open: .Plain, out: std.bytes.Bytes.with_capacity(src.len() * 3u64) }
+    match lang { .Blood => blood(mut p, false), .Shell => shell(mut p), .Html => html(mut p) }
+    if !(p.open is .Plain) { p.out.push_str("</span>") }
+    web.Html.trusted(p.out.into_str_lossy())
+}
+
+/// The text of a highlighted block, with the spans taken out again.
+priv fn plain(h: web.Html) -> str {
+    let out = std.bytes.Bytes.new()
+    let tag = false
+    let all = h.as_str()
+    for i in 0..all.len() {
+        let c = all.byte(i)
+        if c == '<' { tag = true } else if c == '>' { tag = false } else if !tag { out.push_byte(c) }
+    }
+    out.into_str_lossy().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+test "no character is lost in any language" {
+    let blood = "@derive(Eq)\npub fn f<T>(a: Vec<u8>) -> str { \"é $${g(a[0u64], \"}\")} \\\"\" } // x < y && 'z'"
+    let shell = "# Build & run\nblood build a.b -o \"out dir\" \\\n  --opt z && ./out | wc -c"
+    let page = "<!doctype html><p class=\"a &amp; b\" hidden>1 < 2</p>"
+    assert plain(highlight(.Blood, blood)) == blood
+    assert plain(highlight(.Shell, shell)) == shell
+    assert plain(highlight(.Html, page)) == page
+}
+
+test "each kind of token gets its class" {
+    let h = highlight(.Blood, "@derive(Eq) pub fn go(s: web.Cmds) { s.run(.Post, MAX, 7u8, \"n $${id}\") } // end").as_str()
+    for want in [
+        "tk-attr\">@derive", "tk-key\">pub fn ", "tk-fn\">go", "tk-type\">Cmds", "tk-variant\">.Post", "tk-num\">MAX",
+        "tk-str\">&quot;n ", "tk-op\">$${</span>id", "tk-note\">// end",
+    ] { assert h.contains(want) }
+    assert highlight(.Shell, "blood build x --opt z").as_str() == "<span class=\"tk-fn\">blood </span>build x <span class=\"tk-attr\">--opt </span>z"
+    assert highlight(.Html, "<b id=\"x\">").as_str().contains("<span class=\"tk-key\">b </span><span class=\"tk-attr\">id")
+}

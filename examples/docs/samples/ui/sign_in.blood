@@ -1,0 +1,76 @@
+/// Passkeys, the browser half. The server half is `samples/server/passkey.blood`.
+namespace samples.sign_in
+
+// docs:start file
+@derive(Default)
+pub struct State { pub note: str }
+
+pub enum Msg {
+    SignIn
+    Replied(Result<web.Response, web.NetError>)
+    Answered(web.PasskeyOutcome)
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .SignIn => { let _ = c.fetch(web.Request.post("/passkey/ask")) },
+        .Replied(.Ok(r)) => {
+            if r.status == 204 { c.load("/"); return }
+            let _ = c.passkey_get(r.text()) //!hl
+        },
+        .Replied(.Err(.Status(_, _))) => s.note = "That passkey didn't work.",
+        .Replied(.Err(_)) => s.note = "No connection. Try again.",
+        .Answered(.Credential(signed)) => { //!hl
+            let answer = web.Request.post("/passkey/sign-in", .Json(signed.clone()))
+            let _ = c.fetch(answer)
+        },
+        .Answered(.Error(.Cancelled)) => s.note = "", // They closed the prompt.
+        .Answered(_) => s.note = "This browser can't use a passkey here.",
+    }
+}
+
+pub fn listen(_s: State, mut sub: web.Subs<Msg>) {
+    sub.responses { _, move r => .Replied(move r) }
+    sub.passkey { move reply => .Answered(move reply.outcome) } //!hl
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.button("go", "Sign in with a passkey", .SignIn)
+    v.p { v => v.text(s.note) }
+}
+// docs:end file
+
+pub fn app() -> web.App<State, Msg> { web.App.new("sign-in", draw, on).listen(listen) }
+
+test "the signed answer goes to the server, and the visitor goes in" {
+    let t = web.TestApp.new(app(), ())?
+    assert t.click("go")
+    let (ask, first) = t.pending_fetches()[0].clone()
+    assert first.url == "/passkey/ask"
+    t.reply_text(ask, 200, "{\"challenge\":\"abc\"}")
+
+    t.send(.Answered(.Credential("{\"id\":\"key\"}")))
+    let (answer, second) = t.pending_fetches()[0].clone()
+    assert second.url == "/passkey/sign-in"
+    assert second.body == .Json("{\"id\":\"key\"}")
+    t.reply_text(answer, 204, "")
+    assert t.loads()[0] == "/"
+}
+
+test "a refused passkey and a lost connection read differently" {
+    let t = web.TestApp.new(app(), ())?
+    t.send(.Answered(.Credential("{}")))
+    t.reply_text(t.pending_fetches()[0].0, 401, "credential_not_found")
+    assert t.state().note == "That passkey didn't work."
+    t.send(.SignIn)
+    t.reply_error(t.pending_fetches()[0].0, .Offline)
+    assert t.state().note == "No connection. Try again."
+}
+
+test "closing the prompt is not an error" {
+    let t = web.TestApp.new(app(), ())?
+    t.send(.Answered(.Error(.Cancelled)))
+    assert t.state().note.is_empty()
+    t.send(.Answered(.Error(.Unsupported)))
+    assert t.render_html().contains("can&#39;t use a passkey")
+}

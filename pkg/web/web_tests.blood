@@ -115,6 +115,12 @@ priv fn skip_sref(mut r: WireIn) {
 }
 
 priv fn count_op(patch: [u8], want: u8) -> u32 {
+    let removed: Vec<u32> = []
+    scan_ops(patch, want, mut removed)
+}
+
+/// Counts `want` ops and collects every `OP_REMOVE` handle.
+priv fn scan_ops(patch: [u8], want: u8, mut removed: Vec<u32>) -> u32 {
     if patch.len() < web.internal.BWOP_HEADER_LEN { return 0u32 }
     let r = WireIn.new(patch)
     let _magic = r.u32() ?? 0u32
@@ -136,7 +142,8 @@ priv fn count_op(patch: [u8], want: u8) -> u32 {
         else if op == web.internal.OP_CLONE_SEQ { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u64() ?? 0u64 }
         else if op == web.internal.OP_APPEND { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32 }
         else if op == web.internal.OP_INSERT_BEFORE { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32 }
-        else if op == web.internal.OP_REMOVE || op == web.internal.OP_CLEAR_CHILDREN { let _ = r.u32() ?? 0u32 }
+        else if op == web.internal.OP_REMOVE { removed.push(r.u32() ?? 0u32) }
+        else if op == web.internal.OP_CLEAR_CHILDREN { let _ = r.u32() ?? 0u32 }
         else if op == web.internal.OP_SET_ATTR || op == web.internal.OP_SET_PROP_STR || op == web.internal.OP_SET_STYLE {
             let _ = r.u32() ?? 0u32; skip_sref(mut r); skip_sref(mut r)
         }
@@ -150,9 +157,7 @@ priv fn count_op(patch: [u8], want: u8) -> u32 {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
             skip_sref(mut r); let _ = r.u64() ?? 0u64
         }
-        else if op == web.internal.OP_ADOPT_TEXT {
-            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; skip_sref(mut r)
-        }
+        else if op == web.internal.OP_ADOPT_TEXT { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; skip_sref(mut r) }
         else if op == web.internal.OP_MEASURE_AIM {
             let _ = r.u64() ?? 0u64; let _ = r.u64() ?? 0u64; let _ = r.u64() ?? 0u64; let _ = r.u8() ?? 0u8
         }
@@ -423,10 +428,10 @@ test "keyed diff handles unchanged, reorder, insert, and delete in O(N)" {
 
 test "Num.sub and Num.add preserve 3+ distinct springs and cancel matching terms" {
     let st = Store.new()
-    Store.touch_spring(mut st, 1u64, 100.0, motion.SETTLE.enter, .Geometry, .None, false)
-    Store.touch_spring(mut st, 2u64, 30.0, motion.SETTLE.enter, .Geometry, .None, false)
-    Store.touch_spring(mut st, 3u64, 12.0, motion.SETTLE.enter, .Geometry, .None, false)
-    Store.touch_spring(mut st, 4u64, 5.0, motion.SETTLE.enter, .Geometry, .None, false)
+    Store.touch_spring(mut st, 1u64, 100.0, motion.SETTLE.enter, .Geometry, .None)
+    Store.touch_spring(mut st, 2u64, 30.0, motion.SETTLE.enter, .Geometry, .None)
+    Store.touch_spring(mut st, 3u64, 12.0, motion.SETTLE.enter, .Geometry, .None)
+    Store.touch_spring(mut st, 4u64, 5.0, motion.SETTLE.enter, .Geometry, .None)
 
     let a = Num.spring(1u64)
     let b = Num.spring(2u64)
@@ -705,8 +710,9 @@ test "web.host.dispatch handles a single App without Mounts" {
     let _ = web.host.dispatch(App.new("counter", c_draw, c_on), web.internal.HOST_CLOSE, h, 1u32, empty, mut scratch)
 }
 
-@derive(Default)
+@derive(Copy, Default)
 priv struct BareState { pub n: i32 = 0 }
+@derive(Copy)
 priv enum BareMsg { Bump, Chain }
 priv fn bare_mount(mut s: BareState, _env: Env, mut c: Cmds<BareMsg>) {
     s.n = 10

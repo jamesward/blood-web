@@ -329,6 +329,9 @@ pub fn Head.validate(h: Head) -> Vec<str> {
     if !h.icon.is_empty() && !is_safe_head_url(h.icon) {
         out.push("Head.icon omitted (unsafe URL)")
     }
+    if !h.manifest.is_empty() && !is_safe_head_url(h.manifest) {
+        out.push("Head.manifest omitted (unsafe URL)")
+    }
     for i in 0..h.styles.len() {
         if !h.styles[i].is_empty() && !is_safe_head_url(h.styles[i]) {
             out.push("Head.styles entry omitted (unsafe URL)")
@@ -601,8 +604,19 @@ priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
         out.push_str("\">")
     }
     push_icons(mut out, head.icon, head.icons)
+    if is_safe_head_url(head.manifest) {
+        out.push_str("<link rel=\"manifest\" href=\"")
+        push_head_escaped(mut out, head.manifest.trim())
+        out.push_str("\">")
+    }
     push_social(mut out, head)
     emit_more_tier(head.more, weights, HEAD_WEIGHT_REST, mut out)
 
-    out.push_str("</head><body>")
+    if head.body_style.is_empty() {
+        out.push_str("</head><body>")
+    } else {
+        out.push_str("</head><body style=\"")
+        push_head_escaped(mut out, head.body_style)
+        out.push_str("\">")
+    }
 }

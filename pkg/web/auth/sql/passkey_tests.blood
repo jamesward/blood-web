@@ -1,0 +1,129 @@
+/// In-memory SQLite tests for `web.auth.sql` passkey and challenge persistence.
+/// Real `crypto.awslc.Live` E2E SQL ceremony tests live in `tests/webauthn/`.
+namespace web.auth.sql
+
+priv fn pk_entropy(seed: u8, len: u64 = 32u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0u64..len {
+        out.push(((seed.to_u64() * 19u64 + i * 29u64 + 3u64) & 255u64).to_u8())
+    }
+    out
+}
+
+test "passkey challenges: atomic single-use consume, expiry pruning, and null user_id" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        migrate()?
+
+        let c_reg = web.auth.Challenge.new(pk_entropy(1u8), .Register, .Some("alice"), 1000i64, 5000i64)?
+        c_reg.require_uv = true
+        c_reg.algorithms = [-7i32, -8i32, -257i32]
+        let c_auth = web.auth.Challenge.new(pk_entropy(2u8), .Authenticate, .None, 1000i64, 5000i64)?
+        c_auth.require_uv = true
+        c_auth.allow_credentials = [web.auth.base64url_encode(b"cred-a"), web.auth.base64url_encode(b"cred-b")]
+        let c_exp = web.auth.Challenge.new(pk_entropy(3u8), .Authenticate, .Some("bob"), 1000i64, 100i64)?
+        let c_exp2 = web.auth.Challenge.new(pk_entropy(4u8), .Register, .Some("bob"), 1000i64, 200i64)?
+
+        put_challenge(c_reg.to_stored())?
+        put_challenge(c_auth.to_stored())?
+        put_challenge(c_exp.to_stored())?
+        put_challenge(c_exp2.to_stored())?
+
+        assert consume_challenge(c_reg.hash_hex, 2000i64)? == .Some(c_reg.to_stored())
+        assert consume_challenge(c_reg.hash_hex, 2000i64)? is .None
+
+        assert consume_challenge(c_auth.hash_hex, 5999i64)? == .Some(c_auth.to_stored())
+        assert consume_challenge(c_auth.hash_hex, 5999i64)? is .None
+
+        // Expired challenge returns None at exact boundary and is removed (not counted again).
+        assert consume_challenge(c_exp.hash_hex, 1100i64)? is .None
+        assert consume_challenge(c_exp.hash_hex, 1050i64)? is .None
+        assert delete_expired_challenges(1200i64)? == 1u64
+        assert delete_expired_challenges(1200i64)? == 0u64
+    }
+}
+
+test "passkeys SQL CRUD, duplicate rejection, cross-user isolation, and CAS sign_count" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, PasskeyStore } {
+        let unmig: Result<Option<web.auth.Passkey>, web.auth.WebAuthnError> =
+            try web.auth.PasskeyStore.get_passkey("missing")
+        assert unmig is .Err(.StoreFailed(_))
+
+        migrate()?
+
+        let p1 = web.auth.Passkey {
+            id: web.auth.base64url_encode(b"pk-1"),
+            user_id: "alice",
+            label: "Key 1",
+            public_key: [0xa0u8].to_vec(),
+            alg: .Es256,
+            sign_count: 0u32,
+            backup_eligible: false,
+            backup_state: false,
+            transports: ["usb", "nfc"],
+            aaguid_hex: "00000000000000000000000000000000",
+            created_at_ms: 1000i64,
+            last_used_at_ms: .None,
+        }
+        let p2 = web.auth.Passkey {
+            id: web.auth.base64url_encode(b"pk-2"),
+            user_id: "alice",
+            label: "Key 2",
+            public_key: [0xa0u8].to_vec(),
+            alg: .EdDsa,
+            sign_count: std.u32.MAX - 1u32,
+            backup_eligible: true,
+            backup_state: false,
+            transports: [],
+            aaguid_hex: "ffffffffffffffffffffffffffffffff",
+            created_at_ms: 2000i64,
+            last_used_at_ms: .Some(2500i64),
+        }
+        web.auth.PasskeyStore.put_passkey(p1)?
+        web.auth.PasskeyStore.put_passkey(p2)?
+        assert web.auth.PasskeyStore.get_passkey(p1.id)? == .Some(p1.clone())
+        assert web.auth.PasskeyStore.get_passkey(p2.id)? == .Some(p2.clone())
+
+        let hijack = web.auth.Passkey {
+            id: p1.id.clone(),
+            user_id: "bob",
+            label: "Stolen",
+            public_key: [0xa0u8].to_vec(),
+            alg: .Es256,
+            sign_count: 99u32,
+            backup_eligible: true,
+            backup_state: true,
+            aaguid_hex: "00000000000000000000000000000000",
+            created_at_ms: 3000i64,
+        }
+        let dup: Result<(), web.auth.WebAuthnError> = try web.auth.PasskeyStore.put_passkey(hijack)
+        assert dup == .Err(.DuplicateCredential)
+        assert web.auth.PasskeyStore.get_passkey(p1.id)? == .Some(p1.clone())
+
+        let list = web.auth.PasskeyStore.list_user_passkeys("alice")?
+        assert list.len() == 2u64
+        assert list[0u64].id == p1.id && list[1u64].id == p2.id
+        assert web.auth.PasskeyStore.list_user_passkeys("bob")?.is_empty()
+
+        assert !web.auth.PasskeyStore.record_passkey_use(p1.id, 0u32, 0u32, true, 3000i64)?
+        assert web.auth.PasskeyStore.record_passkey_use(p1.id, 0u32, 0u32, false, 3000i64)?
+        assert web.auth.PasskeyStore.record_passkey_use(p1.id, 0u32, 5u32, false, 4000i64)?
+        assert !web.auth.PasskeyStore.record_passkey_use(p1.id, 0u32, 6u32, false, 4500i64)?
+        assert !web.auth.PasskeyStore.record_passkey_use(p1.id, 5u32, 5u32, false, 4500i64)?
+        assert !web.auth.PasskeyStore.record_passkey_use(p1.id, 5u32, 4u32, false, 4500i64)?
+        assert web.auth.PasskeyStore.record_passkey_use(p2.id, std.u32.MAX - 1u32, std.u32.MAX, true, 5000i64)?
+        let .Some(p2_after) = web.auth.PasskeyStore.get_passkey(p2.id)? else { assert false; return }
+        assert p2_after.sign_count == std.u32.MAX
+        assert p2_after.backup_state
+        assert p2_after.last_used_at_ms == .Some(5000i64)
+
+        assert !web.auth.PasskeyStore.rename_passkey("bob", p1.id, "nope")?
+        assert !web.auth.PasskeyStore.delete_passkey("bob", p1.id)?
+        assert web.auth.PasskeyStore.rename_passkey("alice", p1.id, "Primary")?
+        let .Some(p1_after) = web.auth.PasskeyStore.get_passkey(p1.id)? else { assert false; return }
+        assert p1_after.label == "Primary"
+        assert web.auth.PasskeyStore.delete_passkey("alice", p1.id)?
+        assert !web.auth.PasskeyStore.delete_passkey("alice", p1.id)?
+        assert web.auth.PasskeyStore.get_passkey(p1.id)? is .None
+    }
+}

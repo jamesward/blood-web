@@ -52,7 +52,10 @@ priv fn draw_list(s: State, mut v: web.View<Msg>) {
         .Initial { .. } => draw_loading(mut v),
         .Ready { value: total, .. } => draw_rows(s, total, mut v),
         .Failed { waiting: true, .. } => draw_loading(mut v),
-        .Failed { error: why, .. } => draw_load_error(why.clone(), mut v),
+        .Failed { error: why, .. } => {
+            let msg = why.clone()
+            draw_load_error(msg, mut v)
+        },
     }
 }
 
@@ -61,7 +64,10 @@ priv fn draw_detail(s: State, id: u64, mut v: web.View<Msg>) {
         .Initial { .. } => draw_loading(mut v),
         .Ready { .. } => draw_item(s, id, mut v),
         .Failed { waiting: true, .. } => draw_loading(mut v),
-        .Failed { error: why, .. } => draw_load_error(why.clone(), mut v),
+        .Failed { error: why, .. } => {
+            let msg = why.clone()
+            draw_load_error(msg, mut v)
+        },
     }
 }
 

@@ -1,0 +1,90 @@
+/// The browser half of step 4. `demos/tasks` runs a copy live on the tutorial page.
+namespace tasks4
+
+// docs:start state
+pub struct Task {
+    pub id: u64
+    pub title: str
+    pub done: bool
+}
+
+@derive(Default)
+pub struct State {
+    pub tasks: Vec<Task>
+    pub draft: str
+    pub last_id: u64
+}
+
+pub enum Msg {
+    Type(str)
+    Add(str)
+    SetDone(u64, bool)
+    Remove(u64)
+}
+// docs:end state
+
+// docs:start on
+pub fn on(mut s: State, move msg: Msg, mut _c: web.Cmds<Msg>) {
+    match move msg {
+        .Type(text) => s.draft = move text,
+        .Add(title) => {
+            s.last_id += 1
+            s.tasks.push(Task { id: s.last_id, title: move title, done: false })
+            s.draft = ""
+        },
+        .SetDone(id, done) => {
+            for i in 0..s.tasks.len() {
+                if s.tasks[i].id == id { s.tasks[i].done = done }
+            }
+        },
+        .Remove(id) => s.tasks.retain({ t => t.id != id }),
+    }
+}
+// docs:end on
+
+// docs:start draw
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.form("add", "", { move form => .Add(form.get("title") ?? "") }) { v =>
+        v.field(
+            "title", "New task", s.draft, placeholder: "New task", required: true,
+        ) { move text => .Type(text) }
+        v.submit("Add")
+    }
+    v.ul { v =>
+        v.each(s.tasks, { t => "${t.id}" }) { t, v => draw_task(t, mut v) }
+    }
+}
+
+priv fn draw_task(t: Task, mut v: web.View<Msg>) {
+    v.li { v =>
+        v.label { v =>
+            v.checkbox("done", t.title, t.done) { on => .SetDone(t.id, on) }
+            v.text(t.title)
+        }
+        v.button("remove", "Remove", .Remove(t.id))
+    }
+}
+// docs:end draw
+
+pub fn app() -> web.App<State, Msg> { web.App.new("tasks", draw, on) }
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_bare(app(), op, h, arg, input, mut out)
+}
+
+// docs:start test
+test "add, finish and remove a task" {
+    let t = web.TestApp.new(app(), ())?
+    assert t.input("add/title", "Buy milk")
+    assert t.submit("add", [("title", "Buy milk")])
+    assert t.state().draft == ""
+    assert t.render_html().contains("Buy milk")
+
+    assert t.toggle("1/done", true)
+    assert t.state().tasks[0].done
+
+    assert t.click("1/remove")
+    assert t.state().tasks.is_empty()
+}
+// docs:end test

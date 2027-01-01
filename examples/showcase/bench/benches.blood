@@ -1,0 +1,122 @@
+/// What a change to a 1,000-row table costs before it reaches the browser, and what sending 100
+/// orders costs. Server rendering is timed by `server/`, next to the other frameworks.
+namespace showcase.bench
+
+/// Draws two versions of the table in turn, comparing each with the last and encoding the patch.
+priv fn bench_change(mut b: std.perf.Bencher, msg: bench_table.Msg) -> u64 {
+    let before = bench_table.orders(1000u64)
+    let after = before.clone()
+    bench_table.change(mut after, msg)
+    let h = web.internal.DiffHarness.new()
+    let _ = h.commit<()> { v => bench_table.draw_table(before, mut v) }
+    let odd = true
+    let sum: u64 = 0u64
+    while b.step() {
+        let patch = h.commit<()> { v => bench_table.draw_table(if odd { after } else { before }, mut v) }
+        sum = sum.wrapping_add(patch.len())
+        odd = !odd
+    }
+    sum
+}
+
+pub fn bench_patch_mark(mut b: std.perf.Bencher) -> u64 { bench_change(mut b, .Mark) }
+pub fn bench_patch_update(mut b: std.perf.Bencher) -> u64 { bench_change(mut b, .Update) }
+pub fn bench_patch_swap(mut b: std.perf.Bencher) -> u64 { bench_change(mut b, .Swap) }
+
+pub fn bench_patch_create(mut b: std.perf.Bencher) -> u64 {
+    let rows = bench_table.orders(1000u64)
+    let sum: u64 = 0u64
+    while b.step() {
+        let h = web.internal.DiffHarness.new()
+        sum = sum.wrapping_add((h.commit<()> { v => bench_table.draw_table(rows, mut v) }).len())
+    }
+    sum
+}
+
+pub fn bench_wire_encode(mut b: std.perf.Bencher) -> u64 {
+    let list = bench_table.orders(100u64)
+    b.set_bytes_per_iter(web.encode(list).len())
+    let sum: u64 = 0u64
+    while b.step() { sum = sum.wrapping_add(web.encode(list).len()) }
+    sum
+}
+
+pub fn bench_json_encode(mut b: std.perf.Bencher) -> u64 {
+    let list = bench_table.orders(100u64)
+    b.set_bytes_per_iter(std.json.encode(list).len())
+    let sum: u64 = 0u64
+    while b.step() { sum = sum.wrapping_add(std.json.encode(list).len()) }
+    sum
+}
+
+pub fn bench_wire_decode(mut b: std.perf.Bencher) -> u64 {
+    let raw = web.encode(bench_table.orders(100u64))
+    b.set_bytes_per_iter(raw.len())
+    let sum: u64 = 0u64
+    while b.step() {
+        let got: Result<Vec<bench_table.Order>, web.WireError> = try { web.decode<Vec<bench_table.Order>>(raw)? }
+        if got is .Ok(v) { sum = sum.wrapping_add(v.len()) }
+    }
+    sum
+}
+
+pub fn bench_json_decode(mut b: std.perf.Bencher) -> u64 {
+    let raw = std.json.encode(bench_table.orders(100u64))
+    b.set_bytes_per_iter(raw.len())
+    let sum: u64 = 0u64
+    while b.step() {
+        if (try { std.json.decode<Vec<bench_table.Order>>(raw)? }) is .Ok(v) { sum = sum.wrapping_add(v.len()) }
+    }
+    sum
+}
+
+/// One edit accepted and one poke produced: a seat booked and given back, over and over.
+pub fn bench_sync_push(mut b: std.perf.Bencher) -> u64 {
+    let server = sync.ServerCore.new<showcase.ui.Board, showcase.ui.SeatOp, showcase.ui.SeatOp>(showcase.ui.Board.empty())
+    let user = sync.UserId.new(1u64)
+    let client = sync.ClientId.new(1u64, 1u64)
+    let id: u64 = 0u64
+    let sum: u64 = 0u64
+    while b.step() {
+        id += 1u64
+        let (from, to) = if id % 2u64 == 1u64 { (showcase.ui.FREE, showcase.ui.ANA) } else { (showcase.ui.ANA, showcase.ui.FREE) }
+        let op = showcase.ui.SeatOp { seat: 4u8, from, to }
+        let req = sync.PushRequest { client, schema: 1u32, ops: [sync.PushOp { id, op }] }
+        if (try { server.push(showcase.ui.SeatPolicy {}, user, req)? }) is .Ok(out) {
+            sum = sum.wrapping_add(out.response.through)
+        }
+        if id % 256u64 == 0u64 { server.truncate_tail(64u64) }
+    }
+    sum
+}
+
+test "both encodings carry the same orders" {
+    let list = bench_table.orders(100u64)
+    assert web.decode<Vec<bench_table.Order>>(web.encode(list))? == list
+    assert std.json.decode<Vec<bench_table.Order>>(std.json.encode(list))? == list
+}
+
+/// Name, bytes, and operations of the patch behind each of the benchmark's buttons. All but the
+/// first start from 1,000 rows on the page.
+pub fn patch_sizes() -> Vec<(str, u64, u32)> {
+    let out: Vec<(str, u64, u32)> = []
+    for i in 0..bench_table.OPS.len() {
+        let (name, _, msg) = bench_table.OPS[i]
+        let rows: Vec<bench_table.Order> = if msg is .Create { [] } else { bench_table.orders(1000u64) }
+        let h = web.internal.DiffHarness.new()
+        let _ = h.commit<()> { v => bench_table.draw_table(rows, mut v) }
+        bench_table.change(mut rows, msg)
+        let p = showcase.ui.Patch.decode(h.commit<()> { v => bench_table.draw_table(rows, mut v) })
+        out.push((name.clone(), p.total, p.count))
+    }
+    out
+}
+
+test "each patch is the size of its change" {
+    let all = patch_sizes()
+    assert all[0u64].0 == "create" && all[0u64].2 >= 1000u32
+    assert all[1u64].0 == "update" && all[1u64].2 == 100u32
+    assert all[2u64].0 == "mark" && all[2u64].2 == 1u32
+    assert all[3u64].0 == "swap" && all[3u64].2 == 2u32
+    assert all[4u64].0 == "clear" && all[4u64].2 <= 2u32
+}

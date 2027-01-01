@@ -1,0 +1,99 @@
+namespace tasks6
+
+// docs:start state
+pub struct State {
+    pub room: web.sync.Room<Vec<Task>, Change> //!hl
+    pub draft: str
+    pub notice: str //!hl
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State { room: web.sync.Room.seeded(ROOM_URL, []), draft: "", notice: "" }
+    }
+}
+
+pub enum Msg {
+    Type(str)
+    Add(str)
+    Send(Change)
+    Sync(web.sync.Msg) //!hl
+}
+// docs:end state
+
+// docs:start on
+pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
+    let _ = s.room.mount(env, mut c)
+}
+
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    s.room.listen(mut sub) { move m => .Sync(m) }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Type(text) => s.draft = move text,
+        .Add(title) => {
+            let id = s.room.next_entity_id().to_hex()
+            c.send(.Send(.Add(id, move title)))
+            s.draft = ""
+        },
+        .Send(change) => {
+            s.notice = ""
+            let _ = s.room.submit(move change, mut c)
+        },
+        .Sync(m) => {
+            for outcome in s.room.step(move m, mut c) {
+                if outcome is .Rejected { reason, .. } { s.notice = reason.clone() }
+            }
+        },
+    }
+}
+// docs:end on
+
+// docs:start draw
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.form("add", "", { move form => .Add(form.get("title") ?? "") }) { v =>
+        v.field(
+            "title", "New task", s.draft, placeholder: "New task", required: true,
+        ) { move text => .Type(text) }
+        v.submit("Add")
+    }
+    v.p { v => v.text(status(s)) } //!hl
+    v.ul { v =>
+        v.each(s.room.get()[..], { t => t.id.clone() }) { t, v => //!hl
+            draw_task(t, mut v)
+        }
+    }
+}
+
+priv fn draw_task(t: Task, mut v: web.View<Msg>) {
+    v.li { v =>
+        v.label { v =>
+            v.checkbox("done", t.title, t.done) { on =>
+                .Send(.SetDone(t.id.clone(), on))
+            }
+            v.text(t.title)
+        }
+        v.button("remove", "Remove", .Send(.Remove(t.id.clone())))
+    }
+}
+
+priv fn status(s: State) -> str {
+    if !s.notice.is_empty() { return s.notice.clone() }
+    match s.room.status() {
+        .Idle => "Saved",
+        .Syncing => "Saving",
+        _ => "Offline. Your changes will be sent when you are back.",
+    }
+}
+// docs:end draw
+
+pub fn app() -> web.App<State, Msg> {
+    web.App.new("tasks", draw, on).on_mount(on_mount).listen(listen)
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_prod(app(), op, h, arg, input, mut out)
+}

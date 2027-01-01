@@ -1,0 +1,347 @@
+/// Every number the pages print. The generator weighs the site's own files and reads benchmark
+/// results from `measured.json`, so no figure on a page is typed by hand.
+namespace showcase.site
+
+/// Bytes on disk and after Brotli at quality 11.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Size { pub raw: u64, pub br: u64 }
+
+pub fn Size.zero() -> Size { Size { raw: 0u64, br: 0u64 } }
+pub fn Size.plus(a: Size, b: Size) -> Size { Size { raw: a.raw + b.raw, br: a.br + b.br } }
+
+/// Everything one page makes a browser download.
+@derive(Eq, Show)
+pub struct Weight {
+    pub html: Size = Size.zero()
+    pub css: Size = Size.zero()
+    pub icon: Size = Size.zero()
+    pub tap: Size = Size.zero()
+    pub boot: Size = Size.zero()
+    pub lazy: Size = Size.zero()
+    pub wasm: Size = Size.zero()
+}
+
+pub fn Weight.js(w: Weight) -> Size { w.tap.plus(w.boot).plus(w.lazy) }
+pub fn Weight.total(w: Weight) -> Size { w.html.plus(w.css).plus(w.icon).plus(w.js()).plus(w.wasm) }
+
+/// Every sample of one measurement, summed up.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Spread {
+    pub median: f64
+    pub min: f64
+    pub p95: f64
+    pub samples: u64
+}
+
+/// The apps built with every framework. `Table` is the one the browser benchmark clicks.
+@derive(Copy, Eq, Show)
+pub enum SameApp { Counter, Todo, Table }
+
+/// A smaller build of the counter and the to-do list, and what's different about it.
+@derive(Eq, Show, std.Json)
+pub struct Smaller {
+    pub how: str
+    pub counter: Size
+    pub todo: Size
+}
+
+/// One framework, and what a browser downloads for the same apps built with it.
+@derive(Eq, Show, std.Json)
+pub struct Framework {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub ours: bool
+    pub counter: Option<Size>
+    pub todo: Option<Size>
+    pub table: Option<Size>
+    pub smaller: Option<Smaller>
+    /// Packages the counter's project needs, and their size on disk.
+    pub packages: u64
+    pub disk: u64
+}
+
+/// Nanoseconds one framework took for one piece of work.
+@derive(Eq, Show, std.Json)
+pub struct Timing {
+    /// A framework's `id`.
+    pub name: str
+    pub op: str
+    /// Bytes produced or read each time, or 0 when that doesn't apply.
+    pub bytes: u64
+    pub ns: Spread
+}
+
+/// One change to a 1,000-row table and the patch it produced.
+@derive(Eq, Show, std.Json)
+pub struct PatchSize { pub op: str, pub bytes: u64, pub ops: u32 }
+
+/// When numbers were measured, and with which Blood and blood-web.
+@derive(Eq, Show, std.Json)
+pub struct Source { pub date: str, pub blood: str, pub commit: str }
+
+/// The contents of `measured.json`.
+@derive(Eq, Show, std.Json)
+pub struct Measured {
+    /// The last full run: every timing, and the other frameworks' sizes.
+    pub speeds: Source
+    /// Our own sizes. Weighing takes minutes and timing takes hours, so these can be newer.
+    pub sizes: Source
+    pub cpu: str
+    pub os: str
+    pub node: str
+    pub bun: str
+    pub rust: str
+    pub browser: str
+    pub frameworks: Vec<Framework>
+    /// Our counter with requests, timers, links, and motion in it, which it doesn't need, and the two
+    /// scripts that load the first time an app uses them.
+    pub everything: Size
+    pub timings: Vec<Timing>
+    pub patches: Vec<PatchSize>
+    pub wire: Size
+    pub json: Size
+}
+
+pub const TABLE_OPS: [str; 5] = ["create", "update", "mark", "swap", "clear"]
+priv const OWN_OPS: [str; 10] = [
+    "patch_create", "patch_update", "patch_mark", "patch_swap", "wire_encode", "json_encode", "wire_decode", "json_decode",
+    "sync_push", "edit",
+]
+
+priv fn Size.is_empty(s: Size) -> bool { s.raw == 0u64 || s.br == 0u64 }
+
+priv fn missing_size(s: Option<Size>) -> bool {
+    match s { .Some(v) => v.is_empty(), .None => true }
+}
+
+/// The first number the pages need that isn't there. The generator refuses to build without it,
+/// because a missing number would print as zero.
+pub fn Measured.gap(m: Measured) -> Option<str> {
+    if m.everything.is_empty() { return .Some("the counter with the whole runtime") }
+    for i in 0..OWN_OPS.len() { if m.median("app", OWN_OPS[i]) <= 0.0 { return .Some("a timing for ${OWN_OPS[i]}") } }
+    for i in 0..m.frameworks.len() {
+        let f = m.frameworks[i].clone()
+        if missing_size(f.counter) || missing_size(f.todo) || missing_size(f.table) {
+            return .Some("all three bundles for ${f.id}")
+        }
+        if f.smaller is .Some(s) {
+            if s.counter.is_empty() || s.todo.is_empty() { return .Some("non-empty smaller bundles for ${f.id}") }
+        }
+        if f.id != "slots" {
+            if f.disk == 0u64 || (!f.ours && f.packages == 0u64) { return .Some("a footprint for ${f.id}") }
+            for op in ["ssr-100", "ssr-1000", "ssr-10000", "build"] {
+                if m.median(f.id, op) <= 0.0 { return .Some("a timing of ${op} for ${f.id}") }
+            }
+        }
+        for k in 0..5u64 {
+            if m.median(f.id, TABLE_OPS[k]) <= 0.0 { return .Some("a browser timing of ${TABLE_OPS[k]} for ${f.id}") }
+        }
+    }
+    .None
+}
+
+/// The first sentence on a page that the numbers no longer support. Multiples are computed, but
+/// "first" and "smaller" are words, and new measurements could make them false.
+pub fn Measured.false_claim(m: Measured) -> Option<str> {
+    let same: [SameApp; 3] = [.Counter, .Todo, .Table]
+    for i in 0..3u64 {
+        let ours = std.num.max(m.size_of("app", same[i]).br, m.size_of("slots", same[i]).br)
+        for them in ["react", "leptos"] {
+            if ours >= m.size_of(them, same[i]).br { return .Some("both modes are smaller than ${them}") }
+        }
+    }
+    for i in 0..m.frameworks.len() {
+        let f = m.frameworks[i].clone()
+        if f.ours { continue }
+        for op in ["ssr-1000", "ssr-10000"] {
+            if m.lead(f.id, "app", op) < 1.05 { return .Some("${op} is fastest with blood-web, not ${f.id}") }
+        }
+    }
+    if m.lead("leptos", "app", "build") < 1.05 { return .Some("clean builds are faster than Leptos’s") }
+    .None
+}
+
+pub fn Measured.timing(m: Measured, name: str, op: str) -> Timing {
+    for i in 0..m.timings.len() {
+        if m.timings[i].name == name && m.timings[i].op == op { return m.timings[i].clone() }
+    }
+    Timing { name: name.clone(), op: op.clone(), bytes: 0u64, ns: Spread { median: 0.0, min: 0.0, p95: 0.0, samples: 0u64 } }
+}
+
+pub fn Measured.median(m: Measured, name: str, op: str) -> f64 { m.timing(name, op).ns.median }
+
+/// How many times as long `them` takes as `us`.
+pub fn Measured.lead(m: Measured, them: str, us: str, op: str) -> f64 { m.median(them, op) / m.median(us, op) }
+
+pub fn Measured.framework(m: Measured, id: str) -> Framework {
+    for i in 0..m.frameworks.len() { if m.frameworks[i].id == id { return m.frameworks[i].clone() } }
+    Framework {
+        id: id.clone(), name: id.clone(), version: "", ours: false, counter: .None, todo: .None, table: .None, smaller: .None,
+        packages: 0u64, disk: 0u64,
+    }
+}
+
+/// What a browser downloads for one of the apps built with one framework.
+pub fn Measured.size_of(m: Measured, id: str, app: SameApp) -> Size {
+    let f = m.framework(id)
+    let size = match app { .Counter => f.counter, .Todo => f.todo, .Table => f.table }
+    size ?? Size.zero()
+}
+
+pub fn Measured.patch(m: Measured, op: str) -> PatchSize {
+    for i in 0..m.patches.len() { if m.patches[i].op == op { return m.patches[i].clone() } }
+    PatchSize { op: op.clone(), bytes: 0u64, ops: 0u32 }
+}
+
+/// A region of a source file, shown as is.
+@derive(Eq, Show)
+pub struct Sample {
+    pub id: str
+    pub tab: str
+    /// What people would otherwise install for it.
+    pub replaces: str
+    pub about: str
+    pub path: str
+    pub text: str
+}
+
+pub fn Sample.file(s: Sample) -> str {
+    let parts = s.path.split("/")
+    parts[parts.len() - 1u64].clone()
+}
+
+pub struct Facts {
+    pub measured: Measured
+    pub home: Weight
+    pub start: Weight
+    pub method: Weight
+    pub slots: Weight
+    pub missing: Weight
+    pub tap: Size
+    pub boot: Size
+    pub slots_boot: Size
+    pub motion: Size
+    pub net: Size
+    pub host: Size
+    pub samples: Vec<Sample>
+    /// The version of Blood this repository builds with.
+    pub toolchain: str
+    /// The commands that reproduce the numbers.
+    pub commands: str
+    pub css_url: str
+    pub wasm_url: str
+    pub slots_wasm_url: str
+}
+
+pub fn Facts.sample(f: Facts, id: str) -> Sample {
+    for i in 0..f.samples.len() { if f.samples[i].id == id { return f.samples[i].clone() } }
+    Sample { id: id.clone(), tab: "", replaces: "", about: "", path: "", text: "" }
+}
+
+pub fn Facts.size_of(f: Facts, id: str, app: SameApp) -> Size { f.measured.size_of(id, app) }
+
+/// `1536` as `1,536`.
+pub fn grouped(n: u64) -> str {
+    let raw = "${n}"
+    let out = ""
+    for i in 0..raw.len() {
+        if i > 0u64 && (raw.len() - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(raw[i..(i + 1u64)])
+    }
+    out
+}
+
+/// `x` with one decimal, rounded half up.
+pub fn tenths(x: f64) -> str {
+    let n = (x * 10.0 + 0.5).to_u64()
+    "${grouped(n / 10u64)}.${n % 10u64}"
+}
+
+/// Bytes the way browser dev tools print them: 1 kB is 1,000 bytes.
+pub fn kb(n: u64) -> str {
+    if n < 1000u64 { return "${n} B" }
+    "${tenths(n.to_f64() / 1000.0)} kB"
+}
+
+/// Whole units from 10 up and one decimal below, which is all that shared machines can tell apart.
+pub fn duration(ns: f64) -> str {
+    let (x, unit) = if ns >= 999_500_000.0 {
+        (ns / 1.0e9, "s")
+    } else if ns >= 999_500.0 {
+        (ns / 1.0e6, "ms")
+    } else if ns >= 999.5 {
+        (ns / 1.0e3, "µs")
+    } else {
+        return "${(ns + 0.5).to_u64()} ns"
+    }
+    if x < 9.95 { "${tenths(x)} ${unit}" } else { "${(x + 0.5).to_u64()} ${unit}" }
+}
+
+/// To three significant digits.
+priv fn rounded(n: u64) -> str {
+    let step: u64 = 1u64
+    while n / step >= 1000u64 { step *= 10u64 }
+    grouped((n + step / 2u64) / step * step)
+}
+
+/// Iterations per second.
+pub fn per_second(ns: f64) -> str {
+    if ns <= 0.0 { return "0" }
+    rounded((1_000_000_000.0 / ns + 0.5).to_u64())
+}
+
+test "numbers read the way people write them" {
+    assert grouped(7u64) == "7" && grouped(1536u64) == "1,536" && grouped(1234567u64) == "1,234,567"
+    assert kb(531u64) == "531 B" && kb(15221u64) == "15.2 kB" && kb(118349u64) == "118.3 kB"
+    assert duration(55.09) == "55 ns" && duration(2237.9) == "2.2 µs" && duration(1_575_000.0) == "1.6 ms" && duration(8.76e9) == "8.8 s"
+    assert duration(237_300.0) == "237 µs" && duration(9_960.0) == "10 µs" && duration(999_700.0) == "1.0 ms"
+    assert per_second(2237.9) == "447,000" && per_second(287519.0) == "3,480"
+}
+
+test "a page's weight counts every file once" {
+    let w = Weight { html: Size { raw: 9u64, br: 4u64 }, tap: Size { raw: 5u64, br: 2u64 }, boot: Size { raw: 7u64, br: 3u64 } }
+    assert w.js() == Size { raw: 12u64, br: 5u64 }
+    assert w.total() == Size { raw: 21u64, br: 9u64 }
+}
+
+test "gap rejects empty bundles and missing footprints for measured builds" {
+    let one = Size { raw: 10u64, br: 5u64 }
+    let ok = Spread { median: 1.0, min: 1.0, p95: 1.0, samples: 1u64 }
+    let timings: Vec<Timing> = []
+    for i in 0..OWN_OPS.len() { timings.push(Timing { name: "app", op: OWN_OPS[i].clone(), bytes: 0u64, ns: ok }) }
+    for id in ["slots", "app", "react"] {
+        for k in 0..5u64 { timings.push(Timing { name: id.clone(), op: TABLE_OPS[k].clone(), bytes: 0u64, ns: ok }) }
+        if id != "slots" {
+            for op in ["ssr-100", "ssr-1000", "ssr-10000", "build"] {
+                timings.push(Timing { name: id.clone(), op: op.clone(), bytes: 0u64, ns: ok })
+            }
+        }
+    }
+    let specs: [(str, bool, u64, u64); 3] = [("slots", true, 0u64, 0u64), ("app", true, 2u64, 100u64), ("react", false, 19u64, 200u64)]
+    let frameworks: Vec<Framework> = []
+    for i in 0..specs.len() {
+        let (id, ours, packages, disk) = specs[i]
+        frameworks.push(Framework {
+            id: id.clone(), name: id.clone(), version: "1", ours, counter: .Some(one), todo: .Some(one), table: .Some(one),
+            smaller: .None, packages, disk,
+        })
+    }
+    let src = Source { date: "", blood: "", commit: "" }
+    let m = Measured {
+        speeds: src.clone(), sizes: move src, cpu: "", os: "", node: "", bun: "", rust: "", browser: "",
+        frameworks: move frameworks, everything: one, timings: move timings, patches: [], wire: one, json: one,
+    }
+    assert m.gap() is .None
+    m.frameworks[0u64].counter = .Some(Size { raw: 0u64, br: 5u64 })
+    assert m.gap() is .Some(_)
+    m.frameworks[0u64].counter = .Some(one)
+    m.frameworks[0u64].smaller = .Some(Smaller { how: "oz", counter: one, todo: Size.zero() })
+    assert m.gap() is .Some(_)
+    m.frameworks[0u64].smaller = .None
+    m.frameworks[1u64].disk = 0u64
+    assert m.gap() is .Some(_)
+    m.frameworks[1u64].disk = 100u64
+    m.frameworks[2u64].packages = 0u64
+    assert m.gap() is .Some(_)
+}

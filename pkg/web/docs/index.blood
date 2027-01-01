@@ -1,0 +1,235 @@
+/// Search index: built with the site, sent as one small typed file, ranked in the browser.
+namespace web.docs
+
+/// One searchable section. The first section of a page has no heading.
+@derive(Eq, Show, web.Wire)
+pub struct Entry {
+    /// Address inside the docs. `Index.url` adds the folder they sit in.
+    pub path: str
+    pub page: str
+    pub heading: str
+    /// First sentence or two, shown under the result.
+    pub text: str
+    /// Lowercase names from inline code, so `dispatch_bare` finds its section.
+    /// A name that starts a table row is marked `=`, since that row explains it.
+    pub terms: str
+    /// Every word of the section once, and the names in its examples, for searches that the
+    /// excerpt misses.
+    pub words: str
+}
+
+priv fn entry(path: str, page: str, heading: str) -> Entry {
+    Entry { path: path.clone(), page: page.clone(), heading: heading.clone(), text: "", terms: "", words: "" }
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Index {
+    /// Same as `Site.base`.
+    pub base: str = ""
+    pub entries: Vec<Entry> = []
+}
+
+/// Address of the section at `i`.
+pub fn Index.url(ix: Index, i: u64) -> str { "${ix.base}${ix.entries[i].path}" }
+
+priv const EXCERPT: u64 = 150
+
+pub fn Index.build(pages: [Page], base: str = "") -> Index {
+    let out: Vec<Entry> = []
+    for p in pages {
+        let e = entry(p.path(), p.nav, "")
+        e.text = p.description.clone()
+        for b in p.blocks {
+            if b is .Heading { level, id, text } && level <= 3 {
+                out.push(move e)
+                e = entry("${p.path()}#${id}", p.nav, plain(text))
+                add_terms(text, "", mut e.terms)
+            } else {
+                add_block(b, mut e)
+            }
+        }
+        out.push(move e)
+    }
+    for e in mut out { e.text = excerpt(e.text) }
+    Index { base: base.clone(), entries: move out }
+}
+
+priv fn add_block(b: Block, mut e: Entry) {
+    match b {
+        .Para(text) => {
+            if e.text.len() < EXCERPT {
+                if !e.text.is_empty() { e.text.push(" ") }
+                e.text.push(plain(text))
+            }
+            add_terms(text, "", mut e.terms)
+            add_words(plain(text), .All, mut e.words)
+        },
+        .List { items, .. } => {
+            for item in items {
+                for kid in item { add_block(kid, mut e) }
+            }
+        },
+        .Callout { body, .. } => { for kid in body { add_block(kid, mut e) } },
+        .Table { rows, .. } => {
+            for row in rows {
+                for i in 0..row.len() {
+                    add_terms(row[i], if i == 0 { "=" } else { "" }, mut e.terms)
+                    add_words(plain(row[i]), .All, mut e.words)
+                }
+            }
+        },
+        .Code(listings) => { for l in listings { add_words(l.text, .Names, mut e.words) } },
+        _ => (),
+    }
+}
+
+priv fn add_terms(spans: [Inline], mark: str, mut out: str) {
+    for s in spans {
+        match s {
+            .Code(t) => {
+                let name = std.text.ascii_lower_str(t)
+                add_once("${mark}${name} ", mut out)
+                let parts = name.split(".")
+                add_once("${mark}${parts[parts.len() - 1]} ", mut out)
+            },
+            .Strong(kids) | .Em(kids) => add_terms(kids, mark, mut out),
+            .Link { body, .. } => add_terms(body, mark, mut out),
+            _ => (),
+        }
+    }
+}
+
+priv fn add_once(s: str, mut out: str) {
+    if !out.contains(s) { out.push(s) }
+}
+
+/// Examples only add names like `typed_form` and `FromForm`. Their other words would match
+/// everything.
+@derive(Copy)
+priv enum Pick { All, Names }
+
+priv fn add_words(text: str, pick: Pick, mut out: str) {
+    let low = std.text.ascii_lower_str(text)
+    let from: u64 = 0
+    for i in 0..(low.len() + 1) {
+        if i < low.len() && is_word(low.byte(i)) { continue }
+        // Only a whole word is safe to cut out. Between two, `from` can be inside a character.
+        if i >= from + 3 {
+            if pick is .All || is_name(text[from..i]) { add_once(" ${low[from..i]}", mut out) }
+        }
+        from = i + 1
+    }
+}
+
+/// Has an underscore or a capital in the middle.
+priv fn is_name(word: str) -> bool {
+    for i in 1..word.len() {
+        let (before, b) = (word.byte(i - 1), word.byte(i))
+        if b == '_' || (b >= 'A' && b <= 'Z' && before >= 'a' && before <= 'z') { return true }
+    }
+    false
+}
+
+/// Cuts at a word, never inside a character.
+priv fn excerpt(s: str) -> str {
+    if s.len() <= EXCERPT { return s.clone() }
+    let cut = EXCERPT
+    while cut > 0 && s.byte(cut) != ' ' { cut -= 1 }
+    "${s[..cut]}…"
+}
+
+/// Positions of the best `max` matches, best first. Every word of `query` has to match.
+pub fn Index.find(ix: Index, query: str, max: u64) -> Vec<u64> {
+    let words: Vec<str> = []
+    for w in std.text.ascii_lower_str(query).split(" ") {
+        if !w.is_empty() { words.push(w.clone()) }
+    }
+    let best: Vec<(u64, u64)> = []
+    for i in 0..ix.entries.len() {
+        let score = rank(ix.entries[i], words)
+        if score == 0 { continue }
+        let at = best.len()
+        while at > 0 && best[at - 1].0 < score { at -= 1 }
+        if at < max {
+            best.insert(at, (score, i)) ?? ()
+            best.truncate(max)
+        }
+    }
+    let out: Vec<u64> = []
+    for (_, i) in best { out.push(i) }
+    out
+}
+
+/// `hydrate` and `hydration` both become a start they share.
+priv fn stem(w: str) -> str {
+    for end in ["ation", "ing", "ion", "es", "e", "s"] {
+        if w.len() >= end.len() + 4 && w.ends_with(end) { return w[..(w.len() - end.len())].clone() }
+    }
+    w.clone()
+}
+
+/// With no words, only whole pages match, which makes the empty palette a page list.
+priv fn rank(e: Entry, words: [str]) -> u64 {
+    if words.is_empty() { return if e.heading.is_empty() { 1 } else { 0 } }
+    let page = std.text.ascii_lower_str(e.page)
+    let heading = std.text.ascii_lower_str(e.heading)
+    let text = std.text.ascii_lower_str(e.text)
+    let total: u64 = 0
+    for w in words {
+        let here: u64 = 0
+        if e.words.contains(" ${stem(w)}") { here = 1 }
+        if text.contains(w) { here = 2 }
+        if e.terms.contains(w) { here = if e.terms.starts_with(w) { 9 } else { 6 } }
+        if e.terms.contains("=${w}") { here = 12 }
+        if heading.is_empty() && e.path.contains(w) { here = 14 }
+        if page.contains(w) { here = if heading.is_empty() { 20 } else { 4 } }
+        if heading.contains(w) { here = 16 }
+        if page.starts_with(w) && heading.is_empty() { here = 40 }
+        if heading.starts_with(w) { here = 24 }
+        if here == 0 { return 0 }
+        total += here
+    }
+    total
+}
+
+test "find ranks pages, then headings, then text" {
+    let views = parse("views", "---\ntitle: Views\ndescription: Draw HTML.\n---\nUse `View.el`.\n\n## Fields\n\nA field is an input.\n")?
+    let state = parse("state", "---\ntitle: State\ndescription: Views read it.\n---\n\n## Local state\n\nKeep it small.\n")?
+    let ix = Index.build([views, state])
+    assert ix.entries.len() == 4
+    let hits = ix.find("views", 8)
+    assert hits.len() == 3 && ix.url(hits[0]) == "/views/"
+    assert ix.url(ix.find("field", 8)[0]) == "/views/#fields"
+    assert ix.url(ix.find("view.el", 8)[0]) == "/views/"
+    assert ix.find("views nothing", 8).is_empty()
+    assert ix.find("", 8).len() == 2
+}
+
+test "find knows other forms of a word, and the page's address" {
+    let p = parse("deploy", "---\ntitle: Servers\ndescription: d\n---\n\n## Start\n\nOne.\n\nThis is hydration.\n")?
+    let ix = Index.build([p])
+    assert ix.entries[ix.find("hydrate", 8)[0]].heading == "Start"
+    assert ix.url(ix.find("deploy", 8)[0]) == "/deploy/"
+}
+
+test "find knows the names in an example, and not its other words" {
+    let p = parse("views", "---\ntitle: Views\ndescription: d\n---\n\n## Forms\n\nOne…\n\n```blood\nv.typed_form(send) // … FromForm\n```\n")?
+    let ix = Index.build([p])
+    assert ix.url(ix.find("typed_form", 8)[0]) == "/views/#forms"
+    assert ix.url(ix.find("fromform", 8)[0]) == "/views/#forms"
+    assert ix.find("send", 8).is_empty()
+}
+
+test "the folder the docs sit in is part of the address and not of the search" {
+    let p = parse("views", "---\ntitle: Views\ndescription: d\n---\n\n## Fields\n\nOne.\n")?
+    let ix = Index.build([p], "/docs/web")
+    assert ix.url(ix.find("fields", 8)[0]) == "/docs/web/views/#fields"
+    assert ix.find("web", 8).is_empty()
+}
+
+test "find prefers the table that explains a name" {
+    let a = parse("a", "---\ntitle: A\ndescription: d\n---\nCall `run`.\n")?
+    let b = parse("b", "---\ntitle: B\ndescription: d\n---\n\n## Calls\n\n| Call | Use |\n| --- | --- |\n| `run` | Starts it |\n")?
+    let ix = Index.build([a, b])
+    assert ix.url(ix.find("run", 8)[0]) == "/b/#calls"
+}

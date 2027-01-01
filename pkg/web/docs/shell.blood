@@ -1,0 +1,321 @@
+/// The page around the prose: header, sidebar, table of contents and previous/next links.
+namespace web.docs
+
+/// URLs and hooks the build knows and the kit does not.
+pub struct Chrome {
+    /// Drawn at the end of `<body>`, after the content (the search island).
+    pub tail: fn(Site, mut web.View<()>) -> ()
+}
+
+/// Hands `body` the page's `Head`. A `Head` borrows its strings, so it cannot be returned.
+pub fn with_head(site: Site, page: Page, move styles: Vec<str>, body: web.Head -> ()) {
+    let title = if page.slug == "index" {
+        if page.title == site.name { site.name.clone() } else { "${site.name}: ${page.title}" }
+    } else {
+        "${page.title} · ${site.name}"
+    }
+    let canonical = if site.origin.is_empty() { "" } else { "${site.origin}${site.url(page.path())}" }
+    let alt = web.Head.Tag.link("alternate", site.url(page.markdown_path()))
+    let icon = site.url("/favicon.svg")
+    let head = web.Head {
+        title,
+        description: page.description,
+        canonical,
+        icons: web.Icons { svg: icon },
+        color_scheme: "dark light",
+        styles: move styles,
+        more: [web.Head.Tag.attr(move alt, "type", "text/markdown")],
+    }
+    body(head)
+}
+
+/// The whole `<body>` of page `at`.
+pub fn draw_page(site: Site, pages: [Page], at: u64, chrome: Chrome, mut v: web.View<()>) {
+    let page = pages[at]
+    v.link("#docs_content", class: "skip") { v => v.text("Skip to content") }
+    draw_top(site, mut v)
+    v.cls("div", "shell") { v =>
+        draw_sidebar(site, pages, page.slug, mut v)
+        // `slug_of` never makes a `_`, so these ids can't collide with a heading's.
+        v.main(id: "docs_content") { v =>
+            v.el("article") { v =>
+                draw_intro(site, page, mut v)
+                draw_blocks(site, page.blocks, mut v)
+            }
+            draw_pager(site, pages, page.slug, mut v)
+            draw_foot(site, page, mut v)
+        }
+        draw_toc(page, mut v)
+    }
+    let tail = chrome.tail
+    tail(site, mut v)
+}
+
+priv fn draw_top(site: Site, mut v: web.View<()>) {
+    v.header(class: "top") { v =>
+        v.tap_button(.Toggle { target: "docs_nav" }, class: "menu", label: "Toggle navigation") { v => v.text("Menu") }
+        let brand_href = if site.brand_href.is_empty() { site.url("/") } else { site.brand_href.clone() }
+        v.link(brand_href, class: "brand") { v =>
+            v.cls("span", "brand-mark") { _ => () }
+            v.text(site.name)
+        }
+        if !site.sections.is_empty() {
+            v.nav(class: "sections", label: "Docs sections") { v => draw_section_links(site, true, mut v) }
+        }
+        v.el("button", class: "find") { v =>
+            v.attr("type", "button")
+            v.attr("popovertarget", "docs_search")
+            v.cls_text("span", "find-text", "Search docs")
+            v.cls_text("kbd", "", "⌘K")
+        }
+        v.cls("div", "top-links") { v =>
+            if !site.repo.is_empty() { v.link(site.repo, class: "quiet") { v => v.text("GitHub") } }
+            theme_button("light", "Light", mut v)
+            theme_button("dark", "Dark", mut v)
+        }
+    }
+}
+
+priv fn same_section(a: str, b: str) -> bool {
+    let na = a.len()
+    while na > 0 && a.byte(na - 1) == '/' { na -= 1 }
+    let nb = b.len()
+    while nb > 0 && b.byte(nb - 1) == '/' { nb -= 1 }
+    if na != nb { return false }
+    for i in 0..na {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
+priv fn draw_section_link(label: str, href: str, base: str, with_bar: bool, mut v: web.View<()>) {
+    let active = same_section(href, base)
+    v.link(href, class: "quiet") { v =>
+        if active { v.aria(.Current("true")) }
+        v.text(label)
+        if active && with_bar {
+            v.span(class: "section-bar", decorative: true) { _ => () }
+        }
+    }
+}
+
+priv fn draw_section_links(site: Site, with_bar: bool, mut v: web.View<()>) {
+    for (label, href) in site.sections {
+        draw_section_link(label, href, site.base, with_bar, mut v)
+    }
+}
+
+priv fn last_path_segment(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    path[start..end].clone()
+}
+
+priv fn side_bar_class(site: Site) -> str {
+    let raw = if !site.section_id.is_empty() {
+        site.section_id.clone()
+    } else {
+        last_path_segment(site.base)
+    }
+    let id = slug_of(raw)
+    if id.is_empty() { "side-bar" } else { "side-bar side-bar-${id}" }
+}
+
+/// CSS shows only the button for the theme you are not in.
+priv fn theme_button(value: str, label: str, mut v: web.View<()>) {
+    let class = "quiet to-${value}"
+    let title = "Switch to the ${value} theme"
+    v.tap_button(.DocAttr { name: "data-theme", value: value.clone(), remember: true }, class: class, title: title) { v =>
+        v.text(label)
+    }
+}
+
+priv fn page_at(pages: [Page], slug: str) -> Option<u64> {
+    for i in 0..pages.len() {
+        if pages[i].slug == slug { return .Some(i) }
+    }
+    .None
+}
+
+priv fn draw_sidebar(site: Site, pages: [Page], current: str, mut v: web.View<()>) {
+    // `hidden` collapses it on phones; the desktop stylesheet shows it regardless.
+    v.nav(id: "docs_nav", class: "side", label: "Documentation", hidden: true) { v =>
+        if !site.parent.is_empty() {
+            v.link("/", class: "side-back") { v => v.text("← ${site.parent}") }
+        }
+        if !site.sections.is_empty() {
+            // Omit `.section-bar` in the mobile duplicate so `view-transition-name` stays unique.
+            v.div(class: "side-sections", role: "group", label: "Docs sections") { v => draw_section_links(site, false, mut v) }
+        }
+        let bar_class = side_bar_class(site)
+        for g in site.groups {
+            v.cls("section", "side-group") { v =>
+                v.cls_text("p", "side-title", g.title)
+                v.ul { v =>
+                    for slug in g.slugs {
+                        if page_at(pages, slug) is .Some(i) {
+                            v.li { v =>
+                                v.link(site.url(pages[i].path())) { v =>
+                                    let active = slug == current
+                                    if active { v.aria(.Current("page")) }
+                                    v.text(pages[i].nav)
+                                    if active {
+                                        v.span(class: bar_class, decorative: true) { _ => () }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn group_of(site: Site, slug: str) -> str {
+    for g in site.groups {
+        if g.slugs.any({ s => s == slug }) { return g.title.clone() }
+    }
+    ""
+}
+
+priv fn draw_intro(site: Site, page: Page, mut v: web.View<()>) {
+    let group = group_of(site, page.slug)
+    if !group.is_empty() {
+        v.nav(class: "crumbs", label: "Breadcrumb") { v =>
+            v.link(site.url("/")) { v => v.text("Docs") }
+            v.cls_text("span", "sep", "/")
+            v.span { v => v.text(group) }
+        }
+    }
+    v.h1 { v => v.text(page.title) }
+    v.cls_text("p", "lede", page.description)
+}
+
+priv fn draw_toc(page: Page, mut v: web.View<()>) {
+    let heads = page.headings()
+    v.aside(class: "toc") { v =>
+        if heads.len() < 2 { return }
+        v.nav(label: "On this page") { v =>
+            v.cls_text("p", "side-title", "On this page")
+            v.ul { v =>
+                for (level, id, text) in heads {
+                    v.li(class: if level == 3 { "sub" } else { "" }) { v =>
+                        v.link("#${id}") { v => v.text(text) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_pager(site: Site, pages: [Page], current: str, mut v: web.View<()>) {
+    let order: Vec<str> = []
+    for g in site.groups {
+        for s in g.slugs { order.push(s.clone()) }
+    }
+    let here: u64 = for i in 0..order.len() {
+        if order[i] == current { break i }
+    } else { return }
+    v.nav(class: "pager", label: "Previous and next page") { v =>
+        if here > 0 { pager_link(site, pages, order[here - 1], "Previous", "prev", mut v) }
+        if here + 1 < order.len() { pager_link(site, pages, order[here + 1], "Next", "next", mut v) }
+    }
+}
+
+priv fn pager_link(
+    site: Site, pages: [Page], slug: str, label: str, class: str, mut v: web.View<()>,
+) {
+    if page_at(pages, slug) is .Some(i) {
+        v.link(site.url(pages[i].path()), class: class) { v =>
+            v.cls_text("span", "pager-label", label)
+            v.cls_text("span", "pager-title", pages[i].nav)
+        }
+    }
+}
+
+priv fn draw_foot(site: Site, page: Page, mut v: web.View<()>) {
+    v.footer(class: "foot") { v =>
+        v.link(site.url(page.markdown_path())) { v => v.text("This page as Markdown") }
+        v.link(site.url("/llms.txt")) { v => v.text("llms.txt") }
+        if !site.repo.is_empty() { v.link(site.repo) { v => v.text("Source") } }
+    }
+}
+
+priv fn noop_figure(_s: Site, _f: Figure, mut _v: web.View<()>) {}
+priv fn noop_tail(_s: Site, mut _v: web.View<()>) {}
+
+test "sections switcher is omitted when empty and marks matching base" {
+    let page = parse("index", "---\ntitle: Home\ndescription: Hi.\n---\n\nHello.\n")?
+    let plain = Site { name: "Web", base: "/docs/web", figure: noop_figure }
+    let html_plain = web.render_html { v => draw_page(plain, [page.clone()], 0, Chrome { tail: noop_tail }, mut v) }
+    assert !html_plain.contains("Docs sections")
+
+    let with_secs = Site {
+        name: "Web",
+        base: "/docs/web",
+        sections: [("Blood", "/docs/"), ("Web", "/docs/web/"), ("UI", "/docs/ui/")],
+        figure: noop_figure,
+    }
+    let html = web.render_html { v => draw_page(with_secs, [page.clone()], 0, Chrome { tail: noop_tail }, mut v) }
+    assert html.contains("aria-label=\"Docs sections\"")
+    assert html.contains("href=\"/docs/web/\"")
+    assert html.contains("aria-current=\"true\"")
+    assert html.contains("href=\"/docs/ui/\"")
+
+    let root_brand = Site { name: "Blood", base: "/docs/web", brand_href: "/", figure: noop_figure }
+    let html_brand = web.render_html { v => draw_page(root_brand, [page.clone()], 0, Chrome { tail: noop_tail }, mut v) }
+    assert html_brand.contains("class=\"brand\"")
+    assert html_brand.contains("href=\"/\"")
+
+    let same = parse("index", "---\ntitle: Blood\ndescription: Hi.\n---\n\nHello.\n")?
+    let got_title = ""
+    with_head(root_brand, same, []) { h => got_title = h.title.to_owned() }
+    assert got_title == "Blood"
+}
+
+test "active-bar indicator spans are emitted once for view transitions" {
+    let home = parse("index", "---\ntitle: Home\ndescription: Hi.\n---\n\nHello.\n")?
+    let guide = parse("guide", "---\ntitle: Guide\ndescription: Go.\n---\n\nWorld.\n")?
+    let pages = [home, guide]
+    let groups: Vec<Group> = [Group { title: "Start", slugs: ["index", "guide"] }]
+
+    let web_site = Site {
+        name: "Web",
+        base: "/docs/web",
+        sections: [("Blood", "/docs/"), ("Web", "/docs/web/"), ("UI", "/docs/ui/")],
+        groups: groups.clone(),
+        figure: noop_figure,
+    }
+    let html = web.render_html { v => draw_page(web_site, pages, 0, Chrome { tail: noop_tail }, mut v) }
+    assert html.contains("Web<span class=\"section-bar\" aria-hidden=\"true\"></span></a>")
+    assert !html.contains("Blood<span class=\"section-bar\"")
+    assert !html.contains("UI<span class=\"section-bar\"")
+    // Exactly one `.section-bar` in the whole document (not duplicated in `.side-sections`).
+    assert html.split("section-bar").len() == 2u64
+    let side_parts = html.split("class=\"side-sections\"")
+    assert side_parts.len() == 2u64
+    assert !side_parts[1u64].contains("section-bar")
+
+    assert html.contains("Home<span class=\"side-bar side-bar-web\" aria-hidden=\"true\"></span></a>")
+    assert !html.contains("Guide<span class=\"side-bar")
+    assert html.split("class=\"side-bar").len() == 2u64
+
+    let trailing = Site { name: "Web", base: "/docs/ui/", groups: groups.clone(), figure: noop_figure }
+    let html_ui = web.render_html { v => draw_page(trailing, pages, 1, Chrome { tail: noop_tail }, mut v) }
+    assert html_ui.contains("Guide<span class=\"side-bar side-bar-ui\" aria-hidden=\"true\"></span></a>")
+
+    let root = Site { name: "Docs", base: "", groups: groups.clone(), figure: noop_figure }
+    let html_root = web.render_html { v => draw_page(root, pages, 0, Chrome { tail: noop_tail }, mut v) }
+    assert html_root.contains("Home<span class=\"side-bar\" aria-hidden=\"true\"></span></a>")
+
+    let custom = Site { name: "Blood", base: "/docs", section_id: "lang", groups: groups.clone(), figure: noop_figure }
+    let html_custom = web.render_html { v => draw_page(custom, pages, 0, Chrome { tail: noop_tail }, mut v) }
+    assert html_custom.contains("Home<span class=\"side-bar side-bar-lang\" aria-hidden=\"true\"></span></a>")
+
+    let dirty = Site { name: "Blood", base: "/docs", section_id: "Std_Lib!", groups: groups, figure: noop_figure }
+    let html_dirty = web.render_html { v => draw_page(dirty, pages, 0, Chrome { tail: noop_tail }, mut v) }
+    assert html_dirty.contains("Home<span class=\"side-bar side-bar-std-lib\" aria-hidden=\"true\"></span></a>")
+}

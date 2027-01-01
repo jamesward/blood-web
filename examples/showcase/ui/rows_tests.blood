@@ -1,0 +1,86 @@
+namespace showcase.ui
+
+priv fn press(mut s: RowsLab, msg: RowsMsg) -> Patch {
+    let c = web.Cmds.new<RowsMsg>()
+    rows_on(mut s, msg, mut c)
+    assert s.patch.whole
+    s.patch.clone()
+}
+
+/// A pointer over the middle of the row at `at`, on a board of 400 by 250 pixels.
+priv fn over(at: u64) -> web.PointerEvent {
+    let (x, y) = ((at % 40u64).to_f32() * 10.0 + 5.0, (at / 40u64).to_f32() * 10.0 + 5.0)
+    web.PointerEvent { buttons: 1u16, local_x: x, local_y: y, width: 400.0, height: 250.0 }
+}
+
+test "changing one of a thousand elements is one operation in 45 bytes" {
+    let s = rows_init(())
+    assert s.patch.whole && s.patch.total == 45u64 && s.patch.count == 1u32
+    let p = press(mut s, .One)
+    assert p.total == 45u64 && p.ops.len() == 1u64 && p.ops[0u64].code == web.internal.OP_SET_ATTR
+    assert p.ops[0u64].text.ends_with("class=\"is-done\"")
+}
+
+test "every button's patch decodes to the last byte and touches only what changed" {
+    let s = rows_init(())
+    assert press(mut s, .Tenth).count == 100u32
+    let swap = press(mut s, .Swap)
+    assert swap.count == 2u32
+    for i in 0..swap.ops.len() { assert swap.ops[i].code == web.internal.OP_INSERT_BEFORE }
+    let lit: u32 = 0u32
+    for i in 0..ROWS { if s.rows.done[i] { lit += 1u32 } }
+    assert press(mut s, .Clear).count == lit
+    let p = press(mut s, .Tenth)
+    let covered: u64 = 0u64
+    for i in 0..p.fields.len() {
+        assert p.fields[i].at == covered
+        covered += p.fields[i].len
+    }
+    assert covered == p.total
+}
+
+test "a drag changes each row it crosses once, and the click that ends it changes nothing" {
+    let s = rows_init(())
+    let _ = press(mut s, .Clear)
+    let c = web.Cmds.new<RowsMsg>()
+    let path: [u64; 5] = [41u64, 41u64, 42u64, 47u64, 47u64]
+    rows_on(mut s, .Down, mut c)
+    for i in 0..5u64 { rows_on(mut s, .Drag(over(path[i])), mut c) }
+    // The jump from 42 to 47 fills in the rows between them.
+    assert s.patch.count == 5u32
+    rows_on(mut s, .Click(over(47u64)), mut c)
+    for i in 0..ROWS { assert s.rows.done[i] == (i >= 41u64 && i <= 47u64) }
+    rows_on(mut s, .Down, mut c)
+    rows_on(mut s, .Click(over(999u64)), mut c)
+    assert s.rows.done[999u64]
+}
+
+test "a steep stroke changes one row on each line it crosses" {
+    let s = rows_init(())
+    let _ = press(mut s, .Clear)
+    let c = web.Cmds.new<RowsMsg>()
+    rows_on(mut s, .Down, mut c)
+    rows_on(mut s, .Drag(over(5u64)), mut c)
+    rows_on(mut s, .Drag(over(9u64 * 40u64 + 2u64)), mut c)
+    for line in 0..10u64 {
+        let n: u32 = 0u32
+        for x in 0..40u64 { if s.rows.done[line * 40u64 + x] { n += 1u32 } }
+        assert n == 1u32
+    }
+    assert grouped(45u64) == "45" && grouped(2282u64) == "2,282" && grouped(21_007u64) == "21,007"
+}
+
+test "server HTML for a thousand elements has no comment markers" {
+    let t = web.TestApp.new(rows_app(), ())?
+    let html = t.render_html()
+    assert html.split("<i").len() == 1001u64
+    assert !html.contains("<!--")
+    assert html.contains("1 DOM edit. 999 elements untouched. 0 network requests.")
+}
+
+test "a short or foreign frame is reported as undecoded" {
+    assert !Patch.decode([]).whole
+    assert !Patch.decode(Vec.filled<u8>(40u64, 7u8)).whole
+    let s = rows_init(())
+    for cut in 0..s.bytes.len() { assert !Patch.decode(s.bytes.view_of()[0u64..cut]).whole }
+}

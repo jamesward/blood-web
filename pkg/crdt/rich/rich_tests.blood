@@ -1,0 +1,452 @@
+/// Tests for `crdt.rich`: Peritext mark expansion, overlapping marks/unmarks, 3-peer
+/// 6-permutation convergence, `\n`-anchored blocks, `BCRR` v1 codec, and `std.Storable`.
+namespace crdt.rich
+
+priv fn assert_storable<T: std.Storable>(_x: T) {}
+
+priv fn block_summary(d: RichDoc) -> Vec<(u32, u32, BlockKind, Vec<StyledSpan>)> {
+    let bs: Vec<Block> = d.blocks()
+    let out: Vec<(u32, u32, BlockKind, Vec<StyledSpan>)> = Vec.with_capacity<(u32, u32, BlockKind, Vec<StyledSpan>)>(bs.len())
+    for i: u64 in 0..bs.len() {
+        let b: Block = bs[i].clone()
+        out.push((b.start, b.end, b.kind, move b.spans))
+    }
+    out
+}
+
+priv fn recompute_crc(mut buf: Vec<u8>) {
+    let pe: u64 = buf.len() - 4
+    let crc: u32 = std.hash.crc32(buf[0..pe])
+    buf.set(pe, (crc & 0xff).to_u8()) ?? ()
+    buf.set(pe + 1, ((crc >> 8) & 0xff).to_u8()) ?? ()
+    buf.set(pe + 2, ((crc >> 16) & 0xff).to_u8()) ?? ()
+    buf.set(pe + 3, ((crc >> 24) & 0xff).to_u8()) ?? ()
+}
+
+test "rich_storable_and_empty_doc" {
+    let d: RichDoc = RichDoc.new()
+    let v: RichVersion = d.version()
+    assert_storable(d)
+    assert_storable(v)
+    assert(d.to_string() == "")
+    assert(d.spans().is_empty())
+    let bs: Vec<Block> = d.blocks()
+    assert(bs.len() == 1)
+    assert(bs[0].kind == .Paragraph && bs[0].start == 0 && bs[0].end == 0 && bs[0].spans.is_empty())
+    assert(bs[0].anchor.is_start())
+}
+
+test "rich_peritext_expand_modes_and_boundary_inserts" {
+    // Base: "aa bb cc" (bb is [3, 5))
+    let base: RichDoc = RichDoc.new()
+    let a0: u32 = base.get_or_create_agent("alice")
+    assert(base.insert(a0, 0, "aa bb cc").is_ok())
+
+    // Expand.After (bold default): typing at end expands, typing at start does not.
+    let d_bold: RichDoc = base.fork()
+    assert(d_bold.format(a0, 3, 5, .Bold, .Bool(true)).is_ok())
+    assert(d_bold.insert(a0, 5, "!").is_ok()) // after bb -> bold
+    assert(d_bold.insert(a0, 3, "?").is_ok()) // before bb -> plain
+    assert(d_bold.to_string() == "aa ?bb! cc")
+    let sb: Vec<StyledSpan> = d_bold.spans()
+    assert(sb.len() == 3)
+    assert(sb[0].text == "aa ?" && !sb[0].style.bold)
+    assert(sb[1].text == "bb!" && sb[1].style.bold)
+    assert(sb[2].text == " cc" && !sb[2].style.bold)
+
+    // Expand.Neither (link default): typing at either boundary does NOT expand.
+    let d_link: RichDoc = base.fork()
+    assert(d_link.format(a0, 3, 5, .Link, .Str("https://example.com")).is_ok())
+    assert(d_link.insert(a0, 5, "!").is_ok())
+    assert(d_link.insert(a0, 3, "?").is_ok())
+    let sl: Vec<StyledSpan> = d_link.spans()
+    assert(sl.len() == 3)
+    assert(sl[0].text == "aa ?" && sl[0].style.link.is_none())
+    assert(sl[1].text == "bb" && sl[1].style.link == .Some("https://example.com"))
+    assert(sl[2].text == "! cc" && sl[2].style.link.is_none())
+
+    // Expand.Before: typing at start expands, typing at end does not.
+    let d_bef: RichDoc = base.fork()
+    assert(d_bef.mark(a0, 3, 5, .Italic, .Bool(true), .Before).is_ok())
+    assert(d_bef.insert(a0, 5, "!").is_ok())
+    assert(d_bef.insert(a0, 3, "?").is_ok())
+    let sbf: Vec<StyledSpan> = d_bef.spans()
+    assert(sbf.len() == 3)
+    assert(sbf[0].text == "aa " && !sbf[0].style.italic)
+    assert(sbf[1].text == "?bb" && sbf[1].style.italic)
+    assert(sbf[2].text == "! cc" && !sbf[2].style.italic)
+
+    // Expand.Both: typing at both boundaries expands.
+    let d_both: RichDoc = base.fork()
+    assert(d_both.mark(a0, 3, 5, .Strike, .Bool(true), .Both).is_ok())
+    assert(d_both.insert(a0, 5, "!").is_ok())
+    assert(d_both.insert(a0, 3, "?").is_ok())
+    let sbo: Vec<StyledSpan> = d_both.spans()
+    assert(sbo.len() == 3)
+    assert(sbo[0].text == "aa " && !sbo[0].style.strike)
+    assert(sbo[1].text == "?bb!" && sbo[1].style.strike)
+    assert(sbo[2].text == " cc" && !sbo[2].style.strike)
+}
+
+test "rich_overlapping_bold_unbold_and_comments" {
+    let d: RichDoc = RichDoc.new()
+    let a: u32 = d.get_or_create_agent("alice")
+    assert(d.insert(a, 0, "0123456789").is_ok())
+
+    // Two overlapping bold marks merge into a single contiguous span.
+    assert(d.format(a, 0, 6, .Bold, .Bool(true)).is_ok())
+    assert(d.format(a, 4, 10, .Bold, .Bool(true)).is_ok())
+    let s1: Vec<StyledSpan> = d.spans()
+    assert(s1.len() == 1 && s1[0].text == "0123456789" && s1[0].style.bold)
+
+    // Unbold middle [3, 6) -> 3 spans.
+    assert(d.unmark(a, 3, 6, .Bold, .Neither).is_ok())
+    let s2: Vec<StyledSpan> = d.spans()
+    assert(s2.len() == 3)
+    assert(s2[0].text == "012" && s2[0].style.bold)
+    assert(s2[1].text == "345" && !s2[1].style.bold)
+    assert(s2[2].text == "6789" && s2[2].style.bold)
+
+    // Overlapping keyed comments coexist and stay sorted by key.
+    assert(d.mark_keyed(a, 1, 5, .Comment, "c2", .Str("second"), .Neither).is_ok())
+    assert(d.mark_keyed(a, 2, 4, .Comment, "c1", .Str("first"), .Neither).is_ok())
+    let s3: Vec<StyledSpan> = d.spans()
+    let found_both: bool = false
+    for i: u64 in 0..s3.len() {
+        if s3[i].start == 2 && s3[i].end == 3 {
+            assert(s3[i].style.comments.len() == 2)
+            assert(s3[i].style.comments[0].key == "c1")
+            assert(s3[i].style.comments[1].key == "c2")
+            found_both = true
+        }
+    }
+    assert(found_both)
+
+    // Clearing one comment leaves the other intact.
+    assert(d.unmark_keyed(a, 2, 4, .Comment, "c1", .Neither).is_ok())
+    let s4: Vec<StyledSpan> = d.spans()
+    for i: u64 in 0..s4.len() {
+        for j: u64 in 0..s4[i].style.comments.len() {
+            assert(s4[i].style.comments[j].key != "c1")
+        }
+    }
+
+    // Invalid ranges rejected.
+    assert(d.format(a, 5, 5, .Bold, .Bool(true)) is .Err(.InvalidPosition))
+    assert(d.format(a, 6, 4, .Bold, .Bool(true)) is .Err(.InvalidPosition))
+    assert(d.format(a, 0, 11, .Bold, .Bool(true)) is .Err(.InvalidPosition))
+    assert(d.format(99, 0, 1, .Bold, .Bool(true)) is .Err(.InvalidAgent))
+}
+
+test "rich_three_peer_six_permutation_convergence" {
+    // Base document: "Title\nhello world 🦀\nitem"
+    let base: RichDoc = RichDoc.new()
+    let a_init: u32 = base.get_or_create_agent("alice")
+    assert(base.insert(a_init, 0, "Title\nhello world 🦀\nitem").is_ok())
+    let base_snap: Vec<u8> = base.encode()
+    let base_ver: RichVersion = base.version()
+
+    // Peer 0 ("alice"): bolds "hello" (Expand.After), links "world" to alice.example, sets block 0 = Heading(1), block 2 = Todo(false).
+    let .Ok(p0) = RichDoc.decode(base_snap.view_of()) else { assert(false); return }
+    let id0: u32 = p0.get_or_create_agent("alice")
+    assert(p0.format(id0, 6, 11, .Bold, .Bool(true)).is_ok())
+    assert(p0.format(id0, 12, 17, .Link, .Str("https://alice.example")).is_ok())
+    assert(p0.set_block_by_index(id0, 0, .Heading(1)).is_ok())
+    assert(p0.set_block_by_index(id0, 2, .Todo { checked: false }).is_ok())
+
+    // Peer 1 ("bob"): concurrently inserts "!" right after "hello" (pos 11, inside bold Expand.After),
+    // inserts "?" right after "world" (pos 18, outside link Expand.Neither), links "world" to bob.example,
+    // and sets block 0 = Heading(2) at the exact same lamport=2 as alice? Let's make lamport=0 tie!
+    let .Ok(p1) = RichDoc.decode(base_snap.view_of()) else { assert(false); return }
+    let id1: u32 = p1.get_or_create_agent("bob")
+    assert(p1.format(id1, 6, 11, .Italic, .Bool(true)).is_ok()) // lamport 0
+    assert(p1.format(id1, 12, 17, .Link, .Str("https://bob.example")).is_ok()) // lamport 1 (ties alice!)
+    assert(p1.set_block_by_index(id1, 0, .Heading(2)).is_ok()) // lamport 2 (ties alice!)
+    assert(p1.insert(id1, 17, "?").is_ok())
+    assert(p1.insert(id1, 11, "!").is_ok())
+
+    // Peer 2 ("carol"): concurrently inserts "X" before "hello" (pos 6, outside bold & italic),
+    // links "world" to carol.example (lamport 1 — "carol" > "bob" > "alice" must win!),
+    // sets block 0 = Quote (lamport 2 — "carol" must win!), and sets block 2 = Todo(true).
+    let .Ok(p2) = RichDoc.decode(base_snap.view_of()) else { assert(false); return }
+    let id2: u32 = p2.get_or_create_agent("carol")
+    assert(p2.format(id2, 12, 17, .Color, .Str("#ff0")).is_ok()) // lamport 0
+    assert(p2.format(id2, 12, 17, .Link, .Str("https://carol.example")).is_ok()) // lamport 1 (ties!)
+    assert(p2.set_block_by_index(id2, 0, .Quote).is_ok()) // lamport 2 (ties!)
+    assert(p2.set_block_by_index(id2, 2, .Todo { checked: true }).is_ok()) // lamport 3 (ties alice!)
+    assert(p2.insert(id2, 6, "X").is_ok())
+
+    let .Ok(d0) = p0.encode_since(base_ver) else { assert(false); return }
+    let .Ok(d1) = p1.encode_since(base_ver) else { assert(false); return }
+    let .Ok(d2) = p2.encode_since(base_ver) else { assert(false); return }
+    let deltas: [Vec<u8>; 3] = [move d0, move d1, move d2]
+
+    // Test all 6 merge permutations on fresh replicas (different local agent registration orders!).
+    let perms: [[u64; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ]
+    let expected_text: str = ""
+    let expected_spans: Vec<StyledSpan> = Vec.new<StyledSpan>()
+    let expected_blocks: Vec<(u32, u32, BlockKind, Vec<StyledSpan>)> = Vec.new<(u32, u32, BlockKind, Vec<StyledSpan>)>()
+    for pi: u64 in 0..6 {
+        let .Ok(r) = RichDoc.decode(base_snap.view_of()) else { assert(false); return }
+        for k: u64 in 0..3 {
+            let di: u64 = perms[pi][k]
+            assert(r.merge_bytes(deltas[di].view_of()).is_ok())
+        }
+        // Idempotent re-merge must not change anything.
+        assert(r.merge_bytes(deltas[0].view_of()).is_ok())
+        let txt: str = r.to_string()
+        let sp: Vec<StyledSpan> = r.spans()
+        let bl: Vec<(u32, u32, BlockKind, Vec<StyledSpan>)> = block_summary(r)
+        if pi == 0 {
+            assert(txt == "Title\nXhello! world? 🦀\nitem")
+            assert(bl.len() == 3)
+            // "carol" > "bob" > "alice" wins both block ties.
+            assert(bl[0].2 == .Quote)
+            assert(bl[1].2 == .Paragraph)
+            assert(bl[2].2 == .Todo { checked: true })
+            // Verify "X" is plain, "hello!" is bold+italic, "world" has carol's link, "?" has no link.
+            let b1s: [StyledSpan] = bl[1].3.view_of()
+            assert(b1s[0].text == "X" && b1s[0].style.is_plain())
+            assert(b1s[1].text == "hello!" && b1s[1].style.bold && b1s[1].style.italic)
+            assert(b1s[2].text == " " && b1s[2].style.is_plain())
+            assert(b1s[3].text == "world" && b1s[3].style.link == .Some("https://carol.example") && b1s[3].style.color == .Some("#ff0"))
+            // "?" is outside Link (Expand.Neither) and inside Color (Expand.After)!
+            assert(b1s[4].text == "?" && b1s[4].style.link.is_none() && b1s[4].style.color == .Some("#ff0"))
+            assert(b1s[5].text == " 🦀" && b1s[5].style.is_plain())
+            expected_text = move txt
+            expected_spans = move sp
+            expected_blocks = move bl
+        } else {
+            assert(txt == expected_text)
+            assert(sp == expected_spans)
+            assert(bl == expected_blocks)
+        }
+    }
+}
+
+test "rich_deleted_boundary_anchor_convergence" {
+    // Classic Peritext case: "a[bc]d" with bold (Expand.After -> end = Before(d)).
+    // Alice deletes 'd'; Bob concurrently inserts 'x' before 'd' and 'y' after 'd'.
+    let a: RichDoc = RichDoc.new()
+    let aa: u32 = a.get_or_create_agent("alice")
+    assert(a.insert(aa, 0, "abcd").is_ok())
+    assert(a.format(aa, 1, 3, .Bold, .Bool(true)).is_ok())
+
+    let b: RichDoc = a.fork()
+    let bb: u32 = b.get_or_create_agent("bob")
+
+    assert(a.delete(aa, 3, 1).is_ok())
+    assert(b.insert(bb, 3, "x").is_ok())
+    assert(b.insert(bb, 5, "y").is_ok())
+
+    let ea: Vec<u8> = a.encode()
+    let eb: Vec<u8> = b.encode()
+    assert(a.merge_bytes(eb.view_of()).is_ok())
+    assert(b.merge_bytes(ea.view_of()).is_ok())
+
+    assert(a.to_string() == "abcxy")
+    assert(b.to_string() == "abcxy")
+    assert(a.spans() == b.spans())
+    let sp: Vec<StyledSpan> = a.spans()
+    assert(sp.len() == 3)
+    assert(sp[0].text == "a" && !sp[0].style.bold)
+    assert(sp[1].text == "bcx" && sp[1].style.bold)
+    assert(sp[2].text == "y" && !sp[2].style.bold)
+}
+
+test "rich_blocks_all_kinds_and_newline_merge" {
+    let d: RichDoc = RichDoc.new()
+    let a: u32 = d.get_or_create_agent("alice")
+    assert(d.insert(a, 0, "h\nb\no\nq\nc\nt0\nt1\n").is_ok())
+    assert(d.set_block(a, 0, .Heading(3)).is_ok())
+    assert(d.set_block_by_index(a, 1, .BulletItem).is_ok())
+    assert(d.set_block_by_index(a, 2, .OrderedItem).is_ok())
+    assert(d.set_block_by_index(a, 3, .Quote).is_ok())
+    assert(d.set_block_by_index(a, 4, .CodeBlock).is_ok())
+    assert(d.set_block_by_index(a, 5, .Todo { checked: false }).is_ok())
+    assert(d.set_block_by_index(a, 6, .Todo { checked: true }).is_ok())
+    // Invalid heading levels rejected.
+    assert(d.set_block(a, 0, .Heading(0)) is .Err(.InvalidOp))
+    assert(d.set_block(a, 0, .Heading(7)) is .Err(.InvalidOp))
+    assert(d.set_block_by_index(a, 99, .Paragraph) is .Err(.InvalidPosition))
+
+    let snap: Vec<u8> = d.encode()
+    let .Ok(d2) = RichDoc.decode(snap.view_of()) else { assert(false); return }
+    let bs: Vec<Block> = d2.blocks()
+    assert(bs.len() == 8) // trailing '\n' creates empty block 7
+    assert(bs[0].kind == .Heading(3))
+    assert(bs[1].kind == .BulletItem)
+    assert(bs[2].kind == .OrderedItem)
+    assert(bs[3].kind == .Quote)
+    assert(bs[4].kind == .CodeBlock)
+    assert(bs[5].kind == .Todo { checked: false })
+    assert(bs[6].kind == .Todo { checked: true })
+    assert(bs[7].kind == .Paragraph && bs[7].spans.is_empty())
+
+    // Deleting the first '\n' merges block 1 into block 0 (keeps Heading(3)).
+    assert(d2.delete(d2.get_or_create_agent("alice"), 1, 1).is_ok())
+    let bs2: Vec<Block> = d2.blocks()
+    assert(bs2.len() == 7)
+    assert(bs2[0].kind == .Heading(3) && bs2[0].spans[0].text == "hb")
+    assert(bs2[1].kind == .OrderedItem)
+}
+
+test "rich_bcrr_delta_sync_and_corrupt_rejection" {
+    let a: RichDoc = RichDoc.new()
+    let aa: u32 = a.get_or_create_agent("alice")
+    assert(a.insert(aa, 0, "hello world").is_ok())
+    assert(a.format(aa, 0, 5, .Bold, .Bool(true)).is_ok())
+    assert(a.set_block(aa, 0, .Heading(1)).is_ok())
+
+    let b: RichDoc = a.fork()
+    let bv: RichVersion = b.version()
+    let bv_enc: Vec<u8> = bv.encode()
+    let .Ok(bv_dec) = RichVersion.decode(bv_enc.view_of()) else { assert(false); return }
+    assert(bv_dec == bv)
+
+    // No-op delta when already synced is tiny (14 bytes: 6 hdr + 4 zero ulebs + 4 crc).
+    let .Ok(empty_delta) = a.encode_since(bv_dec) else { assert(false); return }
+    assert(empty_delta.len() == 14)
+
+    // Mark-only delta has 0 embedded BCRD bytes and updates Bob cleanly.
+    assert(a.format(aa, 6, 11, .Code, .Bool(true)).is_ok())
+    let .Ok(mark_delta) = a.encode_since(bv) else { assert(false); return }
+    assert(mark_delta.len() < a.encode().len())
+    let .Ok(patches) = b.merge_bytes_with_patches(mark_delta.view_of()) else { assert(false); return }
+    assert(patches.is_empty())
+    assert(b.spans() == a.spans())
+
+    // Corrupt payloads rejected with atomic rollback on `b`.
+    let snap: Vec<u8> = a.encode()
+    let before_spans: Vec<StyledSpan> = b.spans()
+    let before_marks: u64 = b.mark_count()
+
+    // Truncated
+    assert(RichDoc.decode(snap[0..5]) is .Err(.UnexpectedEof))
+    // Bad magic
+    let bad_magic: Vec<u8> = snap.clone()
+    bad_magic.set(3, 0x44) ?? () // "BCRD" instead of "BCRR"
+    assert(RichDoc.decode(bad_magic.view_of()) is .Err(.InvalidMagic))
+    // Bad version / flags
+    let bad_ver: Vec<u8> = snap.clone()
+    bad_ver.set(4, 2) ?? ()
+    assert(RichDoc.decode(bad_ver.view_of()) is .Err(.UnsupportedVersion))
+    let bad_flags: Vec<u8> = snap.clone()
+    bad_flags.set(5, 1) ?? ()
+    assert(RichDoc.decode(bad_flags.view_of()) is .Err(.UnsupportedVersion))
+    // Bad CRC
+    let bad_crc: Vec<u8> = snap.clone()
+    let last: u64 = bad_crc.len() - 1
+    bad_crc.set(last, bad_crc[last] ^ 1) ?? ()
+    assert(b.merge_bytes(bad_crc.view_of()) is .Err(.InvalidChecksum))
+    // Trailing byte (with valid recomputed CRC!)
+    let trail: Vec<u8> = Vec.with_capacity<u8>(snap.len() + 1)
+    trail.push_bytes(snap[0..(snap.len() - 4)])
+    trail.push(0x00)
+    trail.push_bytes([0u8, 0u8, 0u8, 0u8])
+    recompute_crc(mut trail)
+    assert(b.merge_bytes(trail.view_of()) is .Err(.TrailingBytes))
+    // Corrupt embedded BCRD inside a valid-CRC BCRR frame must roll back atomically.
+    let bad_inner: Vec<u8> = snap.clone()
+    bad_inner.set(7, 0x00) ?? () // corrupt 'B' of embedded BCRD magic
+    recompute_crc(mut bad_inner)
+    assert(b.merge_bytes(bad_inner.view_of()) is .Err(.InvalidMagic))
+
+    // Conflicting metadata op (same agent + seq, different kind) rejected atomically.
+    let fork1: RichDoc = b.fork()
+    let fork2: RichDoc = b.fork()
+    let f1a: u32 = fork1.get_or_create_agent("alice")
+    let f2a: u32 = fork2.get_or_create_agent("alice")
+    assert(fork1.format(f1a, 0, 5, .Italic, .Bool(true)).is_ok())
+    assert(fork2.format(f2a, 0, 5, .Strike, .Bool(true)).is_ok())
+    let f2_bytes: Vec<u8> = fork2.encode()
+    let f1_before: Vec<StyledSpan> = fork1.spans()
+    assert(fork1.merge_bytes(f2_bytes.view_of()) is .Err(.ConflictingOp))
+    assert(fork1.spans() == f1_before)
+
+    assert(b.spans() == before_spans)
+    assert(b.mark_count() == before_marks)
+}
+
+priv fn make_raw_bcrr(agents: [str], marks: [Mark], blocks: [BlockOp]) -> Vec<u8> {
+    let out: Vec<u8> = [BCRR_MAGIC_0, BCRR_MAGIC_1, BCRR_MAGIC_2, BCRR_MAGIC_3, BCRR_VERSION, 0u8]
+    write_u32_leb(mut out, 0u32) // empty embedded BCRD
+    write_u32_leb(mut out, agents.len().to_u32())
+    for i: u64 in 0..agents.len() { write_str(mut out, agents[i]) }
+    let rv: [u32] = [0u32, 1u32]
+    write_u32_leb(mut out, marks.len().to_u32())
+    for i: u64 in 0..marks.len() {
+        let m: Mark = marks[i].clone()
+        write_u64_leb(mut out, m.id.lamport)
+        write_u32_leb(mut out, m.id.agent)
+        write_u32_leb(mut out, m.id.seq)
+        write_anchor(mut out, m.start, rv)
+        write_anchor(mut out, m.end, rv)
+        out.push(m.kind.to_tag())
+        write_str(mut out, m.key)
+        write_mark_value(mut out, m.value)
+    }
+    write_u32_leb(mut out, blocks.len().to_u32())
+    for i: u64 in 0..blocks.len() {
+        let b: BlockOp = blocks[i]
+        write_u64_leb(mut out, b.id.lamport)
+        write_u32_leb(mut out, b.id.agent)
+        write_u32_leb(mut out, b.id.seq)
+        write_anchor(mut out, b.anchor, rv)
+        write_block_kind(mut out, b.kind)
+    }
+    out.push_bytes([0u8, 0u8, 0u8, 0u8])
+    recompute_crc(mut out)
+    out
+}
+
+test "decode_bcrr deduplicates identical ops and rejects duplicate agents and conflicts" {
+    let dup_agent: Vec<u8> = make_raw_bcrr(["alice", "alice"], [], [])
+    assert(decode_bcrr(dup_agent.view_of()) is .Err(.DuplicateAgent))
+
+    let m1: Mark = Mark {
+        id: OpId { lamport: 1, agent: 0, seq: 0 },
+        start: crdt.Anchor.start(),
+        end: crdt.Anchor.end(),
+        kind: .Bold,
+        key: "",
+        value: .Bool(true),
+    }
+    let m1_conflict: Mark = Mark {
+        id: OpId { lamport: 1, agent: 0, seq: 0 },
+        start: crdt.Anchor.start(),
+        end: crdt.Anchor.end(),
+        kind: .Italic,
+        key: "",
+        value: .Bool(true),
+    }
+    let b1: BlockOp = BlockOp { id: OpId { lamport: 2, agent: 0, seq: 1 }, anchor: crdt.Anchor.start(), kind: .Quote }
+    let b1_conflict: BlockOp = BlockOp { id: OpId { lamport: 2, agent: 0, seq: 1 }, anchor: crdt.Anchor.start(), kind: .Paragraph }
+    let b_vs_m: BlockOp = BlockOp { id: OpId { lamport: 1, agent: 0, seq: 0 }, anchor: crdt.Anchor.start(), kind: .Quote }
+    let m_other_agent: Mark = Mark {
+        id: OpId { lamport: 1, agent: 1, seq: 0 },
+        start: crdt.Anchor.start(),
+        end: crdt.Anchor.end(),
+        kind: .Italic,
+        key: "",
+        value: .Bool(true),
+    }
+
+    // Identical duplicate mark and block collapse; distinct agent with same seq is kept.
+    let ok_frame: Vec<u8> = make_raw_bcrr(["alice", "bob"], [m1.clone(), m1.clone(), m_other_agent], [b1, b1])
+    let .Ok(dec) = decode_bcrr(ok_frame.view_of()) else { assert(false); return }
+    assert(dec.marks.len() == 2)
+    assert(dec.blocks.len() == 1)
+
+    // Conflicting mark, conflicting block, and block colliding with mark (agent, seq).
+    assert(decode_bcrr(make_raw_bcrr(["alice"], [m1.clone(), m1_conflict], []).view_of()) is .Err(.ConflictingOp))
+    assert(decode_bcrr(make_raw_bcrr(["alice"], [], [b1, b1_conflict]).view_of()) is .Err(.ConflictingOp))
+    assert(decode_bcrr(make_raw_bcrr(["alice"], [m1], [b_vs_m]).view_of()) is .Err(.ConflictingOp))
+}

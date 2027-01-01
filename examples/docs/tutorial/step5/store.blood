@@ -1,0 +1,38 @@
+// docs:start file
+namespace tasks5
+
+pub fn create_table() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"CREATE TABLE IF NOT EXISTS tasks (
+        id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0
+    )".exec()?
+}
+
+pub fn all_tasks() -> Vec<Task> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title, done FROM tasks ORDER BY id".query_as<Task>()?
+}
+
+pub fn save(change: Change) -> i64 needs { sql.Db } fails { sql.Error } {
+    match change {
+        .Add(title) => sql"INSERT INTO tasks (title) VALUES (${title})".exec()?,
+        .SetDone(id, done) => {
+            sql"UPDATE tasks SET done = ${done} WHERE id = ${id}".exec()?
+        },
+        .Remove(id) => sql"DELETE FROM tasks WHERE id = ${id}".exec()?,
+    }
+}
+// docs:end file
+
+test "changes are saved" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        create_table()?
+        assert save(.Add("Buy milk"))? == 1
+        assert save(.Add("Call mum"))? == 1
+        assert save(.SetDone(1, true))? == 1
+        assert save(.Remove(2))? == 1
+        assert save(.Remove(2))? == 0
+        let tasks = all_tasks()?
+        assert tasks.len() == 1
+        assert tasks[0].title == "Buy milk"
+        assert tasks[0].done
+    }
+}

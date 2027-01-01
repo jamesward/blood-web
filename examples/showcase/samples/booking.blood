@@ -1,0 +1,78 @@
+/// A typed call from the browser to the server.
+namespace showcase.samples.booking
+
+pub const BOOK: web.Endpoint<Book, Ticket, Refused> =
+    web.Endpoint.post("/api/book")
+
+// On the server
+pub fn book(req: http.Request) -> http.Response {
+    web.http.serve(BOOK, req) { move want =>
+        if sold(want.seat) { return .Err(409, .Taken) }
+        .Ok(Ticket { seat: want.seat })
+    }
+}
+
+// In the browser
+pub fn on(mut s: Form, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Press(b) => s.call.run(mut c, BOOK.request_json(b)),
+        .Reply(r) => s.call.receive(BOOK, move r),
+    }
+    s.taken = s.call.error() is .Some(.Domain(_, .Taken))
+}
+// end
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Book { pub seat: u8 }
+
+@derive(Copy, Eq, Show, std.Json, web.Wire)
+pub struct Ticket { pub seat: u8 }
+
+@derive(Copy, Eq, Show, std.Json, web.Wire)
+pub enum Refused { Taken, Closed }
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Form { pub call: web.Mutation<Ticket, web.RpcError<Refused>>, pub taken: bool }
+
+pub enum Msg { Press(Book), Reply(web.Mutation.Reply) }
+
+priv fn sold(seat: u8) -> bool { seat == 7 }
+
+priv fn listen(s: Form, mut sub: web.Subs<Msg>) { s.call.listen(mut sub, .Reply) }
+
+priv fn draw(s: Form, mut v: web.View<Msg>) {
+    v.button("4", "Book seat 4", .Press(Book { seat: 4 }))
+    v.button("7", "Book seat 7", .Press(Book { seat: 7 }))
+    if s.call.value() is .Some(t) { v.p { v => v.text("Seat ${t.seat} is yours.") } }
+    if s.taken { v.p { v => v.text("Someone just took it.") } }
+}
+
+priv fn app() -> web.App<Form, Msg, ()> { web.App.new("booking", draw, on).listen(listen) }
+
+/// Hands the browser's `n`th request to the server, and the answer back to the browser.
+priv fn deliver(n: u64, mut t: web.TestApp<Form, Msg>) -> u16 {
+    let (id, sent) = t.fetches()[n].clone()
+    let .Json(body) = sent.body else { return 0 }
+    let .Some(req) = showcase.samples.request("POST ${sent.url} HTTP/1.1", body) else { return 0 }
+    let (status, reply) = showcase.samples.said(book(req))
+    t.reply_text(id, status, reply)
+    status
+}
+
+test "a double click sends one request, and a refusal reaches the page as itself" {
+    let t = web.TestApp.new(app(), ())?
+    t.click("7")
+    t.click("7")
+    assert t.fetches().len() == 1
+    assert deliver(0, mut t) == 409 && t.render_html().contains("Someone just took it.")
+    t.click("4")
+    assert deliver(1, mut t) == 200 && t.render_html().contains("Seat 4 is yours.")
+    assert !t.render_html().contains("Someone just took it.")
+}
+
+test "the endpoint turns away requests it can’t read" {
+    let .Some(vague) = showcase.samples.request("POST /api/book HTTP/1.1", "{\"chair\":4}") else { assert false; return }
+    assert book(vague).status == 400
+    let .Some(wrong) = showcase.samples.request("GET /api/book HTTP/1.1") else { assert false; return }
+    assert book(wrong).status == 405
+}

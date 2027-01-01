@@ -12,17 +12,13 @@ pub fn compute_lis(matched: [u64], sentinel: u64) -> Vec<bool> {
     // Fast path: already strictly increasing (no moves needed).
     let has_prev = false
     let prev_v: u64 = 0u64
-    let ordered = true
-    for i in 0..n {
+    let ordered = for i in 0..n {
         let m = matched[i]
         if m >= sentinel { continue }
-        if has_prev && m <= prev_v {
-            ordered = false
-            break
-        }
+        if has_prev && m <= prev_v { break false }
         prev_v = m
         has_prev = true
-    }
+    } else { true }
     if ordered {
         for i in 0..n {
             if matched[i] < sentinel { in_lis[i] = true }

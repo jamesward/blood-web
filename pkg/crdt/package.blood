@@ -1,0 +1,11 @@
+/// `crdt`: pure, capability-free collaborative text CRDT using Eg-walker and FugueMax.
+///
+/// Zero `unsafe`, zero FFI, and no `web` or `sync` dependency, so both freestanding `wasm32`
+/// and native targets share it.
+Package {
+    name: "crdt"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+}

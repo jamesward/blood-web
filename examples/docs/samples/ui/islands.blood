@@ -1,0 +1,45 @@
+/// Examples for the Islands page.
+namespace samples.islands
+
+// docs:start page
+pub fn counter_page(mut v: web.View<()>) {
+    v.h1 { v => v.text("Counter") }
+    v.mount(samples.intro.app(), src: "/counter.wasm")
+}
+// docs:end page
+
+// docs:start mount
+pub fn product_page(mut v: web.View<()>) {
+    v.h1 { v => v.text("Desk lamp") }
+    v.p { v => v.text("Plain HTML. It costs nothing to load.") }
+    v.mount(samples.state.app(), src: "/timer.wasm", boot: .Visible) //!hl
+}
+// docs:end mount
+
+// docs:start clientonly
+pub fn editor_page(mut v: web.View<()>) {
+    v.mount(samples.state.app(), src: "/editor.wasm", client_only: true)
+}
+// docs:end clientonly
+
+// docs:start wake
+pub enum Msg { OpenChat }
+
+pub fn on(mut _s: (), move msg: Msg, mut c: web.Cmds<Msg>) {
+    match msg {
+        .OpenChat => c.boot_island("chat", topic: "chat-open", data: "support"),
+    }
+}
+// docs:end wake
+
+test "the counter page is the HTML shown in How it works" {
+    let html = web.render_html { v => counter_page(mut v) }
+    assert html == "<h1>Counter</h1><div data-bw-island=\"counter\" data-bw-props=\"5a66a6b4071fe107\" data-bw-build=\"1\" data-bw-src=\"/counter.wasm\" data-bw-boot=\"eager\"><button type=\"button\">-</button><span>0</span><button type=\"button\">+</button></div>"
+}
+
+test "an island is server HTML in a marked wrapper" {
+    let html = web.render_html { v => product_page(mut v) }
+    assert html.contains("data-bw-island=\"timer\"")
+    assert html.contains("data-bw-boot=\"visible\"")
+    assert html.contains("<p>0 s</p>")
+}

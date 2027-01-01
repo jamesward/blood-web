@@ -1,0 +1,303 @@
+/// Default `@layer docs` stylesheet for `web.docs` sites (dark default + light override).
+/// Serve `stylesheet()` as a static CSS asset so strict CSP works without inline `<style>`.
+namespace web.docs
+
+priv const DOCS_CSS: str = r##"/* web.docs default stylesheet. Tokens first, then layout, prose, code, figures and search.
+   All of it sits in one layer, so site and `web.ui` styles can override it cleanly. */
+@layer docs {
+
+:root {
+  color-scheme: dark;
+  --bg: oklch(0.145 0.006 25);
+  --panel: oklch(0.178 0.007 25);
+  --raise: oklch(0.215 0.008 25);
+  --line: oklch(0.95 0.01 60 / 0.1);
+  --line-2: oklch(0.95 0.01 60 / 0.18);
+  --ink: oklch(0.94 0.006 70);
+  --ink-2: oklch(0.77 0.008 60);
+  --ink-3: oklch(0.64 0.009 55);
+  --accent: oklch(0.7 0.17 22);
+  --accent-wash: oklch(0.6 0.2 22 / 0.13);
+  --mark: #d92638;
+  --good: oklch(0.78 0.12 155);
+  --warn: oklch(0.82 0.12 80);
+
+  --k: oklch(0.74 0.14 18);
+  --t: oklch(0.86 0.075 85);
+  --f: oklch(0.8 0.085 240);
+  --s: oklch(0.81 0.095 150);
+  --n: oklch(0.8 0.1 60);
+  --c: oklch(0.62 0.01 60);
+  --v: oklch(0.8 0.09 305);
+  --a: oklch(0.8 0.1 60);
+  --l: oklch(0.83 0.03 220);
+  --p: oklch(0.68 0.01 60);
+
+  --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --top: 3.5rem;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: oklch(0.99 0.002 70);
+  --panel: oklch(0.973 0.004 70);
+  --raise: oklch(0.945 0.006 70);
+  --line: oklch(0.2 0.01 40 / 0.12);
+  --line-2: oklch(0.2 0.01 40 / 0.22);
+  --ink: oklch(0.22 0.01 40);
+  --ink-2: oklch(0.42 0.012 40);
+  --ink-3: oklch(0.52 0.012 40);
+  --accent: oklch(0.53 0.2 22);
+  --accent-wash: oklch(0.6 0.2 22 / 0.09);
+  --good: oklch(0.5 0.12 155);
+  --warn: oklch(0.52 0.11 70);
+
+  --k: oklch(0.51 0.19 18);
+  --t: oklch(0.49 0.09 75);
+  --f: oklch(0.47 0.13 250);
+  --s: oklch(0.46 0.11 150);
+  --n: oklch(0.52 0.13 50);
+  --c: oklch(0.55 0.01 60);
+  --v: oklch(0.48 0.15 305);
+  --a: oklch(0.52 0.13 50);
+  --l: oklch(0.4 0.05 230);
+  --p: oklch(0.5 0.01 60);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html {
+  -webkit-text-size-adjust: 100%; scroll-padding-top: calc(var(--top) + 1.5rem);
+  scrollbar-color: color-mix(in oklch, var(--ink) 18%, transparent) transparent;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 400 1rem/1.65 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+a { color: inherit; text-decoration: none; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+ul, ol { margin: 0; padding: 0; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+::selection { background: oklch(0.6 0.2 22 / 0.35); }
+[hidden] { display: none; }
+.skip { position: fixed; left: 1rem; top: -4rem; z-index: 30; padding: 0.5rem 0.75rem; background: var(--raise); border-radius: 6px; }
+.skip:focus { top: 0.6rem; }
+
+/* ── Top bar ── */
+.top {
+  position: sticky; top: 0; z-index: 20;
+  display: flex; align-items: center; gap: 1.25rem;
+  height: var(--top); padding: 0 max(1.5rem, calc((100% - 85rem) / 2 + 1.5rem));
+  background: color-mix(in oklch, var(--bg) 88%, transparent);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--line);
+  font-size: 0.875rem;
+}
+.brand { display: inline-flex; align-items: center; gap: 0.6rem; font-weight: 650; letter-spacing: -0.01em; font-size: 0.9375rem; }
+.brand-mark { width: 1rem; height: 1rem; border: 2px solid currentColor; background: linear-gradient(var(--mark), var(--mark)) center / 6px 6px no-repeat; }
+.find {
+  display: inline-flex; align-items: center; justify-content: space-between; gap: 1rem;
+  height: 2.125rem; min-width: 16rem; margin-inline: auto; padding: 0 0.5rem 0 0.75rem;
+  color: var(--ink-3); background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+}
+.find:hover { border-color: var(--line-2); color: var(--ink-2); }
+.find kbd { font: 500 0.75rem/1 var(--sans); padding: 0.25rem 0.375rem; border: 1px solid var(--line); border-radius: 5px; color: var(--ink-3); }
+.sections { display: flex; align-items: center; gap: 0.125rem; padding-left: 0.875rem; border-left: 1px solid var(--line); }
+.sections [aria-current="true"], .side-sections [aria-current="true"] { color: var(--ink); background: var(--panel); font-weight: 500; }
+.side-sections { display: none; }
+.top-links { display: flex; align-items: center; gap: 0.25rem; }
+.quiet { padding: 0.375rem 0.625rem; border-radius: 6px; color: var(--ink-2); }
+.quiet:hover { color: var(--ink); background: var(--panel); }
+.menu { display: none; }
+.to-dark { display: none; }
+[data-theme="light"] .to-dark { display: inline; }
+[data-theme="light"] .to-light { display: none; }
+
+/* ── Columns ── */
+.shell {
+  display: grid; grid-template-columns: 15rem minmax(0, 1fr) 13.5rem; column-gap: 3.5rem;
+  max-width: 85rem; margin: 0 auto; padding: 0 1.5rem;
+}
+.side, .side[hidden] {
+  display: block; position: sticky; top: var(--top); align-self: start;
+  height: calc(100dvh - var(--top)); overflow-y: auto; overscroll-behavior: contain;
+  margin-left: -0.75rem; padding: 2rem 0.5rem 3rem 0.75rem; scrollbar-width: thin; scrollbar-color: transparent transparent; font-size: 0.875rem;
+}
+.side:hover, .side:focus-within, .toc:hover, .toc:focus-within { scrollbar-color: color-mix(in oklch, var(--ink) 18%, transparent) transparent; }
+.side-group + .side-group { margin-top: 1.75rem; }
+.side-back { display: inline-block; margin-bottom: 1.5rem; color: var(--ink-3); }
+.side-back:hover { color: var(--ink); }
+.side-title { margin: 0 0 0.375rem; font-size: 0.8125rem; font-weight: 600; color: var(--ink); }
+.side ul, .toc ul { list-style: none; }
+.side li a { display: block; padding: 0.3125rem 0.75rem; margin-left: -0.75rem; border-radius: 6px; color: var(--ink-2); line-height: 1.45; }
+.side li a:hover { color: var(--ink); }
+.side li a[aria-current] { color: var(--ink); background: var(--raise); font-weight: 550; }
+
+main { min-width: 0; padding: 2.5rem 0 5rem; }
+article { max-width: 46rem; }
+.toc { position: sticky; top: var(--top); align-self: start; max-height: calc(100dvh - var(--top)); overflow-y: auto; padding: 2.5rem 0 3rem; font-size: 0.8125rem; scrollbar-width: thin; scrollbar-color: transparent transparent; }
+.toc ul { scroll-target-group: auto; }
+.toc li a { display: block; padding: 0.25rem 0; color: var(--ink-3); line-height: 1.45; }
+.toc li.sub a { padding-left: 0.875rem; }
+.toc li a:hover { color: var(--ink); }
+.toc li a:target-current { color: var(--accent); }
+
+/* ── Prose ── */
+.crumbs { display: flex; gap: 0.5rem; font-size: 0.8125rem; color: var(--ink-3); margin-bottom: 0.75rem; }
+.crumbs a:hover { color: var(--ink); }
+.crumbs .sep { opacity: 0.5; }
+h1, h2, h3, h4 { text-wrap: balance; letter-spacing: -0.018em; font-weight: 650; }
+h1 { font-size: 2.125rem; line-height: 1.15; margin: 0 0 0.875rem; letter-spacing: -0.028em; }
+h2 { font-size: 1.4375rem; line-height: 1.25; margin: 3.25rem 0 0.875rem; }
+h3 { font-size: 1.0938rem; line-height: 1.35; margin: 2.25rem 0 0.625rem; }
+.lede { font-size: 1.125rem; line-height: 1.55; color: var(--ink-2); margin: 0 0 2.25rem; text-wrap: pretty; }
+article p, article li { max-width: 65ch; text-wrap: pretty; }
+article > p { margin: 0 0 1.125rem; }
+article p a, article li a, .table a { text-decoration: underline; text-decoration-color: color-mix(in oklch, var(--accent) 60%, transparent); text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+article p a:hover, article li a:hover, .table a:hover { text-decoration-color: var(--accent); }
+.anchor { position: relative; }
+.anchor::before { content: "#"; position: absolute; left: -1.05em; padding-right: 0.4em; color: var(--ink-3); font-weight: 400; opacity: 0; }
+.anchor:hover::before, .anchor:focus-visible::before { opacity: 1; }
+article > ul, article > ol { margin: 0 0 1.25rem; padding-left: 1.25rem; }
+article li { padding-left: 0.25rem; }
+article li + li { margin-top: 0.375rem; }
+article li::marker { color: var(--ink-3); }
+article li > ul { margin-top: 0.375rem; padding-left: 1.125rem; }
+strong { font-weight: 650; }
+code { font-family: var(--mono); font-size: 0.875em; font-variant-ligatures: none; }
+:not(pre) > code { padding: 0.125em 0.3em; background: var(--raise); border-radius: 4px; font-size: 0.84em; overflow-wrap: anywhere; }
+hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0; }
+
+.callout { margin: 1.5rem 0; padding: 0.875rem 1.125rem; background: var(--panel); border-radius: 10px; font-size: 0.9375rem; }
+.callout > :last-child { margin-bottom: 0; }
+.callout p { margin: 0 0 0.625rem; }
+.callout ul { padding-left: 1.125rem; }
+.callout .callout-label { margin-bottom: 0.1875rem; font-weight: 650; font-size: 0.875rem; }
+.note .callout-label { color: var(--ink); }
+.tip .callout-label { color: var(--good); }
+.warn .callout-label { color: var(--warn); }
+
+.table { margin: 1.5rem 0; overflow: auto hidden; scrollbar-width: thin; }
+.table table { width: 100%; border-collapse: collapse; font-size: 0.9063rem; line-height: 1.5; }
+.table th { text-align: left; font-weight: 600; color: var(--ink-2); padding: 0 1.25rem 0.5rem 0; border-bottom: 1px solid var(--line-2); vertical-align: bottom; white-space: nowrap; }
+.table td { padding: 0.5625rem 1.25rem 0.5625rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+.table tr > :last-child { padding-right: 0; }
+.table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.table .mid { text-align: center; }
+
+/* ── Code ── */
+/* At this size 86 characters fit between the sidebars, also in Safari's wider font. */
+.code { position: relative; margin: 1.375rem 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; font-size: 0.82rem; }
+.code-title { padding: 0.5625rem 1rem; border-bottom: 1px solid var(--line); font: 500 0.7813rem/1.4 var(--mono); color: var(--ink-2); }
+.code pre { margin: 0; padding: 0.875rem 1rem; overflow: auto hidden; line-height: 1.62; tab-size: 4; scrollbar-width: thin; }
+.code pre:focus-visible { outline-offset: -2px; border-radius: 10px; }
+.code code { display: block; width: max-content; min-width: 100%; font-size: 1em; }
+.copy {
+  position: absolute; top: 0.4375rem; right: 0.5rem; z-index: 1;
+  padding: 0.25rem 0.5rem; border-radius: 6px; font: 500 0.75rem/1.3 var(--sans);
+  color: var(--ink-3); background: var(--panel); opacity: 0;
+}
+.code:hover .copy, .copy:focus-visible, .copy[data-bw-copied] { opacity: 1; }
+.copy:hover { color: var(--ink); background: var(--raise); }
+.copy[data-bw-copied] { color: var(--good); }
+@media (hover: none) { .copy { opacity: 1; } }
+/* The line and the marker are drawn inside the box. If anything sticks out below it, browsers add a
+   vertical scrollbar, because scrolling one way turns it on for the other. */
+.code-tabs { display: flex; gap: 0.25rem; padding: 0 0.625rem; box-shadow: inset 0 -1px var(--line); overflow: auto hidden; scrollbar-width: none; }
+.code-tabs button { position: relative; padding: 0.5625rem 0.5rem; font: 500 0.8125rem/1.4 var(--sans); color: var(--ink-3); white-space: nowrap; }
+.code-tabs button:hover { color: var(--ink); }
+.code-tabs button[aria-selected="true"] { color: var(--ink); }
+.code-tabs button[aria-selected="true"]::after { content: ""; position: absolute; inset: auto 0.5rem 0; height: 2px; background: var(--accent); }
+.code-tabs button:focus-visible { outline-offset: -2px; }
+.hl { display: block; margin: 0 -1rem; padding: 0 1rem; background: var(--accent-wash); }
+.k { color: var(--k); } .t { color: var(--t); } .f { color: var(--f); } .s { color: var(--s); } .n { color: var(--n); }
+.c { color: var(--c); } .v { color: var(--v); } .a { color: var(--a); } .l { color: var(--l); } .p { color: var(--p); }
+
+/* ── Figures ── */
+.fig { margin: 1.75rem 0; padding: 1.25rem; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.fig figcaption { margin-top: 1rem; font-size: 0.8438rem; line-height: 1.5; color: var(--ink-3); max-width: 65ch; text-wrap: pretty; }
+
+/* ── Page end ── */
+.pager { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; max-width: 46rem; margin-top: 4rem; }
+.pager a { display: grid; gap: 0.125rem; padding: 0.875rem 1.125rem; border: 1px solid var(--line); border-radius: 10px; }
+.pager a:hover { border-color: var(--line-2); background: var(--panel); }
+.pager .next { grid-column: 2; text-align: right; }
+.pager-label { font-size: 0.8125rem; color: var(--ink-3); }
+.pager-title { font-weight: 550; }
+.foot { display: flex; flex-wrap: wrap; gap: 1.25rem; max-width: 46rem; margin-top: 2.5rem; padding-top: 1.25rem; border-top: 1px solid var(--line); font-size: 0.8125rem; color: var(--ink-3); }
+.foot a:hover { color: var(--ink); }
+
+/* ── Search ── */
+.search { width: min(38rem, calc(100vw - 2rem)); max-height: min(32rem, 76dvh); margin: 12dvh auto auto; padding: 0; color: var(--ink); background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: 0 24px 64px oklch(0 0 0 / 0.45); overflow: hidden; }
+.search:popover-open { display: flex; flex-direction: column; }
+.search::backdrop { background: oklch(0.1 0.005 25 / 0.55); }
+.search input { width: 100%; padding: 1rem 1.125rem; font: 400 1rem/1.4 var(--sans); color: var(--ink); background: none; border: 0; border-bottom: 1px solid var(--line); outline: 0; }
+.search input::placeholder { color: var(--ink-3); }
+.hits { list-style: none; overflow-y: auto; padding: 0.375rem; }
+.hits:empty { display: none; }
+.hit a { display: grid; gap: 0.0625rem; padding: 0.5rem 0.75rem; border-radius: 8px; }
+.hit a:hover { background: color-mix(in oklch, var(--raise) 60%, transparent); }
+.hit[aria-selected="true"] a { background: var(--raise); }
+.hit-title { display: flex; justify-content: space-between; gap: 1rem; font-weight: 550; font-size: 0.9375rem; }
+.hit-page { font-weight: 400; font-size: 0.8125rem; color: var(--ink-3); white-space: nowrap; }
+.hit-text { font-size: 0.8125rem; line-height: 1.45; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.search-note { margin: 0; padding: 0.875rem 1.125rem; font-size: 0.875rem; color: var(--ink-3); }
+.search-note:empty { display: none; }
+
+/* ── Narrow screens ── */
+@media (max-width: 88rem) {
+  .shell { grid-template-columns: 13.5rem minmax(0, 1fr) 12rem; column-gap: 2.25rem; }
+}
+@media (max-width: 75rem) {
+  .shell { grid-template-columns: 14rem minmax(0, 1fr); column-gap: 3rem; }
+  .toc { display: none; }
+}
+@media (max-width: 52rem) {
+  .top { gap: 0.5rem; padding: 0 1rem; }
+  .menu { display: inline-block; padding: 0.375rem 0.625rem; margin-left: -0.625rem; border-radius: 6px; color: var(--ink-2); }
+  .menu[aria-expanded="true"] { background: var(--raise); color: var(--ink); }
+  .find { min-width: 0; margin-inline: auto 0; }
+  .find kbd, .top-links a, .sections { display: none; }
+  .side-sections { display: flex; flex-wrap: wrap; gap: 0.25rem; margin: 0 0 1.25rem; padding-bottom: 0.875rem; border-bottom: 1px solid var(--line); font-size: 0.875rem; }
+  .shell { display: block; padding: 0 1rem; }
+  .side { position: fixed; inset: var(--top) 0 0; align-self: stretch; z-index: 15; height: auto; margin: 0; padding: 1.25rem 1.75rem 3rem; background: var(--bg); font-size: 1rem; }
+  .side[hidden] { display: none; }
+  .side li a { padding-block: 0.5rem; }
+  main { padding-top: 1.5rem; }
+  h1 { font-size: 1.75rem; }
+  .anchor::before { content: none; }
+  .fig { padding: 1rem; }
+}
+@media print { .top, .side, .toc, .pager, .copy { display: none; } .shell { display: block; } }
+}
+"##
+
+/// Returns the default `@layer docs` stylesheet (tokens, layout, prose, code, figures, search).
+/// Unlayered site CSS and later layers override these rules without `!important`.
+pub fn stylesheet() -> str {
+    DOCS_CSS.clone()
+}
+
+test "stylesheet is layered, non-empty, and brace-balanced" {
+    let css = stylesheet()
+    assert !css.is_empty()
+    assert css.contains("@layer docs {")
+    assert css.contains(":root[data-theme=\"light\"]")
+    assert css.contains(".search:popover-open")
+    assert !css.contains(".demo-kit")
+    assert !css.contains(".demo-tasks")
+    let depth: i64 = 0
+    for i in 0..css.len() {
+        let b = css.byte(i)
+        if b == '{' { depth += 1 }
+        if b == '}' {
+            depth -= 1
+            assert depth >= 0
+        }
+    }
+    assert depth == 0
+}

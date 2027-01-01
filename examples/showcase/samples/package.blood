@@ -1,0 +1,17 @@
+/// Code shown on the showcase page. The generator cuts samples from these files, so everything a
+/// reader sees has been checked, linted, and tested here.
+Package {
+    name: "showcase.samples"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Random]
+    deps: [
+        Dep { name: "showcase.ui" }
+        Dep { name: "sync" }
+        Dep { name: "web" }
+        Dep { name: "web.auth" }
+        Dep { name: "web.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

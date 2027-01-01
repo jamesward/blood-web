@@ -1,0 +1,33 @@
+/// A complete app: the same `draw` makes the server's HTML and runs in the browser.
+namespace showcase.samples
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub struct State { pub count: i64 }
+
+@derive(Copy, Eq, Show)
+pub enum Msg { Less, More }
+
+pub fn on(mut s: State, move m: Msg, mut _c: web.Cmds<Msg>) {
+    match m { .Less => s.count -= 1, .More => s.count += 1 }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.button("less", "−", .Less)
+    v.tag("output") { v => v.text("${s.count}") }
+    v.button("more", "+", .More)
+}
+
+pub fn counter() -> web.App<State, Msg, ()> {
+    web.App.new("counter", draw, on)
+}
+// end
+
+test "the server draws the counter and the browser changes it" {
+    let html = std.text.from_utf8_lossy(web.page_bytes(web.Head { title: "Counter" }) { v => v.mount(counter(), src: "/counter.wasm") })
+    assert html.contains("<output>0</output>") && !html.contains("<!--")
+    let t = web.TestApp.new(counter(), ())?
+    t.send(.More)
+    t.send(.More)
+    t.send(.Less)
+    assert t.state().count == 1i64
+}

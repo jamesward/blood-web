@@ -1,0 +1,197 @@
+/// Todo list on `web.slots`: a fixed shell, one row template, and a keyed list.
+///
+/// The templates are trusted constants and slot offsets are written by hand, as in
+/// `examples/slots-counter`, so `Template.Builder` and the URL checks aren't linked. Attribute
+/// names written through `arena.ops` are constants too.
+namespace slots_todo
+
+priv const SHELL_HTML: str = "<div class=\"todo\"><form class=\"todo__form\" method=\"post\" action=\"/todos\"><input type=\"text\" aria-label=\"New task\" name=\"title\" class=\"todo__input\" placeholder=\"Add a task...\"><button type=\"submit\" class=\"todo__add\">Add</button></form><ul class=\"todo__list\"></ul><div class=\"todo__foot\"><span class=\"todo__count\"> </span><div class=\"todo__filters\"><button type=\"button\" class=\"todo__filter\">All</button><button type=\"button\" class=\"todo__filter\">Active</button><button type=\"button\" class=\"todo__filter\">Done</button></div></div></div>"
+priv const ROW_HTML: str = "<li class=\"todo__item\"><label class=\"todo__label\"><input type=\"checkbox\"><span> </span></label><button type=\"button\" class=\"todo__del\" aria-label=\"Remove task\">×</button></li>"
+
+// Shell slots.
+priv const FORM: u32 = 1u32
+priv const INPUT: u32 = 2u32
+priv const LIST: u32 = 3u32
+priv const LEFT: u32 = 4u32
+priv const FILTERS: u32 = 5u32
+// Row slots.
+priv const CHECK: u32 = 1u32
+priv const TITLE: u32 = 2u32
+priv const REMOVE: u32 = 3u32
+
+@derive(Copy, Eq, Show)
+pub enum Filter { All, Active, Done }
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Draft
+    Add
+    Toggle(u64)
+    Remove(u64)
+    Show(Filter)
+}
+
+@derive(Eq, Show)
+pub struct Item {
+    pub id: u64
+    pub title: str
+    pub done: bool
+}
+
+/// What a row last showed, and the handlers to release with it.
+@derive(Copy)
+priv struct Row {
+    priv done: bool
+    priv check: u32
+    priv remove: u32
+}
+
+pub struct State {
+    pub items: Vec<Item>
+    pub draft: str
+    pub filter: Filter
+    pub next_id: u64
+    priv shell: web.slots.Instance
+    priv rows: web.slots.List<Row>
+}
+
+pub fn init(_props: [u8]) -> State {
+    State {
+        items: [
+            Item { id: 1u64, title: "Measure bare WASM counter", done: true },
+            Item { id: 2u64, title: "Ship keyed reconciler", done: true },
+            Item { id: 3u64, title: "Port a landing page", done: false },
+        ],
+        draft: "",
+        filter: .All,
+        next_id: 4u64,
+        shell: web.slots.Instance.from_raw(0u32, 0u32),
+        rows: web.slots.List.new<Row>(0u32),
+    }
+}
+
+priv fn el(off: u32) -> web.slots.ElementSlot { web.slots.ElementSlot.from_offset(off) }
+
+priv fn row_class(done: bool) -> str { if done { "todo__item is-done" } else { "todo__item" } }
+
+priv fn push_digits(mut out: std.bytes.Bytes, n: u64) {
+    if n >= 10u64 { push_digits(mut out, n / 10u64) }
+    out.push_byte((n % 10u64).to_u8() + '0')
+}
+
+/// Writes `3 left`. The digits are pushed by hand because string interpolation links the general
+/// number formatter.
+priv fn show_left(s: State, mut a: web.slots.Arena<Msg>) {
+    let n: u64 = 0u64
+    for i in 0..s.items.len() { if !s.items[i].done { n += 1u64 } }
+    let text = std.bytes.Bytes.new()
+    push_digits(mut text, n)
+    text.push_str(" left")
+    a.ops.set_text_b(s.shell.root() + LEFT, text.view_of())
+}
+
+priv fn show_filter(s: State, mut a: web.slots.Arena<Msg>) {
+    let all: [Filter; 3] = [.All, .Active, .Done]
+    for i in 0..3u64 {
+        let class = if all[i] == s.filter { "todo__filter is-active" } else { "todo__filter" }
+        a.ops.set_attr(s.shell.root() + FILTERS + i.to_u32(), "class", class)
+    }
+}
+
+@inline(never)
+priv fn add_row(it: Item, parent: u32, t: web.slots.Template, mut a: web.slots.Arena<Msg>) -> (web.slots.Instance, Row) {
+    let texts: [web.slots.TextSlot; 1] = [web.slots.TextSlot.from_offset(TITLE)]
+    let vals: [str; 1] = [it.title.clone()]
+    let binds: [web.slots.Binding; 2] = [
+        a.binding(el(CHECK), web.EV_CHANGE, .Toggle(it.id)),
+        a.binding(el(REMOVE), web.EV_CLICK, .Remove(it.id)),
+    ]
+    let row = t.spawn(parent, texts, vals, binds, mut a)
+    a.ops.set_attr(row.root() + CHECK, "aria-label", it.title)
+    let was = Row { done: false, check: binds[0u64].handler, remove: binds[1u64].handler }
+    update_row(it, row, mut was, mut a)
+    (row, was)
+}
+
+@inline(never)
+priv fn update_row(it: Item, row: web.slots.Instance, mut was: Row, mut a: web.slots.Arena<Msg>) {
+    if was.done == it.done { return }
+    was.done = it.done
+    a.ops.set_attr(row.root(), "class", row_class(it.done))
+    a.ops.set_prop_bool(row.root() + CHECK, "checked", it.done)
+}
+
+@inline(never)
+priv fn drop_row(move was: Row, mut a: web.slots.Arena<Msg>) {
+    a.release_slot(was.check)
+    a.release_slot(was.remove)
+}
+
+/// Brings the list on the page in line with the items the filter lets through.
+priv fn show_rows(mut s: State, mut a: web.slots.Arena<Msg>) {
+    let shown: Vec<Item> = []
+    for i in 0..s.items.len() {
+        let show = match s.filter { .All => true, .Active => !s.items[i].done, .Done => s.items[i].done }
+        if show { shown.push(s.items[i].clone()) }
+    }
+    let paths: Vec<Vec<u32>> = [[0u32, 0u32], [0u32, 1u32, 0u32], [1u32]]
+    let tpl = web.slots.Template.trusted_static(2u32, ROW_HTML, move paths)
+    s.rows.sync_spawn<Row, Item, Msg>(shown.view_of(), tpl, { it => it.id }, add_row, update_row, drop_row, mut a)
+}
+
+pub fn mount(mut s: State, mut a: web.slots.Arena<Msg>) {
+    let paths: Vec<Vec<u32>> = [
+        [0u32], [0u32, 0u32], [1u32], [2u32, 0u32, 0u32],
+        [2u32, 1u32, 0u32], [2u32, 1u32, 1u32], [2u32, 1u32, 2u32],
+    ]
+    let tpl = web.slots.Template.trusted_static(1u32, SHELL_HTML, move paths, false)
+    let texts: [web.slots.TextSlot; 0] = []
+    let vals: [str; 0] = []
+    let binds: [web.slots.Binding; 5] = [
+        a.binding(el(FORM), web.EV_SUBMIT, .Add),
+        a.binding(el(INPUT), web.EV_INPUT, .Draft),
+        a.binding(el(FILTERS), web.EV_CLICK, .Show(.All)),
+        a.binding(el(FILTERS + 1u32), web.EV_CLICK, .Show(.Active)),
+        a.binding(el(FILTERS + 2u32), web.EV_CLICK, .Show(.Done)),
+    ]
+    s.shell = tpl.spawn(web.ROOT_ID, texts, vals, binds, mut a)
+    s.rows = web.slots.List.new<Row>(s.shell.root() + LIST)
+    show_filter(s, mut a)
+    show_left(s, mut a)
+    show_rows(mut s, mut a)
+}
+
+pub fn on_event(mut s: State, move msg: Msg, _ev: u8, payload: [u8], mut a: web.slots.Arena<Msg>) {
+    match msg {
+        .Draft => {
+            let r = web.WireIn.new(payload)
+            s.draft = r.str() ?? ""
+            return
+        },
+        .Add => {
+            let title = s.draft.trim()
+            if title.is_empty() { return }
+            s.items.push(Item { id: s.next_id, title, done: false })
+            s.next_id += 1u64
+            s.draft = ""
+            a.ops.set_prop_str(s.shell.root() + INPUT, "value", "")
+        },
+        .Toggle(id) => {
+            for i in 0..s.items.len() { if s.items[i].id == id { s.items[i].done = !s.items[i].done } }
+        },
+        .Remove(id) => {
+            for i in 0..s.items.len() { if s.items[i].id == id { let _ = s.items.try_remove(i); break } }
+        },
+        .Show(f) => {
+            s.filter = f
+            show_filter(s, mut a)
+        },
+    }
+    show_left(s, mut a)
+    show_rows(mut s, mut a)
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.slots.dispatch<State, Msg>(init, mount, on_event, op, h, arg, input, mut out)
+}

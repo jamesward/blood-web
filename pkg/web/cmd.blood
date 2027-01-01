@@ -12,8 +12,20 @@ pub struct RequestId {
 
 pub fn RequestId.raw(id: RequestId) -> u64 { id.raw }
 
+priv fn show_redacted_headers(headers: [(str, str)], mut s: str) {
+    s.push("[")
+    for i in 0..headers.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push("(")
+        std.Show.show(headers[i].0, mut s)
+        s.push(", \"<redacted>\")")
+    }
+    s.push("]")
+}
+
 /// Pure HTTP request description passed to `Cmds.fetch`.
-@derive(Eq, Show, Wire)
+/// Header values are redacted in `Show` output.
+@derive(Eq, Wire)
 pub struct Request {
     pub method: Method = .Get
     pub url: str
@@ -21,6 +33,22 @@ pub struct Request {
     pub headers: Vec<(str, str)> = []
     /// Per-request timeout in milliseconds; `0` means no timeout.
     pub timeout_ms: u32 = 0u32
+}
+
+impl std.Show for Request {
+    fn show(x: Self, mut s: str) {
+        s.push("Request { method: ")
+        std.Show.show(x.method, mut s)
+        s.push(", url: ")
+        std.Show.show(x.url, mut s)
+        s.push(", body: ")
+        std.Show.show(x.body, mut s)
+        s.push(", headers: ")
+        show_redacted_headers(x.headers, mut s)
+        s.push(", timeout_ms: ")
+        std.Show.show(x.timeout_ms, mut s)
+        s.push(" }")
+    }
 }
 
 pub fn Request.get(url: str) -> Request {
@@ -140,7 +168,11 @@ pub fn Cmds.abort<M>(mut c: Cmds<M>, id: RequestId) {
 
 priv const HOST_CMD_LOAD: u8 = 6u8
 priv const HOST_CMD_RELOAD: u8 = 7u8
+priv const HOST_CMD_EVENT_CTRL: u8 = 9u8
 
+/// Pushes (or, with `replace: true`, replaces) a same-origin history entry without a full reload.
+/// Both modes echo `IN_ROUTE` back into `Subs.route` (including `replace: true`), so guard URL
+/// canonicalization against no-op replaces to avoid loops.
 pub fn Cmds.navigate<M>(mut c: Cmds<M>, url: str, o: NavigateOptions = NavigateOptions {}) {
     c.host.push(HostCmd {
         kind: 4u8, key: "", method: "", url: url.clone(), content_type: "", body: [], id: 0u64, flag: o.replace,
@@ -198,6 +230,32 @@ pub fn Cmds.skip_draw<M>(mut c: Cmds<M>) {
 }
 
 pub fn Cmds.is_skip_draw<M>(c: Cmds<M>) -> bool { c.skip }
+
+/// Calls `event.preventDefault()` synchronously on the DOM or `window_key` event being dispatched.
+pub fn Cmds.prevent_default<M>(mut c: Cmds<M>) {
+    c.host.push(HostCmd {
+        kind: HOST_CMD_EVENT_CTRL, key: "", method: "", url: "", content_type: "", body: [], id: 1u64, flag: false,
+    })
+}
+
+/// Calls `event.stopPropagation()` synchronously on the DOM or `window_key` event being dispatched,
+/// and stops delegated ancestor bubbling inside the island.
+pub fn Cmds.stop_propagation<M>(mut c: Cmds<M>) {
+    c.host.push(HostCmd {
+        kind: HOST_CMD_EVENT_CTRL, key: "", method: "", url: "", content_type: "", body: [], id: 2u64, flag: false,
+    })
+}
+
+/// Returns the number of queued host commands (useful in pure reducer tests).
+pub fn Cmds.host_count<M>(c: Cmds<M>) -> u64 { c.host.len() }
+
+/// Drops all queued follow-up messages and host commands and resets `skip_draw`,
+/// preserving the monotonic `RequestId` counter.
+pub fn Cmds.clear<M>(mut c: Cmds<M>) {
+    c.queued.clear()
+    c.host.clear()
+    c.skip = false
+}
 
 /// Runs a child reducer's commands, sharing the monotonic `RequestId` counter and lifting
 /// queued child messages into `M`. A child's `skip_draw()` does not propagate to the parent;

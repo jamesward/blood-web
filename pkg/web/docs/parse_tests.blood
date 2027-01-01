@@ -1,0 +1,71 @@
+namespace web.docs
+
+priv fn shape(b: Block) -> str {
+    match b {
+        .Heading { level, id, text } => "h${level}#${id}(${plain(text)})",
+        .Para(text) => "p(${plain(text)})",
+        .List { start, items } => {
+            let out = if start is .Some(_) { "ol[" } else { "ul[" }
+            for item in items {
+                out.push("(")
+                for kid in item { out.push(shape(kid)) }
+                out.push(")")
+            }
+            out.push("]")
+            out
+        },
+        .Code(tabs) => {
+            let out = "code["
+            for t in tabs { out.push("${t.lang}:${t.tab}:${t.marks.len()};") }
+            out.push("]")
+            out
+        },
+        .Callout { tone, body } => {
+            let out = match tone { .Note => "note[", .Tip => "tip[", .Warning => "warn[" }
+            for kid in body { out.push(shape(kid)) }
+            out.push("]")
+            out
+        },
+        .Table { head, rows, .. } => "table(${head.len()}x${rows.len()})",
+        .Figure { name, alt } => "fig(${name}|${alt})",
+        .Rule => "hr",
+    }
+}
+
+priv fn shapes(src: str) -> str fails { BadPage } {
+    let page = parse("t", "---\ntitle: T\ndescription: D\n---\n${src}")?
+    let out = ""
+    for b in page.blocks { out.push(shape(b)); out.push(" ") }
+    out.trim()
+}
+
+test "front matter fills the page and falls back for nav" {
+    let p = parse("a", "---\ntitle: Views\ndescription: How to draw.\n---\nHello\n")?
+    assert p.title == "Views" && p.nav == "Views" && p.description == "How to draw."
+    assert p.markdown == "# Views\n\n> How to draw.\n\nHello\n"
+    assert (try { parse("a", "Hello")? }) is .Err(BadPage { .. })
+}
+
+test "headings get stable, unique ids" {
+    assert shapes("## Boot modes\n\n### Boot modes\n")? == "h2#boot-modes(Boot modes) h3#boot-modes-2(Boot modes)"
+}
+
+test "nested lists close together" {
+    assert shapes("- a\n  - b\n  - c\n- d\n\nafter\n")? == "ul[(p(a)ul[(p(b))(p(c))])(p(d))] p(after)"
+    assert shapes("1. a\n   - b\n     - c\n\nafter\n")? == "ol[(p(a)ul[(p(b)ul[(p(c))])])] p(after)"
+}
+
+test "callouts, figures and rules" {
+    assert shapes("> [!TIP]\n> Do *this*.\n>\n> - x\n\nafter\n")? == "tip[p(Do this.)ul[(p(x))]] p(after)"
+    assert shapes("> [!WARNING]\n> Mind the gap.\n")? == "warn[p(Mind the gap.)]"
+    assert shapes("![Two lanes](diagram:page-life)\n\n---\n")? == "fig(diagram:page-life|Two lanes) hr"
+}
+
+test "tabbed fences join, plain fences do not" {
+    let src = "```blood tab=App hl=1,3\nx\n```\n\n```blood tab=Slots\ny\n```\n\n```sh\nls\n```\n"
+    assert shapes(src)? == "code[blood:App:2;blood:Slots:0;] code[sh::0;]"
+}
+
+test "tables keep code cells whole" {
+    assert shapes("| a | b |\n|---|--:|\n| `x` | 1 |\n| y | 2 |\n")? == "table(2x2)"
+}

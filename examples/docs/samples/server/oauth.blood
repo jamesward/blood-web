@@ -1,0 +1,94 @@
+/// Signing in with another service: the browser leaves with a challenge and comes back with a code.
+namespace samples.server.oauth
+
+// docs:start config
+priv fn github() -> web.auth.OAuthConfig {
+    web.auth.OAuthConfig {
+        client_id: "your-client-id",
+        authorize_url: "https://github.com/login/oauth/authorize",
+        token_url: "https://github.com/login/oauth/access_token",
+        redirect_uri: "https://app.example/auth/callback",
+        scopes: ["read:user"],
+    }
+}
+// docs:end config
+
+// docs:start start
+pub fn start() -> http.Response
+    needs { std.sys.Random }
+    fails { web.auth.Error, std.os.Errno }
+{
+    let state = web.auth.base64url_encode(std.sys.Random.bytes(32)?)
+    let verifier = web.auth.pkce_verifier(std.sys.Random.bytes(32)?)?
+    let challenge = web.auth.pkce_challenge_s256(verifier)
+    let cookie = web.http.session_cookie_header(
+        "${state}.${verifier}", name: "__Host-oauth", max_age_s: 600,
+    )
+    http.Response.empty(303)
+        .with_header("Location", web.auth.authorize_url(github(), state, challenge))
+        .with_header("Set-Cookie", cookie ?? "")
+}
+// docs:end start
+
+// docs:start callback
+pub fn callback(req: http.Request, secret: str) -> str
+    needs { http.Call }
+    fails { web.auth.Error, http.ClientError, http.InvalidHeader }
+{
+    let query = std.text.from_utf8_lossy(req.query())
+    let saved = http.Cookie.get(req.header("Cookie") ?? "", "__Host-oauth") ?? ""
+    let sent = saved.split_once(".") catch { std.NotFound => fail .InvalidToken }
+    let got = web.query(query, "state") ?? ""
+    if !web.auth.verify_state(sent.before, got) { fail .InvalidToken }
+
+    let code = web.query(query, "code") ?? ""
+    let form = web.auth.token_exchange_form(github(), code, sent.after, secret)
+    let reply = http.Call.execute(http.ClientRequest.post(github().token_url)
+        .with_text_body(form)
+        .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        .with_header("Accept", "application/json")?)?
+    reply.text()?
+}
+// docs:end callback
+
+/// Stands in for GitHub: it hands out a token when the code and the verifier are the right ones.
+priv layer FakeGithub: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/login/oauth/access_token", 1)?
+        b.add(.Get, "/auth/callback", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let form = std.text.from_utf8_lossy(req.body_bytes())
+        let good = web.query(form, "code") == .Some("abc") && web.query(form, "code_verifier") is .Some(_)
+        if good { http.Response.text(200, "token-1") } else { http.Response.status(400) }
+    }
+}
+
+test "a sign-in comes back with the same state" {
+    provide { std.sys.Random.Live, FakeGithub, http.Call.Loopback } {
+        let away = start()?
+        let url = away.header("Location") ?? ""
+        assert url.starts_with("https://github.com/login/oauth/authorize?")
+        assert url.contains("code_challenge_method=S256")
+
+        let set = away.header("Set-Cookie") ?? ""
+        let cookie = set[0..(set.find(";") ?? 0)].clone()
+        let state = web.query(url[((url.find("?") ?? 0) + 1)..], "state") ?? ""
+        let .Some(real) = back("code=abc&state=${state}", cookie) else { assert false; return }
+        assert callback(real, "secret")? == "token-1"
+
+        let .Some(forged) = back("code=abc&state=other", cookie) else { assert false; return }
+        let refused: Option<str> = try callback(forged, "secret")
+        assert refused is .None
+    }
+}
+
+priv fn back(query: str, cookie: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET /auth/callback?${query} HTTP/1.1\r\nHost: app.example\r\nCookie: ${cookie}\r\n\r\n")
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 4096) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}

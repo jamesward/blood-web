@@ -1,20 +1,28 @@
-// blood-web v4 workspace (Blood 0.0.28).
-// Note: the legacy `examples/blood-lang` snapshot (35K LOC, v1 API) remains on
-// disk outside `members` pending a follow-up decision to archive or remove it;
-// the live site lives in `anomalyco/blood/site/`.
+// blood-web v4 workspace (Blood 0.0.30).
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: [
+        "pkg/crdt",
+        "pkg/crdt/rich",
         "pkg/sync",
+        "pkg/sync/sql",
         "pkg/web",
         "pkg/web/slots",
+        "pkg/web/ui",
+        "pkg/web/docs",
+        "pkg/web/docs/search",
+        "pkg/web/runtime",
+        "pkg/web/js",
         "pkg/web/sync",
+        "pkg/web/auth",
+        "pkg/web/auth/sql",
         "pkg/web/http",
         "pkg/web/dev",
         "pkg/web/build",
-        "pkg/web/js",
+        "pkg/web/cli",
         "examples/counter",
         "examples/slots-counter",
+        "examples/slots-todo",
         "examples/todo",
         "examples/crud",
         "examples/landing",
@@ -23,6 +31,21 @@ Workspace {
         "examples/fullstack-todo/wasm",
         "examples/fullstack-todo/server",
         "examples/fullstack-todo/dev",
+        "examples/showcase/ui",
+        "examples/showcase/wasm",
+        "examples/showcase/samples",
+        "examples/showcase/bench",
+        "examples/showcase/bench/counter",
+        "examples/showcase/bench/table",
+        "examples/showcase/bench/table-slots",
+        "examples/showcase/bench/server",
+        "examples/showcase/site",
+        "examples/showcase/gen",
+        "tests/webauthn",
+        "examples/docs/demos/*",
+        "examples/docs/samples/*",
+        "examples/docs/site",
+        "examples/docs/tutorial/*",
     ]
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }

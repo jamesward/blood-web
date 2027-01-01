@@ -1,0 +1,206 @@
+/// The rest of the Components page: one state, one part at a time.
+namespace samples.kit_more
+
+pub struct Note { pub id: u64, pub title: str }
+
+@derive(Default)
+pub struct State {
+    pub notes: Vec<Note>
+    pub confirm: web.ui.Dialog
+    pub more: web.ui.Popover
+    pub order: web.ui.Sortable
+    pub rename: web.ui.InlineEdit<u64>
+    pub toasts: web.ui.ToastQueue
+    pub size: u64
+}
+
+pub enum Msg {
+    AskToDelete
+    Delete
+    SortByTitle
+    Dialog(web.ui.Dialog.Event)
+    More(web.ui.Popover.Event)
+    Sort(web.ui.Sortable.Event)
+    Rename(web.ui.InlineEdit.Event<u64>)
+    Size(web.ui.SegmentedEvent)
+    Dismiss(u64)
+}
+
+// docs:start dialog
+pub fn on_delete(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .AskToDelete => s.confirm.show_modal(web.Id.root().child("confirm"), mut c),
+        .Dialog(ev) => { let _ = s.confirm.step(move ev, mut c) },
+        .Delete => {
+            s.notes.clear()
+            s.confirm.close(mut c)
+        },
+        _ => (),
+    }
+}
+
+pub fn draw_delete(s: State, mut v: web.View<Msg>) {
+    v.button("delete", "Delete all", .AskToDelete)
+    let _ = s.confirm.draw(
+        mut v, "confirm", { move ev => .Dialog(ev) }, title: "Delete every note?",
+    ) { v =>
+        v.button("yes", "Delete", .Delete)
+    }
+}
+// docs:end dialog
+
+// docs:start popover
+pub fn on_more(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .More(ev) => s.more.step(ev, mut c),
+        .SortByTitle => {
+            s.notes.sort_by({ a, b => a.title.cmp(b.title) })
+            s.more.hide(mut c) //!hl
+        },
+        _ => (),
+    }
+}
+
+pub fn draw_more(s: State, mut v: web.View<Msg>) {
+    let options = web.ui.Popover.Options { label: "Note actions", align: .End }
+    let _ = s.more.draw(
+        mut v, "more", { ev => .More(ev) }, options, { v => v.text("More") },
+    ) { v =>
+        v.button("sort", "Sort by title", .SortByTitle)
+    }
+}
+// docs:end popover
+
+// docs:start sort
+pub fn on_sort(mut s: State, move ev: web.ui.Sortable.Event, mut c: web.Cmds<Msg>) {
+    if s.order.step(move ev, mut c) is .Some(.Reorder { from, to, .. }) {
+        let _ = web.ui.reorder(mut s.notes, from, to)
+    }
+}
+
+pub fn draw_notes(s: State, mut v: web.View<Msg>) {
+    let count = s.notes.len()
+    v.ul { v =>
+        for i in 0..count {
+            let note = s.notes[i]
+            let key = "${note.id}"
+            v.li(key: key) { v =>
+                s.order.row_attrs(mut v, note.id, 0, i, count) { move e => .Sort(e) }
+                s.order.draw_handle(
+                    mut v, "move", note.id, i, count, item_label: note.title,
+                ) { move e => .Sort(e) }
+                v.text(note.title)
+            }
+        }
+    }
+    s.order.draw_live(mut v)
+}
+// docs:end sort
+
+// docs:start rename
+pub fn on_rename(
+    mut s: State,
+    move ev: web.ui.InlineEdit.Event<u64>,
+    mut c: web.Cmds<Msg>,
+) {
+    let done = s.rename.step(move ev, mut c)
+    let .Some(.Commit { key, value, rev }) = done else { return }
+    if s.notes.any({ n => n.title == value && n.id != key }) {
+        let _ = s.rename.reject(key, rev, "You already have a note with this name.")
+        return
+    }
+    for i in 0..s.notes.len() {
+        if s.notes[i].id == key { s.notes[i].title = value.clone() }
+    }
+    let _ = s.rename.accept(key, rev, mut c)
+}
+
+pub fn draw_title(s: State, note: Note, mut v: web.View<Msg>) {
+    s.rename.draw(mut v, "title", note.id, note.title, label: "Name") {
+        move ev => .Rename(ev)
+    }
+}
+// docs:end rename
+
+// docs:start segmented
+pub fn on_size(mut s: State, move ev: web.ui.SegmentedEvent, mut c: web.Cmds<Msg>) {
+    if web.ui.segmented_step(sizes(), move ev, mut c) is .Some(i) { s.size = i }
+}
+
+pub fn draw_size(s: State, mut v: web.View<Msg>) {
+    web.ui.segmented(mut v, "size", sizes(), s.size, label: "Text size") {
+        move ev => .Size(ev)
+    }
+}
+
+priv fn sizes() -> Vec<web.ui.SegmentedItem> {
+    [
+        web.ui.SegmentedItem { value: "s", label: "Small" },
+        web.ui.SegmentedItem { value: "l", label: "Large" },
+    ]
+}
+// docs:end segmented
+
+// docs:start toast
+pub fn on_saved(mut s: State, title: str) {
+    let _ = s.toasts.push("Saved ${title}", 0, tone: .Success)
+}
+
+pub fn draw_toasts(s: State, mut v: web.View<Msg>) {
+    s.toasts.draw(mut v, "toasts") { id => .Dismiss(id) }
+}
+
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    for t in s.toasts.items() {
+        sub.after("toast-${t.id}", std.time.seconds(4), .Dismiss(t.id))
+    }
+}
+// docs:end toast
+
+test "a name that is taken keeps the field open" {
+    let s = State.default()
+    s.notes = [Note { id: 1, title: "Plan" }, Note { id: 2, title: "Draft" }]
+    let c = web.Cmds.new<Msg>()
+    s.rename.start(2, "Plan")
+    on_rename(mut s, .Key(web.KeyEvent { key: "Enter" }), mut c)
+    assert s.rename.has_error()
+    assert s.notes[1].title == "Draft"
+
+    s.rename.set_draft("Ideas")
+    on_rename(mut s, .Key(web.KeyEvent { key: "Enter" }), mut c)
+    assert s.notes[1].title == "Ideas"
+    assert !s.rename.is_active()
+}
+
+test "sorting closes the menu" {
+    let s = State.default()
+    s.notes = [Note { id: 1, title: "Plan" }, Note { id: 2, title: "Draft" }]
+    let c = web.Cmds.new<Msg>()
+    let panel = web.Id.root().child("more").child("panel")
+    on_more(mut s, .More(.Toggle { open: true, id: panel }), mut c)
+    assert s.more.is_open()
+    on_more(mut s, .SortByTitle, mut c)
+    assert !s.more.is_open()
+    assert s.notes[0].title == "Draft"
+}
+
+test "each part draws" {
+    let s = State.default()
+    s.notes.push(Note { id: 1, title: "Plan" })
+    on_saved(mut s, "Plan")
+    let html = web.render_view<Msg>() { v =>
+        draw_delete(s, mut v)
+        draw_more(s, mut v)
+        draw_notes(s, mut v)
+        draw_title(s, s.notes[0], mut v)
+        draw_size(s, mut v)
+        draw_toasts(s, mut v)
+    }
+    assert html.contains("Delete every note?")
+    assert html.contains("Saved Plan")
+    let c = web.Cmds.new<Msg>()
+    on_delete(mut s, .AskToDelete, mut c)
+    assert s.confirm.is_open()
+    on_size(mut s, .Select { index: 1, value: "l", target: web.Id.none() }, mut c)
+    assert s.size == 1
+}

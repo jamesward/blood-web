@@ -1,0 +1,238 @@
+/// Core types for `crdt.rich`: Peritext marks, boundary expansion, block kinds,
+/// materialized styled spans/blocks, and portable sync versions.
+namespace crdt.rich
+
+/// Peritext (Litt et al. 2022, §3.2) boundary expansion for a range `[start, end)`.
+///
+/// - `Neither`: `(Before(first), After(last))` — links, inline code, comments.
+/// - `After`:  `(Before(first), Before(next_or_end))` — bold, italic, underline, strike, color.
+/// - `Before`: `(After(prev_or_start), After(last))`.
+/// - `Both`:   `(After(prev_or_start), Before(next_or_end))`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Expand {
+    Neither
+    Before
+    After
+    Both
+}
+
+/// Globally unique rich-text metadata operation ID.
+///
+/// Total order is `(lamport, agent_name lexicographic, seq)` — never raw local `agent: u32`.
+@derive(Copy, Eq, Hash, Show)
+pub struct OpId {
+    pub lamport: u64
+    pub agent: u32
+    pub seq: u32
+}
+
+/// Compares two `OpId`s in the canonical replica-independent total order.
+pub fn cmp_op_id(doc: crdt.Doc, a: OpId, b: OpId) -> Ordering {
+    if a.lamport < b.lamport { return .Less }
+    if a.lamport > b.lamport { return .Greater }
+    if a.agent != b.agent {
+        let na: str = doc.agent_name(a.agent)
+        let nb: str = doc.agent_name(b.agent)
+        let c: Ordering = std.text.cmp(na, nb)
+        if !(c is .Equal) { return c }
+    }
+    if a.seq < b.seq { return .Less }
+    if a.seq > b.seq { return .Greater }
+    .Equal
+}
+
+/// Inline formatting mark kind.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MarkKind {
+    Bold
+    Italic
+    Underline
+    Strike
+    Code
+    Link
+    Color
+    Comment
+}
+
+/// Returns the standard Peritext boundary expansion mode for `k`.
+@inline
+pub fn MarkKind.default_expand(k: MarkKind) -> Expand {
+    match k {
+        .Bold | .Italic | .Underline | .Strike | .Color => .After,
+        .Code | .Link | .Comment => .Neither,
+    }
+}
+
+/// Returns the `BCRR` v1 wire tag for `k`.
+@inline
+pub fn MarkKind.to_tag(k: MarkKind) -> u8 {
+    match k {
+        .Bold => 0,
+        .Italic => 1,
+        .Underline => 2,
+        .Strike => 3,
+        .Code => 4,
+        .Link => 5,
+        .Color => 6,
+        .Comment => 7,
+    }
+}
+
+/// Parses a `BCRR` v1 wire tag into a `MarkKind`.
+@inline
+pub fn MarkKind.from_tag(tag: u8) -> Result<MarkKind, crdt.Error> {
+    match tag {
+        0 => .Ok(.Bold),
+        1 => .Ok(.Italic),
+        2 => .Ok(.Underline),
+        3 => .Ok(.Strike),
+        4 => .Ok(.Code),
+        5 => .Ok(.Link),
+        6 => .Ok(.Color),
+        7 => .Ok(.Comment),
+        _ => .Err(.InvalidOp),
+    }
+}
+
+/// Value carried by a `Mark`. `Clear` and `Bool(false)` disable the mark by `OpId` precedence.
+@derive(Eq, Show)
+pub enum MarkValue {
+    Bool(bool)
+    Str(str)
+    Clear
+}
+
+/// A Peritext-style formatting operation anchored to CRDT item IDs.
+@derive(Eq, Show)
+pub struct Mark {
+    pub id: OpId
+    pub start: crdt.Anchor
+    pub end: crdt.Anchor
+    pub kind: MarkKind
+    pub key: str
+    pub value: MarkValue
+}
+
+/// Block-level formatting kind anchored to document start (block 0) or a preceding `\n` item.
+@derive(Copy, Eq, Show)
+pub enum BlockKind {
+    Paragraph
+    Heading(u8)
+    BulletItem
+    OrderedItem
+    Quote
+    CodeBlock
+    Todo { checked: bool }
+}
+
+/// Returns `true` if `k` is valid (in particular `Heading(1..=6)`).
+@inline
+pub fn BlockKind.is_valid(k: BlockKind) -> bool {
+    match k {
+        .Heading(lvl) => lvl >= 1 && lvl <= 6,
+        _ => true,
+    }
+}
+
+/// A block-formatting LWW operation anchored to `Anchor.start()` or `Anchor.after(newline_rv)`.
+@derive(Copy, Eq, Show)
+pub struct BlockOp {
+    pub id: OpId
+    pub anchor: crdt.Anchor
+    pub kind: BlockKind
+}
+
+/// One active overlapping comment annotation on a `StyledSpan`.
+@derive(Eq, Ord, Show)
+pub struct CommentMark {
+    pub key: str
+    pub value: str
+}
+
+/// Effective inline formatting resolved for a contiguous `StyledSpan`.
+@derive(Eq, Show)
+pub struct Style {
+    pub bold: bool
+    pub italic: bool
+    pub underline: bool
+    pub strike: bool
+    pub code: bool
+    pub link: Option<str>
+    pub color: Option<str>
+    pub comments: Vec<CommentMark>
+}
+
+/// Returns the plain (unformatted) `Style`.
+pub fn Style.plain() -> Style {
+    Style {
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+        code: false,
+        link: .None,
+        color: .None,
+        comments: Vec.new<CommentMark>(),
+    }
+}
+
+/// Returns `true` if `s` has no active formatting marks.
+pub fn Style.is_plain(s: Style) -> bool {
+    !s.bold && !s.italic && !s.underline && !s.strike && !s.code
+        && s.link.is_none() && s.color.is_none() && s.comments.is_empty()
+}
+
+/// A merged, contiguous run of identically styled text.
+/// `start` and `end` are document-relative Unicode scalar offsets (`start < end`).
+@derive(Eq, Show)
+pub struct StyledSpan {
+    pub start: u32
+    pub end: u32
+    pub text: str
+    pub style: Style
+}
+
+/// A materialized block (line delimited by `\n`) ready to render.
+/// `start` and `end` are document-relative Unicode scalar offsets excluding the trailing `\n`.
+@derive(Eq, Show)
+pub struct Block {
+    pub start: u32
+    pub end: u32
+    pub anchor: crdt.Anchor
+    pub kind: BlockKind
+    pub spans: Vec<StyledSpan>
+}
+
+/// Portable sync cursor pairing a `crdt` text version vector/frontier with a per-agent
+/// contiguous mark/block metadata version vector.
+@derive(Eq, Show)
+pub struct RichVersion {
+    pub text: crdt.RawFrontier
+    pub marks: crdt.RawFrontier
+}
+
+/// Creates an empty `RichVersion` (requests a full snapshot from `encode_since`).
+pub fn RichVersion.new() -> RichVersion {
+    RichVersion {
+        text: crdt.RawFrontier.new(),
+        marks: crdt.RawFrontier.new(),
+    }
+}
+
+/// Encodes `v` into a compact binary byte vector.
+pub fn RichVersion.encode(v: RichVersion) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    v.text.encode_into(mut out)
+    v.marks.encode_into(mut out)
+    out
+}
+
+/// Decodes a `RichVersion` from `bytes`, rejecting truncated, invalid, or trailing bytes.
+pub fn RichVersion.decode(bytes: [u8]) -> Result<RichVersion, crdt.Error> {
+    let off: u64 = 0
+    let end: u64 = bytes.len()
+    let text: crdt.RawFrontier = crdt.RawFrontier.decode_at(bytes, mut off, end)?
+    let marks: crdt.RawFrontier = crdt.RawFrontier.decode_at(bytes, mut off, end)?
+    if off != end { return .Err(.TrailingBytes) }
+    .Ok(RichVersion { text: move text, marks: move marks })
+}

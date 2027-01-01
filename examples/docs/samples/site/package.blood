@@ -1,0 +1,12 @@
+/// Writes the pages into `target/site`.
+Package {
+    name: "samples.site"
+    src: "."
+    entry: "samples.site.main"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "demo.app" }
+        Dep { name: "web" }
+        Dep { name: "web.build", caps: [.Fs, .Stdio] }
+    ]
+}

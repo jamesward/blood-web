@@ -5,6 +5,9 @@ namespace web
 
 priv const NO_NODE: u32 = 0xffff_ffffu32
 priv const MEMO_RETAINED: u32 = 0xffff_ffffu32
+/// Stored in `Node.attr_off` on `.Text` nodes owned by a `TextCell` so adjacent
+/// `ViewCore.push_text` calls never coalesce into them.
+priv const TEXT_BOUND: u32 = 1u32
 
 @derive(Copy, Eq, Show)
 priv enum NodeKind {
@@ -154,6 +157,25 @@ pub fn Tree.intern_bytes(mut t: Tree, xs: [u8]) -> StrSpan {
     StrSpan { off, len: n.to_u32() }
 }
 
+/// Appends `s` to `cur`, extending in place when `cur` sits at the tail of `strs`
+/// and otherwise copying `cur`'s bytes to the tail without allocating a temporary `str`.
+pub fn Tree.extend_span(mut t: Tree, cur: StrSpan, s: str) -> StrSpan {
+    let clo = cur.off.to_u64()
+    let clen = cur.len.to_u64()
+    let n = s.len()
+    if clo + clen == t.strs.len() {
+        t.strs.push_str(s)
+        return StrSpan { off: cur.off, len: (clen + n).to_u32() }
+    }
+    let start = t.strs.len().to_u32()
+    for i in 0..clen {
+        let b = t.strs.byte(clo + i)
+        t.strs.push_byte(b)
+    }
+    t.strs.push_str(s)
+    StrSpan { off: start, len: (clen + n).to_u32() }
+}
+
 pub fn Tree.span_str(t: Tree, sp: StrSpan) -> str {
     if sp.len == 0u32 { return "" }
     let lo = sp.off.to_u64()
@@ -236,11 +258,30 @@ pub fn Tree.push_attr_unchecked(mut t: Tree, idx: u64, name: str, val: str) {
     t.nodes[idx].attr_len = (len + 1u64).to_u16()
 }
 
+priv fn tree_span_eq_ci(t: Tree, sp: StrSpan, name: str) -> bool {
+    let len = sp.len.to_u64()
+    if len != name.len() { return false }
+    let lo = sp.off.to_u64()
+    for i in 0..len {
+        if to_lower_ascii(t.strs.byte(lo + i)) != to_lower_ascii(name.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn Tree.has_attr(t: Tree, idx: u64, name: str) -> bool {
+    let off = t.nodes[idx].attr_off.to_u64()
+    let len = t.nodes[idx].attr_len.to_u64()
+    for i in 0..len {
+        if tree_span_eq_ci(t, t.attrs[off + i].name, name) { return true }
+    }
+    false
+}
+
 pub fn Tree.set_attr(mut t: Tree, idx: u64, name: str, val: str) {
     let off = t.nodes[idx].attr_off.to_u64()
     let len = t.nodes[idx].attr_len.to_u64()
     for i in 0..len {
-        if t.span_eq_str(t.attrs[off + i].name, name) {
+        if tree_span_eq_ci(t, t.attrs[off + i].name, name) {
             t.attrs[off + i].val = t.intern(val)
             return
         }

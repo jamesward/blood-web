@@ -1,4 +1,4 @@
-// blood-net.js — fetch, SSE (EventSource), timers, client-side routing, and Web Workers for blood-web v4.
+// blood-net.js — fetch, SSE (EventSource), timers, and client-side routing for blood-web v4.
 const te = new TextEncoder();
 
 export function createNet(host, emitTrace) {
@@ -7,7 +7,6 @@ export function createNet(host, emitTrace) {
   const fetches = new Map(); // reqId (BigInt) -> { ac, timer, timedOut }
   const streams = new Map(); // key -> { es, timer, closed }
   const timers = new Map();  // key -> timeoutId
-  const workers = new Map(); // id (BigInt) -> Worker
   let routeOn = false;
   let visibleOn = false;
   let onlineOn = false;
@@ -23,17 +22,35 @@ export function createNet(host, emitTrace) {
     return !!t.isContentEditable;
   }
 
+  function isActivationTarget(t, key) {
+    if (!t || t.nodeType !== 1) return false;
+    const tag = t.tagName;
+    if (tag === "BUTTON" || tag === "SUMMARY") return true;
+    const role = t.getAttribute?.("role");
+    if (role === "button") return true;
+    if (key === "Enter") {
+      if (tag === "A" && (t.hasAttribute?.("href") || t.getAttribute?.("href") != null)) return true;
+      if (role === "link") return true;
+    }
+    return false;
+  }
+
   function matchShortcuts(e, isUp) {
     if (!shortcuts.length || !host.isCurrentGen(shortcutGen)) return;
     if (e.isComposing || e.keyCode === 229) return;
     const rawKey = typeof e.key === "string" ? e.key : "";
     const ek = rawKey.length === 1 ? rawKey.toLowerCase() : rawKey;
     const editable = isEditableTarget(e.target);
+    const target = e.composedPath?.()[0] ?? e.target;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const activating = (rawKey === "Enter" || rawKey === " ") &&
+      !e.ctrlKey && !e.metaKey && !e.altKey &&
+      (isActivationTarget(target, rawKey) || (active !== target && isActivationTarget(active, rawKey)));
     for (const s of shortcuts) {
       const f = s.flags;
       if (!!(f & 128) !== isUp) continue;
       if (e.repeat && !(f & 64)) continue;
-      if ((f & 32) && editable) continue;
+      if ((f & 32) && (editable || activating)) continue;
       if (!!e.shiftKey !== !!(f & 1)) continue;
       if (!!e.ctrlKey !== !!(f & 2)) continue;
       if (!!e.altKey !== !!(f & 4)) continue;
@@ -315,172 +332,7 @@ export function createNet(host, emitTrace) {
     host.sendRoute(parsed.pathname + parsed.search);
   }
 
-  // A worker's message: its JSON with each ArrayBuffer or typed array as {"at", "len"} in the
-  // bytes that follow, and each Blob as an object URL, {"url", "size"}.
-  function workerMessage(data) {
-    const parts = [];
-    let total = 0;
-    const walk = (v) => {
-      if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
-        const b = v instanceof ArrayBuffer ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
-        const at = total;
-        parts.push(b);
-        total += b.byteLength;
-        return { at, len: b.byteLength };
-      }
-      if (typeof Blob !== "undefined" && v instanceof Blob) return { url: URL.createObjectURL(v), size: v.size };
-      if (Array.isArray(v)) return v.map(walk);
-      if (v && typeof v === "object") { const o = {}; for (const k of Object.keys(v)) o[k] = walk(v[k]); return o; }
-      return v;
-    };
-    const json = JSON.stringify(walk(data) ?? null);
-    const out = new Uint8Array(total);
-    let at = 0;
-    for (const b of parts) { out.set(b, at); at += b.byteLength; }
-    return [json, out];
-  }
-
-  function sendWorker(id, w, data) {
-    if (workers.get(id) !== w || !host.isMounted()) return;
-    const [json, bytes] = workerMessage(data);
-    host.sendWorker(id, json, bytes);
-  }
-
-  function startWorker(id, url) {
-    stopWorker(id);
-    const W = typeof Worker !== "undefined" ? Worker : undefined;
-    if (!W) { host.sendWorker(id, JSON.stringify({ error: "Workers are unavailable here." }), new Uint8Array(0)); return; }
-    let w;
-    try { w = new W(url); } catch (err) {
-      host.sendWorker(id, JSON.stringify({ error: String(err?.message || err) }), new Uint8Array(0));
-      return;
-    }
-    workers.set(id, w);
-    w.onmessage = (e) => sendWorker(id, w, e.data);
-    w.onerror = (e) => {
-      e?.preventDefault?.();
-      sendWorker(id, w, { error: String(e?.message || "The worker failed.") });
-    };
-  }
-
-  function postWorker(id, field, json, data) {
-    const w = workers.get(id);
-    if (!w) return;
-    let msg;
-    try { msg = JSON.parse(json); } catch { return; }
-    if (field && msg && typeof msg === "object") {
-      msg[field] = data.buffer;
-      w.postMessage(msg, [data.buffer]);
-    } else w.postMessage(msg);
-  }
-
-  function stopWorker(id) {
-    const w = workers.get(id);
-    if (w) { workers.delete(id); try { w.terminate(); } catch {} }
-  }
-
-  // ── Browser subscriptions (pkg/web/browser.blood): kind, a key, and a payload each ──
-  const IN_STORED = 32, IN_MEDIA = 33, IN_FRAME = 34, IN_LAYOUT = 35;
-  let stored = []; // [key, listener]
-  let media = []; // [query, mql, listener]
-  let frame = null; // { ids, raf }
-  let layout = null; // { ids, ro, onResize, raf }
-
-  function writer(n) {
-    const buf = new Uint8Array(n), dv = new DataView(buf.buffer);
-    let p = 0;
-    return {
-      f32(v) { dv.setFloat32(p, v, true); p += 4; return this; },
-      u16(v) { dv.setUint16(p, v, true); p += 2; return this; },
-      u64(v) { dv.setBigUint64(p, v, true); p += 8; return this; },
-      done: () => buf.subarray(0, p),
-    };
-  }
-
-  function measure(ids) {
-    const w = writer(14 + ids.length * 24);
-    const win = typeof window !== "undefined" ? window : null;
-    w.f32(win?.innerWidth || 0).f32(win?.innerHeight || 0).f32(win?.devicePixelRatio || 1).u16(ids.length);
-    for (const id of ids) {
-      const r = host.nodeByKey(id)?.getBoundingClientRect?.();
-      w.u64(id).f32(r?.left || 0).f32(r?.top || 0).f32(r?.width || 0).f32(r?.height || 0);
-    }
-    return w.done();
-  }
-
-  function sendStored(key) {
-    let v = null;
-    try { v = localStorage.getItem(key); } catch {}
-    const bytes = te.encode(v ?? "");
-    const out = new Uint8Array(5 + bytes.byteLength);
-    out[0] = v === null ? 0 : 1;
-    new DataView(out.buffer).setUint32(1, bytes.byteLength, true);
-    out.set(bytes, 5);
-    host.sendBrowser(IN_STORED, key, out);
-  }
-
-  function setStored(keys, gen) {
-    for (const [, fn] of stored) window.removeEventListener("storage", fn);
-    stored = [];
-    for (const key of keys) {
-      const fn = (e) => { if (e.key === key && host.isCurrentGen(gen)) sendStored(key); };
-      window.addEventListener("storage", fn);
-      stored.push([key, fn]);
-      sendStored(key);
-    }
-  }
-
-  function setMedia(queries, gen) {
-    for (const [, mql, fn] of media) mql.removeEventListener?.("change", fn);
-    media = [];
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    for (const q of queries) {
-      const mql = window.matchMedia(q);
-      const send = () => { if (host.isCurrentGen(gen)) host.sendBrowser(IN_MEDIA, q, new Uint8Array([mql.matches ? 1 : 0])); };
-      mql.addEventListener?.("change", send);
-      media.push([q, mql, send]);
-      send();
-    }
-  }
-
-  function setFrame(on, ids, gen) {
-    if (frame) { cancelAnimationFrame(frame.raf); frame = null; }
-    if (!on || typeof requestAnimationFrame !== "function") return;
-    const f = { ids, raf: 0 };
-    const tick = () => {
-      if (frame !== f || !host.isMounted() || !host.isCurrentGen(gen)) return;
-      f.raf = requestAnimationFrame(tick);
-      host.sendBrowser(IN_FRAME, "", measure(f.ids));
-    };
-    f.raf = requestAnimationFrame(tick);
-    frame = f;
-  }
-
-  function setLayout(on, ids, gen) {
-    if (layout) {
-      layout.ro?.disconnect();
-      window.removeEventListener("resize", layout.onResize);
-      if (layout.raf) cancelAnimationFrame(layout.raf);
-      layout = null;
-    }
-    if (!on || typeof window === "undefined") return;
-    const l = { ids, ro: null, onResize: null, raf: 0 };
-    const send = () => { l.raf = 0; if (layout === l && host.isMounted() && host.isCurrentGen(gen)) host.sendBrowser(IN_LAYOUT, "", measure(l.ids)); };
-    l.onResize = () => { if (!l.raf) l.raf = requestAnimationFrame(send); };
-    window.addEventListener("resize", l.onResize);
-    if (typeof ResizeObserver === "function") {
-      l.ro = new ResizeObserver(l.onResize);
-      for (const id of ids) { const el = host.nodeByKey(id); if (el) l.ro.observe(el); }
-    }
-    layout = l;
-    l.onResize();
-  }
-
   function stopSubs() {
-    setStored([], 0);
-    setMedia([], 0);
-    setFrame(false, [], 0);
-    setLayout(false, [], 0);
     for (const entry of streams.values()) closeStreamEntry(entry);
     streams.clear();
     for (const id of timers.values()) clearTimeout(id);
@@ -494,10 +346,8 @@ export function createNet(host, emitTrace) {
   function stopAll() {
     for (const entry of fetches.values()) { clearFetchEntry(entry); entry.ac.abort(); }
     fetches.clear();
-    for (const w of workers.values()) { try { w.terminate(); } catch {} }
-    workers.clear();
     stopSubs();
   }
 
-  return { runFetch, setFetchTimeout, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setVisibleSub, setOnlineSub, setShortcuts, setStored, setMedia, setFrame, setLayout, startWorker, postWorker, stopWorker, stopSubs, stopAll, te };
+  return { runFetch, setFetchTimeout, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setVisibleSub, setOnlineSub, setShortcuts, stopSubs, stopAll, te };
 }

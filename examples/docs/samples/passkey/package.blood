@@ -1,0 +1,18 @@
+/// The `main` for passkeys on the auth page. The rest is in `samples/server/passkey.blood`.
+Package {
+    name: "samples.passkey"
+    src: "."
+    entry: "samples.passkey.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "samples.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "web.auth.sql", caps: [.Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood }
+        // docs:start awslc
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        // docs:end awslc
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

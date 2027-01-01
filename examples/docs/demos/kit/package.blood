@@ -1,0 +1,11 @@
+/// The shopping list on the Components page.
+Package {
+    name: "demo.kit"
+    src: "."
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "web.ui" }
+    ]
+}

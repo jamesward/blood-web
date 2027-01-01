@@ -1,0 +1,38 @@
+/// Entrypoint for the pure-Blood `blood-web` CLI.
+namespace web.cli
+
+/// Build, develop, and scaffold blood-web apps.
+@derive(cli.Command, Eq, Show)
+@cli.Command(name: "blood-web", version: "0.0.30")
+pub enum Command {
+    /// Build islands, edge workers, servers, and static sites.
+    Build(BuildArgs)
+    /// Start the hot-reload dev supervisor.
+    Dev(DevArgs)
+    /// Create a new blood-web starter workspace.
+    New(NewArgs)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let cmd = cli.parse_self<Command>() catch { u => return cli.report(move u) }
+        let ok = try {
+            match cmd {
+                .Build(args) => run_build(args)?,
+                .Dev(args) => run_dev(args)?,
+                .New(args) => run_new(args)?,
+            }
+            true
+        } catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("blood-web: ${message}")
+                false
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("blood-web: ${path}: ${kind}")
+                false
+            },
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

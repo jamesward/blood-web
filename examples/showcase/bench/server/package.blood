@@ -1,0 +1,13 @@
+/// Times server rendering, and writes the pages the browser benchmark opens.
+Package {
+    name: "bench_server"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: []
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "bench_table" }
+        Dep { name: "counter" }
+        Dep { name: "todo_mini" }
+    ]
+}

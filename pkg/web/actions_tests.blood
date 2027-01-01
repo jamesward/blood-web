@@ -1,0 +1,148 @@
+/// Tests for plain-English Tier 1 built-in action helpers (`View.copy_button`, `View.tab_button`,
+/// `View.tab_panel`, `View.toggle_button`, `View.theme_button`, and `View.action_button`).
+namespace web
+
+priv fn act_render_tree(body: (mut View<()>) -> ()) -> (str, bool) {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    body(mut v)
+    let has_tap = v.core.has_tap
+    let out = std.bytes.Bytes.new()
+    render_tree_html(v.core.tree, mut out)
+    (std.bytes.Bytes.into_str_lossy(move out), has_tap)
+}
+
+priv fn act_assert_parity(expected: str, want_tap: bool, body: (mut View<()>) -> ()) {
+    let ssr = render_html(body)
+    let (vdom, vdom_tap) = act_render_tree(body)
+    assert ssr == expected
+    assert vdom == expected
+    assert vdom_tap == want_tap
+
+    let rendered = render_page(Head { title: "Actions" }, body)
+    assert rendered.has_tap == want_tap
+    assert rendered.island_count == 0u64
+    assert rendered.html.contains(expected)
+}
+
+priv fn act_copy_link(url: str, mut v: View<()>) {
+    v.copy_button(url, "Copy link")
+}
+
+priv fn act_icon_copy(url: str, mut v: View<()>) {
+    v.action_button(.Copy(url), label: "Copy link") { v =>
+        v.cls_text("span", "ico", "#")
+    }
+}
+
+test "copy_button matches tap_button HTML, options, and Tier 1 detection" {
+    act_assert_parity(
+        "<button type=\"button\" data-bw-tap=\"copy\" data-bw-copy=\"https://example.com\" data-bw-done=\"Copied\">Copy link</button>",
+        true,
+    ) { v => act_copy_link("https://example.com", mut v) }
+
+    act_assert_parity(
+        "<button class=\"copy\" aria-label=\"Copy URL\" title=\"Copy\" disabled type=\"button\" data-bw-tap=\"copy\" data-bw-copy=\"a&quot;b\" data-bw-done=\"Link copied\">Copy</button>",
+        true,
+    ) { v =>
+        v.copy_button("a\"b", "Copy", done: "Link copied", class: "copy", label: "Copy URL", title: "Copy", disabled: true)
+    }
+}
+
+test "tab_button and tab_panel emit ARIA roles, selection, query, and panel links" {
+    let expected = "<div role=\"tablist\" aria-label=\"Operating system\"><button type=\"button\" data-bw-tap=\"tab\" data-bw-group=\"os\" data-bw-panel=\"mac\" role=\"tab\" aria-selected=\"true\" data-bw-query=\"os\">macOS</button><button type=\"button\" data-bw-tap=\"tab\" data-bw-group=\"os\" data-bw-panel=\"linux\" role=\"tab\" aria-selected=\"false\" data-bw-query=\"os\">Linux</button></div><div role=\"tabpanel\" data-bw-panel-group=\"os\" data-bw-panel-id=\"mac\"><code>brew install lld</code></div><div role=\"tabpanel\" hidden data-bw-panel-group=\"os\" data-bw-panel-id=\"linux\"><code>sudo apt install lld</code></div>"
+    act_assert_parity(expected, true) { v =>
+        v.div(role: "tablist", label: "Operating system") { v =>
+            v.tab_button("os", "mac", "macOS", selected: true, query: "os")
+            v.tab_button("os", "linux", "Linux", query: "os")
+        }
+        v.tab_panel("os", "mac", selected: true) { v =>
+            v.code { v => v.text("brew install lld") }
+        }
+        v.tab_panel("os", "linux") { v =>
+            v.code { v => v.text("sudo apt install lld") }
+        }
+    }
+
+    // Without query, data-bw-query is omitted; tab_panel alone does not flag has_tap.
+    act_assert_parity(
+        "<button class=\"t\" type=\"button\" data-bw-tap=\"tab\" data-bw-group=\"g\" data-bw-panel=\"p\" role=\"tab\" aria-selected=\"false\">One</button>",
+        true,
+    ) { v => v.tab_button("g", "p", "One", class: "t") }
+
+    act_assert_parity(
+        "<div id=\"p1\" class=\"pane\" role=\"tabpanel\" aria-label=\"First\" hidden data-bw-panel-group=\"g\" data-bw-panel-id=\"p\">Body</div>",
+        false,
+    ) { v =>
+        v.tab_panel("g", "p", id: "p1", class: "pane", label: "First") { v => v.text("Body") }
+    }
+}
+
+test "toggle_button defaults closed and supports open: true" {
+    act_assert_parity(
+        "<button type=\"button\" data-bw-tap=\"toggle\" data-bw-target=\"menu\" aria-expanded=\"false\">Menu</button><nav id=\"menu\" hidden><a href=\"/docs/\">Docs</a></nav>",
+        true,
+    ) { v =>
+        v.toggle_button("menu", "Menu")
+        v.nav(id: "menu", hidden: true) { v =>
+            v.link("/docs/") { v => v.text("Docs") }
+        }
+    }
+
+    act_assert_parity(
+        "<button class=\"menu\" aria-label=\"Toggle menu\" type=\"button\" data-bw-tap=\"toggle\" data-bw-target=\"menu\" aria-expanded=\"true\">Menu</button>",
+        true,
+    ) { v =>
+        v.toggle_button("menu", "Menu", open: true, class: "menu", label: "Toggle menu")
+    }
+}
+
+test "theme_button defaults to remembered data-theme and supports custom attr" {
+    act_assert_parity(
+        "<button type=\"button\" data-bw-tap=\"doc-attr\" data-bw-name=\"data-theme\" data-bw-value=\"light\" data-bw-remember=\"1\" aria-pressed=\"false\">Light</button><button type=\"button\" data-bw-tap=\"doc-attr\" data-bw-name=\"data-theme\" data-bw-value=\"dark\" data-bw-remember=\"1\" aria-pressed=\"false\">Dark</button>",
+        true,
+    ) { v =>
+        v.theme_button("light", "Light")
+        v.theme_button("dark", "Dark")
+    }
+
+    act_assert_parity(
+        "<button class=\"opt\" type=\"button\" data-bw-tap=\"doc-attr\" data-bw-name=\"data-density\" data-bw-value=\"compact\" aria-pressed=\"true\">Compact</button>",
+        true,
+    ) { v =>
+        v.theme_button("compact", "Compact", attr: "data-density", remember: false, pressed: true, class: "opt")
+    }
+}
+
+test "action_button renders custom children for every Action variant" {
+    act_assert_parity(
+        "<button aria-label=\"Copy link\" type=\"button\" data-bw-tap=\"copy\" data-bw-copy=\"https://example.com\" data-bw-done=\"Copied\"><span class=\"ico\">#</span></button>",
+        true,
+    ) { v => act_icon_copy("https://example.com", mut v) }
+
+    act_assert_parity(
+        "<button aria-label=\"macOS\" type=\"button\" data-bw-tap=\"tab\" data-bw-group=\"os\" data-bw-panel=\"mac\" role=\"tab\" aria-selected=\"true\" data-bw-query=\"os\"><span>M</span></button>",
+        true,
+    ) { v =>
+        v.action_button(.Tab { group: "os", panel: "mac", selected: true, query: "os" }, label: "macOS") { v =>
+            v.span { v => v.text("M") }
+        }
+    }
+
+    act_assert_parity(
+        "<button aria-label=\"Close menu\" type=\"button\" data-bw-tap=\"toggle\" data-bw-target=\"menu\" aria-expanded=\"true\"><span>x</span></button>",
+        true,
+    ) { v =>
+        v.action_button(.Toggle { target: "menu", open: true }, label: "Close menu") { v =>
+            v.span { v => v.text("x") }
+        }
+    }
+
+    act_assert_parity(
+        "<button aria-label=\"Light theme\" type=\"button\" data-bw-tap=\"doc-attr\" data-bw-name=\"data-theme\" data-bw-value=\"light\" data-bw-remember=\"1\" aria-pressed=\"true\"><span>*</span></button>",
+        true,
+    ) { v =>
+        v.action_button(.Theme { value: "light", pressed: true }, label: "Light theme") { v =>
+            v.span { v => v.text("*") }
+        }
+    }
+}

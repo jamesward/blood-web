@@ -1,0 +1,9 @@
+/// Step 4 of the tutorial, mounted live on the tutorial page.
+Package {
+    name: "demo.tasks"
+    src: "."
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+    ]
+}

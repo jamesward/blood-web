@@ -1,0 +1,273 @@
+/// Fills `sample=` and `api=` fences from compiled source files, so an example that stops
+/// compiling, loses its markers or names a function that is gone stops the build.
+namespace web.docs
+
+/// Attributes after the language in a fence: ```blood title=app.blood tab=App hl=2,4-6```.
+pub struct FenceInfo {
+    pub lang: str = ""
+    pub attrs: Vec<(str, str)> = []
+}
+
+pub fn FenceInfo.parse(raw: str) -> FenceInfo {
+    let info = FenceInfo {}
+    let rest = raw.trim()
+    while !rest.is_empty() {
+        let end = word_end(rest)
+        let word = rest[..end].clone()
+        rest = rest[end..].trim()
+        if (try word.find("=")) is .Ok(eq) {
+            let key = word[..eq].clone()
+            let val = word[(eq + 1)..].clone()
+            info.attrs.push((key, unquote(move val)))
+        } else if info.lang.is_empty() {
+            info.lang = move word
+        }
+    }
+    info
+}
+
+pub fn FenceInfo.get(f: FenceInfo, name: str) -> str {
+    for (key, val) in f.attrs {
+        if key == name { return val.clone() }
+    }
+    ""
+}
+
+/// Whether the fence is written by the build instead of the author.
+priv fn FenceInfo.is_filled(f: FenceInfo) -> bool { !f.get("sample").is_empty() || !f.get("api").is_empty() }
+
+/// End of the first word, treating `key="two words"` as one.
+priv fn word_end(s: str) -> u64 {
+    let quoted = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { quoted = !quoted }
+        if b == ' ' && !quoted { return i }
+    }
+    s.len()
+}
+
+priv fn unquote(move s: str) -> str {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { return s[1..(s.len() - 1)].clone() }
+    s
+}
+
+/// Source lines with markers removed, indentation trimmed and `//!hl` lines recorded.
+pub struct Snippet {
+    pub text: str
+    pub marks: Vec<u64>
+}
+
+/// Lines between `// docs:start NAME` and `// docs:end NAME`, or the whole file when `name` is empty.
+pub fn snippet(source: str, name: str) -> Option<Snippet> {
+    let kept: Vec<str> = []
+    let inside = name.is_empty()
+    let found = inside
+    for line in source.lines() {
+        let t = line.trim()
+        if (try t.strip_prefix("// docs:start ")) is .Ok(tag) {
+            if tag == name { inside = true; found = true }
+            continue
+        }
+        if (try t.strip_prefix("// docs:end ")) is .Ok(tag) {
+            if tag == name { inside = false }
+            continue
+        }
+        if inside { kept.push(line.clone()) }
+    }
+    if !found { return .None }
+    .Some(clean(kept))
+}
+
+priv fn clean(lines: [str]) -> Snippet {
+    let first: u64 = 0
+    while first < lines.len() && lines[first].trim().is_empty() { first += 1 }
+    let last = lines.len()
+    while last > first && lines[last - 1].trim().is_empty() { last -= 1 }
+
+    let indent: u64 = 1000
+    for i in first..last {
+        let l = lines[i]
+        let lead = l.len() - l.trim_start().len()
+        if !l.trim().is_empty() && lead < indent { indent = lead }
+    }
+
+    let text = ""
+    let marks: Vec<u64> = []
+    for i in first..last {
+        let l = lines[i]
+        let body = if l.len() >= indent { l[indent..].clone() } else { "" }
+        if (try body.find("//!hl")) is .Ok(at) {
+            marks.push(i - first + 1)
+            body = body[..at].trim_end()
+        }
+        text.push(body)
+        text.push("\n")
+    }
+    Snippet { text, marks }
+}
+
+/// Replaces every `sample=FILE#NAME` fence with that code, and every `api=FILE#Name,Name` fence
+/// with those declarations. `read` returns a source file by path. A Blood fence with neither is
+/// refused: every Blood example must come from compiled code. Outside code, `{{name}}` becomes
+/// `value(name)`, so a measured number is written down once.
+pub fn expand(
+    page: str, source: str, read: str -> Option<str>, value: str -> Option<str>,
+) -> str fails { BadPage } {
+    let out = ""
+    let open: Option<FenceInfo> = .None
+    let n: u64 = 0
+    for line in source.lines() {
+        n += 1
+        let t = line.trim()
+        if !t.starts_with("```") {
+            if open is .Some(f) && f.is_filled() && !t.is_empty() {
+                fail BadPage { page: page.clone(), line: n, why: "a sample fence must be empty" }
+            }
+            if open is .Some(_) { push_line(mut out, line); continue }
+            let filled = fill(line, { name => value(name) }) catch {
+                Unknown { name } => {
+                    fail BadPage { page: page.clone(), line: n, why: "no value for {{${name}}}" }
+                },
+            }
+            push_line(mut out, filled)
+            continue
+        }
+        if open is .Some(_) {
+            open = .None
+            push_line(mut out, line)
+            continue
+        }
+        let info = FenceInfo.parse(t[3..])
+        if info.is_filled() {
+            let (file, name) = split_ref("${info.get("sample")}${info.get("api")}")
+            let .Some(code) = read(file) else {
+                fail BadPage { page: page.clone(), line: n, why: "no file ${file}" }
+            }
+            let found = if info.get("api").is_empty() { snippet(code, name) } else { signatures(code, name) }
+            let .Some(filled) = found else {
+                fail BadPage { page: page.clone(), line: n, why: "no '${name}' in ${file}" }
+            }
+            out.push(fence_line(info, filled.marks))
+            out.push(filled.text)
+        } else {
+            if info.lang == "blood" {
+                fail BadPage { page: page.clone(), line: n, why: "a blood fence needs sample=FILE#NAME or api=FILE#NAME" }
+            }
+            push_line(mut out, line)
+        }
+        open = .Some(info)
+    }
+    if open is .Some(_) { fail BadPage { page: page.clone(), line: n, why: "a code fence is never closed" } }
+    out
+}
+
+priv struct Unknown { pub name: str }
+
+/// Replaces each `{{name}}` in one line.
+priv fn fill(line: str, value: str -> Option<str>) -> str fails { Unknown } {
+    let out = ""
+    let rest = line.clone()
+    loop {
+        let .Ok(at) = try rest.find("{{") else { break }
+        let .Ok(len) = try rest[(at + 2)..].find("}}") else { break }
+        let name = rest[(at + 2)..(at + 2 + len)].clone()
+        let .Some(got) = value(name) else { fail Unknown { name } }
+        out.push(rest[..at])
+        out.push(got)
+        rest = rest[(at + len + 4)..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// Puts `base` in front of every link that starts with `/`. Code stays as it is.
+pub fn rebase(source: str, base: str) -> str {
+    let out = ""
+    let in_code = false
+    for line in source.lines() {
+        if line.trim().starts_with("```") { in_code = !in_code }
+        push_line(mut out, if in_code { line.clone() } else { line.replace("](/", "](${base}/") })
+    }
+    out
+}
+
+/// `"views.blood#fields"` -> `("views.blood", "fields")`.
+priv fn split_ref(at: str) -> (str, str) {
+    let .Ok(hash) = try at.find("#") else { return (at.clone(), "") }
+    let file = at[..hash].clone()
+    let name = at[(hash + 1)..].clone()
+    (file, name)
+}
+
+priv fn signatures(source: str, names: str) -> Option<Snippet> {
+    let text = ""
+    for name in names.split(",") {
+        let .Some(one) = signature(source, name) else { return .None }
+        if !text.is_empty() && one.starts_with("///") { text.push("\n") }
+        text.push(one)
+    }
+    .Some(Snippet { text, marks: [] })
+}
+
+priv fn push_line(mut out: str, line: str) {
+    out.push(line)
+    out.push("\n")
+}
+
+priv fn fence_line(info: FenceInfo, marks: [u64]) -> str {
+    let out = "```${info.lang}"
+    for (key, val) in info.attrs {
+        if key != "sample" && key != "api" { out.push(" ${key}=\"${val}\"") }
+    }
+    for i in 0..marks.len() {
+        out.push(if i == 0 { " hl=" } else { "," })
+        out.push_u64(marks[i])
+    }
+    out.push("\n")
+    out
+}
+
+test "snippet trims indentation, markers and highlight comments" {
+    let src = "fn a() {\n    // docs:start body\n    let x = 1\n    // docs:start inner\n      let y = 2 //!hl\n    // docs:end inner\n    // docs:end body\n}\n"
+    let r = snippet(src, "body") ?? Snippet { text: "", marks: [] }
+    assert r.text == "let x = 1\n  let y = 2\n"
+    assert r.marks.len() == 1 && r.marks[0] == 2
+    assert snippet(src, "inner") is .Some(_)
+    assert snippet(src, "nope") is .None
+}
+
+test "expand fills samples and keeps other fences" {
+    let page = "Hi\n```blood sample=a.blood#x title=a.blood\n```\n```sh\nls\n```\n"
+    let file = "// docs:start x\nlet a = 1 //!hl\n// docs:end x\n"
+    let got = expand("p", page, { f => if f == "a.blood" { .Some(file.clone()) } else { .None } }, { _ => .None })?
+    assert got == "Hi\n```blood title=\"a.blood\" hl=1\nlet a = 1\n```\n```sh\nls\n```\n"
+}
+
+test "expand refuses blood that nothing compiles" {
+    let got = try { expand("p", "```blood\nlet a = 1\n```\n", { _ => .None }, { _ => .None })? }
+    assert got is .Err(BadPage { line: 1, .. })
+    let missing = try { expand("p", "```blood sample=a.blood#x\n```\n", { _ => .None }, { _ => .None })? }
+    assert missing is .Err(BadPage { line: 1, .. })
+}
+
+test "expand prints declarations for api fences" {
+    let src = "/// Opens it.\npub fn Door.open(mut d: Door) {\n}\npub fn Door.shut(mut d: Door) {\n}\n"
+    let got = expand("p", "```blood api=pkg/door.blood#Door.open,Door.shut\n```\n", { _ => .Some(src.clone()) }, { _ => .None })?
+    assert got == "```blood\n/// Opens it.\npub fn Door.open(mut d: Door)\npub fn Door.shut(mut d: Door)\n```\n"
+}
+
+test "rebase moves links and leaves code and other sites alone" {
+    let page = "[Views](/views/#links) and [B](https://b.test/x)\n```html\n[x](/y)\n```\n[Home](/)\n"
+    assert rebase(page, "") == page
+    assert rebase(page, "/docs/web") == "[Views](/docs/web/views/#links) and [B](https://b.test/x)\n```html\n[x](/y)\n```\n[Home](/docs/web/)\n"
+}
+
+priv fn tap_size(name: str) -> Option<str> { if name == "tap" { .Some("928 B") } else { .None } }
+
+test "expand fills values outside code and refuses unknown ones" {
+    let got = expand("p", "Tap is {{tap}}, not {{tap}}.\n```text\n{{tap}}\n```\n", { _ => .None }, { n => tap_size(n) })?
+    assert got == "Tap is 928 B, not 928 B.\n```text\n{{tap}}\n```\n"
+    let missing = try { expand("p", "One\n{{nope}}\n", { _ => .None }, { n => tap_size(n) })? }
+    assert missing is .Err(BadPage { line: 2, .. })
+}

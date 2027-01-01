@@ -169,15 +169,21 @@ test "Query enforces all 5 rules: Aborted, keep_previous, same-req, header ident
     assert r1.raw == 1u64 && q.is_loading()
     // Same identity in-flight with rotated header deduplicates and updates stored header.
     q.load(Request.get("/api/user/a").with_header("Authorization", "t2"), mut c)
-    q.refresh(mut c)
     assert c.host.len() == 1u64 && q.active_request() == .Some(r1)
-    assert q.receive(Query.Reply.new(r1, .Err(.Aborted)))
+    // refresh() while in flight aborts r1 and re-issues with the updated header (t2).
+    q.refresh(mut c)
+    let r1b = q.active_request() ?? RequestId { raw: 0u64 }
+    assert r1b.raw == 2u64 && c.host.len() == 3u64 && q.is_loading()
+    assert c.host[1u64].kind == 2u8 && c.host[1u64].id == r1.raw
+    assert c.host[2u64].kind == 1u8 && c.host[2u64].headers == [("Authorization", "t2")]
+    assert !q.receive(Query.Reply.new(r1, .Ok(Response { status: 200u16, body: std.bytes.of_str("{\"title\":\"stale\",\"count\":0}") })))
+    assert q.receive(Query.Reply.new(r1b, .Err(.Aborted)))
     assert !q.is_waiting() && q.state() is .Failed { error: .Aborted, prev: .None, .. }
 
     // Same identity when Failed retries!
     q.load(Request.get("/api/user/a").with_header("Authorization", "t2"), mut c)
     let r2 = q.active_request() ?? RequestId { raw: 0u64 }
-    assert r2.raw == 2u64 && q.is_waiting()
+    assert r2.raw == 3u64 && q.is_waiting()
 
     // Stale r1 reply is ignored without decoding.
     let bad = Query.Reply.new(r1, .Ok(Response { status: 200u16, body: std.bytes.of_str("not-json") }))

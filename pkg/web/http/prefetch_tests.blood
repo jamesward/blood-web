@@ -1,0 +1,27 @@
+/// Unit tests for `web.http.speculation_rules_json` and `web.http.speculation_rules_response`.
+namespace web.http
+
+test "speculation_rules_json emits valid JSON with default and escaped custom exclusions" {
+    let def = speculation_rules_json()
+    let _ = std.json.Value.parse(def)?
+    assert def.contains("\"source\":\"document\"")
+    assert def.contains("\"href_matches\":\"/*\"")
+    assert def.contains("\"href_matches\":[\"/api/*\",\"/auth/*\",\"/logout*\"]")
+    assert def.contains("\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch]\"")
+    assert def.contains("\"eagerness\":\"moderate\"")
+
+    let extra: [str; 3] = ["/admin/*", "/q\"\\r\n\t\x01", ""]
+    let custom = speculation_rules_json(extra)
+    let _ = std.json.Value.parse(custom)?
+    assert custom.contains("\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/q\\\"\\\\r\\n\\t\\u0001\"")
+}
+
+test "speculation_rules_response sets content type, nosniff, and cache headers" {
+    let resp = speculation_rules_response(["/checkout/*"])
+    assert resp.status == 200u16
+    assert resp.content_type == "application/speculationrules+json"
+    assert resp.header("X-Content-Type-Options") == .Some("nosniff")
+    assert resp.header("Cache-Control") == .Some("public, max-age=300")
+    let expected = speculation_rules_json(["/checkout/*"])
+    assert std.bytes.eq(resp.body.as_bytes(), expected)
+}

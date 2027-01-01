@@ -1,0 +1,772 @@
+/// Typed client- and server-side routing: `Route`, `RouteParam`, `@derive(web.Route)`, and
+/// `View.link_to`. Pure (`caps: []`, zero `unsafe`, zero FFI) and adds zero bytes when unused.
+namespace web
+
+/// Attribute accepted on enum variants of a `@derive(web.Route)` enum, written as
+/// `@web.Route("/tasks/{id}")` (or `@web.Route(path: "/tasks/{id}")`).
+pub struct RouteAttrs {
+    pub path: str
+}
+
+/// Client-side and server-side route parsing/formatting.
+@deriver(
+    web.derive_route,
+    attrs: web.RouteAttrs,
+    uses: [
+        web.RouteParam,
+        web.route_seg_count,
+        web.route_seg_eq,
+        web.route_seg_raw,
+        std.text.concat,
+        std.Option,
+    ],
+)
+pub trait Route {
+    fn parse(path: str) -> Option<Self> from {}
+    fn href(r: Self) -> str
+}
+
+/// A single URL path segment parameter parsed and formatted by `@derive(web.Route)`.
+///
+/// `parse_param` receives the raw (not yet percent-decoded) non-empty path segment;
+/// `format_param` returns a URL-safe (percent-encoded) single segment.
+pub trait RouteParam {
+    fn parse_param(raw: str) -> Option<Self> from {}
+    /// Formats `v` as a single URL-safe path segment. Because `Route.href` is infallible, callers
+    /// must pass a value that encodes to a non-empty segment other than `"."` or `".."`: URL
+    /// parsers collapse dot segments, and `""` produces an empty segment.
+    fn format_param(v: Self) -> str from {}
+}
+
+/// Renders an `<a>` element whose `href` comes from a typed `Route`.
+pub fn View.link_to<M, R: Route>(
+    mut v: View<M>,
+    route: R,
+    a: Attrs = Attrs {},
+    body: (mut View<M>) -> (),
+) {
+    if v.route_done() { return }
+    let href = Route.href<R>(route)
+    let had_key = ViewCore.open_el(mut v.core, "a", a)
+    ViewCore.set_url_attr_known(mut v.core, "href", href)
+    body(mut v)
+    ViewCore.close_el(mut v.core, had_key)
+}
+
+/// Strictly percent-decodes a single URL path segment (`+` stays literal `+`).
+/// Returns `.None` on truncated/invalid `%XX` escapes or invalid UTF-8.
+priv fn decode_path_segment(raw: str) -> Option<str> {
+    if raw.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' {
+            if i + 2u64 >= n { return .None }
+            let .Some(hi) = hex_val(raw.byte(i + 1u64)) else { return .None }
+            let .Some(lo) = hex_val(raw.byte(i + 2u64)) else { return .None }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    let text = std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn parse_u64_strict(raw: str, limit: u64) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (limit - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_strict(raw: str) -> Option<i64> {
+    if raw.is_empty() { return .None }
+    let neg = raw.byte(0u64) == '-'
+    let digits = if neg { raw[1u64..raw.len()] } else { raw[0u64..raw.len()] }
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let .Some(mag) = parse_u64_strict(digits, limit) else { return .None }
+    if neg {
+        if mag == 9223372036854775808u64 {
+            .Some(-9223372036854775807i64 - 1i64)
+        } else {
+            .Some(0i64 - mag.to_i64())
+        }
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+/// `parse_param` rejects `""`, `"."`, and `".."` after percent-decoding (so `%2e` and `%2E%2E`
+/// are also rejected). Callers of `format_param` must pass a non-empty value other than `"."` or
+/// `".."` because URL parsers collapse dot segments, `""` produces an empty segment, and
+/// `Route.href` is infallible.
+impl RouteParam for str {
+    fn parse_param(raw: str) -> Option<str> {
+        let .Some(s) = decode_path_segment(raw) else { return .None }
+        if s.is_empty() || s == "." || s == ".." { return .None }
+        .Some(s)
+    }
+    fn format_param(v: str) -> str { percent_encode(v) }
+}
+
+impl RouteParam for bool {
+    fn parse_param(raw: str) -> Option<bool> {
+        if raw == "true" { .Some(true) }
+        else if raw == "false" { .Some(false) }
+        else { .None }
+    }
+    fn format_param(v: bool) -> str { if v { "true" } else { "false" } }
+}
+
+impl RouteParam for u64 {
+    fn parse_param(raw: str) -> Option<u64> {
+        parse_u64_strict(raw, 18446744073709551615u64)
+    }
+    fn format_param(v: u64) -> str { "${v}" }
+}
+
+impl RouteParam for u32 {
+    fn parse_param(raw: str) -> Option<u32> {
+        let .Some(n) = parse_u64_strict(raw, 4294967295u64) else { return .None }
+        .Some(n.to_u32())
+    }
+    fn format_param(v: u32) -> str { "${v}" }
+}
+
+impl RouteParam for u16 {
+    fn parse_param(raw: str) -> Option<u16> {
+        let .Some(n) = parse_u64_strict(raw, 65535u64) else { return .None }
+        .Some(n.to_u16())
+    }
+    fn format_param(v: u16) -> str { "${v}" }
+}
+
+impl RouteParam for u8 {
+    fn parse_param(raw: str) -> Option<u8> {
+        let .Some(n) = parse_u64_strict(raw, 255u64) else { return .None }
+        .Some(n.to_u8())
+    }
+    fn format_param(v: u8) -> str { "${v}" }
+}
+
+impl RouteParam for i64 {
+    fn parse_param(raw: str) -> Option<i64> { parse_i64_strict(raw) }
+    fn format_param(v: i64) -> str { "${v}" }
+}
+
+impl RouteParam for i32 {
+    fn parse_param(raw: str) -> Option<i32> {
+        let .Some(n) = parse_i64_strict(raw) else { return .None }
+        if n < -2147483648i64 || n > 2147483647i64 { return .None }
+        .Some(n.to_i32())
+    }
+    fn format_param(v: i32) -> str { "${v}" }
+}
+
+impl RouteParam for i16 {
+    fn parse_param(raw: str) -> Option<i16> {
+        let .Some(n) = parse_i64_strict(raw) else { return .None }
+        if n < -32768i64 || n > 32767i64 { return .None }
+        .Some(n.to_i16())
+    }
+    fn format_param(v: i16) -> str { "${v}" }
+}
+
+impl RouteParam for i8 {
+    fn parse_param(raw: str) -> Option<i8> {
+        let .Some(n) = parse_i64_strict(raw) else { return .None }
+        if n < -128i64 || n > 127i64 { return .None }
+        .Some(n.to_i8())
+    }
+    fn format_param(v: i8) -> str { "${v}" }
+}
+
+/// Byte end of `path` after stripping `?query`, `#fragment`, and at most one trailing `/`
+/// (for non-root paths). Returns `.None` if `path` does not start with `/`.
+priv fn route_path_end(path: str) -> Option<u64> {
+    if path.is_empty() || path.byte(0u64) != '/' { return .None }
+    let end = path.len()
+    for i in 0..end {
+        let b = path.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    if end > 1u64 && path.byte(end - 1u64) == '/' && path.byte(end - 2u64) != '/' {
+        end -= 1u64
+    }
+    .Some(end)
+}
+
+/// Counts `/`-separated segments in `path` (after stripping `?query`, `#fragment`, and one
+/// trailing `/` on non-root paths). Returns `.None` when `path` lacks a leading `/` or contains
+/// empty segments (such as `//` or `/a//b`). Used by `@derive(web.Route)`.
+pub fn route_seg_count(path: str) -> Option<u64> {
+    let .Some(end) = route_path_end(path) else { return .None }
+    if end == 1u64 { return .Some(0u64) }
+    let count: u64 = 1u64
+    let seg_start: u64 = 1u64
+    for i in 1u64..end {
+        if path.byte(i) == '/' {
+            if i == seg_start { return .None }
+            count += 1u64
+            seg_start = i + 1u64
+        }
+    }
+    if seg_start == end { return .None }
+    .Some(count)
+}
+
+priv fn route_seg_bounds(path: str, index: u64) -> Option<(u64, u64)> {
+    let .Some(end) = route_path_end(path) else { return .None }
+    if end <= 1u64 { return .None }
+    let cur: u64 = 0u64
+    let start: u64 = 1u64
+    for i in 1u64..end {
+        if path.byte(i) == '/' {
+            if cur == index { return .Some((start, i)) }
+            cur += 1u64
+            start = i + 1u64
+        }
+    }
+    if cur == index { .Some((start, end)) } else { .None }
+}
+
+/// Returns `true` when raw segment `index` of `path` equals `lit`. Used by `@derive(web.Route)`.
+pub fn route_seg_eq(path: str, index: u64, lit: str) -> bool {
+    let .Some((s, e)) = route_seg_bounds(path, index) else { return false }
+    if e - s != lit.len() { return false }
+    path[s..e] == lit
+}
+
+/// Returns raw segment `index` of `path` as an owned `str` (empty when out of range).
+/// Used by `@derive(web.Route)`.
+pub fn route_seg_raw(path: str, index: u64) -> str {
+    let .Some((s, e)) = route_seg_bounds(path, index) else { return "" }
+    path[s..e].clone()
+}
+
+// ── `@derive(web.Route)` ─────────────────────────────────────────────────────
+
+priv enum PatSeg {
+    Lit(str)
+    Param(str)
+}
+
+priv struct ParsedVariant {
+    pub variant_idx: u64
+    pub name: str
+    pub raw_path: str
+    pub trailing_slash: bool
+    pub positional: bool
+    pub segs: Vec<PatSeg>
+    /// For each `PatSeg.Param` in pattern order: `(seg_index, field_index)`.
+    pub params: Vec<(u64, u64)>
+}
+
+priv fn parse_route_pattern(
+    vname: str,
+    raw: str,
+) -> (Vec<PatSeg>, bool) fails { std.meta.Refused } {
+    if raw.is_empty() || raw.byte(0u64) != '/' {
+        fail std.meta.Refused {
+            field: vname.clone(),
+            reason: "@web.Route pattern must start with '/'",
+        }
+    }
+    if raw.contains("?") || raw.contains("#") {
+        fail std.meta.Refused {
+            field: vname.clone(),
+            reason: "@web.Route pattern must not contain '?' or '#'",
+        }
+    }
+    if raw == "/" {
+        return ([], false)
+    }
+    let end = raw.len()
+    let trailing = raw.byte(end - 1u64) == '/'
+    if trailing { end -= 1u64 }
+    if end <= 1u64 {
+        fail std.meta.Refused {
+            field: vname.clone(),
+            reason: "@web.Route pattern must not contain empty segments ('//')",
+        }
+    }
+    let body = raw[1u64..end].clone()
+    let parts = body.split("/")
+    let segs: Vec<PatSeg> = Vec.with_capacity(parts.len())
+    let seen: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() {
+            fail std.meta.Refused {
+                field: vname.clone(),
+                reason: "@web.Route pattern must not contain empty segments ('//')",
+            }
+        }
+        if p.byte(0u64) == '{' && p.byte(p.len() - 1u64) == '}' {
+            let pname = p[1u64..(p.len() - 1u64)]
+            if pname.is_empty() || pname.contains("{") || pname.contains("}") {
+                fail std.meta.Refused {
+                    field: vname.clone(),
+                    reason: "invalid parameter segment `${p}` in @web.Route pattern",
+                }
+            }
+            for j in 0..seen.len() {
+                if seen[j] == pname {
+                    fail std.meta.Refused {
+                        field: vname.clone(),
+                        reason: "duplicate parameter `{${pname}}` in @web.Route pattern",
+                    }
+                }
+            }
+            seen.push(pname.clone())
+            segs.push(.Param(pname.clone()))
+        } else if p.contains("{") || p.contains("}") {
+            fail std.meta.Refused {
+                field: vname.clone(),
+                reason: "partial-segment parameter `${p}` is not supported; use a whole `{name}` segment",
+            }
+        } else {
+            if p == "." || p == ".." {
+                fail std.meta.Refused {
+                    field: vname.clone(),
+                    reason: "@web.Route pattern must not contain dot segment `${p}`",
+                }
+            }
+            for j in 0..p.len() {
+                if !is_safe_route_lit_byte(p.byte(j)) {
+                    fail std.meta.Refused {
+                        field: vname.clone(),
+                        reason: "@web.Route literal segment `${p}` contains an unsafe character; only RFC 3986 path-segment ASCII (without '%') is allowed",
+                    }
+                }
+            }
+            segs.push(.Lit(p.clone()))
+        }
+    }
+    (segs, trailing)
+}
+
+priv fn bind_variant_params(
+    v: std.meta.Variant,
+    positional: bool,
+    segs: [PatSeg],
+) -> Vec<(u64, u64)> fails { std.meta.Refused } {
+    let params: Vec<(u64, u64)> = []
+    let pcount: u64 = 0u64
+    for si in 0..segs.len() {
+        if segs[si] is .Param(pname) {
+            if positional {
+                if pcount >= v.fields.len() {
+                    fail std.meta.Refused {
+                        field: v.name.clone(),
+                        reason: "@web.Route has more `{param}` segments than variant fields",
+                    }
+                }
+                params.push((si, pcount))
+            } else {
+                let found: Option<u64> = .None
+                for fi in 0..v.fields.len() {
+                    if v.fields[fi].name == pname {
+                        found = .Some(fi)
+                        break
+                    }
+                }
+                let .Some(fi) = found else {
+                    fail std.meta.Refused {
+                        field: v.name.clone(),
+                        reason: "@web.Route parameter `{${pname}}` does not match any field of `${v.name}`",
+                    }
+                }
+                params.push((si, fi))
+            }
+            pcount += 1u64
+        }
+    }
+    if pcount != v.fields.len() {
+        fail std.meta.Refused {
+            field: v.name.clone(),
+            reason: "@web.Route parameter count (${pcount}) does not match `${v.name}` field count (${v.fields.len()})",
+        }
+    }
+    params
+}
+
+/// Returns `true` when `a` is strictly more specific than `b` (same segment count, static
+/// segment before `{param}` segment at the first differing position).
+priv fn more_specific(a: ParsedVariant, b: ParsedVariant) -> bool {
+    if a.segs.len() != b.segs.len() { return a.segs.len() < b.segs.len() }
+    for i in 0..a.segs.len() {
+        let a_lit = a.segs[i] is .Lit(_)
+        let b_lit = b.segs[i] is .Lit(_)
+        if a_lit != b_lit { return a_lit }
+    }
+    false
+}
+
+priv fn is_safe_route_lit_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '~' || b == '-'
+        || b == '!' || b == '$' || b == '&' || b == '\''
+        || b == '(' || b == ')' || b == '*' || b == '+'
+        || b == ',' || b == ';' || b == '=' || b == ':' || b == '@'
+}
+
+priv fn scalar_tag(k: std.meta.Scalar) -> u8 {
+    match k {
+        .U8 => 1u8, .U16 => 2u8, .U32 => 3u8, .U64 => 4u8,
+        .I8 => 5u8, .I16 => 6u8, .I32 => 7u8, .I64 => 8u8,
+        .F16 => 9u8, .F32 => 10u8, .F64 => 11u8, .Bool => 12u8,
+    }
+}
+
+priv fn same_meta_ty(s: std.meta.Schema, a: std.meta.Ty, b: std.meta.Ty, depth: u32) -> bool {
+    if a.id == b.id { return true }
+    if depth >= 32u32 { return false }
+    match (std.meta.ty_node(s, a), std.meta.ty_node(s, b)) {
+        (.Unit, .Unit) | (.Bool, .Bool) | (.Str, .Str) | (.SelfType, .SelfType) => true,
+        (.Scalar { kind: x }, .Scalar { kind: y }) => scalar_tag(x) == scalar_tag(y),
+        (.Param { index: x }, .Param { index: y }) => x == y,
+        (.Emitted { item: x }, .Emitted { item: y }) => x == y,
+        (.Any { target: x }, .Any { target: y }) => x.id == y.id,
+        (.Variant { target: tx, variant: vx }, .Variant { target: ty, variant: vy }) =>
+            tx.id == ty.id && vx == vy,
+        (.Slice { elem: x }, .Slice { elem: y })
+        | (.Buf { elem: x }, .Buf { elem: y })
+        | (.View { elem: x }, .View { elem: y })
+        | (.Mut { elem: x }, .Mut { elem: y }) => same_meta_ty(s, x, y, depth + 1u32),
+        (.Array { len: lx, elem: x }, .Array { len: ly, elem: y }) =>
+            lx == ly && same_meta_ty(s, x, y, depth + 1u32),
+        (.Named { def: dx, args: ax }, .Named { def: dy, args: ay }) => {
+            if dx.id != dy.id || ax.len() != ay.len() { return false }
+            for i in 0..ax.len() {
+                if !same_meta_ty(s, ax[i], ay[i], depth + 1u32) { return false }
+            }
+            true
+        },
+        (.Tuple { items: ax }, .Tuple { items: ay }) => {
+            if ax.len() != ay.len() { return false }
+            for i in 0..ax.len() {
+                if !same_meta_ty(s, ax[i], ay[i], depth + 1u32) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn same_route_pattern(
+    s: std.meta.Schema,
+    va: std.meta.Variant,
+    a: ParsedVariant,
+    vb: std.meta.Variant,
+    b: ParsedVariant,
+) -> bool {
+    if a.segs.len() != b.segs.len() || a.params.len() != b.params.len() { return false }
+    let pi: u64 = 0u64
+    for i in 0..a.segs.len() {
+        match (a.segs[i], b.segs[i]) {
+            (.Lit(x), .Lit(y)) => if x != y { return false },
+            (.Param(_), .Param(_)) => {
+                let (_, fa) = a.params[pi]
+                let (_, fb) = b.params[pi]
+                pi += 1u64
+                if !same_meta_ty(s, va.fields[fa].ty, vb.fields[fb].ty, 0u32) { return false }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn opt_none(mut b: std.meta.Builder, opt_def: std.meta.Def) -> std.meta.Expr {
+    std.meta.enum_unit(mut b, opt_def, "None")
+}
+
+priv fn opt_some(mut b: std.meta.Builder, opt_def: std.meta.Def, val: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit {
+        ty: opt_def,
+        type_args: [],
+        variant: "Some",
+        fields: [std.meta.FieldInit { name: "value", value: val }],
+    })
+}
+
+priv fn opt_some_pat(mut b: std.meta.Builder, opt_def: std.meta.Def, bind_name: str) -> std.meta.Pat {
+    let bp = std.meta.bind_pat(mut b, bind_name)
+    std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+        ty: opt_def,
+        variant: "Some",
+        fields: [std.meta.PatField { name: "value", pat: bp }],
+    })
+}
+
+priv fn build_href_arm(
+    mut b: std.meta.Builder,
+    target: std.meta.Def,
+    param_tr: std.meta.Def,
+    concat_fn: std.meta.Def,
+    v: std.meta.Variant,
+    pv: ParsedVariant,
+) -> std.meta.MatchArm {
+    let pat = std.meta.variant_bind_pat(mut b, target, v.name, "r_", v.fields)
+    if pv.params.is_empty() {
+        let lit = std.meta.str_lit(mut b, pv.raw_path)
+        return std.meta.arm(mut b, pat, lit)
+    }
+    let acc: Option<std.meta.Expr> = .None
+    let buf = ""
+    let pi: u64 = 0u64
+    for si in 0..pv.segs.len() {
+        buf.push("/")
+        match pv.segs[si] {
+            .Lit(text) => buf.push(text),
+            .Param(_) => {
+                let (_, fi) = pv.params[pi]
+                pi += 1u64
+                let f = v.fields[fi]
+                let prefix_e = std.meta.str_lit(mut b, buf)
+                buf = ""
+                let base = match acc {
+                    .None => prefix_e,
+                    .Some(prev) => std.meta.fn_call(
+                        mut b, concat_fn,
+                        [std.meta.read_arg(prev), std.meta.read_arg(prefix_e)],
+                    ),
+                }
+                let fval = std.meta.local(mut b, "r_${f.name}")
+                let fmt = std.meta.trait_call_typed(
+                    mut b, param_tr, "format_param", [f.ty], [std.meta.read_arg(fval)],
+                )
+                acc = .Some(std.meta.fn_call(
+                    mut b, concat_fn,
+                    [std.meta.read_arg(base), std.meta.read_arg(fmt)],
+                ))
+            },
+        }
+    }
+    if pv.trailing_slash { buf.push("/") }
+    let body = match acc {
+        .None => std.meta.str_lit(mut b, buf),
+        .Some(prev) => if buf.is_empty() {
+            prev
+        } else {
+            let tail = std.meta.str_lit(mut b, buf)
+            std.meta.fn_call(mut b, concat_fn, [std.meta.read_arg(prev), std.meta.read_arg(tail)])
+        },
+    }
+    std.meta.arm(mut b, pat, body)
+}
+
+priv fn build_parse_stmt(
+    mut b: std.meta.Builder,
+    target: std.meta.Def,
+    opt_def: std.meta.Def,
+    param_tr: std.meta.Def,
+    seg_eq_fn: std.meta.Def,
+    seg_raw_fn: std.meta.Def,
+    v: std.meta.Variant,
+    pv: ParsedVariant,
+) -> std.meta.Expr {
+    let n_loc = std.meta.local(mut b, "bw_n")
+    let len_lit = std.meta.u64_lit(mut b, pv.segs.len())
+    let cond = std.meta.bin(mut b, std.meta.BinOp.Eq, n_loc, len_lit)
+    for si in 0..pv.segs.len() {
+        if pv.segs[si] is .Lit(text) {
+            let path_e = std.meta.param(mut b, 0u32)
+            let idx_e = std.meta.u64_lit(mut b, si)
+            let lit_e = std.meta.str_lit(mut b, text)
+            let eq_e = std.meta.fn_call(
+                mut b, seg_eq_fn,
+                [std.meta.read_arg(path_e), std.meta.read_arg(idx_e), std.meta.read_arg(lit_e)],
+            )
+            cond = std.meta.bin(mut b, std.meta.BinOp.And, cond, eq_e)
+        }
+    }
+
+    let inits: Vec<std.meta.FieldInit> = []
+    for fi in 0..v.fields.len() {
+        let f = v.fields[fi]
+        let loc = std.meta.local(mut b, "bw_p_${fi}")
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: loc })
+    }
+    let vname = v.name.clone()
+    let built = if pv.positional {
+        std.meta.positional_variant(mut b, target, vname, inits)
+    } else if inits.is_empty() {
+        std.meta.enum_unit(mut b, target, vname)
+    } else {
+        quote { $target.$vname { ..$inits } }
+    }
+    let some_built = opt_some(mut b, opt_def, built)
+    let inner = std.meta.push_expr(mut b, std.meta.ExprNode.Return { value: some_built })
+
+    for k in 0..pv.params.len() {
+        let (si, fi) = pv.params[pv.params.len() - 1u64 - k]
+        let f = v.fields[fi]
+        let path_e = std.meta.param(mut b, 0u32)
+        let idx_e = std.meta.u64_lit(mut b, si)
+        let raw_e = std.meta.fn_call(
+            mut b, seg_raw_fn,
+            [std.meta.read_arg(path_e), std.meta.read_arg(idx_e)],
+        )
+        let parsed_e = std.meta.trait_call_typed(
+            mut b, param_tr, "parse_param", [f.ty], [std.meta.read_arg(raw_e)],
+        )
+        let sp = opt_some_pat(mut b, opt_def, "bw_p_${fi}")
+        let wp = std.meta.wild_pat(mut b)
+        let u = std.meta.unit(mut b)
+        let arms: Vec<std.meta.MatchArm> = [std.meta.arm(mut b, sp, inner), std.meta.arm(mut b, wp, u)]
+        inner = std.meta.match_expr(mut b, parsed_e, arms)
+    }
+
+    let skip = std.meta.unit(mut b)
+    std.meta.if_expr(mut b, cond, inner, skip)
+}
+
+priv fn route_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    std.meta.check_target_non_generic(s, "web.Route")?
+    if std.meta.def_attrs(s, s.target).len() != 0u64 {
+        fail std.meta.Refused {
+            field: "",
+            reason: "`@web.Route` applies to enum variants, not the type header",
+        }
+    }
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Enum { variants, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "web.Route can only be derived on enums" }
+    }
+
+    let parsed: Vec<ParsedVariant> = Vec.with_capacity(variants.len())
+    for i in 0..variants.len() {
+        let v = variants[i]
+        for fi in 0..v.fields.len() {
+            if v.fields[fi].attrs.len() != 0u64 {
+                fail std.meta.Refused {
+                    field: v.fields[fi].name.clone(),
+                    reason: "`@web.Route` applies to enum variants, not variant fields",
+                }
+            }
+        }
+        let raw_path = match std.meta.attr(v.attrs, "path")? {
+            .Some(std.meta.AttrValue.Str { value }) => value,
+            .Some(_) => fail std.meta.Refused {
+                field: v.name.clone(),
+                reason: "`@web.Route` path must be a string literal",
+            },
+            .None => fail std.meta.Refused {
+                field: v.name.clone(),
+                reason: "variant `${v.name}` is missing `@web.Route(\"/...\")`",
+            },
+        }
+        let (segs, trailing_slash) = parse_route_pattern(v.name, raw_path)?
+        let positional = v.positional || std.meta.is_positional(v.fields.view_of())
+        let params = bind_variant_params(v, positional, segs.view_of())?
+        let pv = ParsedVariant {
+            variant_idx: i,
+            name: v.name.clone(),
+            raw_path,
+            trailing_slash,
+            positional,
+            segs,
+            params,
+        }
+        for j in 0..parsed.len() {
+            if same_route_pattern(s, variants[parsed[j].variant_idx], parsed[j], v, pv) {
+                let reason = if pv.params.is_empty() {
+                    "duplicate static @web.Route pattern shared with `${parsed[j].name}`"
+                } else {
+                    "duplicate @web.Route pattern with identical parameter types shared with `${parsed[j].name}`"
+                }
+                fail std.meta.Refused { field: v.name.clone(), reason }
+            }
+        }
+        parsed.push(move pv)
+    }
+
+    // Stable insertion sort of variant indices: static segments before `{param}` segments.
+    let order: Vec<u64> = Vec.with_capacity(parsed.len())
+    for i in 0..parsed.len() {
+        order.push(i)
+        let k = i
+        while k > 0u64 && more_specific(parsed[order[k]], parsed[order[k - 1u64]]) {
+            let tmp = order[k - 1u64]
+            order[k - 1u64] = order[k]
+            order[k] = tmp
+            k -= 1u64
+        }
+    }
+
+    let param_tr = std.meta.declared_use(s, "web.RouteParam")?
+    let seg_count_fn = std.meta.declared_use(s, "web.route_seg_count")?
+    let seg_eq_fn = std.meta.declared_use(s, "web.route_seg_eq")?
+    let seg_raw_fn = std.meta.declared_use(s, "web.route_seg_raw")?
+    let concat_fn = std.meta.declared_use(s, "std.text.concat")?
+    let opt_def = std.meta.declared_use(s, "std.Option")?
+
+    let b = std.meta.builder(s)
+    let target = s.target
+
+    let href_arms: Vec<std.meta.MatchArm> = Vec.with_capacity(parsed.len())
+    for i in 0..parsed.len() {
+        href_arms.push(build_href_arm(mut b, target, param_tr, concat_fn, variants[i], parsed[i]))
+    }
+    let r_param = std.meta.param(mut b, 0u32)
+    let href_body = std.meta.match_expr(mut b, r_param, href_arms)
+
+    let parse_body = if parsed.is_empty() {
+        opt_none(mut b, opt_def)
+    } else {
+        let stmts: Vec<std.meta.Expr> = Vec.with_capacity(order.len())
+        for i in 0..order.len() {
+            let idx = order[i]
+            stmts.push(build_parse_stmt(
+                mut b, target, opt_def, param_tr, seg_eq_fn, seg_raw_fn,
+                variants[parsed[idx].variant_idx], parsed[idx],
+            ))
+        }
+        let none_tail = opt_none(mut b, opt_def)
+        let checks = std.meta.block_tail(mut b, stmts, none_tail)
+        let path_e = std.meta.param(mut b, 0u32)
+        let cnt_e = std.meta.fn_call(mut b, seg_count_fn, [std.meta.read_arg(path_e)])
+        let sp = opt_some_pat(mut b, opt_def, "bw_n")
+        let wp = std.meta.wild_pat(mut b)
+        let none_arm = opt_none(mut b, opt_def)
+        std.meta.match_expr(mut b, cnt_e, [
+            std.meta.arm(mut b, sp, checks),
+            std.meta.arm(mut b, wp, none_arm),
+        ])
+    }
+
+    let mode = std.meta.OverflowMode.Default
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "parse", overflow: mode, body: parse_body },
+        std.meta.ImplFn { name: "href", overflow: mode, body: href_body },
+    ])
+}
+
+/// Deriver entry point for `@derive(web.Route)`.
+@budget(max_steps: 4000000)
+pub fn derive_route(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { route_impl(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

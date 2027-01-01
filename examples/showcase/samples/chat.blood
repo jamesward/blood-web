@@ -1,0 +1,42 @@
+/// A chat room over a WebSocket.
+namespace showcase.samples.chat
+
+// Opens with the app, reconnects, and closes by itself.
+pub fn listen(s: Chat, mut sub: web.Subs<Msg>) {
+    let url = "/rooms/${s.room}"
+    sub.socket("room", url, .{ reconnect: true }, .Heard)
+}
+
+// Everything that happens arrives here as a message.
+pub fn on(mut s: Chat, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Say(text) => c.socket_send("room", text),
+        .Heard(.Text(line)) => s.lines.push(line),
+        .Heard(.Open { .. }) => s.live = true,
+        .Heard(.Closed { .. }) => s.live = false,
+        .Heard(_) => (),
+    }
+}
+// end
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Chat { pub room: u64, pub live: bool, pub lines: Vec<str> }
+
+pub enum Msg { Heard(web.SocketEvent), Say(str) }
+
+pub fn draw(s: Chat, mut v: web.View<Msg>) {
+    v.ol { v => for line in s.lines { v.li { v => v.text(line) } } }
+    v.button("wave", "Wave", .Say("👋"), disabled: !s.live)
+}
+
+test "messages arrive while the room is open" {
+    let app = web.App.new("chat", draw, on).listen(listen)
+    let t = web.TestApp.new(app, ())?
+    t.send(.Heard(.Open { protocol: "" }))
+    t.send(.Heard(.Text("hello")))
+    t.send(.Say("hi"))
+    assert t.state().live && t.state().lines == ["hello"]
+    assert t.render_html().contains("<li>hello</li>")
+    t.send(.Heard(.Closed { code: 1006, reason: "", clean: false }))
+    assert !t.state().live
+}

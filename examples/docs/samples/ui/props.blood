@@ -1,0 +1,51 @@
+/// Props and `on_mount` for the State page.
+namespace samples.props
+
+// docs:start props
+@derive(Eq, Show, Default, web.Wire)
+pub struct Props { pub unread: u64, pub checked_ms: i64 }
+
+@derive(Eq, Show, web.Wire)
+pub struct State { pub unread: u64, pub checked_ms: i64, pub age: str }
+
+/// Runs on the server and again in the browser. Both must get the same answer.
+pub fn init(move p: Props) -> State {
+    State { unread: p.unread, checked_ms: p.checked_ms, age: "" }
+}
+
+/// Runs once in the browser, after the server's HTML has been taken over.
+pub fn on_mount(mut s: State, env: web.Env, mut _c: web.Cmds<Msg>) {
+    let minutes = (env.now_ms - s.checked_ms) / 60_000
+    s.age = "Checked ${minutes} minutes ago"
+}
+
+pub fn app() -> web.App<State, Msg, Props> {
+    web.App.from("inbox", init, draw, on).on_mount(on_mount)
+}
+// docs:end props
+
+// docs:start page
+pub fn inbox_page(unread: u64, now_ms: i64, mut v: web.View<()>) {
+    let start = Props { unread, checked_ms: now_ms }
+    v.mount(app().with(start), src: "/inbox.wasm") //!hl
+}
+// docs:end page
+
+pub enum Msg { Read }
+
+pub fn on(mut s: State, move _msg: Msg, mut _c: web.Cmds<Msg>) { s.unread = 0 }
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.p { v => v.text("${s.unread} unread. ${s.age}") }
+    v.button("read", "Mark all read", .Read)
+}
+
+test "server HTML uses init only" {
+    let html = web.render_html { v => inbox_page(3, 0, mut v) }
+    assert html.contains("3 unread. ") && !html.contains("Checked")
+}
+
+test "on_mount knows the time" {
+    let t = web.TestApp.new(app(), Props { unread: 3, checked_ms: 0 }, web.Env { now_ms: 300_000 })?
+    assert t.state().age == "Checked 5 minutes ago"
+}

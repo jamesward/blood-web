@@ -1,0 +1,567 @@
+/// Workspace and package discovery for `blood-web build` and `blood-web dev`.
+namespace web.cli
+
+/// How a package exposes a browser Wasm island.
+@derive(Copy, Eq, Show)
+pub enum IslandKind {
+    /// Already exports `pub fn bw_call(`.
+    Exported
+    /// Exposes `pub fn app(` with no `bw_call`.
+    App
+    /// Exposes `pub fn mounts(` with no `bw_call`.
+    Mounts
+}
+
+/// How a package exposes an edge worker.
+@derive(Copy, Eq, Show)
+pub enum WorkerKind {
+    /// Already exports `pub fn bw_worker_call(`.
+    Exported
+    /// Exposes `pub fn worker(` with no `bw_worker_call`.
+    Handler
+}
+
+/// Exports detected in a single `.blood` file.
+@derive(Copy, Eq, Show, Default)
+pub struct SourceExports {
+    pub has_bw_call: bool = false
+    pub has_app: bool = false
+    pub has_mounts: bool = false
+    pub has_bw_worker_call: bool = false
+    pub has_worker: bool = false
+    pub has_main: bool = false
+}
+
+/// Discovered metadata for one workspace member (or standalone package).
+@derive(Eq, Show)
+pub struct PkgInfo {
+    pub name: str
+    pub rel_dir: str
+    pub manifest_src: str
+    pub island: Option<IslandKind>
+    pub worker: Option<WorkerKind>
+    pub has_main: bool
+    pub uses_web_build: bool
+    pub uses_http: bool
+}
+
+/// Discovered metadata for a workspace (or standalone package root).
+@derive(Eq, Show)
+pub struct WorkspaceInfo {
+    pub has_workspace: bool
+    pub workspace_src: str
+    pub members: Vec<str>
+    pub has_local_web: bool
+    pub packages: Vec<PkgInfo>
+}
+
+/// Strips `//` line comments outside double-quoted strings, preserving newlines.
+priv fn strip_line_comments(src: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    let in_str = false
+    while i < src.len() {
+        let b = src.byte(i)
+        if in_str {
+            out.push(b)
+            if b == '\\' && i + 1u64 < src.len() {
+                i += 1u64
+                out.push(src.byte(i))
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push(b)
+            i += 1u64
+            continue
+        }
+        if b == '/' && i + 1u64 < src.len() && src.byte(i + 1u64) == '/' {
+            while i < src.len() && src.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        out.push(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1u64 } else { break }
+    }
+    i
+}
+
+priv fn read_quoted(s: str, start: u64) -> Option<(str, u64)> {
+    if start >= s.len() || s.byte(start) != '"' { return .None }
+    let out: Vec<u8> = []
+    let i = start + 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < s.len() {
+            i += 1u64
+            out.push(s.byte(i))
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            return .Some((std.text.from_utf8_lossy(out.view_of()), i + 1u64))
+        }
+        out.push(b)
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the byte index immediately after `key:` at brace depth 1 in `src` (already comment-stripped).
+priv fn find_field_at_depth1(src: str, key: str) -> Option<u64> {
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    let in_str = false
+    while i < src.len() {
+        let b = src.byte(i)
+        if in_str {
+            if b == '\\' && i + 1u64 < src.len() { i += 2u64; continue }
+            if b == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' { in_str = true; i += 1u64; continue }
+        if b == '{' { depth += 1u64; i += 1u64; continue }
+        if b == '}' { if depth > 0u64 { depth -= 1u64 }; i += 1u64; continue }
+        if depth == 1u64 && i + key.len() < src.len() && src[i..(i + key.len())] == key {
+            let prev_ok = i == 0u64 || !is_ident_byte(src.byte(i - 1u64))
+            let next_ok = !is_ident_byte(src.byte(i + key.len()))
+            if prev_ok && next_ok {
+                let after = skip_ws(src, i + key.len())
+                if after < src.len() && src.byte(after) == ':' {
+                    return .Some(skip_ws(src, after + 1u64))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extracts a top-level string field (such as `name` or `toolchain`) from a manifest,
+/// ignoring nested `Dep { ... }` blocks and `//` comments.
+pub fn parse_manifest_field(src: str, key: str = "name") -> Option<str> {
+    let clean = strip_line_comments(src)
+    let .Some(pos) = find_field_at_depth1(clean, key) else { return .None }
+    let .Some((val, _)) = read_quoted(clean, pos) else { return .None }
+    .Some(val)
+}
+
+/// Extracts the quoted entries of `members: [ ... ]` from a `workspace.blood` manifest.
+pub fn parse_workspace_members(src: str) -> Vec<str> {
+    let clean = strip_line_comments(src)
+    let out: Vec<str> = []
+    let .Some(pos) = find_field_at_depth1(clean, "members") else { return out }
+    if pos >= clean.len() || clean.byte(pos) != '[' { return out }
+    let i = pos + 1u64
+    while i < clean.len() {
+        let b = clean.byte(i)
+        if b == ']' { break }
+        if b == '"' {
+            if read_quoted(clean, i) is .Some((val, next)) {
+                out.push(val)
+                i = next
+                continue
+            }
+            break
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns `true` when `members` already covers `target/bw-entries/<stem>`.
+pub fn workspace_includes_entry(members: [str], stem: str) -> bool {
+    let exact = "target/bw-entries/${stem}"
+    for i in 0u64..members.len() {
+        let m = members[i]
+        if m == "target/bw-entries/*" || m == "target/bw-entries/**" || m == exact {
+            return true
+        }
+    }
+    false
+}
+
+/// Inserts `member` at the start of `members: [` in `workspace_src` (used only for the
+/// shadow workspace in `target/bw-stage/`; never writes the user's tracked `workspace.blood`).
+pub fn inject_workspace_member(workspace_src: str, member: str) -> str fails { Error } {
+    if !is_safe_path(member) || member.contains("\"") || member.contains("\\") {
+        fail Error { message: "invalid staged workspace member '${member}'" }
+    }
+    let clean = strip_line_comments(workspace_src)
+    let .Some(pos) = find_field_at_depth1(clean, "members") else {
+        fail Error { message: "workspace.blood is missing a `members: [...]` list" }
+    }
+    if pos >= clean.len() || clean.byte(pos) != '[' {
+        fail Error { message: "workspace.blood `members` field is not a list" }
+    }
+    let head = clean[0u64..(pos + 1u64)]
+    let tail = clean[(pos + 1u64)..clean.len()]
+    "${head}\n        \"${member}\",${tail}"
+}
+
+/// Returns `true` when `manifest_src` declares a `Dep { name: "<dep_name>" ... }` entry.
+pub fn manifest_has_dep(manifest_src: str, dep_name: str) -> bool {
+    find_dep_block(manifest_src, dep_name) is .Some(_)
+}
+
+/// Extracts the `Dep { ... }` block for `dep_name` when it specifies an explicit `source:`
+/// (e.g. `.Git { ... }` in an external project where `web` is not a workspace member).
+pub fn extract_external_dep_block(manifest_src: str, dep_name: str) -> Option<str> {
+    let .Some(block) = find_dep_block(manifest_src, dep_name) else { return .None }
+    if find_field_at_depth1(block, "source") is .Some(_) { .Some(block) } else { .None }
+}
+
+priv fn find_dep_block(manifest_src: str, dep_name: str) -> Option<str> {
+    let clean = strip_line_comments(manifest_src)
+    let i: u64 = 0u64
+    let in_str = false
+    while i < clean.len() {
+        let b = clean.byte(i)
+        if in_str {
+            if b == '\\' && i + 1u64 < clean.len() { i += 2u64; continue }
+            if b == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' { in_str = true; i += 1u64; continue }
+        if i + 3u64 < clean.len() && clean[i..(i + 3u64)] == "Dep" {
+            let prev_ok = i == 0u64 || !is_ident_byte(clean.byte(i - 1u64))
+            let next_ok = !is_ident_byte(clean.byte(i + 3u64))
+            if prev_ok && next_ok {
+                let brace = skip_ws(clean, i + 3u64)
+                if brace < clean.len() && clean.byte(brace) == '{' {
+                    if find_matching_brace(clean, brace) is .Some(end) {
+                        let block = clean[i..(end + 1u64)].clone()
+                        if parse_manifest_field(block, "name") is .Some(n) && n == dep_name {
+                            return .Some(block)
+                        }
+                        i = end + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_matching_brace(s: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let i = open
+    let in_str = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_str {
+            if b == '\\' && i + 1u64 < s.len() { i += 2u64; continue }
+            if b == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' { in_str = true; i += 1u64; continue }
+        if b == '{' { depth += 1u64 }
+        else if b == '}' {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Scans a `.blood` source file for top-level entry functions belonging to `expected_ns`.
+/// Files declaring a different `namespace` return empty exports so sub-namespace sample files
+/// are never mistaken for `<pkg>.app()` or `<pkg>.bw_call`.
+pub fn scan_source_exports(src: str, expected_ns: str) -> SourceExports {
+    let out = SourceExports {}
+    let file_ns = ""
+    let lines = src.split("\n")
+    for i in 0u64..lines.len() {
+        let raw = lines[i]
+        // Only inspect unindented top-level declarations (skip indented impl/test/fn bodies).
+        if raw.is_empty() || raw.byte(0u64) == ' ' || raw.byte(0u64) == '\t' { continue }
+        let line = raw.trim()
+        if line.starts_with("//") { continue }
+        if line.starts_with("namespace ") {
+            let rest = line[10u64..line.len()].trim()
+            let ns = if rest.ends_with(";") { rest[0u64..(rest.len() - 1u64)].trim() } else { rest }
+            file_ns = ns.clone()
+            continue
+        }
+        if line.starts_with("pub fn bw_call(") { out.has_bw_call = true }
+        else if line.starts_with("pub fn app(") { out.has_app = true }
+        else if line.starts_with("pub fn mounts(") { out.has_mounts = true }
+        else if line.starts_with("pub fn bw_worker_call(") { out.has_bw_worker_call = true }
+        else if line.starts_with("pub fn worker(") { out.has_worker = true }
+        else if line.starts_with("pub fn main(") { out.has_main = true }
+    }
+    if !expected_ns.is_empty() && !file_ns.is_empty() && file_ns != expected_ns {
+        return SourceExports {}
+    }
+    out
+}
+
+priv fn is_ignored_dir(name: str) -> bool {
+    name == "target" || name == ".git" || name == ".blood" || name == "node_modules"
+}
+
+priv fn is_source_file(name: str) -> bool {
+    name.ends_with(".blood")
+        && name != "package.blood"
+        && name != "workspace.blood"
+        && name != "tests.blood"
+        && !name.ends_with("_tests.blood")
+        && !name.ends_with("_spec.blood")
+}
+
+priv fn scan_pkg_dir(dir: str, is_root: bool, pkg_name: str, mut acc: SourceExports)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if !is_root && std.sys.Fs.exists(join_path(dir, "package.blood"))? {
+        return
+    }
+    let entries = std.sys.Fs.list(dir)?
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let full = join_path(dir, e.name)
+        match e.kind {
+            .Dir => {
+                if !is_ignored_dir(e.name) {
+                    scan_pkg_dir(full, false, pkg_name, mut acc)?
+                }
+            },
+            .File => {
+                if is_source_file(e.name) {
+                    let text = std.sys.Fs.read_text(full) ?? ""
+                    let ex = scan_source_exports(text, pkg_name)
+                    if ex.has_bw_call { acc.has_bw_call = true }
+                    if ex.has_app { acc.has_app = true }
+                    if ex.has_mounts { acc.has_mounts = true }
+                    if ex.has_bw_worker_call { acc.has_bw_worker_call = true }
+                    if ex.has_worker { acc.has_worker = true }
+                    if ex.has_main { acc.has_main = true }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn load_pkg_info(root: str, rel_dir: str) -> Option<PkgInfo>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let abs_dir = resolve_under(root, rel_dir)
+    let manifest_path = join_path(abs_dir, "package.blood")
+    if !std.sys.Fs.exists(manifest_path)? { return .None }
+    let manifest_src = std.sys.Fs.read_text(manifest_path) ?? ""
+    let .Some(name) = parse_manifest_field(manifest_src, "name") else { return .None }
+    if name.starts_with("bw_entry.") { return .None }
+
+    let acc = SourceExports {}
+    scan_pkg_dir(abs_dir, true, name, mut acc)?
+
+    let island: Option<IslandKind> = if acc.has_bw_call {
+        .Some(.Exported)
+    } else if acc.has_mounts {
+        .Some(.Mounts)
+    } else if acc.has_app {
+        .Some(.App)
+    } else {
+        .None
+    }
+    let worker: Option<WorkerKind> = if acc.has_bw_worker_call {
+        .Some(.Exported)
+    } else if acc.has_worker {
+        .Some(.Handler)
+    } else {
+        .None
+    }
+    .Some(PkgInfo {
+        name,
+        rel_dir: rel_dir.clone(),
+        uses_web_build: manifest_has_dep(manifest_src, "web.build"),
+        uses_http: manifest_has_dep(manifest_src, "http") || manifest_has_dep(manifest_src, "web.http"),
+        manifest_src,
+        island,
+        worker,
+        has_main: acc.has_main,
+    })
+}
+
+priv fn collect_recursive_members(root: str, rel_dir: str, mut out: Vec<str>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let abs_dir = resolve_under(root, rel_dir)
+    if !std.sys.Fs.exists(abs_dir)? { return }
+    if std.sys.Fs.exists(join_path(abs_dir, "package.blood"))? {
+        out.push(rel_dir.clone())
+    }
+    let entries = std.sys.Fs.list(abs_dir)?
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.kind is .Dir && !is_ignored_dir(e.name) {
+            let child = if rel_dir == "." { e.name.clone() } else { "${rel_dir}/${e.name}" }
+            collect_recursive_members(root, child, mut out)?
+        }
+    }
+}
+
+priv fn expand_member(root: str, pat: str, mut out: Vec<str>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if pat.starts_with("target/bw-entries") { return }
+    if pat.ends_with("/**") {
+        let base = pat[0u64..(pat.len() - 3u64)].clone()
+        collect_recursive_members(root, base, mut out)?
+        return
+    }
+    if pat.ends_with("/*") {
+        let base = pat[0u64..(pat.len() - 2u64)].clone()
+        let abs_base = resolve_under(root, base)
+        if !std.sys.Fs.exists(abs_base)? { return }
+        let entries = std.sys.Fs.list(abs_base)?
+        let names: Vec<str> = []
+        for i in 0u64..entries.len() {
+            if entries[i].kind is .Dir && !is_ignored_dir(entries[i].name) {
+                names.push(entries[i].name.clone())
+            }
+        }
+        names.sort()
+        for i in 0u64..names.len() {
+            out.push("${base}/${names[i]}")
+        }
+        return
+    }
+    out.push(pat.clone())
+}
+
+/// Discovers the workspace (or standalone package) rooted at `root`.
+pub fn discover_workspace(root: str) -> WorkspaceInfo
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let ws_path = join_path(root, "workspace.blood")
+    if std.sys.Fs.exists(ws_path)? {
+        let ws_src = std.sys.Fs.read_text(ws_path) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                fail Error { message: "failed to read '${ws_path}'" }
+            },
+        }
+        let members = parse_workspace_members(ws_src)
+        let dirs: Vec<str> = []
+        for i in 0u64..members.len() {
+            expand_member(root, members[i], mut dirs)?
+        }
+        let packages: Vec<PkgInfo> = []
+        let has_local_web = false
+        for i in 0u64..dirs.len() {
+            if load_pkg_info(root, dirs[i])? is .Some(info) {
+                if info.name == "web" { has_local_web = true }
+                packages.push(move info)
+            }
+        }
+        return WorkspaceInfo {
+            has_workspace: true,
+            workspace_src: ws_src,
+            members,
+            has_local_web,
+            packages,
+        }
+    }
+
+    let pkg_path = join_path(root, "package.blood")
+    if std.sys.Fs.exists(pkg_path)? {
+        let packages: Vec<PkgInfo> = []
+        let has_local_web = false
+        if load_pkg_info(root, ".")? is .Some(info) {
+            if info.name == "web" { has_local_web = true }
+            packages.push(move info)
+        }
+        return WorkspaceInfo {
+            has_workspace: false,
+            workspace_src: "",
+            members: [],
+            has_local_web,
+            packages,
+        }
+    }
+
+    fail Error { message: "no workspace.blood or package.blood found in '${root}'" }
+}
+
+/// Finds a discovered package by its exact `package.blood` `name`.
+pub fn find_package(ws: WorkspaceInfo, name: str) -> Option<PkgInfo> {
+    for i in 0u64..ws.packages.len() {
+        if ws.packages[i].name == name {
+            return .Some(ws.packages[i].clone())
+        }
+    }
+    .None
+}
+
+/// Returns all discovered packages that expose an island (`bw_call`, `app`, or `mounts`).
+pub fn auto_select_islands(ws: WorkspaceInfo) -> Vec<PkgInfo> {
+    let out: Vec<PkgInfo> = []
+    for i in 0u64..ws.packages.len() {
+        if ws.packages[i].island is .Some(_) {
+            out.push(ws.packages[i].clone())
+        }
+    }
+    out
+}
+
+/// Returns all discovered packages that expose an edge worker (`bw_worker_call` or `worker`).
+pub fn auto_select_workers(ws: WorkspaceInfo) -> Vec<PkgInfo> {
+    let out: Vec<PkgInfo> = []
+    for i in 0u64..ws.packages.len() {
+        if ws.packages[i].worker is .Some(_) {
+            out.push(ws.packages[i].clone())
+        }
+    }
+    out
+}
+
+/// Returns all discovered static-site builder packages (`pub fn main` + `web.build` dep).
+pub fn auto_select_sites(ws: WorkspaceInfo) -> Vec<PkgInfo> {
+    let out: Vec<PkgInfo> = []
+    for i in 0u64..ws.packages.len() {
+        let p = ws.packages[i]
+        if p.has_main && p.uses_web_build && p.name != "web.cli" {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Returns all discovered HTTP server packages (`pub fn main` + `http`/`web.http` dep, not `web.build`).
+pub fn auto_select_servers(ws: WorkspaceInfo) -> Vec<PkgInfo> {
+    let out: Vec<PkgInfo> = []
+    for i in 0u64..ws.packages.len() {
+        let p = ws.packages[i]
+        if p.has_main && p.uses_http && !p.uses_web_build {
+            out.push(p.clone())
+        }
+    }
+    out
+}

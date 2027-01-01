@@ -681,7 +681,7 @@ test "SpringSlot latches direction on target change and keeps it mid-overshoot" 
     let tok = motion.Token { enter: bouncy, exit: sluggish }
     let sid: u64 = 77u64
     let st = Store.new()
-    Store.touch_spring(mut st, sid, 0.0, tok.enter, .Geometry, .None, true)
+    Store.touch_spring(mut st, sid, 0.0, tok.enter, .Geometry, .None, is_follow: true)
     Store.set_follow_token(mut st, sid, tok)
     let tree = Tree.new()
 

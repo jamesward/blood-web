@@ -1,0 +1,538 @@
+/// Strict WebAuthn binary parsers and COSE cryptographic helpers: bounded base64url
+/// decoding, ASN.1 DER `ECDSA-Sig-Value` decoding, COSE_Key CBOR parsing and canonical
+/// encoding, `authenticatorData` and `attestationObject` parsing, and signature
+/// verification over `crypto.Crypto`.
+namespace web.auth
+
+/// Maximum decoded `clientDataJSON` size (16 KiB).
+pub const MAX_CLIENT_DATA_BYTES: u64 = 16_384u64
+/// Maximum decoded `attestationObject` size (64 KiB).
+pub const MAX_ATTESTATION_OBJECT_BYTES: u64 = 65_536u64
+/// Maximum decoded `authenticatorData` size (16 KiB).
+pub const MAX_AUTH_DATA_BYTES: u64 = 16_384u64
+/// Maximum WebAuthn credential ID length (1..=1023 bytes, WebAuthn L3 section 6.4.1).
+pub const MAX_CREDENTIAL_ID_BYTES: u64 = 1023u64
+/// Maximum WebAuthn user handle length (1..=64 bytes, WebAuthn L3 section 5.4.3).
+pub const MAX_USER_HANDLE_BYTES: u64 = 64u64
+/// Maximum decoded assertion signature length (RSA-4096 is 512 bytes).
+pub const MAX_SIGNATURE_BYTES: u64 = 1024u64
+/// Maximum encoded COSE_Key size inside `authenticatorData` or storage.
+pub const MAX_COSE_KEY_BYTES: u64 = 2048u64
+/// Minimum caller-supplied challenge entropy (256 bits).
+pub const MIN_CHALLENGE_BYTES: u64 = 32u64
+/// Maximum challenge byte length.
+pub const MAX_CHALLENGE_BYTES: u64 = 64u64
+
+priv const AUTH_DATA_HEADER_BYTES: u64 = 37u64
+priv const AAGUID_BYTES: u64 = 16u64
+priv const RSA_MIN_MODULUS_BYTES: u64 = 256u64
+priv const RSA_MAX_MODULUS_BYTES: u64 = 512u64
+
+priv const FLAG_UP: u8 = 0x01u8
+priv const FLAG_UV: u8 = 0x04u8
+priv const FLAG_BE: u8 = 0x08u8
+priv const FLAG_BS: u8 = 0x10u8
+priv const FLAG_AT: u8 = 0x40u8
+priv const FLAG_ED: u8 = 0x80u8
+
+priv const COSE_LABEL_KTY: i64 = 1i64
+priv const COSE_LABEL_ALG: i64 = 3i64
+priv const COSE_LABEL_CRV_OR_N: i64 = -1i64
+priv const COSE_LABEL_X_OR_E: i64 = -2i64
+priv const COSE_LABEL_Y: i64 = -3i64
+
+priv const COSE_KTY_OKP: i64 = 1i64
+priv const COSE_KTY_EC2: i64 = 2i64
+priv const COSE_KTY_RSA: i64 = 3i64
+
+priv const COSE_CRV_P256: i64 = 1i64
+priv const COSE_CRV_P384: i64 = 2i64
+priv const COSE_CRV_ED25519: i64 = 6i64
+
+/// Strictly decodes an unpadded RFC 4648 section 5 base64url string bounded to `max_bytes`
+/// decoded bytes. Rejects padding (`=`), non-base64url characters, whitespace, non-zero
+/// unused trailing bits, and inputs exceeding `max_bytes`.
+pub fn base64url_decode_strict(input: str, max_bytes: u64) -> Vec<u8> fails { WebAuthnError } {
+    let max_encoded = std.enc.base64_encoded_len(max_bytes, .UrlNoPad)
+    if input.len() > max_encoded {
+        fail .InputTooLarge
+    }
+    let decoded = std.enc.base64_decode_vec_with(input, .UrlNoPad, .Strict) catch {
+        std.Malformed { .. } => fail .InvalidEncoding,
+    }
+    if decoded.len() > max_bytes {
+        fail .InputTooLarge
+    }
+    if base64url_encode(decoded) != input {
+        fail .InvalidEncoding
+    }
+    decoded
+}
+
+/// Supported COSE signature algorithms (RFC 9053 / RFC 8812).
+@derive(Copy, Eq, Show)
+pub enum CoseAlg {
+    /// ECDSA w/ SHA-256 on P-256 (COSE `-7`).
+    Es256
+    /// PureEdDSA on Ed25519 (COSE `-8`).
+    EdDsa
+    /// ECDSA w/ SHA-384 on P-384 (COSE `-35`).
+    Es384
+    /// RSASSA-PKCS1-v1_5 w/ SHA-256 (COSE `-257`).
+    Rs256
+}
+
+/// Returns the IANA COSE algorithm identifier for `alg`.
+pub fn CoseAlg.to_i64(alg: CoseAlg) -> i64 {
+    match alg {
+        .Es256 => -7i64,
+        .EdDsa => -8i64,
+        .Es384 => -35i64,
+        .Rs256 => -257i64,
+    }
+}
+
+/// Parses an IANA COSE algorithm identifier into a supported `CoseAlg`.
+pub fn CoseAlg.from_i64(id: i64) -> Option<CoseAlg> {
+    match id {
+        -7i64 => .Some(.Es256),
+        -8i64 => .Some(.EdDsa),
+        -35i64 => .Some(.Es384),
+        -257i64 => .Some(.Rs256),
+        _ => .None,
+    }
+}
+
+/// Default WebAuthn algorithm preference order: ES256, EdDSA, ES384, RS256.
+pub fn default_cose_algorithms() -> Vec<CoseAlg> {
+    [.Es256, .EdDsa, .Es384, .Rs256]
+}
+
+/// Parsed and structurally validated COSE public key.
+///
+/// For `Es256` and `Es384`, coordinate bounds (`x < p && y < p`) are checked during
+/// parsing; full on-curve and non-identity validation runs in `validate_cose_key` (called
+/// by registration verification) and during `verify_cose_signature`. For `Ed25519`,
+/// canonical prime-order subgroup validity is checked during parsing via
+/// `std.crypto.ed25519_public_key_valid`. For `Rs256`, `n` and `e` are stripped of leading
+/// zero bytes and checked for an odd 2048..=4096-bit modulus and odd `65537 <= e < 2^33`.
+@derive(Eq, Show)
+pub enum CoseKey {
+    Es256 { x: [u8; 32], y: [u8; 32] }
+    Es384 { x: [u8; 48], y: [u8; 48] }
+    Ed25519 { x: [u8; 32] }
+    Rs256 { n: Vec<u8>, e: Vec<u8> }
+}
+
+/// Returns the `CoseAlg` corresponding to `key`.
+pub fn CoseKey.alg(key: CoseKey) -> CoseAlg {
+    match key {
+        .Es256 { .. } => .Es256,
+        .Es384 { .. } => .Es384,
+        .Ed25519 { .. } => .EdDsa,
+        .Rs256 { .. } => .Rs256,
+    }
+}
+
+/// Encodes `key` as a canonical RFC 8949 deterministic CBOR `COSE_Key` map.
+/// Keys are emitted in bytewise lexicographic order (`1`, `3`, `-1`, `-2`, and `-3`).
+pub fn CoseKey.encode_cbor(key: CoseKey) -> Vec<u8> {
+    let enc = cbor.Encoder.with_capacity(128u64)
+    match key {
+        .Es256 { x, y } => {
+            enc.map(5u64)
+            enc.i64(COSE_LABEL_KTY)
+            enc.i64(COSE_KTY_EC2)
+            enc.i64(COSE_LABEL_ALG)
+            enc.i64(-7i64)
+            enc.i64(COSE_LABEL_CRV_OR_N)
+            enc.i64(COSE_CRV_P256)
+            enc.i64(COSE_LABEL_X_OR_E)
+            enc.bytes(x)
+            enc.i64(COSE_LABEL_Y)
+            enc.bytes(y)
+        },
+        .Es384 { x, y } => {
+            enc.map(5u64)
+            enc.i64(COSE_LABEL_KTY)
+            enc.i64(COSE_KTY_EC2)
+            enc.i64(COSE_LABEL_ALG)
+            enc.i64(-35i64)
+            enc.i64(COSE_LABEL_CRV_OR_N)
+            enc.i64(COSE_CRV_P384)
+            enc.i64(COSE_LABEL_X_OR_E)
+            enc.bytes(x)
+            enc.i64(COSE_LABEL_Y)
+            enc.bytes(y)
+        },
+        .Ed25519 { x } => {
+            enc.map(4u64)
+            enc.i64(COSE_LABEL_KTY)
+            enc.i64(COSE_KTY_OKP)
+            enc.i64(COSE_LABEL_ALG)
+            enc.i64(-8i64)
+            enc.i64(COSE_LABEL_CRV_OR_N)
+            enc.i64(COSE_CRV_ED25519)
+            enc.i64(COSE_LABEL_X_OR_E)
+            enc.bytes(x)
+        },
+        .Rs256 { n, e } => {
+            enc.map(4u64)
+            enc.i64(COSE_LABEL_KTY)
+            enc.i64(COSE_KTY_RSA)
+            enc.i64(COSE_LABEL_ALG)
+            enc.i64(-257i64)
+            enc.i64(COSE_LABEL_CRV_OR_N)
+            enc.bytes(n)
+            enc.i64(COSE_LABEL_X_OR_E)
+            enc.bytes(e)
+        },
+    }
+    enc.finish()
+}
+
+/// Decodes a standalone CBOR `COSE_Key` map, rejecting trailing bytes and duplicate keys.
+pub fn CoseKey.decode_cbor(data: [u8]) -> CoseKey fails { WebAuthnError } {
+    if data.len() > MAX_COSE_KEY_BYTES {
+        fail .InvalidPublicKey
+    }
+    let (key, consumed) = parse_cose_key_prefix(data, false)?
+    if consumed != data.len() {
+        fail .InvalidPublicKey
+    }
+    key
+}
+
+priv fn copy_16(src: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = src[i] }
+    out
+}
+
+priv fn copy_32(src: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = src[i] }
+    out
+}
+
+priv fn copy_48(src: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0u64..48u64 { out[i] = src[i] }
+    out
+}
+
+priv fn cose_cbor_options(allow_trailing: bool) -> cbor.Options {
+    cbor.Options {
+        max_bytes: MAX_AUTH_DATA_BYTES,
+        max_depth: 4u64,
+        max_items: 64u64,
+        max_string_bytes: 1024u64,
+        allow_indefinite: false,
+        require_canonical: false,
+        require_sorted_keys: false,
+        reject_duplicate_keys: true,
+        allow_trailing,
+    }
+}
+
+/// Parses a single CBOR `COSE_Key` map from the start of `data`, returning the parsed key
+/// and the exact byte count consumed. Rejects duplicate map keys, indefinite-length items,
+/// private key parameters (`-4` and below), and mismatched `kty`/`alg`/`crv` combinations.
+pub fn parse_cose_key_prefix(data: [u8], allow_trailing: bool) -> (CoseKey, u64) fails { WebAuthnError } {
+    if data.is_empty() {
+        fail .InvalidPublicKey
+    }
+    let doc = cbor.Doc.parse_with(data, cose_cbor_options(allow_trailing)) catch {
+        cbor.Error { .. } => fail .InvalidPublicKey,
+    }
+    let consumed = doc.consumed_bytes()
+    if consumed == 0u64 || consumed > MAX_COSE_KEY_BYTES {
+        fail .InvalidPublicKey
+    }
+    let root = doc.root()
+    if doc.kind(root) != .Map {
+        fail .InvalidPublicKey
+    }
+
+    let kty: Option<i64> = .None
+    let alg_id: Option<i64> = .None
+    let crv: Option<i64> = .None
+    let param_m1_bytes: Option<Vec<u8>> = .None
+    let param_m2_bytes: Option<Vec<u8>> = .None
+    let param_m3_bytes: Option<Vec<u8>> = .None
+
+    let it = doc.map_iter(root)
+    loop {
+        let .Some((k_id, v_id)) = it.next(doc) else { break }
+        let .Some(label) = doc.as_i64(k_id) else {
+            fail .InvalidPublicKey
+        }
+        if label == COSE_LABEL_KTY {
+            if kty.is_some() { fail .InvalidPublicKey }
+            let .Some(v) = doc.as_i64(v_id) else { fail .InvalidPublicKey }
+            kty = .Some(v)
+        } else if label == COSE_LABEL_ALG {
+            if alg_id.is_some() { fail .InvalidPublicKey }
+            let .Some(v) = doc.as_i64(v_id) else { fail .InvalidPublicKey }
+            alg_id = .Some(v)
+        } else if label == COSE_LABEL_CRV_OR_N {
+            if crv.is_some() || param_m1_bytes.is_some() { fail .InvalidPublicKey }
+            if doc.as_i64(v_id) is .Some(v) {
+                crv = .Some(v)
+            } else if doc.as_bytes(v_id, data) is .Some(bs) {
+                param_m1_bytes = .Some(bs.to_vec())
+            } else {
+                fail .InvalidPublicKey
+            }
+        } else if label == COSE_LABEL_X_OR_E {
+            if param_m2_bytes.is_some() { fail .InvalidPublicKey }
+            let .Some(bs) = doc.as_bytes(v_id, data) else { fail .InvalidPublicKey }
+            param_m2_bytes = .Some(bs.to_vec())
+        } else if label == COSE_LABEL_Y {
+            if param_m3_bytes.is_some() { fail .InvalidPublicKey }
+            let .Some(bs) = doc.as_bytes(v_id, data) else { fail .InvalidPublicKey }
+            param_m3_bytes = .Some(bs.to_vec())
+        } else if label <= -4i64 {
+            // Reject private-key parameters (EC/OKP `d` = -4, RSA `d`/`p`/`q`/`dP`/`dQ`/`qInv`).
+            fail .InvalidPublicKey
+        } else if label == 2i64 || label == 4i64 || label == 5i64 {
+            // Ignore optional common COSE header parameters (kid, key_ops, Base IV).
+        } else {
+            fail .InvalidPublicKey
+        }
+    }
+
+    let .Some(kty_v) = kty else { fail .InvalidPublicKey }
+    let .Some(alg_v) = alg_id else { fail .InvalidPublicKey }
+    let .Some(alg) = CoseAlg.from_i64(alg_v) else { fail .UnsupportedAlgorithm }
+
+    let key = match alg {
+        .Es256 => {
+            if kty_v != COSE_KTY_EC2 || crv != .Some(COSE_CRV_P256) || param_m1_bytes.is_some() {
+                fail .InvalidPublicKey
+            }
+            let .Some(x) = param_m2_bytes else { fail .InvalidPublicKey }
+            let .Some(y) = param_m3_bytes else { fail .InvalidPublicKey }
+            if x.len() != 32u64 || y.len() != 32u64 { fail .InvalidPublicKey }
+            let _ = crypto.p256.PublicKey.from_xy(x, y) catch {
+                _ => fail .InvalidPublicKey,
+            }
+            CoseKey.Es256 { x: copy_32(x), y: copy_32(y) }
+        },
+        .Es384 => {
+            if kty_v != COSE_KTY_EC2 || crv != .Some(COSE_CRV_P384) || param_m1_bytes.is_some() {
+                fail .InvalidPublicKey
+            }
+            let .Some(x) = param_m2_bytes else { fail .InvalidPublicKey }
+            let .Some(y) = param_m3_bytes else { fail .InvalidPublicKey }
+            if x.len() != 48u64 || y.len() != 48u64 { fail .InvalidPublicKey }
+            let _ = crypto.p384.PublicKey.from_xy(x, y) catch {
+                _ => fail .InvalidPublicKey,
+            }
+            CoseKey.Es384 { x: copy_48(x), y: copy_48(y) }
+        },
+        .EdDsa => {
+            if kty_v != COSE_KTY_OKP || crv != .Some(COSE_CRV_ED25519) || param_m1_bytes.is_some() || param_m3_bytes.is_some() {
+                fail .InvalidPublicKey
+            }
+            let .Some(x) = param_m2_bytes else { fail .InvalidPublicKey }
+            if x.len() != 32u64 { fail .InvalidPublicKey }
+            let x_arr = copy_32(x)
+            if !std.crypto.ed25519_public_key_valid(x_arr) {
+                fail .InvalidPublicKey
+            }
+            CoseKey.Ed25519 { x: x_arr }
+        },
+        .Rs256 => {
+            if kty_v != COSE_KTY_RSA || crv.is_some() || param_m3_bytes.is_some() {
+                fail .InvalidPublicKey
+            }
+            let .Some(n_raw) = param_m1_bytes else { fail .InvalidPublicKey }
+            let .Some(e_raw) = param_m2_bytes else { fail .InvalidPublicKey }
+            if n_raw.len() > RSA_MAX_MODULUS_BYTES + 1u64 || e_raw.len() > 8u64 {
+                fail .InvalidPublicKey
+            }
+            let pk = crypto.rsa.PublicKey.from_components(n_raw, e_raw) catch {
+                _ => fail .InvalidPublicKey,
+            }
+            let n = pk.modulus().to_vec()
+            let e = pk.exponent().to_vec()
+            if n.len() < RSA_MIN_MODULUS_BYTES || n.len() > RSA_MAX_MODULUS_BYTES {
+                fail .InvalidPublicKey
+            }
+            CoseKey.Rs256 { n: move n, e: move e }
+        },
+    }
+    (key, consumed)
+}
+
+priv fn map_crypto_key_err(e: crypto.Error) -> WebAuthnError {
+    match e {
+        .InvalidKey | .InvalidKeyLength | .InvalidParams => .InvalidPublicKey,
+        .Unsupported => .UnsupportedAlgorithm,
+        .Backend | .AuthFailed | .InputTooLong | .InvalidNonceLength
+        | .InvalidSignatureLength | .InvalidOutputLength => .CryptoFailed,
+    }
+}
+
+/// Validates a parsed `CoseKey` against the active `crypto.Crypto` backend.
+///
+/// For P-256 and P-384, `crypto.p256`/`crypto.p384` `from_xy` only checks `x < p && y < p`;
+/// this probes `PublicKey.verify` with a well-formed `(r = 1, s = 1)` signature so the
+/// backend performs full on-curve and non-identity point validation and rejects off-curve
+/// keys at registration time. For RS256, this probes `PublicKey.verify` with a dummy
+/// modulus-length signature so backends without RSA support (such as `crypto.Unaudited`)
+/// fail closed with `.UnsupportedAlgorithm` at registration time.
+pub fn validate_cose_key(key: CoseKey) needs { crypto.Crypto } fails { WebAuthnError } {
+    match key {
+        .Es256 { x, y } => {
+            let pk = crypto.p256.PublicKey.from_xy(x, y) catch { e => fail map_crypto_key_err(e) }
+            let probe: [u8; 64] = [0u8; 64]
+            probe[31u64] = 1u8
+            probe[63u64] = 1u8
+            let sig = crypto.p256.Signature.from_bytes(probe) catch { e => fail map_crypto_key_err(e) }
+            let _ = pk.verify(b"", sig) catch { e => fail map_crypto_key_err(e) }
+        },
+        .Es384 { x, y } => {
+            let pk = crypto.p384.PublicKey.from_xy(x, y) catch { e => fail map_crypto_key_err(e) }
+            let probe: [u8; 96] = [0u8; 96]
+            probe[47u64] = 1u8
+            probe[95u64] = 1u8
+            let sig = crypto.p384.Signature.from_bytes(probe) catch { e => fail map_crypto_key_err(e) }
+            let _ = pk.verify(b"", sig) catch { e => fail map_crypto_key_err(e) }
+        },
+        .Ed25519 { x } => {
+            if !std.crypto.ed25519_public_key_valid(x) {
+                fail .InvalidPublicKey
+            }
+        },
+        .Rs256 { n, e } => {
+            let pk = crypto.rsa.PublicKey.from_components(n, e) catch { err => fail map_crypto_key_err(err) }
+            let mod_len = pk.modulus().len()
+            if mod_len < RSA_MIN_MODULUS_BYTES || mod_len > RSA_MAX_MODULUS_BYTES {
+                fail .InvalidPublicKey
+            }
+            let probe = Vec.filled<u8>(mod_len, 0u8)
+            probe[mod_len - 1u64] = 1u8
+            let _ = pk.verify(.Pkcs1v15, .Sha256, b"", probe) catch { err => fail map_crypto_key_err(err) }
+        },
+    }
+}
+
+priv fn parse_der_uint(
+    der: [u8],
+    start: u64,
+    coord_len: u64,
+    mut out: Vec<u8>,
+    dst_offset: u64,
+) -> u64 fails { WebAuthnError } {
+    if start + 2u64 > der.len() || der[start] != 0x02u8 {
+        fail .InvalidSignature
+    }
+    let len_byte = der[start + 1u64]
+    // Short-form definite length only; P-256/P-384 integers are at most coord_len + 1 < 128 bytes.
+    if len_byte == 0u8 || len_byte >= 0x80u8 {
+        fail .InvalidSignature
+    }
+    let ilen = len_byte.to_u64()
+    let body = start + 2u64
+    if body + ilen > der.len() {
+        fail .InvalidSignature
+    }
+    let first = der[body]
+    if (first & 0x80u8) != 0u8 {
+        // Negative ASN.1 INTEGER.
+        fail .InvalidSignature
+    }
+    let val_start = body
+    let val_len = ilen
+    if first == 0x00u8 {
+        // Either zero (ilen == 1) or a redundant leading 0x00 pad when next byte < 0x80.
+        if ilen == 1u64 || (der[body + 1u64] & 0x80u8) == 0u8 {
+            fail .InvalidSignature
+        }
+        val_start = body + 1u64
+        val_len = ilen - 1u64
+    }
+    if val_len > coord_len {
+        fail .InvalidSignature
+    }
+    let pad = coord_len - val_len
+    for i in 0u64..val_len {
+        out[dst_offset + pad + i] = der[val_start + i]
+    }
+    body + ilen
+}
+
+/// Strictly decodes an ASN.1 DER `ECDSA-Sig-Value` (`SEQUENCE { INTEGER r, INTEGER s }`)
+/// into fixed-width big-endian `r || s` of length `2 * coord_len` (64 for P-256, 96 for
+/// P-384). Rejects non-canonical/long-form or indefinite lengths, trailing bytes, negative
+/// integers, redundant leading `0x00` padding, zero-length integers, `r == 0`, `s == 0`,
+/// and integers wider than `coord_len`.
+pub fn parse_ecdsa_der(der: [u8], coord_len: u64) -> Vec<u8> fails { WebAuthnError } {
+    if coord_len == 0u64 || coord_len > 60u64 {
+        fail .InvalidSignature
+    }
+    if der.len() < 8u64 || der[0u64] != 0x30u8 {
+        fail .InvalidSignature
+    }
+    let seq_len_byte = der[1u64]
+    if seq_len_byte >= 0x80u8 {
+        fail .InvalidSignature
+    }
+    let seq_len = seq_len_byte.to_u64()
+    if 2u64 + seq_len != der.len() {
+        fail .InvalidSignature
+    }
+    let out = Vec.filled<u8>(coord_len * 2u64, 0u8)
+    let after_r = parse_der_uint(der, 2u64, coord_len, mut out, 0u64)?
+    let after_s = parse_der_uint(der, after_r, coord_len, mut out, coord_len)?
+    if after_s != der.len() {
+        fail .InvalidSignature
+    }
+    out
+}
+
+/// Verifies a WebAuthn assertion `signature` over `message` (`authData || clientDataHash`)
+/// under `key` using the active `crypto.Crypto` backend.
+///
+/// `crypto.p256`, `crypto.p384`, and `crypto.rsa` hash `message` internally (SHA-256,
+/// SHA-384, and SHA-256 respectively); `crypto.ed25519` performs PureEdDSA over `message`.
+pub fn verify_cose_signature(
+    key: CoseKey,
+    message: [u8],
+    signature: [u8],
+) -> bool needs { crypto.Crypto } fails { WebAuthnError } {
+    if signature.is_empty() || signature.len() > MAX_SIGNATURE_BYTES {
+        fail .InvalidSignature
+    }
+    match key {
+        .Es256 { x, y } => {
+            let rs = parse_ecdsa_der(signature, 32u64)?
+            let pk = crypto.p256.PublicKey.from_xy(x, y) catch { e => fail map_crypto_key_err(e) }
+            let sig = crypto.p256.Signature.from_bytes(rs) catch { _ => fail .InvalidSignature }
+            pk.verify(message, sig) catch { e => fail map_crypto_key_err(e) }
+        },
+        .Es384 { x, y } => {
+            let rs = parse_ecdsa_der(signature, 48u64)?
+            let pk = crypto.p384.PublicKey.from_xy(x, y) catch { e => fail map_crypto_key_err(e) }
+            let sig = crypto.p384.Signature.from_bytes(rs) catch { _ => fail .InvalidSignature }
+            pk.verify(message, sig) catch { e => fail map_crypto_key_err(e) }
+        },
+        .Ed25519 { x } => {
+            if signature.len() != 64u64 {
+                fail .InvalidSignature
+            }
+            if !std.crypto.ed25519_public_key_valid(x) {
+                fail .InvalidPublicKey
+            }
+            let pk = crypto.ed25519.PublicKey.new(x)
+            let sig = crypto.ed25519.Signature.from_bytes(signature) catch { _ => fail .InvalidSignature }
+            pk.verify(message, sig)
+        },
+        .Rs256 { n, e } => {
+            let pk = crypto.rsa.PublicKey.from_components(n, e) catch { err => fail map_crypto_key_err(err) }
+            pk.verify(.Pkcs1v15, .Sha256, message, signature) catch { err => fail map_crypto_key_err(err) }
+        },
+    }
+}

@@ -1,0 +1,13 @@
+/// The benchmark's order table as a `web.slots` island.
+Package {
+    name: "bench_table_slots"
+    src: "."
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "web.slots" }
+        Dep { name: "bench_table" }
+    ]
+}

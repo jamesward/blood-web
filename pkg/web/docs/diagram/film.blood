@@ -1,0 +1,271 @@
+/// A diagram's timeline, written out as CSS keyframes. Times are milliseconds into the loop.
+///
+/// The drawing itself is the one picture that says the most, and every loop starts and ends on it.
+/// Someone who asks for less motion, prints the page or uses an old browser gets that picture.
+namespace web.docs.diagram
+
+/// How a value gets from one pose to the next.
+@derive(Copy, Eq)
+pub enum Ease {
+    /// From rest to rest without a jolt at either end.
+    Glide
+    Enter
+    Exit
+    /// Light going out: quick at first, then a long tail.
+    Cool
+    /// The same speed throughout. Only for time itself.
+    Even
+    /// No travel. The new value is there on this very frame.
+    Cut
+    /// The two middle points of a curve that none of the others fit.
+    Bezier(f64, f64, f64, f64)
+}
+
+/// The property heads for `to` at time `at`, and takes `over` to get there.
+pub struct Move { pub at: i64, pub over: i64, pub to: str, pub ease: Ease }
+
+/// One CSS property of one element. `rest` is its value in the finished picture.
+pub struct Track { pub prop: str, pub rest: str, pub moves: Vec<Move> }
+
+/// A diagram's collected CSS classes, deduplicated keyframes, and per-layout lighting state.
+pub struct Film {
+    priv name: str
+    priv length: i64
+    /// What goes inside each `@keyframes`. Equal ones are written once.
+    priv frames: Vec<str>
+    /// What goes inside each class.
+    priv styles: Vec<str>
+    priv ids: i64
+    /// The layout that is being drawn, the cards in it that light can fall on, the sockets that are
+    /// in place, and whether a top edge shines.
+    priv sheet: str
+    priv panes: Vec<Pane>
+    priv sockets: Vec<Spot>
+    priv rims: bool
+    /// The first track that breaks a rule. The build stops on it.
+    pub fault: Option<str>
+}
+
+/// Creates a looping timeline named `name` lasting `length` milliseconds.
+pub fn Film.new(name: str, length: i64) -> Film {
+    Film {
+        name: name.clone(), length, frames: [], styles: [], ids: 0, sheet: "", panes: [], sockets: [],
+        rims: false, fault: .None,
+    }
+}
+
+/// Jumps straight to `to` at `at` ms with no interpolation.
+pub fn cut(at: i64, to: str) -> Move { Move { at, over: 0, to: to.clone(), ease: .Cut } }
+
+/// Interpolates to `to` starting at `at` ms over `over` ms with `ease`.
+pub fn go(at: i64, over: i64, to: str, ease: Ease) -> Move { Move { at, over, to: to.clone(), ease } }
+
+/// Builds one property track whose still-picture value is `rest`.
+pub fn track(prop: str, rest: str, move moves: Vec<Move>) -> Track {
+    Track { prop: prop.clone(), rest: rest.clone(), moves: move moves }
+}
+
+/// Animates the element that is being drawn. Times count from `start`, so elements that do the
+/// same at different moments share their keyframes.
+pub fn Film.play(mut f: Film, tracks: [Track], mut v: web.View<()>, start: i64 = 0) {
+    let names = ""
+    for t in tracks {
+        if t.moves.is_empty() { continue }
+        if f.fault is .None { f.fault = fault_in(t, f.length) }
+        if !names.is_empty() { names.push(",") }
+        let i = index_of(mut f.frames, keyframes(t, f.length))
+        names.push("${f.name}-${i}")
+    }
+    if names.is_empty() { return }
+    let style = "animation-name:${names}"
+    if start != 0 { style.push(";animation-delay:${start}ms") }
+    v.class("m")
+    f.style(style, mut v)
+}
+
+/// Gives the element that is being drawn a class with these declarations.
+pub fn Film.style(mut f: Film, declarations: str, mut v: web.View<()>) {
+    let i = index_of(mut f.styles, declarations)
+    v.class("${f.name}${i}")
+}
+
+/// A loop has no seam if every property is back at rest when it ends, and nothing starts before
+/// the last move is over.
+priv fn fault_in(t: Track, length: i64) -> Option<str> {
+    let free = 0i64
+    let now = t.rest.clone()
+    for m in t.moves {
+        if m.at < free { return .Some("${t.prop} moves at ${m.at} ms, but it's busy until ${free} ms") }
+        free = m.at + m.over
+        now = m.to.clone()
+    }
+    if free > length { return .Some("${t.prop} moves until ${free} ms, and the loop ends at ${length} ms") }
+    if now != t.rest { return .Some("${t.prop} ends at ${now} and began at ${t.rest}") }
+    .None
+}
+
+/// An `id` for something other elements refer to. The same one never comes back in one diagram.
+pub fn Film.id(mut f: Film) -> str {
+    f.ids += 1
+    "${f.name}-g${f.ids}"
+}
+
+priv fn index_of(mut all: Vec<str>, one: str) -> u64 {
+    for i in 0..all.len() {
+        if all[i] == one { return i }
+    }
+    all.push(one.clone())
+    all.len() - 1
+}
+
+/// A value at a moment, and how it moves on from there.
+priv struct Frame { at: i64, value: str, curve: str }
+
+priv fn keyframes(t: Track, length: i64) -> str {
+    let frames: Vec<Frame> = [Frame { at: 0, value: t.rest.clone(), curve: "" }]
+    for m in t.moves {
+        let i = frames.len() - 1
+        if m.ease == .Cut {
+            if frames[i].at == m.at {
+                if i == 0 || frames[i - 1].curve == curve(.Cut) {
+                    frames[i].value = m.to.clone()
+                    continue
+                }
+                // One frame can't hold two values, so a move that ends in a cut ends 1 ms early.
+                frames[i].at -= 1
+            }
+            // The frame before holds on to its value until this one.
+            frames[i].curve = curve(.Cut)
+            frames.push(Frame { at: m.at, value: m.to.clone(), curve: "" })
+            continue
+        }
+        if frames[i].at == m.at { frames[i].curve = curve(m.ease) }
+        else { frames.push(Frame { at: m.at, value: frames[i].value.clone(), curve: curve(m.ease) }) }
+        frames.push(Frame { at: m.at + m.over, value: m.to.clone(), curve: "" })
+    }
+    let begins_at_rest = frames[0].value == t.rest
+    let out = if begins_at_rest { "" } else { "to{${t.prop}:${t.rest}}" }
+    for i in 0..frames.len() {
+        let frame = frames[i]
+        out.push(if i == 0 && begins_at_rest { "0%,to" } else { percent(frame.at, length) })
+        out.push("{${t.prop}:${frame.value}")
+        if !frame.curve.is_empty() { out.push(";animation-timing-function:${frame.curve}") }
+        out.push("}")
+    }
+    out
+}
+
+/// Emits the scoped duration rule, helper classes, and `@keyframes` for this diagram.
+pub fn Film.css(f: Film) -> str {
+    let out = ".film-${f.name} .m{animation-duration:${f.length}ms}"
+    for i in 0..f.styles.len() { out.push(".${f.name}${i}{${f.styles[i]}}") }
+    for i in 0..f.frames.len() { out.push("@keyframes ${f.name}-${i}{${f.frames[i]}}") }
+    out
+}
+
+priv fn curve(e: Ease) -> str {
+    match e {
+        // Within 1% of the minimum-jerk curve, 6t⁵ - 15t⁴ + 10t³.
+        .Glide => "cubic-bezier(.5,0,.5,1)",
+        .Enter => "cubic-bezier(.2,.8,.2,1)",
+        .Exit => "cubic-bezier(.4,0,1,1)",
+        // Within 1% of e^(-5.5t).
+        .Cool => "cubic-bezier(.18,.95,.4,1)",
+        .Even => "linear",
+        .Cut => "step-end",
+        .Bezier(x1, y1, x2, y2) =>
+            "cubic-bezier(${decimal(x1)},${decimal(y1)},${decimal(x2)},${decimal(y2)})",
+    }
+}
+
+/// The glide between two values of its parameter, stretched to a curve of its own. Cutting a
+/// Bézier curve is exact, so a signal keeps its speed from one piece of a way to the next.
+priv fn part_of_glide(from: f64, to: f64) -> Ease {
+    let (x0, y0) = (glide_time(from, from, from), glide_share(from, from, from))
+    let (x3, y3) = (glide_time(to, to, to), glide_share(to, to, to))
+    .Bezier(
+        (glide_time(from, from, to) - x0) / (x3 - x0),
+        (glide_share(from, from, to) - y0) / (y3 - y0),
+        (glide_time(from, to, to) - x0) / (x3 - x0),
+        (glide_share(from, to, to) - y0) / (y3 - y0),
+    )
+}
+
+/// The blossoms of a glide. With `u`, `v` and `w` all equal, this is how much of its time has
+/// passed at that parameter, and how much of the way it has covered.
+priv fn glide_time(u: f64, v: f64, w: f64) -> f64 { blossom(0.5, 0.5, u, v, w) }
+priv fn glide_share(u: f64, v: f64, w: f64) -> f64 { blossom(0.0, 1.0, u, v, w) }
+
+/// The blossom of a Bézier curve from 0 to 1 with middle points `a` and `b`.
+priv fn blossom(a: f64, b: f64, u: f64, v: f64, w: f64) -> f64 {
+    let (nu, nv, nw) = (1.0 - u, 1.0 - v, 1.0 - w)
+    a * (u * nv * nw + nu * v * nw + nu * nv * w) + b * (u * v * nw + u * nv * w + nu * v * w) + u * v * w
+}
+
+/// The parameter at which one of the two has reached `goal`.
+priv fn glide_at(goal: f64, of: fn(f64, f64, f64) -> f64) -> f64 {
+    let (low, high) = (0.0f64, 1.0f64)
+    for _ in 0..40 {
+        let middle = (low + high) / 2.0
+        if of(middle, middle, middle) < goal { low = middle } else { high = middle }
+    }
+    (low + high) / 2.0
+}
+
+/// `1_250` of `10_000` -> `"12.5%"`.
+priv fn percent(at: i64, length: i64) -> str { "${decimal(at.to_f64() * 100.0 / length.to_f64())}%" }
+
+/// At most three decimals: `"0.5"`, `"12"`.
+priv fn decimal(x: f64) -> str {
+    let thousandths = (x * 1000.0).round().to_i64()
+    let sign = if thousandths < 0 { "-" } else { "" }
+    let n = if thousandths < 0 { -thousandths } else { thousandths }
+    let rest = n % 1000
+    if rest == 0 { return "${sign}${n / 1000}" }
+    let digits = if rest < 10 { "00${rest}" } else if rest < 100 { "0${rest}" } else { "${rest}" }
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    "${sign}${n / 1000}.${digits[..end]}"
+}
+
+test "a track holds its value between moves and ends where it began" {
+    let t = track("opacity", "1", [go(1000, 500, "0", .Exit), cut(4000, "1")])
+    assert keyframes(t, 10_000) == "0%,to{opacity:1}10%{opacity:1;animation-timing-function:cubic-bezier(.4,0,1,1)}15%{opacity:0;animation-timing-function:step-end}40%{opacity:1}"
+}
+
+test "moves that follow each other share a frame, and a cut gets one of its own" {
+    let t = track("r", "0", [cut(0, "1"), go(0, 100, "2", .Even), go(100, 100, "3", .Even), cut(200, "0")])
+    assert keyframes(t, 1000) == "to{r:0}0%{r:1;animation-timing-function:linear}10%{r:2;animation-timing-function:linear}19.9%{r:3;animation-timing-function:step-end}20%{r:0}"
+}
+
+test "a track that jumps, overlaps or overruns is a fault" {
+    assert fault_in(track("opacity", "1", [cut(100, "0"), cut(200, "1")]), 300) == .None
+    assert fault_in(track("opacity", "1", [cut(100, "0")]), 300) is .Some(_)
+    assert fault_in(track("opacity", "1", [go(100, 150, "0", .Exit), cut(200, "1")]), 300) is .Some(_)
+    assert fault_in(track("opacity", "1", [cut(100, "0"), go(200, 150, "1", .Enter)]), 300) is .Some(_)
+}
+
+test "equal tracks share their keyframes, whenever they start" {
+    let f = Film.new("t", 1000)
+    let html = web.render_html { v =>
+        for start in [0i64, 0, 250] {
+            v.span { v => f.play([track("opacity", "0", [cut(500, "1"), cut(600, "0")])], mut v, start) }
+        }
+    }
+    assert html == "<span class=\"m t0\"></span><span class=\"m t0\"></span><span class=\"m t1\"></span>"
+    assert f.frames.len() == 1
+    assert f.styles[1] == "animation-name:t-0;animation-delay:250ms"
+}
+
+test "a whole glide is the glide, and its halves meet in the middle" {
+    assert curve(part_of_glide(0.0, 1.0)) == "cubic-bezier(0.5,0,0.5,1)"
+    assert decimal(glide_at(0.5, glide_share)) == "0.5"
+    assert curve(part_of_glide(0.0, 0.5)) == "cubic-bezier(0.5,0,0.75,0.5)"
+}
+
+test "numbers keep three decimals at most" {
+    assert decimal(12.0) == "12"
+    assert decimal(0.5) == "0.5"
+    assert decimal(-1.0625) == "-1.063" || decimal(-1.0625) == "-1.062"
+    assert percent(1, 3) == "33.333%"
+}

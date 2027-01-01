@@ -1,0 +1,49 @@
+/// A child that loads data, for the State page.
+namespace samples.nested
+
+pub struct State { pub notes: samples.notes.State }
+
+pub enum Msg { Notes(samples.notes.Msg) }
+
+// docs:start nested
+pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
+    c.scope({ move m => .Notes(m) }) { c =>
+        samples.notes.on_mount(mut s.notes, env, mut c)
+    }
+}
+
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    sub.scope("notes", { move m => .Notes(m) }) { sub =>
+        samples.notes.listen(s.notes, mut sub)
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match msg {
+        .Notes(m) => c.scope({ move m => .Notes(m) }) { c =>
+            samples.notes.on(mut s.notes, m.clone(), mut c)
+        },
+    }
+}
+// docs:end nested
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.scope("notes", { move m => .Notes(m) }) { v => samples.notes.draw(s.notes, mut v) }
+}
+
+pub fn init(move _p: ()) -> State {
+    State { notes: samples.notes.init(samples.notes.Props { notes: .None }) }
+}
+
+pub fn app() -> web.App<State, Msg> {
+    web.App.from("board", init, draw, on).on_mount(on_mount).listen(listen)
+}
+
+test "a child's requests and replies go through its parent" {
+    let t = web.TestApp.new(app(), ())?
+    let waiting = t.pending_fetches()
+    assert waiting.len() == 1
+    let notes: Vec<samples.notes.Note> = [samples.notes.Note { id: 1, title: "Groceries" }]
+    t.reply_json(waiting[0].0, 200, notes)
+    assert t.render_html().contains("Groceries")
+}

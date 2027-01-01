@@ -1,0 +1,31 @@
+/// Opt-in, zero-JS `Speculation-Rules` HTTP helpers (CSP-safe, no inline `<script>`).
+namespace web.http
+
+/// Builds a `Speculation-Rules` JSON document (`application/speculationrules+json`) for
+/// same-origin document prefetch at `eagerness: "moderate"`.
+///
+/// Always excludes `"/api/*"`, `"/auth/*"`, `"/logout*"`, and links matching
+/// `[download], [rel~=nofollow], [data-no-prefetch]`, plus any non-empty extra URLPattern entries
+/// in `exclude` (JSON-escaped via `std.json.push_str`).
+pub fn speculation_rules_json(exclude: [str] = []) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"prefetch\":[{\"source\":\"document\",\"where\":{\"and\":[{\"href_matches\":\"/*\"},{\"not\":{\"href_matches\":[\"/api/*\",\"/auth/*\",\"/logout*\"")
+    for i in 0..exclude.len() {
+        if exclude[i].is_empty() { continue }
+        out.push_byte(',')
+        std.json.push_str(mut out, exclude[i])
+    }
+    out.push_str("]}},{\"not\":{\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch]\"}}]},\"eagerness\":\"moderate\"}]}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns a `200 OK` response serving `speculation_rules_json(exclude)` with
+/// `Content-Type: application/speculationrules+json`, `X-Content-Type-Options: nosniff`,
+/// and `Cache-Control: public, max-age=300`.
+pub fn speculation_rules_response(exclude: [str] = []) -> http.Response {
+    let body = speculation_rules_json(exclude)
+    http.Response { status: 200u16, content_type: "", headers: "", body: http.Body.Text(move body) }
+        .with_content_type("application/speculationrules+json")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "public, max-age=300")
+}

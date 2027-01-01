@@ -53,7 +53,7 @@ pub fn main() -> u8 {
         let port: u16 = (std.num.parse_u64(parse_flag(args, "--port", "8545")) ?? 8545u64).to_u16()
         let root = parse_flag(args, "--root", ".")
         let blood_bin = parse_flag(args, "--blood", "blood")
-        let db_path = parse_flag(args, "--db", "${root}/target/todos.db")
+        let db_path = parse_flag(args, "--db", "target/todos-v2.db")
         let cache_dir = parse_flag(args, "--cache-dir", "/tmp/blood-web-v4-cache")
         let demo = has_flag(args, "--demo-edits")
         let x64 = has_flag(args, "--x64")
@@ -63,21 +63,21 @@ pub fn main() -> u8 {
             root_dir: root.clone(),
             blood_bin,
             wasm_entry: "todo.wasm.bw_call",
-            wasm_out: "${root}/target/todo.wasm",
-            release_wasm_out: "${root}/target/todo.release.wasm",
+            wasm_out: "target/todo.wasm",
+            release_wasm_out: "target/todo.release.wasm",
             server_entry: "todo.server.main",
-            server_out_dir: "${root}/target/dev-bin",
+            server_out_dir: "target/dev-bin",
             db_path,
             client_db: "${cache_dir}/db-client",
             server_db: "${cache_dir}/db-server",
             obj_cache: "${cache_dir}/obj-cache",
-            js_dir: "${root}/js",
+            js_dir: "js",
             watch_dirs: [
-                "${root}/examples/fullstack-todo/contract",
-                "${root}/examples/fullstack-todo/ui",
-                "${root}/examples/fullstack-todo/server",
-                "${root}/examples/fullstack-todo/public",
-                "${root}/pkg/web",
+                "examples/fullstack-todo/contract",
+                "examples/fullstack-todo/ui",
+                "examples/fullstack-todo/server",
+                "examples/fullstack-todo/public",
+                "pkg/web",
             ],
             demo_edits_enabled: demo,
             demo_edits: allowlisted_demo_edits(),

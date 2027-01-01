@@ -1,0 +1,98 @@
+/// The home page's lower half: what's included, and why to choose it.
+namespace showcase.site
+
+priv const KIT: [str; 4] = ["rpc", "sync", "live", "auth"]
+
+/// Smaller parts that need no code to explain.
+priv const EXTRAS: [(str, str); 9] = [
+    ("Accessible components", "Dialogs, popovers, comboboxes, inline editing, sortable rows, segmented controls, and toasts. You bring the CSS."),
+    ("Offline storage", "Keep state and unsent edits in IndexedDB, and they’re still there after a reload."),
+    ("Streaming pages", "The top of a page can arrive while the server is still working on the rest."),
+    ("Springs", "Motion that keeps its speed when you interrupt it, and lists whose items animate in and out."),
+    ("Files", "Take uploads, offer downloads, and show untrusted HTML in a sandboxed frame."),
+    ("Hot reload", "The dev server swaps your code and styles, and your app keeps its state."),
+    ("Typed forms", "A submitted form arrives as your own type, and it can post to a server before the app has loaded."),
+    ("Tests without a browser", "Click, type, submit, answer the requests, and read the HTML, all in a unit test."),
+    ("Canvas, WebGL, and audio", "Draw pictures and play sound straight from Blood."),
+]
+
+pub fn batteries(f: Facts, mut v: web.View<()>) {
+    v.cls("section", "band") { v =>
+        section_head(
+            "You’d normally install this.",
+            "It all comes with blood-web and shares your types. Whatever you don’t use adds nothing to the download.",
+            mut v,
+        )
+        v.cls("div", "kit") { v =>
+            v.div(class: "kit__list", role: "tablist", label: "Included") { v =>
+                for i in 0..KIT.len() {
+                    let s = f.sample(KIT[i])
+                    v.tap_button(.Tab { group: "kit", panel: s.id.clone(), selected: i == 0u64 }, class: "kit__tab") { v =>
+                        v.tag("strong") { v => v.text(s.tab) }
+                        v.cls("span", "kit__about") { v => rich(s.about, mut v) }
+                        v.cls_text("span", "kit__for", "Instead of ${s.replaces}")
+                    }
+                }
+            }
+            // One window for all of them, so only the code inside it changes.
+            v.cls("div", "kit__code panels") { v =>
+                for i in 0..KIT.len() {
+                    let s = f.sample(KIT[i])
+                    panel("kit", s.id, i == 0u64, mut v) { v => code_block(s.file(), .Blood, s.text, mut v) }
+                }
+            }
+        }
+        v.cls_text("h3", "extras__title", "Also in the box")
+        v.cls("ul", "extras") { v =>
+            for i in 0..EXTRAS.len() {
+                v.tag("li") { v =>
+                    v.tag("strong") { v => v.text(EXTRAS[i].0) }
+                    v.tag("p") { v => v.text(EXTRAS[i].1) }
+                }
+            }
+        }
+    }
+}
+
+/// `Measured.false_claim` checks the words here that the numbers have to back up.
+pub fn why(f: Facts, mut v: web.View<()>) {
+    let m = f.measured
+    let app = m.framework("app")
+    let react = m.framework("react")
+    let disk = app.disk.to_f64() / 1_000_000.0
+    let reasons: [(str, str, str); 6] = [
+        ("#1", "in server rendering", "First of ${page_bars(m, ["ssr-1000", "ssr-10000"]).len()} frameworks at drawing a page of 1,000 rows, and again at 10,000."),
+        (kb(f.size_of("slots", .Counter).br), "for a live counter", "React needs ${kb(f.size_of("react", .Counter).br)} for the same one, and Leptos ${kb(f.size_of("leptos", .Counter).br)}."),
+        (duration(m.median("app", "edit")), "to rebuild", "From a changed line to a new WebAssembly module, while you develop."),
+        (times(m.lead("leptos", "app", "build")), "faster clean builds than Leptos", "The other framework here that compiles to WebAssembly."),
+        ("${tenths(disk)} MB", "on disk, with 0 npm packages", "The same app in React brings ${react.packages} packages and ${tenths(react.disk.to_f64() / 1_000_000.0)} MB."),
+        ("1 language", "from the server to the button", "Requests, sync, live updates, and sign-in are built in and share your types."),
+    ]
+    v.cls("section", "band") { v =>
+        section_head("Faster pages, small downloads, one language.", "The same apps, built with every framework and timed on the same machine.", mut v)
+        v.cls("ul", "why") { v =>
+            for i in 0..6u64 {
+                v.tag("li") { v =>
+                    v.cls_text("p", "why__n", reasons[i].0)
+                    v.tag("h3") { v => v.text(reasons[i].1) }
+                    v.tag("p") { v => v.text(reasons[i].2) }
+                }
+            }
+        }
+        v.cls("p", "note") { v =>
+            v.link("/method/") { v => v.text("How every number was measured, and how to run it yourself") }
+        }
+    }
+}
+
+pub fn ask(f: Facts, mut v: web.View<()>) {
+    v.cls("section", "band ask") { v =>
+        v.tag("h2") { v => v.text("Hand it to your agent.") }
+        command(.None, "Build a web app with github.com/anomalyco/blood-web (Blood ${f.toolchain})", mut v)
+        v.tag("p") { v =>
+            v.text("Or ")
+            v.link("/start/") { v => v.text("start by hand") }
+            v.text(".")
+        }
+    }
+}

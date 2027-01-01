@@ -1,0 +1,11 @@
+/// Search palette island: exports one zero-import `bw_call`.
+Package {
+    name: "web.docs.search"
+    src: "."
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "web.docs" }
+    ]
+}

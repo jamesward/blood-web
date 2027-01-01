@@ -18,6 +18,8 @@ pub fn Id.none() -> Id { Id { bits: 0u64 } }
 pub fn Id.from_bits(bits: u64) -> Id { Id { bits } }
 pub fn Id.raw(id: Id) -> u64 { id.bits }
 pub fn Id.is_none(id: Id) -> bool { id.bits == 0u64 }
+/// Formats this `Id` as the HTML `id` referenced by `View.aria` and `FieldOptions.hint`.
+pub fn Id.dom_id(id: Id) -> str { "bw-${id.bits}" }
 
 pub fn Id.child(parent: Id, key: str) -> Id {
     let h = wire_hash(wire_mix(parent.bits, 0x2fu64), key)
@@ -96,7 +98,7 @@ pub struct ButtonOptions {
 }
 
 @derive(Copy, Eq, Show)
-pub enum FieldKind { Text, Area, Email, Number, Search, Tel, Url, Date }
+pub enum FieldKind { Text, Area, Email, Password, Number, Search, Tel, Url, Date }
 
 pub struct FieldOptions {
     pub kind: FieldKind = .Text
@@ -111,6 +113,7 @@ pub struct FieldOptions {
     pub required: bool = false
     pub disabled: bool = false
     pub readonly: bool = false
+    /// Unused: `View.field` always emits a bare `<input>` or `<textarea>` without a wrapper.
     pub bare: bool = false
     /// Extra attributes applied via `View.attr` (e.g. `aria-controls`, `aria-activedescendant`).
     pub attrs: Vec<(str, str)> = []
@@ -138,6 +141,7 @@ pub enum Aria {
 
 /// Tier 1 declarative page actions that run with `blood-tap.js` and zero WASM.
 /// `Copy` sets `data-bw-copied="1"` for 1400 ms after a successful clipboard write (useful for styling icon-only buttons).
+/// `done` replaces the label only on text-only buttons; buttons with child elements or no text keep their content.
 @derive(Eq, Show)
 pub enum Tap {
     Copy { text: str, done: str = "Copied" }
@@ -156,6 +160,7 @@ pub struct MountOptions {
     pub class: view str = ""
     pub src: view str = ""
     pub build_id: view str = "1"
+    pub client_only: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -172,11 +177,11 @@ pub struct Env {
     /// Fresh 128-bit random seed `(hi, lo)` supplied by the host (`crypto.getRandomValues`)
     /// on every `HOST_OPEN` and `HOST_RESTORE` schema reset. Zero in SSR and default `Env {}`.
     pub seed: (u64, u64) = web.internal.zero_seed()
-    /// `navigator.userAgent`. Empty in SSR and default `Env {}`.
+    /// The fork's: `navigator.userAgent`. Empty in SSR and default `Env {}`.
     pub user_agent: str = ""
-    /// `navigator.maxTouchPoints`: 0 for a mouse-only device. Zero in SSR and default `Env {}`.
+    /// The fork's: `navigator.maxTouchPoints`, 0 for a mouse-only device. Zero in SSR.
     pub touch_points: u32 = 0u32
-    /// `Date.getTimezoneOffset()`: minutes from UTC, positive west of it. Zero in SSR.
+    /// The fork's: `Date.getTimezoneOffset()`, minutes from UTC, positive west of it. Zero in SSR.
     pub tz_offset_min: i32 = 0i32
 }
 
@@ -230,6 +235,7 @@ pub struct Head {
     pub viewport: view str = "width=device-width, initial-scale=1"
     pub icon: view str = ""
     pub icons: Icons = Icons {}
+    pub manifest: view str = ""
     pub lang: view str = "en"
     pub dir: Dir = .Ltr
     pub color_scheme: view str = ""
@@ -240,6 +246,8 @@ pub struct Head {
     pub social: Social = Social {}
     pub hold: Option<PaintHold> = .None
     pub noindex: bool = false
+    pub include_tap: bool = false
+    pub body_style: view str = ""
     pub more: Vec<Head.Tag> = []
 }
 
@@ -284,40 +292,38 @@ pub fn Form.add(mut f: Form, name: str, value: str) {
 
 pub fn Form.from_urlencoded(raw: str) -> Form {
     let f = Form.new()
-    if raw.is_empty() { return f }
-    let parts = raw.split("&")
-    for i in 0..parts.len() {
-        let p = parts[i]
-        if p.is_empty() { continue }
-        let eq: u64 = p.len()
-        for j in 0..p.len() {
-            if p.byte(j) == '=' {
-                eq = j
-                break
-            }
+    let n = raw.len()
+    let start: u64 = 0u64
+    while start < n {
+        let end = start
+        let eq = n
+        while end < n {
+            let b = raw.byte(end)
+            if b == '&' { break }
+            if b == '=' && eq == n { eq = end }
+            end += 1u64
         }
-        let k = percent_decode(p[0u64..eq], true)
-        let v = if eq < p.len() { percent_decode(p[(eq + 1u64)..p.len()], true) } else { "" }
-        f.add(k, v)
+        if end > start {
+            let k_end = if eq < end { eq } else { end }
+            let k = percent_decode(raw[start..k_end], true)
+            let v = if eq < end { percent_decode(raw[(eq + 1u64)..end], true) } else { "" }
+            f.add(k, v)
+        }
+        start = end + 1u64
     }
     f
 }
 
+/// Percent-encodes names and values so `Form.from_urlencoded` reads back the same pairs.
 pub fn Form.to_urlencoded(f: Form) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..f.items.len() {
         if i > 0u64 { out.push_byte('&') }
-        out.push_str(f.items[i].0)
+        push_form_encoded(mut out, f.items[i].0)
         out.push_byte('=')
-        out.push_str(f.items[i].1)
+        push_form_encoded(mut out, f.items[i].1)
     }
     std.text.from_utf8_lossy(out.view_of())
-}
-
-/// Client-side and server-side route parsing/formatting.
-pub trait Route {
-    fn parse(path: str) -> Option<Self> from {}
-    fn href(r: Self) -> str
 }
 
 @derive(Copy)
@@ -371,8 +377,8 @@ pub fn Response.text(r: Response) -> str {
 }
 
 /// Decodes the response body as JSON via `std.json.decode`.
-/// Note: for manual JSON parsing in size-sensitive browser Wasm islands, prefer `std.json.Cursor`
-/// over `std.json.Doc.parse`, which eagerly links `f64` parsing even when no float fields are read.
+/// `@derive(std.Json)` is fine for full SPAs; `std.json.Doc.parse` is only heavy for tiny islands
+/// (it eagerly links `f64` parsing), where `web.Wire` or `std.json.Cursor` keeps Wasm smallest.
 pub fn Response.json<T: std.Json>(r: Response) -> Result<T, NetError> {
     let raw = std.text.from_utf8_lossy(r.body)
     match try { std.json.decode<T>(raw)? } {
@@ -399,6 +405,7 @@ pub fn NetError.is_ambiguous(e: NetError) -> bool {
     }
 }
 
+@derive(Copy)
 pub struct Local<T> {
     pub id: Id
     pub value: T
@@ -414,15 +421,12 @@ pub struct On<E> {
 pub struct Listen {
     pub prevent: bool = false
     pub stop: bool = false
-    /// On `POINTER_DOWN`: `setPointerCapture`, so the element keeps the pointer's events until it's up.
-    pub capture: bool = false
 }
 
 pub fn Listen.flags(l: Listen) -> u8 {
     let f: u8 = 0u8
     if l.prevent { f = f | 1u8 }
     if l.stop { f = f | 2u8 }
-    if l.capture { f = f | 4u8 }
     f
 }
 
@@ -447,15 +451,20 @@ pub fn PointerKind.from_code(b: u8) -> PointerKind {
     }
 }
 
+/// Pointer/mouse event payload. `x`/`y` are viewport (`clientX`/`clientY`);
+/// `local_x`/`local_y` and `width`/`height` are relative to the bound element's bounding rect.
 @derive(Copy, Eq, Show)
 pub struct PointerEvent {
     pub button: u8 = 0u8
     pub x: f32 = 0.0
     pub y: f32 = 0.0
     pub kind: PointerKind = .Mouse
-    /// `pointerId`, `buttons` (1 primary, 2 secondary, 4 middle) and the modifier keys.
-    pub id: u32 = 0u32
-    pub buttons: u8 = 0u8
+    pub buttons: u16 = 0u16
+    pub pointer_id: i32 = 0i32
+    pub local_x: f32 = 0.0
+    pub local_y: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
     pub shift: bool = false
     pub ctrl: bool = false
     pub alt: bool = false
@@ -465,26 +474,27 @@ pub struct PointerEvent {
 impl Wire for PointerEvent {
     fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.PointerEvent:v3") }
     fn put(x: Self, mut out: WireOut) {
-        out.u8(x.button)
-        out.f32(x.x)
-        out.f32(x.y)
-        out.u8(x.kind.code())
-        out.u32(x.id)
-        out.u8(x.buttons)
-        out.u8(mod_bits(x.shift, x.ctrl, x.alt, x.meta))
+        out.u8(x.button); out.f32(x.x); out.f32(x.y); out.u8(x.kind.code())
+        let m: u8 = (if x.shift { 1u8 } else { 0u8 }) | (if x.ctrl { 2u8 } else { 0u8 })
+            | (if x.alt { 4u8 } else { 0u8 }) | (if x.meta { 8u8 } else { 0u8 })
+        out.u16(x.buttons); out.i32(x.pointer_id); out.u8(m)
+        out.f32(x.local_x); out.f32(x.local_y); out.f32(x.width); out.f32(x.height)
     }
     fn take(mut src: WireIn) -> Self fails { WireError } {
         if src.remaining() == 0u64 { return PointerEvent {} }
         let button = src.u8()?
         if src.remaining() < 8u64 { return PointerEvent { button } }
-        let x = src.f32()?
-        let y = src.f32()?
+        let x = src.f32()?; let y = src.f32()?
         let kind = if src.remaining() > 0u64 { PointerKind.from_code(src.u8()?) } else { PointerKind.Mouse }
-        if src.remaining() < 6u64 { return PointerEvent { button, x, y, kind } }
-        let id = src.u32()?
-        let buttons = src.u8()?
-        let m = src.u8()?
-        PointerEvent { button, x, y, kind, id, buttons, shift: (m & 1u8) != 0u8, ctrl: (m & 2u8) != 0u8, alt: (m & 4u8) != 0u8, meta: (m & 8u8) != 0u8 }
+        if src.remaining() < 7u64 { return PointerEvent { button, x, y, kind } }
+        let buttons = src.u16()?; let pointer_id = src.i32()?; let m = src.u8()?
+        let (local_x, local_y, width, height): (f32, f32, f32, f32) = if src.remaining() >= 16u64 {
+            (src.f32()?, src.f32()?, src.f32()?, src.f32()?)
+        } else { (0.0, 0.0, 0.0, 0.0) }
+        PointerEvent {
+            button, x, y, kind, buttons, pointer_id, local_x, local_y, width, height,
+            shift: (m & 1u8) != 0u8, ctrl: (m & 2u8) != 0u8, alt: (m & 4u8) != 0u8, meta: (m & 8u8) != 0u8,
+        }
     }
 }
 
@@ -602,7 +612,6 @@ pub const EV_FOCUS_IN: u8 = 14u8
 pub const EV_FOCUS_OUT: u8 = 15u8
 pub const EV_SUBMIT: u8 = 36u8
 pub const EV_DBL_CLICK: u8 = 37u8
-pub const EV_CONTEXT_MENU: u8 = 38u8
 
 pub const CLICK: On<PointerEvent> = On { code: 1u8 }
 pub const POINTER_DOWN: On<PointerEvent> = On { code: 2u8 }
@@ -621,9 +630,6 @@ pub const CHANGE: On<InputEvent> = On { code: 13u8 }
 pub const FOCUS_IN: On<FocusEvent> = On { code: 14u8 }
 pub const FOCUS_OUT: On<FocusEvent> = On { code: 15u8 }
 pub const DOUBLE_CLICK: On<PointerEvent> = On { code: 37u8 }
-/// The context menu, as the right button or a long press opens it. `Listen { prevent: true }`
-/// keeps the browser's own menu from opening.
-pub const CONTEXT_MENU: On<PointerEvent> = On { code: 38u8 }
 
 /// Motion units and bindable CSS properties.
 @derive(Copy, Eq, Show)

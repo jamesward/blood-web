@@ -1,5 +1,5 @@
 /// Wire protocol types (`std.Json`, named fields and named enum tags) and error classification.
-namespace sync;
+namespace sync
 
 /// One numbered operation inside a [[PushRequest]].
 @derive(Copy, Eq, std.Show, std.Json)
@@ -31,6 +31,9 @@ pub struct RejectedOp {
 pub struct PushResponse {
     pub through: u64,
     pub rejected: Vec<RejectedOp>,
+    /// Authoritative room lineage generation that processed the push (`0` when omitted/unknown
+    /// by an adapter).
+    pub gen: u64 = 0u64,
 }
 
 /// `GET /sync/<room>?since=...&client=...` request parameters.
@@ -42,6 +45,8 @@ pub struct PullRequest {
     /// When `true`, asks the server for a full `Snapshot` even if `since` is still in the tail
     /// (used to recover if a client ever observes a gapped `Changes` response).
     pub force_snapshot: bool = false,
+    /// Last room lineage generation observed by the client (`0` = not yet observed / initial pull).
+    pub gen: u64 = 0u64,
 }
 
 /// One authoritative server event stamped with its monotonic room sequence number.
@@ -69,6 +74,9 @@ pub struct PullResponse<S, Event> {
     pub seq: u64,
     pub through: u64,
     pub body: PullBody<S, Event>,
+    /// Authoritative room lineage generation (incremented on backup restore or history reset;
+    /// `0` when omitted/unknown by an adapter).
+    pub gen: u64 = 0u64,
 }
 
 /// `GET /sync/<room>/live` SSE poke frame (hint only; carries no state or event payload).

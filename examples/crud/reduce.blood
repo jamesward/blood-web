@@ -230,7 +230,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .Delete(id) => {
             if !require_user(mut s, mut c) { return }
             let .Some(i) = find_item(s, id) else { c.skip_draw(); return }
-            let _ = try { s.items.remove(i)? }
+            let _removed = try { let _ = s.items.remove(i)?; true } catch { std.NotFound { .. } => false }
             if s.edit.id == id { s.edit = Edit.none() }
             if s.route == Route.Detail(id) {
                 let next = visit(mut s, .List)

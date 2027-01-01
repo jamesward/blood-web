@@ -1,0 +1,20 @@
+/// Native integration tests for `web.auth` and `web.auth.sql` WebAuthn/passkey ceremonies
+/// backed by `crypto.awslc.Live` (ES256, ES384, RS256, EdDSA).
+///
+/// Kept as a separate workspace member because Blood 0.0.29 only allows a `test` body to
+/// `provide` an `extern service` (`crypto.awslc.Sys`) from a direct entry in `deps` with
+/// `allow_ffi: true` (not `test_deps`), keeping `web.auth` strictly `caps: []` and FFI-free.
+Package {
+    name: "webauthn_tests"
+    src: "."
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "web.auth" }
+        Dep { name: "web.auth.sql", caps: [.Clock] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "cbor", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

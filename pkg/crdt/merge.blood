@@ -1,0 +1,623 @@
+/// Incremental `PrepareState` updates, linear replay, branch merge, and checkout for `crdt`.
+namespace crdt
+
+/// Incrementally applies a single freshly appended insert `[lv .. lv + len)` to an active
+/// `PrepareState` and directly updates `content` at `s_eff_before`.
+/// Returns `Ok(false)` if `parents` escapes `base` (caller discards and rebuilds).
+pub fn prep_try_inc_insert(
+    mut ps: PrepareState,
+    ol: OpLog,
+    mut content: TextRope,
+    mut prep_frontier: Vec<u32>,
+    base: Option<u32>,
+    base_len: u32,
+    parents: [u32],
+    pos: u32,
+    lv: u32,
+    len: u32,
+    src: [u8],
+    from: u64,
+    count: u64,
+) -> Result<bool, Error> {
+    if !ol.cg.diff_bounded(prep_frontier.view_of(), parents, base, mut ps.diff_a, mut ps.diff_b, mut ps.heap) {
+        return .Ok(false)
+    }
+    prep_apply_diff(mut ps, ol)
+    let has_base: bool = base.is_some()
+    let nid: u32 = prep_integrate_insert(mut ps, ol, pos, lv, len, ORIG_IN_A, has_base, base_len)?
+    let eff_pos: u32 = s_eff_before(ps, nid)
+    if eff_pos > content.len_chars() {
+        return .Err(.InvalidPosition)
+    }
+    if count == 1 {
+        content.insert_ascii_byte(eff_pos, src[from])
+    } else {
+        content.insert_utf8_range(eff_pos, src, from, count, len)
+    }
+    prep_frontier.clear()
+    prep_frontier.push(lv + len - 1)
+    .Ok(true)
+}
+
+/// Incrementally applies a single freshly appended forward delete `[lv_start .. lv_start + len)`
+/// to an active `PrepareState` and directly updates `content`.
+/// Returns `Ok(false)` if `parents` escapes `base` (caller discards and rebuilds).
+pub fn prep_try_inc_delete(
+    mut ps: PrepareState,
+    ol: OpLog,
+    mut content: TextRope,
+    mut prep_frontier: Vec<u32>,
+    base: Option<u32>,
+    base_len: u32,
+    parents: [u32],
+    pos: u32,
+    lv_start: u32,
+    len: u32,
+) -> Result<bool, Error> {
+    if !ol.cg.diff_bounded(prep_frontier.view_of(), parents, base, mut ps.diff_a, mut ps.diff_b, mut ps.heap) {
+        return .Ok(false)
+    }
+    prep_apply_diff(mut ps, ol)
+    let has_base: bool = base.is_some()
+    let total_vis: u32 = if ps.s_root != NONE_U32 { ps.nodes[ps.s_root.to_u64()].sub_vis } else { 0 }
+    if pos > total_vis || len > total_vis - pos {
+        return .Err(.InvalidPosition)
+    }
+    // Pre-check that the entire `[pos .. pos + len)` lies within `base_len` before mutating `content`.
+    if has_base {
+        let (u_end, off_end): (u32, u32) = prep_seek_vis_char(ps, pos + len - 1)?
+        let ue: PrepNode = ps.nodes[u_end.to_u64()]
+        if (ue.key & UNDER_BIT) != 0 {
+            let under_end: u32 = (ue.key & UNDER_MASK) + off_end + 1
+            if under_end >= UNDER_INF || under_end > base_len {
+                return .Err(.InvalidPosition)
+            }
+        }
+    }
+    let rem: u32 = len
+    let done: u32 = 0
+    while rem > 0 {
+        let (u, off): (u32, u32) = prep_seek_vis_char(ps, pos)?
+        let target: u32 = if off > 0 { prep_split_node(mut ps, u, off) } else { u }
+        let tlen: u32 = ps.nodes[target.to_u64()].len
+        let take: u32 = min_u32(rem, tlen)
+        if take < tlen {
+            let _ = prep_split_node(mut ps, target, take)
+        }
+        let tn: PrepNode = ps.nodes[target.to_u64()]
+        let was_eff: bool = (tn.flags & FLAG_DEL_ANY) == 0
+        {
+            let ns: [PrepNode] = ps.nodes.slice_mut(0, ps.nodes.len())
+            let ti: u64 = target.to_u64()
+            ns[ti].del_count = ns[ti].del_count + 1
+            ns[ti].flags = ns[ti].flags | FLAG_DEL_A
+            s_pull_up_ns(mut ns, target)
+        }
+        if was_eff {
+            let eff_pos: u32 = s_eff_before(ps, target)
+            content.delete(eff_pos, take)
+        }
+        ps.del_targets.push(DelTarget { del_lv: lv_start + done, len: take, target_key: tn.key, rev: false })
+        done = done + take
+        rem = rem - take
+    }
+    prep_frontier.clear()
+    prep_frontier.push(lv_start + len - 1)
+    .Ok(true)
+}
+
+/// Optional collector for `MergePatch` emission during merge (zero allocations when `emit == false`).
+pub struct PatchSink {
+    pub emit: bool
+    pub needs_resync: bool
+    pub items: Vec<MergePatch>
+}
+
+/// Returns a disabled, zero-allocation `PatchSink`.
+@inline
+pub fn patch_sink_none() -> PatchSink {
+    PatchSink { emit: false, needs_resync: false, items: Vec.new<MergePatch>() }
+}
+
+/// Returns an enabled `PatchSink`.
+@inline
+pub fn patch_sink_new() -> PatchSink {
+    PatchSink { emit: true, needs_resync: false, items: Vec.new<MergePatch>() }
+}
+
+@inline
+priv fn slice_to_str(buf: [u8], b0: u64, b1: u64) -> str {
+    if b0 >= b1 { return "" }
+    std.text.from_utf8_slice(buf[b0..b1]) ?? ""
+}
+
+priv fn apply_linear_range_sink(mut content: TextRope, ol: OpLog, start: u32, end: u32, mut sink: PatchSink) -> Result<(), Error> {
+    if start >= end { return .Ok(()) }
+    let sim_len: u32 = content.len_chars()
+    let v_cur: u32 = start
+    let v_oi: u64 = ol.op_index_of(v_cur)
+    while v_cur < end {
+        let run: OpRun = ol.ops[v_oi]
+        let r_end: u32 = min_u32(end, run.lv_start + run.len)
+        let off: u32 = v_cur - run.lv_start
+        let take: u32 = r_end - v_cur
+        let p: u32 = op_sub_pos(run, off, take)
+        if run.kind == OP_INS {
+            if p > sim_len { return .Err(.InvalidPosition) }
+            sim_len = sim_len + take
+        } else {
+            if p > sim_len || take > sim_len - p { return .Err(.InvalidPosition) }
+            sim_len = sim_len - take
+        }
+        v_cur = r_end
+        v_oi = v_oi + 1
+    }
+    let cur: u32 = start
+    let oi: u64 = ol.op_index_of(cur)
+    let ins_buf: [u8] = ol.ins_content.view_of()
+    while cur < end {
+        let run: OpRun = ol.ops[oi]
+        let r_end: u32 = min_u32(end, run.lv_start + run.len)
+        let off: u32 = cur - run.lv_start
+        let take: u32 = r_end - cur
+        let p: u32 = op_sub_pos(run, off, take)
+        if run.kind == OP_INS {
+            let (b0, b1): (u64, u64) = ol.ins_byte_range(run, off, take)
+            content.insert_utf8_range(p, ins_buf, b0, b1 - b0, take)
+            if sink.emit {
+                sink.items.push(MergePatch {
+                    pos: p,
+                    del_len: 0,
+                    ins_len: take,
+                    ins_lv: cur,
+                    after_lv: NONE_U32,
+                    ins_text: slice_to_str(ins_buf, b0, b1),
+                })
+            }
+        } else {
+            content.delete(p, take)
+            if sink.emit {
+                sink.items.push(MergePatch {
+                    pos: p,
+                    del_len: take,
+                    ins_len: 0,
+                    ins_lv: NONE_U32,
+                    after_lv: NONE_U32,
+                    ins_text: "",
+                })
+            }
+        }
+        cur = r_end
+        oi = oi + 1
+    }
+    .Ok(())
+}
+
+/// Applies a strictly linear contiguous LV range `[start .. end)` directly to `content`.
+pub fn apply_linear_range(mut content: TextRope, ol: OpLog, start: u32, end: u32) -> Result<(), Error> {
+    let sink: PatchSink = patch_sink_none()
+    apply_linear_range_sink(mut content, ol, start, end, mut sink)
+}
+
+/// Runs the Eg-walker prepare/apply pass over `spans[span_lo .. span_hi]` starting from `base`.
+/// Returns `base_len` (0 when `base` is `None`).
+priv fn merge_conflict_segment(
+    mut ps: PrepareState,
+    mut content: TextRope,
+    ol: OpLog,
+    base: Option<u32>,
+    spans: [PlanSpan],
+    span_lo: u64,
+    span_hi: u64,
+    mut cur_frontier: Vec<u32>,
+    mut tmp_parents: Vec<u32>,
+    mut sink: PatchSink,
+) -> Result<u32, Error> {
+    prep_clear(mut ps)
+    cur_frontier.clear()
+    let has_base: bool = false
+    if base is .Some(bv) {
+        has_base = true
+        cur_frontier.push(bv)
+        let uid: u32 = prep_alloc(mut ps, UNDER_BIT, UNDER_INF, NONE_KEY, NONE_KEY, 0, FLAG_INSERTED | ORIG_UNDER)
+        ps.s_root = uid
+        ps.k_root = uid
+    }
+    for si: u64 in span_lo..span_hi {
+        let sp: PlanSpan = spans[si]
+        let in_a: bool = sp.flag == 1 || sp.flag == 3
+        let orig_flag: u8 = if in_a { ORIG_IN_A } else { ORIG_ONLY_B }
+        let del_flag: u8 = if in_a { FLAG_DEL_A } else { FLAG_DEL_B }
+        let cur: u32 = sp.start
+        let end: u32 = sp.start + sp.len
+        let oi: u64 = ol.op_index_of(cur)
+        let ci: u64 = ol.cg.entry_index_of(cur)
+        while cur < end {
+            let run: OpRun = ol.ops[oi]
+            let cge: CgEntry = ol.cg.entries[ci]
+            let run_end: u32 = run.lv_start + run.len
+            let cg_end: u32 = cge.span_start + cge.span_len
+            let r_end: u32 = min_u32(end, min_u32(run_end, cg_end))
+            let off: u32 = cur - run.lv_start
+            let take: u32 = r_end - cur
+            ol.cg.parents_of_into(cur, mut tmp_parents)
+            prep_move_frontier(mut ps, ol, mut cur_frontier, tmp_parents.view_of(), base)
+            let p: u32 = op_sub_pos(run, off, take)
+            if run.kind == OP_INS {
+                let _ = prep_integrate_insert(mut ps, ol, p, cur, take, orig_flag, false, 0)?
+            } else {
+                prep_apply_delete(mut ps, p, cur, take, run.kind == OP_DEL_BACK, del_flag)?
+            }
+            cur_frontier.clear()
+            cur_frontier.push(r_end - 1)
+            cur = r_end
+            if cur >= run_end { oi = oi + 1 }
+            if cur >= cg_end { ci = ci + 1 }
+        }
+    }
+    let under_tail_sentinel: u32 = UNDER_BIT | UNDER_INF
+    let base_len: u32 = 0
+    if has_base {
+        let a_ins_vis: u32 = 0
+        let a_del_under: u32 = 0
+        let max_under_end: u32 = 0
+        let u: u32 = s_first(ps)
+        while u != NONE_U32 {
+            let nd: PrepNode = ps.nodes[u.to_u64()]
+            let orig: u8 = nd.flags & ORIG_MASK
+            let del_a: bool = (nd.flags & FLAG_DEL_A) != 0
+            let del_b: bool = (nd.flags & FLAG_DEL_B) != 0
+            if orig == ORIG_IN_A && !del_a {
+                a_ins_vis = a_ins_vis + nd.len
+            } else if orig == ORIG_UNDER {
+                if nd.key + nd.len == under_tail_sentinel {
+                    if del_a || del_b || s_next(ps, u) != NONE_U32 {
+                        return .Err(.InvalidPosition)
+                    }
+                    let start_off: u32 = nd.key & UNDER_MASK
+                    if start_off > max_under_end {
+                        max_under_end = start_off
+                    }
+                } else {
+                    if del_a {
+                        a_del_under = a_del_under + nd.len
+                    }
+                    let end_off: u32 = (nd.key & UNDER_MASK) + nd.len
+                    if end_off > max_under_end {
+                        max_under_end = end_off
+                    }
+                }
+            }
+            u = s_next(ps, u)
+        }
+        let base_len_i64: i64 = content.len_chars().to_i64() + a_del_under.to_i64() - a_ins_vis.to_i64()
+        if base_len_i64 < 0 || base_len_i64 >= UNDER_INF.to_i64() || max_under_end.to_i64() > base_len_i64 {
+            return .Err(.InvalidPosition)
+        }
+        base_len = base_len_i64.to_u32()
+    }
+    let ins_buf: [u8] = ol.ins_content.view_of()
+    let doc_pos: u32 = 0
+    let prev_lv: u32 = NONE_U32
+    let prev_under_dead: bool = false
+    let u: u32 = s_first(ps)
+    while u != NONE_U32 {
+        let nd: PrepNode = ps.nodes[u.to_u64()]
+        let orig: u8 = nd.flags & ORIG_MASK
+        let del_a: bool = (nd.flags & FLAG_DEL_A) != 0
+        let del_b: bool = (nd.flags & FLAG_DEL_B) != 0
+        if has_base && orig == ORIG_UNDER && nd.key + nd.len == under_tail_sentinel {
+            break
+        }
+        let was_a: bool = (orig != ORIG_ONLY_B) && !del_a
+        let is_ab: bool = !del_a && !del_b
+        if !was_a && is_ab {
+            let run: OpRun = ol.ops[ol.op_index_of(nd.key)]
+            let off: u32 = nd.key - run.lv_start
+            let (b0, b1): (u64, u64) = ol.ins_byte_range(run, off, nd.len)
+            content.insert_utf8_range(doc_pos, ins_buf, b0, b1 - b0, nd.len)
+            if sink.emit {
+                if prev_under_dead { sink.needs_resync = true }
+                sink.items.push(MergePatch {
+                    pos: doc_pos,
+                    del_len: 0,
+                    ins_len: nd.len,
+                    ins_lv: nd.key,
+                    after_lv: prev_lv,
+                    ins_text: slice_to_str(ins_buf, b0, b1),
+                })
+            }
+            doc_pos = doc_pos + nd.len
+        } else if was_a && !is_ab {
+            content.delete(doc_pos, nd.len)
+            if sink.emit {
+                sink.items.push(MergePatch {
+                    pos: doc_pos,
+                    del_len: nd.len,
+                    ins_len: 0,
+                    ins_lv: NONE_U32,
+                    after_lv: NONE_U32,
+                    ins_text: "",
+                })
+            }
+        } else if was_a && is_ab {
+            doc_pos = doc_pos + nd.len
+        } else if sink.emit && orig == ORIG_ONLY_B {
+            sink.needs_resync = true
+        }
+        if sink.emit {
+            if orig == ORIG_UNDER {
+                prev_lv = NONE_U32
+                prev_under_dead = del_a || del_b
+            } else {
+                prev_lv = nd.key + nd.len - 1
+                prev_under_dead = false
+            }
+        }
+        u = s_next(ps, u)
+    }
+    .Ok(base_len)
+}
+
+priv fn segment_is_direct_linear(ol: OpLog, cur_frontier: [u32], spans: [PlanSpan], lo: u64, hi: u64) -> Option<(u32, u32)> {
+    if lo >= hi { return .None }
+    let first: PlanSpan = spans[lo]
+    if first.flag != 2 { return .None }
+    let s: u32 = first.start
+    let e: u32 = first.start + first.len
+    for i: u64 in (lo + 1)..hi {
+        let sp: PlanSpan = spans[i]
+        if sp.flag != 2 || sp.start != e { return .None }
+        e = sp.start + sp.len
+    }
+    if !ol.cg.lv_parents_eq(s, cur_frontier) { return .None }
+    if !ol.cg.is_strictly_linear(s, e) { return .None }
+    .Some((s, e))
+}
+
+priv fn split_spans_at_crits(spans: [PlanSpan], crits: [u32]) -> (Vec<PlanSpan>, Vec<u64>) {
+    let out: Vec<PlanSpan> = Vec.with_capacity<PlanSpan>(spans.len() + crits.len())
+    let cuts: Vec<u64> = Vec.with_capacity<u64>(crits.len())
+    let ci: u64 = 0
+    let cn: u64 = crits.len()
+    for i: u64 in 0..spans.len() {
+        let sp: PlanSpan = spans[i]
+        let cur: u32 = sp.start
+        let end: u32 = sp.start + sp.len
+        while ci < cn && crits[ci] < end {
+            let cut_end: u32 = crits[ci] + 1
+            if cut_end > cur {
+                out.push(PlanSpan { start: cur, len: cut_end - cur, flag: sp.flag })
+                cuts.push(out.len())
+                cur = cut_end
+            } else {
+                cuts.push(out.len())
+            }
+            ci = ci + 1
+        }
+        if cur < end {
+            out.push(PlanSpan { start: cur, len: end - cur, flag: sp.flag })
+        }
+    }
+    (out, cuts)
+}
+
+/// Retains the active `PrepareState` from `merge_into_branch_retain` when the merged
+/// frontier remains forked (`len > 1`), or `None` when a critical version was reached.
+@derive(Copy, Eq)
+pub struct RetainedPrep {
+    pub active: bool
+    pub base: Option<u32>
+    pub base_len: u32
+}
+
+/// Merges `target_frontier` from `ol` into `(content, frontier)` using `ps`.
+/// When `keep_if_forked` is true and the resulting frontier has `len > 1`, `ps` and
+/// `out_prep_frontier` stay populated for subsequent incremental merges; otherwise `ps` is cleared.
+priv fn merge_into_branch_retain_sink(
+    mut ps: PrepareState,
+    mut out_prep_frontier: Vec<u32>,
+    mut content: TextRope,
+    mut frontier: Vec<u32>,
+    ol: OpLog,
+    target_frontier: [u32],
+    keep_if_forked: bool,
+    mut sink: PatchSink,
+) -> Result<RetainedPrep, Error> {
+    let none_ret: RetainedPrep = RetainedPrep { active: false, base: .None, base_len: 0 }
+    if target_frontier.len() == 0 || frontier_eq(frontier.view_of(), target_frontier) {
+        return .Ok(none_ret)
+    }
+    for i: u64 in 0..target_frontier.len() {
+        if target_frontier[i] >= ol.cg.next_lv {
+            return .Err(.InvalidParent)
+        }
+    }
+    if target_frontier.len() == 1 {
+        let tv: u32 = target_frontier[0]
+        if frontier.len() == 0 {
+            if ol.cg.lv_parents_eq(0, []) && ol.cg.is_strictly_linear(0, tv + 1) {
+                apply_linear_range_sink(mut content, ol, 0, tv + 1, mut sink)?
+                frontier.push(tv)
+                return .Ok(none_ret)
+            }
+        } else if frontier.len() == 1 {
+            let fv: u32 = frontier[0]
+            if tv < fv {
+                let e: CgEntry = ol.cg.entries[ol.cg.entry_index_of(fv)]
+                if tv >= e.span_start {
+                    return .Ok(none_ret)
+                }
+            } else if tv > fv {
+                let e: CgEntry = ol.cg.entries[ol.cg.entry_index_of(tv)]
+                if fv >= e.span_start {
+                    apply_linear_range_sink(mut content, ol, fv + 1, tv + 1, mut sink)?
+                    frontier.set(0, tv) ?? ()
+                    return .Ok(none_ret)
+                }
+                if ol.cg.lv_parents_eq(fv + 1, frontier.view_of()) && ol.cg.is_strictly_linear(fv + 1, tv + 1) {
+                    apply_linear_range_sink(mut content, ol, fv + 1, tv + 1, mut sink)?
+                    frontier.set(0, tv) ?? ()
+                    return .Ok(none_ret)
+                }
+            }
+        }
+    }
+    let plan: MergePlan = ol.cg.plan_merge(frontier.view_of(), target_frontier)
+    if !plan.has_only_b {
+        return .Ok(none_ret)
+    }
+    let tmp_p: Vec<u32> = Vec.with_capacity<u32>(4)
+    let last_base: Option<u32> = plan.base
+    let last_base_len: u32 = 0
+    let ran_prep: bool = false
+    if !plan.has_only_a && plan.crit_lvs.len() > 0 {
+        let (split_sp, cuts): (Vec<PlanSpan>, Vec<u64>) = split_spans_at_crits(plan.spans.view_of(), plan.crit_lvs.view_of())
+        let sv: [PlanSpan] = split_sp.view_of()
+        let seg_lo: u64 = 0
+        let seg_base: Option<u32> = plan.base
+        for ci: u64 in 0..cuts.len() {
+            let seg_hi: u64 = cuts[ci]
+            let clv: u32 = plan.crit_lvs[ci]
+            if seg_lo < seg_hi {
+                if segment_is_direct_linear(ol, frontier.view_of(), sv, seg_lo, seg_hi) is .Some((s, e)) {
+                    apply_linear_range_sink(mut content, ol, s, e, mut sink)?
+                    ran_prep = false
+                } else {
+                    last_base = seg_base
+                    last_base_len = merge_conflict_segment(mut ps, mut content, ol, seg_base, sv, seg_lo, seg_hi, mut out_prep_frontier, mut tmp_p, mut sink)?
+                    ran_prep = true
+                }
+                frontier.clear()
+                frontier.push(clv)
+                seg_base = .Some(clv)
+                seg_lo = seg_hi
+            }
+        }
+        if seg_lo < sv.len() {
+            if segment_is_direct_linear(ol, frontier.view_of(), sv, seg_lo, sv.len()) is .Some((s, e)) {
+                apply_linear_range_sink(mut content, ol, s, e, mut sink)?
+                ran_prep = false
+            } else {
+                last_base = seg_base
+                last_base_len = merge_conflict_segment(mut ps, mut content, ol, seg_base, sv, seg_lo, sv.len(), mut out_prep_frontier, mut tmp_p, mut sink)?
+                ran_prep = true
+            }
+        }
+    } else {
+        last_base = plan.base
+        last_base_len = merge_conflict_segment(mut ps, mut content, ol, plan.base, plan.spans.view_of(), 0, plan.spans.len(), mut out_prep_frontier, mut tmp_p, mut sink)?
+        ran_prep = true
+    }
+    frontier.clear()
+    for i: u64 in 0..plan.merged_frontier.len() {
+        frontier.push(plan.merged_frontier[i])
+    }
+    if keep_if_forked && ran_prep && frontier.len() > 1 {
+        return .Ok(RetainedPrep { active: true, base: last_base, base_len: last_base_len })
+    }
+    prep_clear(mut ps)
+    out_prep_frontier.clear()
+    .Ok(none_ret)
+}
+
+/// Merges `target_frontier` from `ol` into `(content, frontier)` using `ps`, optionally retaining
+/// `ps` when the merged frontier stays forked (`len > 1`).
+pub fn merge_into_branch_retain(
+    mut ps: PrepareState,
+    mut out_prep_frontier: Vec<u32>,
+    mut content: TextRope,
+    mut frontier: Vec<u32>,
+    ol: OpLog,
+    target_frontier: [u32],
+    keep_if_forked: bool,
+) -> Result<RetainedPrep, Error> {
+    let sink: PatchSink = patch_sink_none()
+    merge_into_branch_retain_sink(mut ps, mut out_prep_frontier, mut content, mut frontier, ol, target_frontier, keep_if_forked, mut sink)
+}
+
+/// Merges `target_frontier` from `ol` into `(content, frontier)` while recording patches into `sink`.
+pub fn merge_into_branch_with_sink(mut content: TextRope, mut frontier: Vec<u32>, ol: OpLog, target_frontier: [u32], mut sink: PatchSink) -> Result<(), Error> {
+    let ps: PrepareState = prep_new()
+    let pf: Vec<u32> = Vec.new<u32>()
+    let _ = merge_into_branch_retain_sink(mut ps, mut pf, mut content, mut frontier, ol, target_frontier, false, mut sink)?
+    .Ok(())
+}
+
+/// Merges `target_frontier` from `ol` into `(content, frontier)` and discards all temporary CRDT state.
+pub fn merge_into_branch(mut content: TextRope, mut frontier: Vec<u32>, ol: OpLog, target_frontier: [u32]) -> Result<(), Error> {
+    let sink: PatchSink = patch_sink_none()
+    merge_into_branch_with_sink(mut content, mut frontier, ol, target_frontier, mut sink)
+}
+
+/// Reconstructs the canonical RLE `IdSpan` list (alive items and tombstones in exact FugueMax
+/// order) for `history(target_frontier)` without mutating `ol`.
+pub fn build_id_spans(ol: OpLog, target_frontier: [u32]) -> Result<Vec<IdSpan>, Error> {
+    let out: Vec<IdSpan> = Vec.new<IdSpan>()
+    if target_frontier.len() == 0 {
+        return .Ok(move out)
+    }
+    let norm: Vec<u32> = Vec.new<u32>()
+    normalize_parents(target_frontier, ol.cg.next_lv, mut norm)?
+    let plan: MergePlan = ol.cg.plan_merge([], norm.view_of())
+    let ps: PrepareState = prep_new()
+    let cur_frontier: Vec<u32> = Vec.new<u32>()
+    let tmp_parents: Vec<u32> = Vec.with_capacity<u32>(4)
+    let spans: [PlanSpan] = plan.spans.view_of()
+    for si: u64 in 0..spans.len() {
+        let sp: PlanSpan = spans[si]
+        let cur: u32 = sp.start
+        let end: u32 = sp.start + sp.len
+        let oi: u64 = ol.op_index_of(cur)
+        let ci: u64 = ol.cg.entry_index_of(cur)
+        while cur < end {
+            let run: OpRun = ol.ops[oi]
+            let cge: CgEntry = ol.cg.entries[ci]
+            let run_end: u32 = run.lv_start + run.len
+            let cg_end: u32 = cge.span_start + cge.span_len
+            let r_end: u32 = min_u32(end, min_u32(run_end, cg_end))
+            let off: u32 = cur - run.lv_start
+            let take: u32 = r_end - cur
+            ol.cg.parents_of_into(cur, mut tmp_parents)
+            prep_move_frontier(mut ps, ol, mut cur_frontier, tmp_parents.view_of(), .None)
+            let p: u32 = op_sub_pos(run, off, take)
+            if run.kind == OP_INS {
+                let _ = prep_integrate_insert(mut ps, ol, p, cur, take, ORIG_ONLY_B, false, 0)?
+            } else {
+                prep_apply_delete(mut ps, p, cur, take, run.kind == OP_DEL_BACK, FLAG_DEL_B)?
+            }
+            cur_frontier.clear()
+            cur_frontier.push(r_end - 1)
+            cur = r_end
+            if cur >= run_end { oi = oi + 1 }
+            if cur >= cg_end { ci = ci + 1 }
+        }
+    }
+    let u: u32 = s_first(ps)
+    while u != NONE_U32 {
+        let nd: PrepNode = ps.nodes[u.to_u64()]
+        let alive: bool = (nd.flags & FLAG_DEL_ANY) == 0
+        let n: u64 = out.len()
+        if n > 0 && out[n - 1].alive == alive && out[n - 1].lv_start + out[n - 1].len == nd.key {
+            let prev: IdSpan = out[n - 1]
+            out.set(n - 1, IdSpan { lv_start: prev.lv_start, len: prev.len + nd.len, alive }) ?? ()
+        } else {
+            out.push(IdSpan { lv_start: nd.key, len: nd.len, alive })
+        }
+        u = s_next(ps, u)
+    }
+    .Ok(move out)
+}
+
+/// Checks out the exact document state at `target_frontier` without mutating `ol`.
+pub fn checkout_at_frontier(ol: OpLog, target_frontier: [u32]) -> Result<TextRope, Error> {
+    let rope: TextRope = TextRope.new()
+    if target_frontier.len() == 0 {
+        return .Ok(move rope)
+    }
+    let norm: Vec<u32> = Vec.new<u32>()
+    normalize_parents(target_frontier, ol.cg.next_lv, mut norm)?
+    let f: Vec<u32> = Vec.new<u32>()
+    merge_into_branch(mut rope, mut f, ol, norm.view_of())?
+    .Ok(move rope)
+}

@@ -1,0 +1,541 @@
+/// High-level `Branch` and `Doc` APIs for collaborative text editing.
+namespace crdt
+
+/// A materialized checkout at a specific causal frontier.
+pub struct Branch {
+    pub content: TextRope
+    pub frontier: Vec<u32>
+}
+
+/// Creates an empty `Branch` at the root frontier `[]`.
+pub fn Branch.new() -> Branch {
+    Branch {
+        content: TextRope.new(),
+        frontier: Vec.new<u32>(),
+    }
+}
+
+/// Creates a `Branch` checked out at `frontier` from `oplog`.
+pub fn Branch.checkout_at(oplog: OpLog, frontier: [u32]) -> Result<Branch, Error> {
+    let b: Branch = Branch.new()
+    b.merge(oplog, frontier)?
+    .Ok(move b)
+}
+
+/// Merges `target_frontier` from `oplog` into `b`.
+pub fn Branch.merge(mut b: Branch, oplog: OpLog, target_frontier: [u32]) -> Result<(), Error> {
+    merge_into_branch(mut b.content, mut b.frontier, oplog, target_frontier)
+}
+
+/// Returns total Unicode scalar count of `b`.
+@inline
+pub fn Branch.len_chars(b: Branch) -> u32 {
+    b.content.len_chars()
+}
+
+/// Returns total UTF-8 byte count of `b`.
+@inline
+pub fn Branch.len_bytes(b: Branch) -> u32 {
+    b.content.len_bytes()
+}
+
+/// Materializes `b` as an owned `str`.
+pub fn Branch.to_string(b: Branch) -> str {
+    b.content.to_string()
+}
+
+/// Returns a copy of `b`'s current sorted frontier.
+pub fn Branch.frontier(b: Branch) -> Vec<u32> {
+    b.frontier.clone()
+}
+
+/// Collaborative text document pairing an RLE `OpLog` with a live `Branch`.
+///
+/// Sequential local edits coalesce in scalar tail fields without touching causal-graph or
+/// op-log vectors until the run changes, and update the rope's checked-out active leaf in
+/// place. Concurrent edits reuse `active_prep` strictly while `frontier.len() > 1` and
+/// discard it completely whenever a critical version (`frontier.len() <= 1`) is reached.
+pub struct Doc {
+    priv oplog: OpLog
+    pub content: TextRope
+    priv frontier: Vec<u32>
+    // Lazy-flushed extension of the final `CgEntry` and `OpRun` (already applied to `content` and `ins_content`).
+    priv pend_armed: bool
+    priv pend_agent: u32
+    priv pend_kind: u8
+    priv pend_pos: u32
+    priv pend_base_len: u32
+    priv pend_base_seq: u32
+    priv pend_extra_len: u32
+    priv pend_extra_bytes: u32
+    priv pend_end_pos: u32
+    priv pend_rem_cap: u32
+    priv pend_tip: [u32; 1]
+    // Incremental temporary CRDT state (active only when `frontier.len() > 1` and `all_merged`).
+    priv prep_active: bool
+    priv prep_base: Option<u32>
+    priv prep_base_len: u32
+    priv prep_frontier: Vec<u32>
+    priv active_prep: PrepareState
+    priv all_merged: bool
+    // Reusable scratch buffers for parent normalization and merge rollback.
+    priv tmp_parents: Vec<u32>
+    priv tmp_heap: Vec<u64>
+    priv tmp_frontier: Vec<u32>
+}
+
+/// Creates an empty `Doc`.
+pub fn Doc.new() -> Doc {
+    Doc {
+        oplog: OpLog.new(),
+        content: TextRope.new(),
+        frontier: Vec.new<u32>(),
+        pend_armed: false,
+        pend_agent: 0,
+        pend_kind: OP_INS,
+        pend_pos: 0,
+        pend_base_len: 0,
+        pend_base_seq: 0,
+        pend_extra_len: 0,
+        pend_extra_bytes: 0,
+        pend_end_pos: 0,
+        pend_rem_cap: 0,
+        pend_tip: [0u32; 1],
+        prep_active: false,
+        prep_base: .None,
+        prep_base_len: 0,
+        prep_frontier: Vec.new<u32>(),
+        active_prep: prep_new(),
+        all_merged: true,
+        tmp_parents: Vec.new<u32>(),
+        tmp_heap: Vec.new<u64>(),
+        tmp_frontier: Vec.new<u32>(),
+    }
+}
+
+/// Zero-allocation checkpoint for rolling back a single append-only `push_insert` / `push_delete`.
+@derive(Eq)
+priv struct TailCheckpoint {
+    agent: u32
+    agent_seq: u32
+    agent_entry_len: u64
+    agent_last_len: u32
+    num_cg: u64
+    last_cg_len: u32
+    parents_pool_len: u64
+    next_lv: u32
+    num_ops: u64
+    has_last_op: bool
+    last_op: OpRun
+    ins_content_len: u64
+}
+
+@inline
+priv fn save_tail_checkpoint(ol: OpLog, agent: u32) -> TailCheckpoint {
+    let ai: u64 = agent.to_u64()
+    let aen: u64 = ol.cg.agent_entries[ai].len()
+    let alast: u32 = if aen > 0 { ol.cg.agent_entries[ai][aen - 1].len } else { 0 }
+    let ncg: u64 = ol.cg.entries.len()
+    let lcg: u32 = if ncg > 0 { ol.cg.entries[ncg - 1].span_len } else { 0 }
+    let nop: u64 = ol.ops.len()
+    let empty_op: OpRun = OpRun { lv_start: 0, len: 0, pos: 0, content_off: 0, content_bytes: 0, kind: OP_INS }
+    let lop: OpRun = if nop > 0 { ol.ops[nop - 1] } else { empty_op }
+    TailCheckpoint {
+        agent,
+        agent_seq: ol.cg.agent_seqs[ai],
+        agent_entry_len: aen,
+        agent_last_len: alast,
+        num_cg: ncg,
+        last_cg_len: lcg,
+        parents_pool_len: ol.cg.parents_pool.len(),
+        next_lv: ol.cg.next_lv,
+        num_ops: nop,
+        has_last_op: nop > 0,
+        last_op: lop,
+        ins_content_len: ol.ins_content.len(),
+    }
+}
+
+priv fn restore_tail_checkpoint(mut ol: OpLog, cp: TailCheckpoint) {
+    let ai: u64 = cp.agent.to_u64()
+    ol.cg.agent_seqs.set(ai, cp.agent_seq) ?? ()
+    {
+        let ae: [Vec<AgentSpan>] = ol.cg.agent_entries.slice_mut(ai, ai + 1)
+        ae[0].truncate(cp.agent_entry_len)
+        if cp.agent_entry_len > 0 {
+            let last: AgentSpan = ae[0][cp.agent_entry_len - 1]
+            ae[0].set(cp.agent_entry_len - 1, AgentSpan {
+                seq_start: last.seq_start,
+                lv_start: last.lv_start,
+                len: cp.agent_last_len,
+            }) ?? ()
+        }
+    }
+    ol.cg.entries.truncate(cp.num_cg)
+    if cp.num_cg > 0 {
+        let es: [CgEntry] = ol.cg.entries.slice_mut(cp.num_cg - 1, cp.num_cg)
+        es[0].span_len = cp.last_cg_len
+    }
+    ol.cg.parents_pool.truncate(cp.parents_pool_len)
+    ol.cg.next_lv = cp.next_lv
+    ol.ops.truncate(cp.num_ops)
+    if cp.has_last_op {
+        ol.ops.set(cp.num_ops - 1, cp.last_op) ?? ()
+    }
+    ol.ins_content.truncate(cp.ins_content_len)
+}
+
+@inline
+priv fn copy_u32_vec(src: [u32], mut dst: Vec<u32>) {
+    dst.clear()
+    for i: u64 in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+@inline
+priv fn compute_pend_cap(d: Doc, next_lv: u32, base_seq: u32) -> u32 {
+    let cap_lv: u32 = min_u32(MAX_LV - next_lv, MAX_LV - base_seq)
+    let ins_len: u64 = d.oplog.ins_content.len()
+    let cap_ins: u64 = if ins_len < MAX_BYTES { MAX_BYTES - ins_len } else { 0 }
+    let cap_rope: u64 = MAX_BYTES - d.content.len_bytes().to_u64()
+    let cap_b: u32 = min_u64(cap_ins, cap_rope).to_u32()
+    min_u32(cap_lv, cap_b)
+}
+
+/// Discards temporary `PrepareState` completely (releases backing memory; zero persistent tombstones).
+@inline
+priv fn discard_prep(mut d: Doc) {
+    if !d.prep_active { return }
+    d.prep_active = false
+    d.prep_base = .None
+    d.prep_base_len = 0
+    d.prep_frontier = Vec.new<u32>()
+    d.active_prep = prep_new()
+}
+
+/// Flushes any pending coalesced tail run into `d.oplog` and `d.frontier`.
+@inline
+pub fn Doc.flush(mut d: Doc) {
+    let extra: u32 = d.pend_extra_len
+    if extra == 0 {
+        return
+    }
+    let en: u64 = d.oplog.cg.entries.len()
+    let es: [CgEntry] = d.oplog.cg.entries.slice_mut(en - 1, en)
+    es[0].span_len = es[0].span_len + extra
+    let ai: u64 = d.pend_agent.to_u64()
+    {
+        let ae: [Vec<AgentSpan>] = d.oplog.cg.agent_entries.slice_mut(ai, ai + 1)
+        let an: u64 = ae[0].len()
+        let als: [AgentSpan] = ae[0].slice_mut(an - 1, an)
+        als[0].len = als[0].len + extra
+    }
+    let new_seq: u32 = d.pend_base_seq + extra
+    d.oplog.cg.agent_seqs.set(ai, new_seq) ?? ()
+    let new_next: u32 = d.oplog.cg.next_lv + extra
+    d.oplog.cg.next_lv = new_next
+    let on: u64 = d.oplog.ops.len()
+    let os: [OpRun] = d.oplog.ops.slice_mut(on - 1, on)
+    os[0].kind = d.pend_kind
+    os[0].pos = d.pend_pos
+    os[0].len = os[0].len + extra
+    if d.pend_kind == OP_INS {
+        os[0].content_bytes = os[0].content_bytes + d.pend_extra_bytes
+    }
+    d.frontier.set(0, new_next - 1) ?? ()
+    d.pend_base_len = d.pend_base_len + extra
+    d.pend_base_seq = new_seq
+    d.pend_extra_len = 0
+    d.pend_extra_bytes = 0
+    d.pend_rem_cap = compute_pend_cap(d, new_next, new_seq)
+    d.pend_tip[0] = new_next - 1
+}
+
+@inline
+priv fn disarm_pend(mut d: Doc) {
+    if d.pend_extra_len > 0 {
+        d.flush()
+    }
+    d.pend_armed = false
+}
+
+@inline
+priv fn arm_pend_from_tail(mut d: Doc, agent: u32) {
+    let on: u64 = d.oplog.ops.len()
+    if on == 0 || d.frontier.len() != 1 || d.frontier[0] + 1 != d.oplog.cg.next_lv {
+        d.pend_armed = false
+        return
+    }
+    let last: OpRun = d.oplog.ops[on - 1]
+    d.pend_armed = true
+    d.pend_agent = agent
+    d.pend_kind = last.kind
+    d.pend_pos = last.pos
+    d.pend_base_len = last.len
+    d.pend_base_seq = d.oplog.cg.agent_seqs[agent.to_u64()]
+    d.pend_extra_len = 0
+    d.pend_extra_bytes = 0
+    d.pend_end_pos = last.pos + last.len
+    d.pend_rem_cap = compute_pend_cap(d, d.oplog.cg.next_lv, d.pend_base_seq)
+    d.pend_tip[0] = d.oplog.cg.next_lv - 1
+}
+
+/// Returns the number of temporary CRDT prepare nodes currently alive (always `0` at critical versions).
+@inline
+pub fn Doc.temp_crdt_nodes(d: Doc) -> u64 {
+    if d.prep_active { prep_node_count(d.active_prep) } else { 0 }
+}
+
+/// Looks up or registers an agent by name, returning its local `AgentId`.
+@inline
+pub fn Doc.get_or_create_agent(mut d: Doc, name: str) -> u32 {
+    d.oplog.cg.get_or_create_agent(name)
+}
+
+/// Looks up an existing agent by name without registering it.
+@inline
+pub fn Doc.find_agent(d: Doc, name: str) -> Option<u32> {
+    d.oplog.cg.find_agent(name)
+}
+
+/// Returns the number of registered agents.
+@inline
+pub fn Doc.agent_count(d: Doc) -> u64 {
+    d.oplog.cg.agent_count()
+}
+
+/// Returns the name of `agent_id`.
+@inline
+pub fn Doc.agent_name(d: Doc, agent_id: u32) -> str {
+    d.oplog.cg.agent_name(agent_id)
+}
+
+/// Returns total Unicode scalar count of the current document text.
+@inline
+pub fn Doc.len_chars(d: Doc) -> u32 {
+    d.content.len_chars()
+}
+
+/// Returns total UTF-8 byte count of the current document text.
+@inline
+pub fn Doc.len_bytes(d: Doc) -> u32 {
+    d.content.len_bytes()
+}
+
+/// Returns total single-character operations recorded in the operation log.
+@inline
+pub fn Doc.oplog_len(d: Doc) -> u32 {
+    d.oplog.cg.next_lv + d.pend_extra_len
+}
+
+/// Returns total coalesced causal-graph runs.
+@inline
+pub fn Doc.cg_entry_count(d: Doc) -> u64 {
+    d.oplog.cg.entry_count()
+}
+
+/// Returns total coalesced operation runs.
+@inline
+pub fn Doc.op_run_count(d: Doc) -> u64 {
+    d.oplog.op_run_count()
+}
+
+/// Maps a local version `lv` to its `(agent, seq)` raw version (accounting for pending tail).
+@inline
+pub fn Doc.lv_to_raw(d: Doc, lv: u32) -> RawVersion {
+    if d.pend_extra_len > 0 && lv >= d.oplog.cg.next_lv {
+        return RawVersion {
+            agent: d.pend_agent,
+            seq: d.pend_base_seq + (lv - d.oplog.cg.next_lv),
+        }
+    }
+    d.oplog.cg.lv_to_raw(lv)
+}
+
+/// Maps `(agent, seq)` to its local version if present (accounting for pending tail).
+@inline
+pub fn Doc.raw_to_lv(d: Doc, agent: u32, seq: u32) -> Option<u32> {
+    if d.pend_extra_len > 0 && agent == d.pend_agent && seq >= d.pend_base_seq && seq < d.pend_base_seq + d.pend_extra_len {
+        return .Some(d.oplog.cg.next_lv + (seq - d.pend_base_seq))
+    }
+    d.oplog.cg.raw_to_lv(agent, seq)
+}
+
+/// Returns a flushed, cloned copy of the document's operation log (accounts for any pending tail).
+pub fn Doc.oplog(d: Doc) -> OpLog {
+    if d.pend_extra_len == 0 {
+        return d.oplog.clone()
+    }
+    let tmp: Doc = d.fork()
+    move tmp.oplog
+}
+
+/// Returns a cloned copy of the document's current sorted frontier (accounts for any pending tail).
+pub fn Doc.frontier(d: Doc) -> Vec<u32> {
+    if d.pend_extra_len > 0 {
+        let out: Vec<u32> = Vec.with_capacity<u32>(1)
+        out.push(d.oplog.cg.next_lv + d.pend_extra_len - 1)
+        return out
+    }
+    d.frontier.clone()
+}
+
+/// Returns a cloned copy of the document's current sorted frontier (alias for `frontier`).
+@inline
+pub fn Doc.frontier_cloned(d: Doc) -> Vec<u32> {
+    d.frontier()
+}
+
+/// Borrows the document's current sorted frontier as a slice (accounts for any pending tail).
+@inline
+pub fn Doc.frontier_view(d: Doc) -> [u32] {
+    if d.pend_extra_len > 0 {
+        return d.pend_tip[0..1]
+    }
+    d.frontier.view_of()
+}
+
+/// Returns `true` if `a` causally dominates `b` (flushing not required; handles pending tail).
+pub fn Doc.frontier_dominates(d: Doc, a: [u32], b: [u32]) -> bool {
+    if d.pend_extra_len == 0 {
+        return d.oplog.cg.frontier_dominates(a, b)
+    }
+    let tmp: Doc = d.fork()
+    tmp.oplog.cg.frontier_dominates(a, b)
+}
+
+@inline
+priv fn insert_local_checked(mut d: Doc, agent: u32, pos: u32, src: [u8], from: u64, count: u64, char_len: u32) -> Result<(), Error> {
+    if count == 0 { return .Ok(()) }
+    let cur_chars: u32 = d.content.len_chars()
+    if pos > cur_chars { return .Err(.InvalidPosition) }
+    // Hot path: append directly to armed sequential insert run (zero CG/OpRun vector writes).
+    if d.pend_armed && d.pend_agent == agent && d.pend_kind == OP_INS && pos == d.pend_end_pos && count <= d.pend_rem_cap.to_u64() {
+        if count == 1 {
+            let b: u8 = src[from]
+            d.oplog.ins_content.push(b)
+            d.pend_extra_len = d.pend_extra_len + 1
+            d.pend_extra_bytes = d.pend_extra_bytes + 1
+            d.pend_end_pos = pos + 1
+            d.pend_rem_cap = d.pend_rem_cap - 1
+            d.pend_tip[0] = d.pend_tip[0] + 1
+            d.content.insert_ascii_byte(pos, b)
+            return .Ok(())
+        }
+        d.oplog.ins_content.push_bytes(src[from..(from + count)])
+        d.pend_extra_len = d.pend_extra_len + char_len
+        d.pend_extra_bytes = d.pend_extra_bytes + count.to_u32()
+        d.pend_end_pos = pos + char_len
+        d.pend_rem_cap = d.pend_rem_cap - count.to_u32()
+        d.pend_tip[0] = d.pend_tip[0] + char_len
+        d.content.insert_utf8_range(pos, src, from, count, char_len)
+        return .Ok(())
+    }
+    if !fits_max_bytes(d.content.len_bytes().to_u64(), count) { return .Err(.Overflow) }
+    d.flush()
+    if agent.to_u64() >= d.oplog.cg.agent_names.len() { return .Err(.InvalidAgent) }
+    let seq: u32 = d.oplog.cg.agent_seqs[agent.to_u64()]
+    let _ = d.oplog.push_insert(agent, seq, d.frontier.view_of(), pos, src, from, count, char_len)?
+    d.frontier.clear()
+    d.frontier.push(d.oplog.cg.next_lv - 1)
+    discard_prep(mut d)
+    if count == 1 {
+        d.content.insert_ascii_byte(pos, src[from])
+    } else {
+        d.content.insert_utf8_range(pos, src, from, count, char_len)
+    }
+    arm_pend_from_tail(mut d, agent)
+    .Ok(())
+}
+
+/// Inserts UTF-8 text `text` at Unicode scalar offset `pos` on behalf of `agent`.
+@inline
+pub fn Doc.insert(mut d: Doc, agent: u32, pos: u32, text: str) -> Result<(), Error> {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0 { return .Ok(()) }
+    if n > MAX_BYTES { return .Err(.Overflow) }
+    let cc: u32 = if n == 1 { 1 } else { utf8_count_and_ascii(bs) }
+    insert_local_checked(mut d, agent, pos, bs, 0, n, cc)
+}
+
+/// Inserts UTF-8 bytes `src[from .. from + count]` at Unicode scalar offset `pos` after validating UTF-8.
+@inline
+pub fn Doc.insert_bytes(mut d: Doc, agent: u32, pos: u32, src: [u8], from: u64, count: u64) -> Result<(), Error> {
+    let slen: u64 = src.len()
+    if count > slen || from > slen - count { return .Err(.InvalidPosition) }
+    if count == 0 { return .Ok(()) }
+    if count == 1 {
+        let b: u8 = src[from]
+        if b < 0x80 && d.pend_armed && d.pend_agent == agent && d.pend_kind == OP_INS && pos == d.pend_end_pos && d.pend_rem_cap > 0 {
+            d.oplog.ins_content.push(b)
+            d.pend_extra_len = d.pend_extra_len + 1
+            d.pend_extra_bytes = d.pend_extra_bytes + 1
+            d.pend_end_pos = pos + 1
+            d.pend_rem_cap = d.pend_rem_cap - 1
+            d.pend_tip[0] = d.pend_tip[0] + 1
+            d.content.insert_ascii_byte(pos, b)
+            return .Ok(())
+        }
+        if b >= 0x80 { return .Err(.InvalidUtf8) }
+        return insert_local_checked(mut d, agent, pos, src, from, 1, 1)
+    }
+    if count > MAX_BYTES { return .Err(.Overflow) }
+    let sub: [u8] = src[from..(from + count)]
+    if std.bytes.is_ascii(sub) {
+        return insert_local_checked(mut d, agent, pos, src, from, count, count.to_u32())
+    }
+    if !std.bytes.is_valid_utf8(sub) { return .Err(.InvalidUtf8) }
+    let cc: u32 = utf8_char_len(sub)
+    insert_local_checked(mut d, agent, pos, src, from, count, cc)
+}
+
+/// Deletes `len` Unicode scalars starting at `pos` on behalf of `agent`.
+@inline
+pub fn Doc.delete(mut d: Doc, agent: u32, pos: u32, len: u32) -> Result<(), Error> {
+    if len == 0 { return .Ok(()) }
+    let cur_len: u32 = d.content.len_chars()
+    if pos > cur_len || len > cur_len - pos { return .Err(.InvalidPosition) }
+    if d.pend_armed && d.pend_agent == agent && d.pend_kind != OP_INS && d.pend_rem_cap >= len {
+        let run_len: u32 = d.pend_base_len + d.pend_extra_len
+        if len == 1 && pos + 1 == d.pend_pos && (d.pend_kind == OP_DEL_BACK || run_len == 1) {
+            d.pend_kind = OP_DEL_BACK
+            d.pend_pos = pos
+            d.pend_extra_len = d.pend_extra_len + 1
+            d.pend_rem_cap = d.pend_rem_cap - 1
+            d.pend_tip[0] = d.pend_tip[0] + 1
+            d.content.delete_one(pos)
+            return .Ok(())
+        }
+        if pos == d.pend_pos && (d.pend_kind == OP_DEL_FWD || run_len == 1) {
+            d.pend_kind = OP_DEL_FWD
+            d.pend_extra_len = d.pend_extra_len + len
+            d.pend_rem_cap = d.pend_rem_cap - len
+            d.pend_tip[0] = d.pend_tip[0] + len
+            if len == 1 { d.content.delete_one(pos) } else { d.content.delete(pos, len) }
+            return .Ok(())
+        }
+    }
+    d.flush()
+    if agent.to_u64() >= d.oplog.cg.agent_names.len() { return .Err(.InvalidAgent) }
+    let seq: u32 = d.oplog.cg.agent_seqs[agent.to_u64()]
+    let _ = d.oplog.push_delete(agent, seq, d.frontier.view_of(), OP_DEL_FWD, pos, len)?
+    d.frontier.clear()
+    d.frontier.push(d.oplog.cg.next_lv - 1)
+    discard_prep(mut d)
+    if len == 1 { d.content.delete_one(pos) } else { d.content.delete(pos, len) }
+    arm_pend_from_tail(mut d, agent)
+    .Ok(())
+}
+
+/// Deletes `del_len` characters at `pos` and inserts `text` at `pos` on behalf of `agent`.
+pub fn Doc.splice(mut d: Doc, agent: u32, pos: u32, del_len: u32, text: str) -> Result<(), Error> {
+    if del_len > 0 {
+        d.delete(agent, pos, del_len)?
+    }
+    if text.len() > 0 {
+        d.insert(agent, pos, text)?
+    }
+    .Ok(())
+}

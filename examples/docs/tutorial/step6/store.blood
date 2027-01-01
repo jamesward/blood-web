@@ -1,0 +1,89 @@
+// docs:start file
+namespace tasks6
+
+priv const ROOM: str = "tasks"
+priv const USER: sync.UserId = sync.UserId.new(1)
+pub const SCHEMA: u32 = 1
+
+pub fn create_tables() needs { sql.Db } fails { sql.Error } {
+    sync.sql.migrate()?
+    let _ = sql"CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0
+    )".exec()?
+}
+
+// docs:start push
+pub fn push(req: sync.PushRequest<Change>) -> sync.PushOutcome
+    needs { sql.Db }
+    fails { sql.Error, sync.ServerError, sync.sql.BatchTooLarge }
+{
+    sync.sql.apply_push(ROOM, USER, req, SCHEMA) { mut tx, change =>
+        if change is .Add(_, title) && title.trim().is_empty() {
+            return .Refuse("A task needs a title.")
+        }
+        save(tx, change)?
+        .Accept
+    }?
+}
+// docs:end push
+
+priv fn save(tx: sql.Tx, change: Change) needs { sql.Db } fails { sql.Error } {
+    let _ = match change {
+        .Add(id, title) => {
+            tx.exec(sql"INSERT INTO tasks (id, title) VALUES (${id}, ${title})")?
+        },
+        .SetDone(id, done) => {
+            tx.exec(sql"UPDATE tasks SET done = ${done} WHERE id = ${id}")?
+        },
+        .Remove(id) => tx.exec(sql"DELETE FROM tasks WHERE id = ${id}")?,
+    }
+}
+
+// docs:start pull
+pub fn pull(req: sync.PullRequest) -> sync.PullResponse<Vec<Task>, Change>
+    needs { sql.Db }
+    fails { sql.Error, sync.ServerError, std.json.Bad }
+{
+    sql.tx { mut tx =>
+        let tasks = tx.query_as<Task>(
+            sql"SELECT id, title, done FROM tasks ORDER BY rowid",
+        )?
+        sync.sql.pull_from<Vec<Task>, Change>(tx, ROOM, USER, req, SCHEMA, tasks)?
+    }?
+}
+// docs:end pull
+// docs:end file
+
+test "a push is saved once and comes back in a pull" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        create_tables()?
+        let client = sync.ClientId.new(1, 2)
+        let req = sync.PushRequest<Change> {
+            client,
+            schema: SCHEMA,
+            ops: [
+                sync.PushOp { id: 1, op: .Add("a", "Buy milk") },
+                sync.PushOp { id: 2, op: .Add("b", "  ") },
+                sync.PushOp { id: 3, op: .SetDone("a", true) },
+            ],
+        }
+        let first = push(req)?
+        assert first.response.rejected.len() == 1
+        let again = push(req)?
+        assert again.poke is .None
+
+        let got = pull(sync.PullRequest { client, schema: SCHEMA, since: 0 })?
+        assert got.through == 3
+        let tasks = match got.body {
+            .Snapshot { state } => state.clone(),
+            .Changes { events, .. } => {
+                let all: Vec<Task> = []
+                for e in events { sync.Apply.apply(e.event, mut all) }
+                all
+            },
+        }
+        assert tasks.len() == 1
+        assert tasks[0].title == "Buy milk"
+        assert tasks[0].done
+    }
+}

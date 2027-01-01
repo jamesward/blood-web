@@ -1,0 +1,710 @@
+/// Comprehensive unit, edge-case, corrupt-codec, and randomized SEC convergence tests for `crdt`.
+namespace crdt
+
+@inline
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    let x: u64 = ((state >> 18) ^ state) >> 27
+    let r: u64 = state >> 59
+    (x >> r) | (x << ((64 - r) & 63))
+}
+
+priv fn rng_range(mut state: u64, bound: u64) -> u64 {
+    if bound <= 1 { return 0 }
+    rng_next(mut state) % bound
+}
+
+/// Encodes a test Unicode token index (`0..32`) as a 1-scalar UTF-8 string (mix of ASCII, accented, CJK, emoji).
+priv fn token_str(t: u64) -> str {
+    let k: u64 = t % 32
+    if k == 0 { return "a" }
+    if k == 1 { return "b" }
+    if k == 2 { return "c" }
+    if k == 3 { return "d" }
+    if k == 4 { return "e" }
+    if k == 5 { return "x" }
+    if k == 6 { return "y" }
+    if k == 7 { return "z" }
+    if k == 8 { return "0" }
+    if k == 9 { return "1" }
+    if k == 10 { return " " }
+    if k == 11 { return "\n" }
+    if k == 12 { return "m" }
+    if k == 13 { return "n" }
+    if k == 14 { return "p" }
+    if k == 15 { return "q" }
+    if k == 16 { return "r" }
+    if k == 17 { return "s" }
+    if k == 18 { return "t" }
+    if k == 19 { return "u" }
+    if k == 20 { return "v" }
+    if k == 21 { return "w" }
+    if k == 22 { return "é" }
+    if k == 23 { return "ñ" }
+    if k == 24 { return "ü" }
+    if k == 25 { return "π" }
+    if k == 26 { return "中" }
+    if k == 27 { return "文" }
+    if k == 28 { return "あ" }
+    if k == 29 { return "🚀" }
+    if k == 30 { return "🔥" }
+    "🎉"
+}
+
+priv fn tokens_to_string(toks: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(toks.len() * 2)
+    for i: u64 in 0..toks.len() {
+        out.push_str(token_str(toks[i].to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fix_crc(mut buf: Vec<u8>) {
+    let n: u64 = buf.len()
+    if n < 4 { return }
+    let crc: u32 = std.hash.crc32(buf.view_of()[0..(n - 4)])
+    buf.set(n - 4, (crc & 0xff).to_u8()) ?? ()
+    buf.set(n - 3, ((crc >> 8) & 0xff).to_u8()) ?? ()
+    buf.set(n - 2, ((crc >> 16) & 0xff).to_u8()) ?? ()
+    buf.set(n - 1, ((crc >> 24) & 0xff).to_u8()) ?? ()
+}
+
+priv fn push_varint_u32(mut out: Vec<u8>, v: u32) {
+    let x: u32 = v
+    while x >= 0x80 {
+        out.push(((x & 0x7f) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+priv fn canonical_frontier_str(d: Doc) -> str {
+    let f: [u32] = d.frontier_view()
+    let items: Vec<str> = Vec.with_capacity<str>(f.len())
+    for i: u64 in 0..f.len() {
+        let rv: RawVersion = d.lv_to_raw(f[i])
+        let name: str = d.agent_name(rv.agent)
+        items.push("${name}:${rv.seq}")
+    }
+    items.sort()
+    std.text.join(items, ",")
+}
+
+test "rope_basic_utf8_and_large_pastes" {
+    let r: TextRope = TextRope.new()
+    assert(r.is_empty())
+    assert(r.to_string() == "")
+    r.insert(0, "hello")
+    assert(r.to_string() == "hello")
+    assert(r.len_chars() == 5 && r.len_bytes() == 5)
+    r.insert(5, " 🚀世界!")
+    assert(r.to_string() == "hello 🚀世界!")
+    assert(r.len_chars() == 10)
+    assert(r.len_bytes() == 5 + 1 + 4 + 3 + 3 + 1)
+    r.insert(6, "é")
+    assert(r.to_string() == "hello é🚀世界!")
+    assert(r.len_chars() == 11)
+    r.delete(6, 2)
+    assert(r.to_string() == "hello 世界!")
+    assert(r.len_chars() == 9)
+    // Backspace from end
+    r.delete(8, 1)
+    r.delete(7, 1)
+    assert(r.to_string() == "hello 世")
+    // Large multi-leaf paste (> 10 KB)
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12000)
+    for i: u64 in 0..4000 {
+        if i % 3 == 0 { big.push_str("a") } else if i % 3 == 1 { big.push_str("é") } else { big.push_str("🚀") }
+    }
+    let big_s: str = big.to_str() ?? ""
+    r.insert(3, big_s)
+    assert(r.len_chars() == 4007)
+    r.delete(3, 4000)
+    assert(r.to_string() == "hello 世")
+    // Clear completely
+    r.delete(0, 7)
+    assert(r.is_empty() && r.len_chars() == 0 && r.len_bytes() == 0)
+}
+
+test "rope_random_fuzz_against_oracle" {
+    let seed: u64 = 0x1234_5678_9abc_def0
+    let r: TextRope = TextRope.new()
+    let oracle: Vec<u8> = Vec.new<u8>()
+    for step: u64 in 0..2500 {
+        let cur_len: u64 = oracle.len()
+        let do_del: bool = cur_len > 0 && rng_range(mut seed, 100) < 42
+        if do_del {
+            let pos: u64 = rng_range(mut seed, cur_len)
+            let max_d: u64 = min_u64(cur_len - pos, 64)
+            let dlen: u64 = if rng_range(mut seed, 100) < 70 { 1 } else { 1 + rng_range(mut seed, max_d) }
+            r.delete(pos.to_u32(), dlen.to_u32())
+            for _: u64 in 0..dlen {
+                let _ = oracle.remove(pos) ?? 0
+            }
+        } else {
+            let pos: u64 = rng_range(mut seed, cur_len + 1)
+            let mode: u64 = rng_range(mut seed, 100)
+            let ilen: u64 = if mode < 65 {
+                1
+            } else if mode < 95 {
+                1 + rng_range(mut seed, 30)
+            } else {
+                200 + rng_range(mut seed, 1200)
+            }
+            let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ilen * 2)
+            for j: u64 in 0..ilen {
+                let tk: u8 = rng_range(mut seed, 32).to_u8()
+                sb.push_str(token_str(tk.to_u64()))
+                oracle.insert(pos + j, tk) ?? ()
+            }
+            let s: str = sb.to_str() ?? ""
+            r.insert(pos.to_u32(), s)
+        }
+        assert(r.len_chars().to_u64() == oracle.len())
+        if step % 250 == 249 {
+            assert(r.to_string() == tokens_to_string(oracle.view_of()))
+        }
+    }
+    assert(r.to_string() == tokens_to_string(oracle.view_of()))
+    // Force full-tree deletion to verify leaf/node recycling and collapse.
+    while oracle.len() > 0 {
+        let take: u64 = min_u64(oracle.len(), 77)
+        let pos: u64 = rng_range(mut seed, oracle.len() - take + 1)
+        r.delete(pos.to_u32(), take.to_u32())
+        for _: u64 in 0..take {
+            let _ = oracle.remove(pos) ?? 0
+        }
+    }
+    assert(r.is_empty() && r.to_string() == "")
+}
+
+test "doc_rle_coalescing_and_utf8" {
+    let d: Doc = Doc.new()
+    let a: u32 = d.get_or_create_agent("alice")
+    // Sequential typing coalesces into 1 CG entry and 1 OpRun.
+    let word: [str; 8] = ["h", "e", "l", "l", "o", " ", "🚀", "!"]
+    for i: u64 in 0..8 {
+        assert(d.insert(a, i.to_u32(), word[i]) is .Ok(()))
+    }
+    assert(d.to_string() == "hello 🚀!")
+    assert(d.len_chars() == 8)
+    assert(d.len_bytes() == 11)
+    assert(d.cg_entry_count() == 1)
+    assert(d.op_run_count() == 1)
+    // Backspace coalesces into 1 OP_DEL_BACK run.
+    assert(d.delete(a, 7, 1) is .Ok(()))
+    assert(d.delete(a, 6, 1) is .Ok(()))
+    assert(d.delete(a, 5, 1) is .Ok(()))
+    assert(d.to_string() == "hello")
+    assert(d.cg_entry_count() == 1)
+    assert(d.op_run_count() == 2)
+    // Forward delete coalesces into 1 OP_DEL_FWD run.
+    assert(d.delete(a, 0, 1) is .Ok(()))
+    assert(d.delete(a, 0, 1) is .Ok(()))
+    assert(d.to_string() == "llo")
+    assert(d.op_run_count() == 3)
+    // Historical checkout at every intermediate LV!
+    assert(d.checkout_at([0]) is .Ok("h"))
+    assert(d.checkout_at([6]) is .Ok("hello 🚀"))
+    assert(d.checkout_at([7]) is .Ok("hello 🚀!"))
+    assert(d.checkout_at([8]) is .Ok("hello 🚀"))
+    assert(d.checkout_at([9]) is .Ok("hello "))
+    assert(d.checkout_at([10]) is .Ok("hello"))
+    assert(d.checkout_at([11]) is .Ok("ello"))
+    assert(d.checkout_at([12]) is .Ok("llo"))
+}
+
+test "fuguemax_non_interleaving_forward_and_backward" {
+    // Forward typing: "hello" vs "world" at pos 0.
+    let a: Doc = Doc.new()
+    let b: Doc = Doc.new()
+    let aa: u32 = a.get_or_create_agent("alice")
+    let bb: u32 = b.get_or_create_agent("bob")
+    let h: [str; 5] = ["h", "e", "l", "l", "o"]
+    let w: [str; 5] = ["w", "o", "r", "l", "d"]
+    for i: u64 in 0..5 {
+        assert(a.insert(aa, i.to_u32(), h[i]) is .Ok(()))
+        assert(b.insert(bb, i.to_u32(), w[i]) is .Ok(()))
+    }
+    let da: Vec<u8> = a.encode()
+    let db: Vec<u8> = b.encode()
+    assert(a.merge_bytes(db.view_of()) is .Ok(()))
+    assert(b.merge_bytes(da.view_of()) is .Ok(()))
+    assert(a.to_string() == "helloworld")
+    assert(b.to_string() == "helloworld")
+
+    // Interleaved delivery order: char-by-char via 3rd replica!
+    let c: Doc = Doc.new()
+    let a_step: Doc = Doc.new()
+    let b_step: Doc = Doc.new()
+    let as_id: u32 = a_step.get_or_create_agent("alice")
+    let bs_id: u32 = b_step.get_or_create_agent("bob")
+    for i: u64 in 0..5 {
+        assert(a_step.insert(as_id, i.to_u32(), h[i]) is .Ok(()))
+        assert(c.merge_bytes(a_step.encode().view_of()) is .Ok(()))
+        assert(b_step.insert(bs_id, i.to_u32(), w[i]) is .Ok(()))
+        assert(c.merge_bytes(b_step.encode().view_of()) is .Ok(()))
+    }
+    assert(c.to_string() == "helloworld")
+
+    // Backward typing at pos 0: FugueMax must NOT interleave!
+    let ba: Doc = Doc.new()
+    let bb_doc: Doc = Doc.new()
+    let baa: u32 = ba.get_or_create_agent("alice")
+    let bbb: u32 = bb_doc.get_or_create_agent("bob")
+    let hr: [str; 5] = ["o", "l", "l", "e", "h"]
+    let wr: [str; 5] = ["d", "l", "r", "o", "w"]
+    for i: u64 in 0..5 {
+        assert(ba.insert(baa, 0, hr[i]) is .Ok(()))
+        assert(bb_doc.insert(bbb, 0, wr[i]) is .Ok(()))
+    }
+    let bda: Vec<u8> = ba.encode()
+    let bdb: Vec<u8> = bb_doc.encode()
+    assert(ba.merge_bytes(bdb.view_of()) is .Ok(()))
+    assert(bb_doc.merge_bytes(bda.view_of()) is .Ok(()))
+    let res: str = ba.to_string()
+    assert(res == bb_doc.to_string())
+    assert(res == "helloworld" || res == "worldhello")
+}
+
+test "concurrent_deletes_and_insert_inside_deleted_range" {
+    let base: Doc = Doc.new()
+    let a0: u32 = base.get_or_create_agent("alice")
+    assert(base.insert(a0, 0, "abcdef") is .Ok(()))
+    let a: Doc = base.fork()
+    let b: Doc = base.fork()
+    let c: Doc = base.fork()
+    let aa: u32 = a.get_or_create_agent("alice")
+    let bb: u32 = b.get_or_create_agent("bob")
+    let cc: u32 = c.get_or_create_agent("carol")
+    // Alice deletes "bcde" (pos 1, len 4).
+    assert(a.delete(aa, 1, 4) is .Ok(()))
+    // Bob concurrently deletes "cd" (pos 2, len 2).
+    assert(b.delete(bb, 2, 2) is .Ok(()))
+    // Carol concurrently inserts "XY" inside "bcde" (pos 3, between 'c' and 'd').
+    assert(c.insert(cc, 3, "XY") is .Ok(()))
+    let da: Vec<u8> = a.encode()
+    let db: Vec<u8> = b.encode()
+    let dc: Vec<u8> = c.encode()
+    assert(a.merge_bytes(db.view_of()) is .Ok(()))
+    assert(a.merge_bytes(dc.view_of()) is .Ok(()))
+    assert(b.merge_bytes(dc.view_of()) is .Ok(()))
+    assert(b.merge_bytes(da.view_of()) is .Ok(()))
+    assert(c.merge_bytes(da.view_of()) is .Ok(()))
+    assert(c.merge_bytes(db.view_of()) is .Ok(()))
+    assert(a.to_string() == "aXYf")
+    assert(b.to_string() == "aXYf")
+    assert(c.to_string() == "aXYf")
+    // Duplicate merge is strictly idempotent.
+    assert(a.merge_bytes(da.view_of()) is .Ok(()))
+    assert(a.merge_bytes(db.view_of()) is .Ok(()))
+    assert(a.merge_bytes(dc.view_of()) is .Ok(()))
+    assert(a.to_string() == "aXYf")
+}
+
+test "incremental_delta_sync_and_causal_graph_diff" {
+    let a: Doc = Doc.new()
+    let aa: u32 = a.get_or_create_agent("alice")
+    assert(a.insert(aa, 0, "hello") is .Ok(()))
+    let f1: Vec<u32> = a.frontier()
+    let b: Doc = Doc.new()
+    assert(b.merge_bytes(a.encode().view_of()) is .Ok(()))
+    assert(a.insert(aa, 5, " world") is .Ok(()))
+    let delta: Vec<u8> = match a.encode_since(f1.view_of()) {
+        .Ok(v) => move v
+        .Err(_) => { assert(false); Vec.new<u8>() }
+    }
+    // Missing parent when applied to a brand new empty doc!
+    let empty: Doc = Doc.new()
+    assert(empty.merge_bytes(delta.view_of()) is .Err(.MissingParent))
+    assert(empty.len_chars() == 0 && empty.oplog_len() == 0)
+    // Succeeds on `b` (which has `f1`).
+    assert(b.merge_bytes(delta.view_of()) is .Ok(()))
+    assert(b.to_string() == "hello world")
+    assert(a.frontier_dominates(a.frontier_view(), f1.view_of()))
+    assert(!a.frontier_dominates(f1.view_of(), a.frontier_view()))
+}
+
+test "codec_rejects_corrupt_inputs_without_panic" {
+    let d: Doc = Doc.new()
+    let a: u32 = d.get_or_create_agent("alice")
+    assert(d.insert(a, 0, "hello🚀") is .Ok(()))
+    let valid: Vec<u8> = d.encode()
+
+    // Empty and short buffers.
+    let target: Doc = Doc.new()
+    assert(target.merge_bytes([]) is .Err(.UnexpectedEof))
+    assert(target.merge_bytes(valid.view_of()[0..9]) is .Err(.UnexpectedEof))
+
+    // Bad magic.
+    let bad_magic: Vec<u8> = valid.clone()
+    bad_magic.set(0, 0x00) ?? ()
+    assert(target.merge_bytes(bad_magic.view_of()) is .Err(.InvalidMagic))
+
+    // Bad version / flags.
+    let bad_ver: Vec<u8> = valid.clone()
+    bad_ver.set(4, 2) ?? ()
+    assert(target.merge_bytes(bad_ver.view_of()) is .Err(.UnsupportedVersion))
+    let bad_flags: Vec<u8> = valid.clone()
+    bad_flags.set(5, 1) ?? ()
+    assert(target.merge_bytes(bad_flags.view_of()) is .Err(.UnsupportedVersion))
+
+    // Bad CRC.
+    let bad_crc: Vec<u8> = valid.clone()
+    let vn: u64 = bad_crc.len()
+    bad_crc.set(vn - 1, bad_crc[vn - 1] ^ 0xff) ?? ()
+    assert(target.merge_bytes(bad_crc.view_of()) is .Err(.InvalidChecksum))
+
+    // Every truncation with recomputed CRC must return Err.
+    for cut: u64 in 6..(vn - 4) {
+        let tr: Vec<u8> = Vec.with_capacity_u8(cut + 4)
+        tr.push_bytes(valid.view_of()[0..cut])
+        tr.push(0); tr.push(0); tr.push(0); tr.push(0)
+        fix_crc(mut tr)
+        let r: Result<(), Error> = target.merge_bytes(tr.view_of())
+        assert(r is .Err(_))
+    }
+
+    // Trailing byte with valid CRC.
+    let trail: Vec<u8> = Vec.with_capacity_u8(vn + 1)
+    trail.push_bytes(valid.view_of()[0..(vn - 4)])
+    trail.push(0x42)
+    trail.push(0); trail.push(0); trail.push(0); trail.push(0)
+    fix_crc(mut trail)
+    assert(target.merge_bytes(trail.view_of()) is .Err(.TrailingBytes))
+
+    // Oversized varint (num_agents = 0xff 0xff 0xff 0xff 0x10).
+    let hv: Vec<u8> = Vec.new<u8>()
+    hv.push(0x42); hv.push(0x43); hv.push(0x52); hv.push(0x44); hv.push(1); hv.push(0)
+    hv.push(0xff); hv.push(0xff); hv.push(0xff); hv.push(0xff); hv.push(0x10)
+    hv.push(0); hv.push(0); hv.push(0); hv.push(0)
+    fix_crc(mut hv)
+    assert(target.merge_bytes(hv.view_of()) is .Err(.InvalidVarint))
+
+    // Duplicate agent name.
+    let dup_a: Vec<u8> = Vec.new<u8>()
+    dup_a.push(0x42); dup_a.push(0x43); dup_a.push(0x52); dup_a.push(0x44); dup_a.push(1); dup_a.push(0)
+    push_varint_u32(mut dup_a, 2)
+    push_varint_u32(mut dup_a, 1); dup_a.push(0x61)
+    push_varint_u32(mut dup_a, 1); dup_a.push(0x61)
+    dup_a.push(0); dup_a.push(0); dup_a.push(0); dup_a.push(0)
+    fix_crc(mut dup_a)
+    assert(target.merge_bytes(dup_a.view_of()) is .Err(.DuplicateAgent))
+
+    // Invalid UTF-8 in agent name.
+    let bad_utf8: Vec<u8> = Vec.new<u8>()
+    bad_utf8.push(0x42); bad_utf8.push(0x43); bad_utf8.push(0x52); bad_utf8.push(0x44); bad_utf8.push(1); bad_utf8.push(0)
+    push_varint_u32(mut bad_utf8, 1)
+    push_varint_u32(mut bad_utf8, 2); bad_utf8.push(0xff); bad_utf8.push(0xfe)
+    bad_utf8.push(0); bad_utf8.push(0); bad_utf8.push(0); bad_utf8.push(0)
+    fix_crc(mut bad_utf8)
+    assert(target.merge_bytes(bad_utf8.view_of()) is .Err(.InvalidUtf8))
+
+    // Invalid parent offset (forward/out-of-range relative parent on delta_lv == 0).
+    let bad_p: Vec<u8> = Vec.new<u8>()
+    bad_p.push(0x42); bad_p.push(0x43); bad_p.push(0x52); bad_p.push(0x44); bad_p.push(1); bad_p.push(0)
+    push_varint_u32(mut bad_p, 1); push_varint_u32(mut bad_p, 1); bad_p.push(0x61) // 1 agent "a"
+    push_varint_u32(mut bad_p, 0) // 0 ext
+    push_varint_u32(mut bad_p, 1) // 1 cg
+    push_varint_u32(mut bad_p, 0); push_varint_u32(mut bad_p, 0); push_varint_u32(mut bad_p, 1) // a=0, seq=0, len=1
+    push_varint_u32(mut bad_p, 2); push_varint_u32(mut bad_p, 1) // 1 explicit local parent rel=0 when delta_lv=0!
+    bad_p.push(0); bad_p.push(0); bad_p.push(0); bad_p.push(0)
+    fix_crc(mut bad_p)
+    assert(target.merge_bytes(bad_p.view_of()) is .Err(.InvalidParent))
+
+    // Invalid UTF-8 in ins_content.
+    let bad_ins: Vec<u8> = Vec.new<u8>()
+    bad_ins.push(0x42); bad_ins.push(0x43); bad_ins.push(0x52); bad_ins.push(0x44); bad_ins.push(1); bad_ins.push(0)
+    push_varint_u32(mut bad_ins, 1); push_varint_u32(mut bad_ins, 1); bad_ins.push(0x61)
+    push_varint_u32(mut bad_ins, 0)
+    push_varint_u32(mut bad_ins, 1); push_varint_u32(mut bad_ins, 0); push_varint_u32(mut bad_ins, 0); push_varint_u32(mut bad_ins, 1); push_varint_u32(mut bad_ins, 0)
+    push_varint_u32(mut bad_ins, 1); push_varint_u32(mut bad_ins, 4); push_varint_u32(mut bad_ins, 0) // ins len=1 pos=0
+    push_varint_u32(mut bad_ins, 1); bad_ins.push(0x80)
+    bad_ins.push(0); bad_ins.push(0); bad_ins.push(0); bad_ins.push(0)
+    fix_crc(mut bad_ins)
+    assert(target.merge_bytes(bad_ins.view_of()) is .Err(.InvalidUtf8))
+
+    // Invalid position (pos = 5 on empty doc) and verify atomic rollback on non-empty target!
+    let bad_pos: Vec<u8> = Vec.new<u8>()
+    bad_pos.push(0x42); bad_pos.push(0x43); bad_pos.push(0x52); bad_pos.push(0x44); bad_pos.push(1); bad_pos.push(0)
+    push_varint_u32(mut bad_pos, 1); push_varint_u32(mut bad_pos, 1); bad_pos.push(0x62)
+    push_varint_u32(mut bad_pos, 0)
+    push_varint_u32(mut bad_pos, 1); push_varint_u32(mut bad_pos, 0); push_varint_u32(mut bad_pos, 0); push_varint_u32(mut bad_pos, 1); push_varint_u32(mut bad_pos, 0)
+    push_varint_u32(mut bad_pos, 1); push_varint_u32(mut bad_pos, 4); push_varint_u32(mut bad_pos, 10) // ins len=1 pos=5 (zigzag 10)
+    push_varint_u32(mut bad_pos, 1); bad_pos.push(0x78)
+    bad_pos.push(0); bad_pos.push(0); bad_pos.push(0); bad_pos.push(0)
+    fix_crc(mut bad_pos)
+    assert(target.merge_bytes(bad_pos.view_of()) is .Err(.InvalidPosition))
+    assert(target.len_chars() == 0 && target.oplog_len() == 0)
+
+    // Atomic rollback on non-empty target!
+    let live: Doc = d.fork()
+    let before_lvs: u32 = live.oplog_len()
+    assert(live.merge_bytes(bad_pos.view_of()) is .Err(.InvalidPosition))
+    assert(live.to_string() == "hello🚀")
+    assert(live.oplog_len() == before_lvs)
+    assert(live.agent_count() == 1)
+}
+
+test "sec_convergence_fuzz_250_seeds" {
+    for seed_idx: u64 in 1..=250 {
+        let rng: u64 = seed_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa076_1d64_78bd_642f
+        let n_peers: u64 = 2 + rng_range(mut rng, 4) // 2..=5 peers
+        let docs: Vec<Doc> = Vec.with_capacity<Doc>(n_peers)
+        let agents: Vec<u32> = Vec.with_capacity<u32>(n_peers)
+        for p: u64 in 0..n_peers {
+            let doc: Doc = Doc.new()
+            let aid: u32 = doc.get_or_create_agent("peer_${p}")
+            docs.push(move doc)
+            agents.push(aid)
+        }
+        // Maintain a history of emitted deltas to replay in random order (including duplicates!).
+        let pool: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        let steps: u64 = 20 + rng_range(mut rng, 40)
+        for _: u64 in 0..steps {
+            let action: u64 = rng_range(mut rng, 100)
+            let p: u64 = rng_range(mut rng, n_peers)
+            if action < 62 {
+                // Local edit on peer `p`.
+                let ds: [Doc] = docs.slice_mut(p, p + 1)
+                let aid: u32 = agents[p]
+                let cur_len: u32 = ds[0].len_chars()
+                let op_kind: u64 = rng_range(mut rng, 100)
+                if cur_len > 0 && op_kind < 35 {
+                    let pos: u32 = rng_range(mut rng, cur_len.to_u64()).to_u32()
+                    let dlen: u32 = 1 + rng_range(mut rng, min_u64((cur_len - pos).to_u64(), 5)).to_u32()
+                    assert(ds[0].delete(aid, pos, dlen) is .Ok(()))
+                } else if cur_len > 0 && op_kind < 50 {
+                    // Splice (delete + insert).
+                    let pos: u32 = rng_range(mut rng, cur_len.to_u64()).to_u32()
+                    let dlen: u32 = 1 + rng_range(mut rng, min_u64((cur_len - pos).to_u64(), 3)).to_u32()
+                    let ilen: u64 = 1 + rng_range(mut rng, 4)
+                    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+                    for _: u64 in 0..ilen {
+                        sb.push_str(token_str(rng_range(mut rng, 32)))
+                    }
+                    assert(ds[0].splice(aid, pos, dlen, sb.to_str() ?? "") is .Ok(()))
+                } else {
+                    // Insert (bias toward 0 and end to force frequent concurrent collisions).
+                    let bias: u64 = rng_range(mut rng, 100)
+                    let pos: u32 = if bias < 25 {
+                        0
+                    } else if bias < 45 {
+                        cur_len
+                    } else {
+                        rng_range(mut rng, (cur_len + 1).to_u64()).to_u32()
+                    }
+                    let ilen: u64 = if rng_range(mut rng, 100) < 60 { 1 } else { 1 + rng_range(mut rng, 5) }
+                    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+                    for _: u64 in 0..ilen {
+                        sb.push_str(token_str(rng_range(mut rng, 32)))
+                    }
+                    assert(ds[0].insert(aid, pos, sb.to_str() ?? "") is .Ok(()))
+                }
+                if rng_range(mut rng, 100) < 40 {
+                    pool.push(ds[0].encode())
+                }
+            } else if action < 90 {
+                // Direct sync from random peer `q` to `p` (sometimes incremental, sometimes full).
+                let q: u64 = rng_range(mut rng, n_peers)
+                if q != p {
+                    let use_inc: bool = rng_range(mut rng, 100) < 35
+                    let snap: Vec<u8> = if use_inc {
+                        // Compute `q`'s delta since `p`'s frontier mapped into `q` (only if all of `p`'s frontier exists in `q`).
+                        let pf: [u32] = docs[p].frontier_view()
+                        let mapped: Vec<u32> = Vec.new<u32>()
+                        let all_ok: bool = true
+                        for k: u64 in 0..pf.len() {
+                            let rv: RawVersion = docs[p].lv_to_raw(pf[k])
+                            let aname: str = docs[p].agent_name(rv.agent)
+                            if docs[q].find_agent(aname) is .Some(qa) {
+                                if docs[q].raw_to_lv(qa, rv.seq) is .Some(qlv) {
+                                    mapped.push(qlv)
+                                } else {
+                                    all_ok = false
+                                    break
+                                }
+                            } else {
+                                all_ok = false
+                                break
+                            }
+                        }
+                        if all_ok {
+                            match docs[q].encode_since(mapped.view_of()) {
+                                .Ok(v) => move v
+                                .Err(_) => docs[q].encode()
+                            }
+                        } else {
+                            docs[q].encode()
+                        }
+                    } else {
+                        docs[q].encode()
+                    }
+                    let ds: [Doc] = docs.slice_mut(p, p + 1)
+                    assert(ds[0].merge_bytes(snap.view_of()) is .Ok(()))
+                }
+            } else if pool.len() > 0 {
+                // Duplicate/stale snapshot delivery from pool.
+                let idx: u64 = rng_range(mut rng, pool.len())
+                let ds: [Doc] = docs.slice_mut(p, p + 1)
+                assert(ds[0].merge_bytes(pool[idx].view_of()) is .Ok(()))
+            }
+        }
+        // Full randomized all-to-all gossip (2 shuffled passes) to converge every peer.
+        for _: u64 in 0..2 {
+            let order: Vec<u64> = Vec.with_capacity<u64>(n_peers)
+            for p: u64 in 0..n_peers { order.push(p) }
+            for i: u64 in 0..n_peers {
+                let j: u64 = i + rng_range(mut rng, n_peers - i)
+                order.swap(i, j)
+            }
+            for oi: u64 in 0..n_peers {
+                let dst: u64 = order[oi]
+                for src: u64 in 0..n_peers {
+                    if src != dst {
+                        let snap: Vec<u8> = docs[src].encode()
+                        let ds: [Doc] = docs.slice_mut(dst, dst + 1)
+                        assert(ds[0].merge_bytes(snap.view_of()) is .Ok(()))
+                    }
+                }
+            }
+        }
+        let expected: str = docs[0].to_string()
+        let exp_f: str = canonical_frontier_str(docs[0])
+        for p: u64 in 0..n_peers {
+            assert(docs[p].to_string() == expected)
+            assert(canonical_frontier_str(docs[p]) == exp_f)
+            let co: str = match docs[p].checkout_at(docs[p].frontier_view()) {
+                .Ok(s) => move s
+                .Err(_) => { assert(false); "" }
+            }
+            assert(co == expected)
+            // Fresh decode parity.
+            let fresh: Doc = Doc.new()
+            assert(fresh.merge_bytes(docs[p].encode().view_of()) is .Ok(()))
+            assert(fresh.to_string() == expected)
+            assert(canonical_frontier_str(fresh) == exp_f)
+        }
+    }
+}
+
+test "temp_crdt_nodes_discarded_at_critical_version" {
+    let d: Doc = Doc.new()
+    let a: u32 = d.get_or_create_agent("alice")
+    let b: u32 = d.get_or_create_agent("bob")
+    assert(d.temp_crdt_nodes() == 0)
+    let lv0: u32 = match d.add_insert_at(a, [], 0, "base", 0, 4, true) {
+        .Ok(v) => v
+        .Err(_) => { assert(false); 0 }
+    }
+    assert(d.temp_crdt_nodes() == 0)
+    let p0: [u32; 1] = [lv0]
+    let lva1: u32 = match d.add_insert_at(a, p0, 4, "A1", 0, 2, true) {
+        .Ok(v) => v
+        .Err(_) => { assert(false); 0 }
+    }
+    assert(d.temp_crdt_nodes() == 0)
+    let lvb1: u32 = match d.add_insert_at(b, p0, 0, "B1", 0, 2, true) {
+        .Ok(v) => v
+        .Err(_) => { assert(false); 0 }
+    }
+    assert(d.frontier_view().len() == 2)
+    assert(d.to_string() == "B1baseA1")
+    let lva2: u32 = match d.add_delete_at(a, [lva1], 1, 2, true) {
+        .Ok(v) => v
+        .Err(_) => { assert(false); 0 }
+    }
+    let lvb2: u32 = match d.add_insert_at(b, [lvb1], 2, "!", 0, 1, true) {
+        .Ok(v) => v
+        .Err(_) => { assert(false); 0 }
+    }
+    assert(d.frontier_view().len() == 2)
+    assert(d.to_string() == "B1!beA1")
+    let _: u32 = match d.add_insert_at(a, [lva2, lvb2], 7, ".", 0, 1, true) {
+        .Ok(v) => v
+        .Err(_) => { assert(false); 0 }
+    }
+    assert(d.frontier_view().len() == 1)
+    assert(d.temp_crdt_nodes() == 0)
+    assert(d.to_string() == "B1!beA1.")
+    let br: Branch = match Branch.checkout_at(d.oplog(), d.frontier_view()) {
+        .Ok(v) => move v
+        .Err(_) => { assert(false); Branch.new() }
+    }
+    assert(br.to_string() == "B1!beA1.")
+}
+
+test "pending_tail_encode_since_and_checkout" {
+    let d: Doc = Doc.new()
+    let a: u32 = d.get_or_create_agent("alice")
+    assert(d.insert(a, 0, "a") is .Ok(()))
+    assert(d.insert(a, 1, "b") is .Ok(()))
+    assert(d.insert(a, 2, "c") is .Ok(()))
+    assert(d.oplog_len() == 3)
+    let f1: [u32; 1] = [0]
+    let delta: Vec<u8> = match d.encode_since(f1) {
+        .Ok(v) => move v
+        .Err(_) => { assert(false); Vec.new<u8>() }
+    }
+    assert(d.checkout_at([1]) is .Ok("ab"))
+    let peer: Doc = Doc.new()
+    let pa: u32 = peer.get_or_create_agent("alice")
+    assert(peer.insert(pa, 0, "a") is .Ok(()))
+    assert(peer.merge_bytes(delta.view_of()) is .Ok(()))
+    assert(peer.to_string() == "abc")
+    assert(d.delete(a, 2, 1) is .Ok(()))
+    assert(d.delete(a, 1, 1) is .Ok(()))
+    assert(d.to_string() == "a")
+    let snap: Vec<u8> = d.encode()
+    let fresh: Doc = Doc.new()
+    assert(fresh.merge_bytes(snap.view_of()) is .Ok(()))
+    assert(fresh.to_string() == "a")
+    assert(fresh.oplog_len() == 5)
+}
+test "causal_graph_diff_diamond_and_dominance" {
+    let cg: CausalGraph = CausalGraph.new()
+    let a: u32 = cg.get_or_create_agent("a")
+    let b: u32 = cg.get_or_create_agent("b")
+    let v0: u32 = match cg.add_span(a, 0, 3, []) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    assert(v0 == 0)
+    let p_base: [u32; 1] = [2]
+    let v1: u32 = match cg.add_span(a, 3, 2, p_base) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    assert(v1 == 3) // [3..5)
+    let v2: u32 = match cg.add_span(b, 0, 4, p_base) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    assert(v2 == 5) // [5..9)
+    let fa: [u32; 1] = [4]
+    let fb: [u32; 1] = [8]
+    let d: DiffResult = cg.diff(fa, fb)
+    assert(d.only_a.len() == 1 && d.only_a[0].start == 3 && d.only_a[0].len == 2)
+    assert(d.only_b.len() == 1 && d.only_b[0].start == 5 && d.only_b[0].len == 4)
+    assert(!cg.frontier_dominates(fa, fb))
+    assert(!cg.frontier_dominates(fb, fa))
+    assert(cg.frontier_dominates(fa, p_base))
+    assert(cg.frontier_dominates(fb, p_base))
+    let p_merge: [u32; 2] = [4, 8]
+    let vm: u32 = match cg.add_span(a, 5, 1, p_merge) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    assert(vm == 9)
+    let fm: [u32; 1] = [9]
+    assert(cg.frontier_dominates(fm, fa))
+    assert(cg.frontier_dominates(fm, fb))
+    assert(cg.frontier_dominates(fm, p_merge))
+    let dm: DiffResult = cg.diff(fa, fm)
+    assert(dm.only_a.len() == 0)
+    assert(dm.only_b.len() == 1 && dm.only_b[0].start == 5 && dm.only_b[0].len == 5)
+}
+test "empty_doc_codec_and_error_bounds" {
+    let d: Doc = Doc.new()
+    let a: u32 = d.get_or_create_agent("solo")
+    let snap: Vec<u8> = d.encode()
+    let d2: Doc = Doc.new()
+    assert(d2.merge_bytes(snap.view_of()) is .Ok(()))
+    assert(d2.len_chars() == 0 && d2.oplog_len() == 0)
+    assert(d.insert(a, 1, "x") is .Err(.InvalidPosition))
+    assert(d.delete(a, 0, 1) is .Err(.InvalidPosition))
+    assert(d.insert(99, 0, "x") is .Err(.InvalidAgent))
+    assert(d.insert_bytes(a, 0, [0xffu8], 0, 1) is .Err(.InvalidUtf8))
+    assert(d.insert_bytes(a, 0, [0xc3u8, 0x28u8], 0, 2) is .Err(.InvalidUtf8))
+    assert(d.checkout_at([0]) is .Err(.InvalidParent))
+    assert(d.encode_since([0]) is .Err(.InvalidParent))
+}

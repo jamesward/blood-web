@@ -1,0 +1,37 @@
+/// The server half of the one-way stream.
+namespace samples.server.live
+
+// docs:start server
+priv const LIVE: u32 = 1
+priv const JOIN: u32 = 2
+
+pub layer Queue: http.Exchange needs { http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_stream(.Get, "/live/queue", LIVE)?
+        b.add(.Post, "/queue", JOIN)?
+    }
+
+    fn handle(
+        meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody,
+    ) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(r) { return .Reply(r) }
+        if req.route_id() == LIVE {
+            return web.http.sse_subscribe(meta.conn_id, "queue") //!hl
+        }
+        let _ = http.SseHub.publish("queue", http.SseFrame.data("12")) //!hl
+        .Reply(http.Response.status(204))
+    }
+
+    fn on_close(meta: http.RequestMeta, _why: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+// docs:end server
+
+test "joining the queue is announced" {
+    provide { std.sys.Random.Live, http.SseHub.Memory(.{}), Queue } {
+        let res = http.call_exchange(http.TestReq.post("/queue"))
+        assert res.status == 204
+        assert http.SseHub.subscriber_count("queue") == 0
+    }
+}

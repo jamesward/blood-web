@@ -1,0 +1,186 @@
+/* The three live demos. Sizes marked "same in Blood" are also constants in the demo's code. */
+.demo + .demo { margin-top: 112px; }
+.demo__head { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 12px 48px; align-items: end; margin-bottom: 24px; }
+.demo__head h3 { font-size: 28px; line-height: 34px; letter-spacing: -0.016em; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; grid-row: 2; }
+.chips li { padding: 3px 10px; border-radius: 7px; background: color-mix(in oklab, var(--brand) 16%, transparent); color: var(--red); font-size: 13px; line-height: 20px; font-weight: 500; }
+.try { grid-column: 2; grid-row: 1 / span 2; align-self: end; color: var(--quiet); }
+.try strong { display: block; font-size: 13px; line-height: 20px; color: var(--ink); }
+.stage { padding: 28px; border-radius: 20px; background: var(--raised); box-shadow: var(--edge); }
+.demo__note { max-width: 90ch; padding: 16px 28px 0; font-size: 13px; line-height: 20px; color: var(--faint); }
+
+/* A thousand elements. */
+.patch { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 28px 48px; }
+.rows { display: grid; grid-template-columns: repeat(40, 1fr); cursor: crosshair; touch-action: pan-y; user-select: none; }
+.rows i { aspect-ratio: 1; margin: 1px; border-radius: 2px; background: var(--t2); }
+.rows i:hover { background: var(--t3); }
+.rows .is-done { background: linear-gradient(160deg, var(--brand-hi), var(--brand)); }
+.patch__board .row { padding-top: 20px; }
+.patch__read { display: grid; grid-template-rows: auto auto 1fr auto; min-width: 0; font-variant-numeric: tabular-nums; }
+.patch__n { font-size: 20px; line-height: 28px; letter-spacing: -0.012em; }
+.patch__n strong { display: block; font-size: 72px; line-height: 72px; letter-spacing: -0.03em; }
+.patch__say { padding-top: 8px; color: var(--quiet); }
+.ops { align-self: end; margin-top: 24px; font-size: 13px; line-height: 20px; }
+.ops__row { display: grid; grid-template-columns: 118px minmax(0, 1fr); gap: 12px; padding-block: 7px; box-shadow: inset 0 1px var(--line); font-family: var(--mono); }
+.ops__name { color: var(--red); }
+.ops__args { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--quiet); }
+.ops__more { padding-block: 7px; box-shadow: inset 0 1px var(--line); color: var(--faint); }
+.patch summary { justify-self: start; width: fit-content; padding-block: 8px; font-size: 13px; line-height: 20px; color: var(--faint); cursor: pointer; }
+.patch summary:hover { color: var(--ink); }
+.dump { font: 13px/20px var(--mono); color: var(--faint); overflow-wrap: anywhere; }
+.b-c { color: var(--red); }
+.b-n { color: var(--hue-type); }
+.b-r { color: var(--hue-num); }
+.b-u { color: var(--quiet); }
+.b-t { color: var(--hue-str); }
+
+/* Two people and a server. The browsers are raised windows, and the server is a ledger set into the
+   page. Solid means the server has it, and dashed means it doesn't yet. */
+.lab { display: grid; gap: 28px; }
+.is-ana { --who: var(--ana); --on: oklch(0.985 0 0); }
+.is-ben { --who: var(--ben); --on: oklch(0.2 0.03 60); }
+.story { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 20px 32px; align-items: center; }
+.story__say { min-height: 52px; }
+.story h4 { font-size: 20px; line-height: 28px; letter-spacing: -0.012em; }
+.story p { color: var(--quiet); }
+.story__go { display: flex; gap: 4px; }
+.story__go .btn { height: 40px; }
+.story__next { min-width: 196px; font-variant-numeric: tabular-nums; }
+.story__next[aria-disabled] { background: var(--t2); box-shadow: inset 0 0 0 1px var(--t1); color: var(--quiet); cursor: default; }
+.story__track { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.story__track i { position: relative; height: 3px; border-radius: 2px; background: var(--t1); overflow: hidden; }
+.story__track .is-now { background: var(--t3); }
+.story__track i::before { content: ""; position: absolute; inset: 0; background: var(--quiet); transform: translateX(-101%); transition: transform var(--move); }
+.story__track .is-done::before { transform: none; }
+
+.lab__map { display: grid; grid-template-columns: minmax(0, 300px) minmax(112px, 1fr) minmax(0, 244px) minmax(112px, 1fr) minmax(0, 300px); }
+.node { min-width: 0; padding: 16px; border-radius: 16px; background: color-mix(in oklab, var(--lifted) 48%, var(--raised)); box-shadow: var(--edge), 0 16px 28px -18px var(--shade); transition: background-color var(--fade), box-shadow var(--fade); }
+.node.is-offline { background: transparent; box-shadow: inset 0 0 0 1px var(--t3), 0 0 0 0 transparent; }
+.node.node--server { background: var(--well); box-shadow: inset 0 0 0 1px var(--line), inset 0 2px 5px var(--shade); }
+.node__head { display: flex; align-items: center; gap: 8px; height: 24px; margin-bottom: 16px; font-size: 13px; }
+.node__head h4 { font-size: 16px; line-height: 24px; letter-spacing: -0.008em; white-space: nowrap; }
+.node__icon { width: 20px; height: 20px; fill: none; stroke: var(--quiet); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.node__role { margin-left: auto; color: var(--faint); white-space: nowrap; }
+.face { flex: none; width: 24px; height: 24px; border-radius: 50%; background: var(--who); color: var(--on); line-height: 24px; font-weight: 600; text-align: center; }
+.switch { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 13px; line-height: 24px; color: var(--quiet); }
+.switch::after { content: ""; width: 34px; height: 20px; border-radius: 10px; background: radial-gradient(circle, oklch(0.985 0 0) 7.5px, transparent 8px) 0 0 / 20px 20px no-repeat var(--t3); transition: background-position 0.16s, background-color 0.16s; }
+.switch[aria-checked="true"]::after { background-position: 14px 0; background-color: var(--live); }
+
+.seats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.seat { display: grid; align-content: space-between; height: 64px; padding: 6px 9px; border: 1.5px solid transparent; border-radius: 10px; background: var(--t1); font-size: 13px; line-height: 20px; text-align: left; font-variant-numeric: tabular-nums; transition: background-color 160ms, border-color 160ms, color 160ms; }
+.seat:hover:where(:not(:disabled)) { background: var(--t3); }
+.seat:is(.is-ana, .is-ben):hover:not(:disabled) { filter: brightness(1.12); }
+.seat__n { color: var(--faint); }
+.seat__who { font-weight: 600; }
+.seat:is(.is-ana, .is-ben):not(.is-waiting), .truth :is(.is-ana, .is-ben) { background: var(--who); color: var(--on); }
+.seat:is(.is-ana, .is-ben) .seat__n { color: inherit; }
+.seat.is-waiting { border: 1.5px dashed var(--who); background: color-mix(in oklab, var(--who) 16%, transparent); }
+/* A booking that gave way. The ring fades, or stays when motion is off. */
+.seat.is-lost { box-shadow: 0 0 0 3px var(--name); animation: gone 900ms 500ms ease-in forwards; }
+@keyframes gone { to { box-shadow: 0 0 0 3px transparent; } }
+.tray { display: flex; align-items: center; gap: 8px; width: fit-content; max-width: 100%; height: 30px; margin-top: 14px; border: 1.5px dashed transparent; border-radius: 8px; font-size: 13px; line-height: 20px; color: var(--quiet); white-space: nowrap; }
+.tray::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--t3); }
+.tray.is-ok::before { background: var(--live); }
+.tray.is-no { color: var(--red); }
+.tray.is-no::before { background: var(--name); }
+.tray.is-full { padding-inline: 10px; border-color: var(--who); background: color-mix(in oklab, var(--who) 16%, transparent); color: var(--ink); }
+.tray.is-full::before { display: none; }
+
+.truth { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; font-size: 13px; line-height: 28px; font-variant-numeric: tabular-nums; }
+.truth span { border-radius: 6px; background: var(--t1); color: var(--faint); text-align: center; transition: background-color 160ms, color 160ms; }
+.truth :is(.is-ana, .is-ben) { font-weight: 600; }
+.log { position: relative; height: 112px; margin-top: 14px; overflow: hidden; font-size: 13px; line-height: 28px; }
+.log li { position: absolute; inset: 0 0 auto; display: flex; gap: 10px; color: var(--quiet); white-space: nowrap; transform: translateY(calc(var(--i) * 28px)); transition: transform var(--move); }
+.log li:first-child { color: var(--ink); }
+.log li.is-no { color: var(--red); }
+.log__n { flex: none; min-width: 16px; color: var(--faint); text-align: right; font-variant-numeric: tabular-nums; }
+.log .is-no .log__n { color: inherit; }
+.is-begun .log li { @starting-style { transform: translateY(-28px); } }
+
+/* A cable is two solid halves. Cutting it pulls them apart and leaves a dashed line. */
+.wire { display: grid; align-items: center; }
+.wire__in { position: relative; height: 32px; }
+.wire__in::before, .wire__cable { content: ""; position: absolute; inset: 15px 0 auto; height: 2px; }
+.wire__in::before { background: repeating-linear-gradient(90deg, var(--t3) 0 4px, transparent 4px 9px); opacity: 0; transition: opacity 160ms; }
+.is-cut .wire__in::before { opacity: 1; }
+.wire__cable::before, .wire__cable::after { content: ""; position: absolute; inset: 0 50% 0 0; background: color-mix(in oklab, var(--live) 72%, var(--raised)); transform-origin: 0; transition: transform var(--move), background-color var(--fade); }
+.wire__cable::after { inset: 0 0 0 50%; transform-origin: 100%; }
+.is-cut .wire__cable::before, .is-cut .wire__cable::after { background: var(--faint); transform: scaleX(0.16); }
+.wire__lane { position: absolute; inset: 0; overflow: hidden; }
+.packet { position: absolute; inset: 0; }
+.packet__box { position: absolute; left: 0; top: 3px; translate: -100%; }
+.packet--left .packet__box { left: auto; right: 0; translate: 100%; }
+.pill, .wire__off { display: block; padding-inline: 9px; border-radius: 13px; font-size: 13px; line-height: 26px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.pill { background: var(--who); color: var(--on); }
+.pill.is-yes { background: var(--green); color: var(--base); }
+.pill.is-no { background: var(--brand); color: oklch(0.985 0 0); }
+.wire__off { position: absolute; left: 50%; top: 3px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--t3); color: var(--quiet); opacity: 0; translate: -50%; transform: scale(0.9); transition: opacity 160ms, transform var(--move); }
+.is-cut .wire__off { opacity: 1; transform: none; }
+
+/* A puck on a spring. */
+.throw { display: grid; }
+.throw__bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; }
+.throw__code { color: var(--quiet); font-variant-numeric: tabular-nums; }
+.rail { position: relative; }
+.rail__btn { position: relative; }
+.rail__btn[aria-pressed="true"] { color: var(--ink); }
+.rail__pill { position: absolute; left: 0; top: 3px; bottom: 3px; width: 0; border-radius: 6px; }
+.rail:not(.is-live) .rail__pill { display: none; }
+/* The lines are where a flight starts and where it ends. 81.25% down is the first, same in Blood. */
+.plot { position: relative; height: 240px; margin-block: 20px 12px; overflow: hidden; }
+.plot__svg { position: absolute; inset: 0 8px; width: calc(100% - 16px); height: 100%; overflow: visible; }
+.plot__rule { stroke: var(--line); stroke-dasharray: 3 5; vector-effect: non-scaling-stroke; }
+.plot__curve { fill: none; stroke: var(--name); stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.plot__carrier { position: absolute; inset: 0 8px; pointer-events: none; }
+.plot__head { position: absolute; left: 0; top: 81.25%; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: var(--ink); box-shadow: 0 0 0 4px var(--raised); }
+/* 88px tall with a 64px puck and 12px around it. The rail goes on for 0.24 of a run past each stop,
+   so a bouncy puck has room to swing. All of it is the same in Blood. */
+.track { --run: calc((100% - 88px) / 1.48); position: relative; height: 88px; border-radius: 28px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line), inset 0 2px 6px oklch(0 0 0 / 0.28); touch-action: pan-y; user-select: none; cursor: grab; }
+.track:active { cursor: grabbing; }
+.track > * { position: absolute; top: 12px; left: calc(12px + var(--run) * 0.24); height: 64px; pointer-events: none; }
+.track__stop { width: 64px; border-radius: 16px; background: radial-gradient(circle, var(--t3) 3px, transparent 3.5px); box-shadow: inset 0 0 0 1px var(--line); }
+.track__stop + .track__stop { left: calc(12px + var(--run) * 1.24); }
+.track__run { width: var(--run); }
+.track__puck { display: block; width: 64px; height: 64px; border-radius: 16px; background: radial-gradient(120% 90% at 50% 0%, oklch(0.68 0.19 30), var(--brand) 62%, oklch(0.46 0.18 22)); box-shadow: inset 0 1px 0 oklch(1 0 0 / 0.35), inset 0 -2px 4px oklch(0 0 0 / 0.18), 0 1px 2px oklch(0 0 0 / 0.4), 0 10px 22px -8px oklch(0.4 0.17 24 / 0.7); }
+
+@media (min-width: 1001px) and (max-width: 1120px) {
+  .node__head .wide { display: none; }
+}
+@media (max-width: 1000px) {
+  .patch { grid-template-columns: minmax(0, 1fr); }
+  .story__say { min-height: 76px; }
+  /* The browsers stand side by side over the server. Each cable turns to point down at it, and the
+     words on it turn back. */
+  .lab__map { grid-template: "a b" auto "c d" 104px "s s" auto / minmax(0, 1fr) minmax(0, 1fr); column-gap: 16px; }
+  .node--a { grid-area: a; }
+  .node--b { grid-area: b; }
+  .node--server { grid-area: s; }
+  .wire { position: relative; grid-area: c; --turn: 90deg; }
+  .wire--b { grid-area: d; --turn: -90deg; }
+  .wire__in { position: absolute; left: calc(50% - 52px); top: -8px; width: 104px; height: 120px; rotate: var(--turn); }
+  .wire__in::before, .wire__cable { top: 59px; }
+  .packet__box { top: 47px; width: 26px; }
+  .pill { width: max-content; translate: calc(13px - 50%); rotate: calc(var(--turn) * -1); }
+  .wire__off { top: 47px; rotate: calc(var(--turn) * -1); }
+}
+@media (max-width: 720px) {
+  .demo + .demo { margin-top: 80px; }
+  .demo__head { grid-template-columns: minmax(0, 1fr); }
+  .demo__head h3 { font-size: 24px; line-height: 30px; }
+  .chips, .try { grid-column: 1; grid-row: auto; }
+  .stage { padding: 16px; }
+  .demo__note { padding-inline: 16px; }
+  .patch__n strong { font-size: 52px; line-height: 56px; }
+  .story { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .story__next { flex: 1; }
+  .lab__map { column-gap: 8px; }
+  .node { padding: 12px; }
+  .node:not(.node--server) .node__head .wide { display: none; }
+  .node:not(.node--server) .switch { font-size: 0; gap: 0; }
+  .seats { gap: 6px; }
+  .seat { height: 56px; padding: 3px 6px; }
+  .tray { height: auto; min-height: 46px; white-space: normal; }
+}
+@media (max-width: 380px) {
+  .story__say { min-height: 100px; }
+}

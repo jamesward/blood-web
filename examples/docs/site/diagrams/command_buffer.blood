@@ -1,0 +1,164 @@
+/// How it works: six changes to the page, carried over one by one or all at once.
+namespace docs.site
+
+/// The same six changes, named by the DOM and by blood-web's list.
+priv const CHANGES: [(str, str); 6] = [
+    ("createElement", "create_el"),
+    ("setAttribute", "set_attr"),
+    ("createTextNode", "create_text"),
+    ("appendChild", "append"),
+    ("appendChild", "append"),
+    ("textContent", "set_text"),
+]
+
+/// Adding a task to a list. The new row shows up with the fifth change and the count with the last.
+priv const ROW: i64 = 4
+priv const COUNT: i64 = 5
+
+priv const CROSS_REWIND: i64 = 900
+
+/// A call runs into the boundary, and then it has to set off again from there.
+priv fn call(i: i64) -> (web.docs.diagram.Send, web.docs.diagram.Send) {
+    let reaches = web.docs.diagram.Send { at: 1_400 + i * 420, gather: 200, flight: 160 }
+    (reaches, web.docs.diagram.Send { at: reaches.lands(), gather: 160, flight: 160 })
+}
+
+/// When each change is in the buffer, and the one trip it takes.
+priv fn listed_at(i: i64) -> i64 { 5_000 + i * 110 }
+priv const BATCH: web.docs.diagram.Send = web.docs.diagram.Send { at: 5_800, flight: 560 }
+
+/// One half of the comparison. Both have the same columns, so all that differs is what crosses the
+/// line between WebAssembly and JavaScript.
+pub struct Half { panel: web.docs.diagram.Box, wasm: web.docs.diagram.Box, line: i64, page: web.docs.diagram.Box }
+
+priv fn half(panel: web.docs.diagram.Box) -> Half {
+    let wasm = web.docs.diagram.Box { x: panel.x + 12, y: panel.y + 84, w: 116, h: 140 }
+    let page = web.docs.diagram.Box { x: panel.right() - 106, y: wasm.y, w: 94, h: wasm.h }
+    Half { panel, wasm, line: (wasm.right() + page.x) / 2, page }
+}
+
+priv fn command_buffer(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("command-buffer", 10_000)
+    web.docs.diagram.stage(mut f, 238, 490, mut v) { wide, f, v =>
+        let w: i64 = if wide { 336 } else { 324 }
+        by_calls(mut f, half(web.docs.diagram.Box { x: 0, y: 0, w, h: 238 }), mut v)
+        by_batch(mut f, half(if wide { web.docs.diagram.Box { x: 358, y: 0, w, h: 238 } } else { web.docs.diagram.Box { x: 0, y: 252, w, h: 238 } }), mut v)
+    }
+    f
+}
+
+priv fn by_calls(mut f: web.docs.diagram.Film, h: Half, mut v: web.View<()>) {
+    web.docs.diagram.card(mut f, "sunk", h.panel, web.docs.diagram.PANEL, mut v)
+    heading(h, false, "Typical", "One call per change", mut v)
+    let counts: Vec<(i64, str)> = [(CROSS_REWIND + 200, crossings(0))]
+    for i in 0i64..6 { counts.push((call(i).0.lands(), crossings(i + 1))) }
+    tally(mut f, h, false, crossings(6), counts, mut v)
+    task_page(mut f, h.page, (call(ROW).1.lands(), call(COUNT).1.lands()), mut v)
+
+    v.cls("g", "rough") { v =>
+        for i in 0i64..6 {
+            let row = web.docs.diagram.Box { x: h.wasm.x, y: h.wasm.y + i * 24, w: h.wasm.w, h: 20 }
+            let (reaches, crosses) = call(i)
+            let (way, gap) = across(h, row.cy())
+            let (first, second) = ([way[0], gap], [gap, way[1]])
+            v.tag("g") { v =>
+                f.play([waits(reaches.at)], mut v)
+                web.docs.diagram.card(mut f, "call", row, web.docs.diagram.CONTROL, mut v)
+                web.docs.diagram.say("mono small soft", row.x + 9, row.cy() + 4, CHANGES[i.to_u64()].0, mut v)
+                web.docs.diagram.wire(way, mut v)
+                web.docs.diagram.plug(mut f, way, mut v)
+                web.docs.diagram.crossing(mut f, reaches, first, gap, mut v)
+            }
+            web.docs.diagram.signal(mut f, [reaches], first, mut v, .No, .No)
+            web.docs.diagram.signal(mut f, [crosses], second, mut v, .No, .No)
+        }
+    }
+}
+
+priv fn by_batch(mut f: web.docs.diagram.Film, h: Half, mut v: web.View<()>) {
+    let packet = h.wasm
+    let (way, gap) = across(h, packet.cy())
+    web.docs.diagram.hero(mut f, h.panel, web.docs.diagram.PANEL, mut v)
+    heading(h, true, "blood-web", "One batch per update", mut v)
+    tally(mut f, h, true, crossings(1), [
+        (CROSS_REWIND + 200, crossings(0)), (web.docs.diagram.passes(BATCH, way, gap), crossings(1)),
+    ], mut v)
+    task_page(mut f, h.page, (BATCH.lands(), BATCH.lands()), mut v)
+
+    web.docs.diagram.hero(mut f, packet, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.top_bar(packet, 9, "Buffer", mut v)
+    let counts: Vec<(i64, str)> = [(CROSS_REWIND + 200, "0 ops")]
+    for i in 0i64..6 { counts.push((listed_at(i), if i == 0 { "1 op" } else { "${i + 1} ops" })) }
+    web.docs.diagram.reads(mut f, "end", "small number", web.docs.diagram.Spot { x: packet.right() - 9, y: packet.y + 13 }, "6 ops", counts, mut v)
+    for i in 0i64..6 {
+        let top = packet.y + web.docs.diagram.TOP_BAR + 1 + i * 20
+        if i > 0 { web.docs.diagram.fill("seam", web.docs.diagram.Box { x: packet.x + 1, y: top, w: packet.w - 2, h: 1 }, 0, mut v) }
+        v.tag("g") { v =>
+            f.play([web.docs.diagram.returns(CROSS_REWIND, listed_at(i))], mut v)
+            web.docs.diagram.say("mono small", packet.x + 9, top + 14, CHANGES[i.to_u64()].1, mut v)
+        }
+    }
+
+    v.cls("g", "smooth") { v =>
+        v.tag("g") { v =>
+            f.play([waits(BATCH.at)], mut v)
+            web.docs.diagram.wire(way, mut v)
+            web.docs.diagram.plug(mut f, way, mut v)
+            web.docs.diagram.crossing(mut f, BATCH, way, gap, mut v)
+        }
+        web.docs.diagram.signal(mut f, [BATCH], way, mut v)
+    }
+}
+
+/// The way from WebAssembly to the page at height `y`, and where it crosses the line.
+priv fn across(h: Half, y: i64) -> ([web.docs.diagram.Spot; 2], web.docs.diagram.Spot) {
+    ([web.docs.diagram.Spot { x: h.wasm.right(), y }, web.docs.diagram.Spot { x: h.page.x, y }], web.docs.diagram.Spot { x: h.line, y })
+}
+
+/// Dim from the rewind until its turn comes.
+priv fn waits(turn: i64) -> web.docs.diagram.Track {
+    web.docs.diagram.track("opacity", "1", [web.docs.diagram.go(CROSS_REWIND, 320, "0.3", .Exit), web.docs.diagram.go(turn, 160, "1", .Enter)])
+}
+
+priv fn crossings(n: i64) -> str { if n == 1 { "1 crossing" } else { "${n} crossings" } }
+
+/// What everyone should see first: which of the two it is, and how often it crosses the line.
+priv fn heading(h: Half, good: bool, kind: str, title: str, mut v: web.View<()>) {
+    let (x, y) = (h.panel.x + 12, h.panel.y)
+    web.docs.diagram.verdict(good, web.docs.diagram.Spot { x: x + 4, y: y + 19 }, mut v)
+    web.docs.diagram.say(if good { "eyebrow good" } else { "eyebrow bad" }, x + 15, y + 23, kind, mut v)
+    web.docs.diagram.say("head", x, y + 42, title, mut v)
+    web.docs.diagram.fill("rule", web.docs.diagram.Box { x: h.panel.x + 1, y: y + 55, w: h.panel.w - 2, h: 1 }, 0, mut v)
+    web.docs.diagram.boundary(web.docs.diagram.Spot { x: h.line, y: y + 62 }, web.docs.diagram.Spot { x: h.line, y: h.panel.bottom() - 8 }, mut v)
+    web.docs.diagram.end("eyebrow", h.line - 8, y + 74, "Wasm", mut v)
+    web.docs.diagram.say("eyebrow", h.line + 9, y + 74, "JS", mut v)
+}
+
+priv fn tally(mut f: web.docs.diagram.Film, h: Half, good: bool, rest: str, counts: [(i64, str)], mut v: web.View<()>) {
+    let b = web.docs.diagram.Box { x: h.page.x, y: h.panel.y + 17, w: h.page.w, h: 22 }
+    web.docs.diagram.frame(if good { "badge good" } else { "badge bad" }, b, web.docs.diagram.CONTROL, mut v)
+    web.docs.diagram.reads(mut f, "middle", if good { "small number good" } else { "small number bad" },
+        web.docs.diagram.Spot { x: b.cx(), y: b.cy() + 4 }, rest, counts, mut v)
+}
+
+/// A short list that gains a row, and then its count goes up.
+priv fn task_page(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, changes: (i64, i64), mut v: web.View<()>) {
+    let (row, count) = changes
+    web.docs.diagram.card(mut f, "window", b, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.top_bar(b, 12, "Tasks", mut v)
+    for (i, name) in [(0i64, "Bread"), (1, "Eggs"), (2, "Milk")] {
+        let y = b.y + 41 + i * 22
+        let is_new = i == 2
+        let shown: Vec<web.docs.diagram.Track> = if is_new { [web.docs.diagram.returns(CROSS_REWIND, row)] } else { [] }
+        v.tag("g") { v =>
+            f.play(shown, mut v)
+            if is_new { web.docs.diagram.fill("fresh", web.docs.diagram.Box { x: b.x + 6, y: y - 14, w: b.w - 12, h: 20 }, web.docs.diagram.CONTROL, mut v) }
+            web.docs.diagram.task_box(web.docs.diagram.Spot { x: b.x + 12, y: y - 9 }, false, mut v)
+            web.docs.diagram.say("small", b.x + 31, y, name, mut v)
+        }
+    }
+    web.docs.diagram.fill("rule", web.docs.diagram.Box { x: b.x + 12, y: b.y + 102, w: b.w - 24, h: 1 }, 0, mut v)
+    web.docs.diagram.reads(mut f, "start", "small quiet number", web.docs.diagram.Spot { x: b.x + 12, y: b.y + 123 }, "3 left", [
+        (CROSS_REWIND + 200, "2 left"), (count, "3 left"),
+    ], mut v)
+}

@@ -1,0 +1,697 @@
+/// W3C WebAuthn Level 2/3 (passkey) error types, Relying Party config, ceremony options,
+/// and Level 3 JSON wire structs.
+///
+/// Callers supply 32..=64 bytes of CSPRNG entropy (e.g. from `std.sys.Random`) and provide
+/// a `crypto.Crypto` layer (such as `crypto.awslc.Live` for ES256/ES384/RS256/EdDSA) at
+/// the application boundary. `RegistrationOptions` and `AuthenticationOptions` serialize
+/// directly to WebAuthn Level 3 `PublicKeyCredentialCreationOptionsJSON` and
+/// `PublicKeyCredentialRequestOptionsJSON` via `std.json.encode`.
+namespace web.auth
+
+priv const MAX_TIMEOUT_MS: u64 = 3_600_000u64
+priv const MAX_TRANSPORTS: u64 = 16u64
+priv const MAX_TRANSPORT_LEN: u64 = 64u64
+priv const MAX_HOSTNAME_LEN: u64 = 253u64
+priv const MAX_HOSTNAME_LABEL_LEN: u64 = 63u64
+priv const MAX_IPV6_LITERAL_LEN: u64 = 45u64
+priv const MAX_PORT: u64 = 65_535u64
+priv const PUBLIC_KEY_TYPE: str = "public-key"
+
+/// WebAuthn ceremony and verification failure.
+@derive(Eq, Show)
+pub enum WebAuthnError {
+    InvalidRelyingParty
+    InvalidUser
+    InvalidOptions
+    InvalidEncoding
+    InputTooLarge
+    InvalidCredentialType
+    CredentialIdMismatch
+    InvalidClientData
+    InvalidClientDataType
+    InvalidChallenge
+    ChallengeMismatch
+    ChallengeExpired
+    ChallengeNotFound
+    OriginMismatch
+    CrossOriginRejected
+    UnsupportedTokenBinding
+    InvalidAttestationObject
+    InvalidAttestationStatement
+    UnsupportedAttestationFormat
+    InvalidAuthData
+    RpIdMismatch
+    UserNotPresent
+    UserNotVerified
+    InvalidBackupFlags
+    BackupEligibilityChanged
+    MissingAttestedCredentialData
+    UnexpectedAttestedCredentialData
+    InvalidPublicKey
+    UnsupportedAlgorithm
+    AlgorithmNotAllowed
+    InvalidSignature
+    SignatureMismatch
+    SignCountRegressed
+    CredentialNotAllowed
+    CredentialNotFound
+    DuplicateCredential
+    UserHandleMismatch
+    CryptoFailed
+    StoreFailed(str)
+}
+
+/// HTTP status code corresponding to `e`.
+pub fn WebAuthnError.http_status(e: WebAuthnError) -> u16 {
+    match e {
+        .InvalidRelyingParty | .InvalidUser | .InvalidOptions | .InvalidEncoding
+        | .InputTooLarge | .InvalidCredentialType | .CredentialIdMismatch
+        | .InvalidClientData | .InvalidClientDataType | .InvalidChallenge
+        | .UnsupportedTokenBinding | .InvalidAttestationObject
+        | .InvalidAttestationStatement | .UnsupportedAttestationFormat
+        | .InvalidAuthData | .InvalidBackupFlags | .MissingAttestedCredentialData
+        | .UnexpectedAttestedCredentialData | .InvalidPublicKey
+        | .UnsupportedAlgorithm | .AlgorithmNotAllowed | .InvalidSignature => 400u16,
+        .ChallengeMismatch | .ChallengeExpired | .ChallengeNotFound
+        | .SignatureMismatch | .CredentialNotFound | .UserHandleMismatch
+        | .UserNotPresent | .UserNotVerified => 401u16,
+        .OriginMismatch | .CrossOriginRejected | .RpIdMismatch
+        | .BackupEligibilityChanged | .SignCountRegressed | .CredentialNotAllowed => 403u16,
+        .DuplicateCredential => 409u16,
+        .CryptoFailed | .StoreFailed(_) => 500u16,
+    }
+}
+
+/// Stable machine-readable error code corresponding to `e`.
+pub fn WebAuthnError.code(e: WebAuthnError) -> str {
+    match e {
+        .InvalidRelyingParty => "invalid_relying_party",
+        .InvalidUser => "invalid_user",
+        .InvalidOptions => "invalid_options",
+        .InvalidEncoding => "invalid_encoding",
+        .InputTooLarge => "input_too_large",
+        .InvalidCredentialType => "invalid_credential_type",
+        .CredentialIdMismatch => "credential_id_mismatch",
+        .InvalidClientData => "invalid_client_data",
+        .InvalidClientDataType => "invalid_client_data_type",
+        .InvalidChallenge => "invalid_challenge",
+        .ChallengeMismatch => "challenge_mismatch",
+        .ChallengeExpired => "challenge_expired",
+        .ChallengeNotFound => "challenge_not_found",
+        .OriginMismatch => "origin_mismatch",
+        .CrossOriginRejected => "cross_origin_rejected",
+        .UnsupportedTokenBinding => "unsupported_token_binding",
+        .InvalidAttestationObject => "invalid_attestation_object",
+        .InvalidAttestationStatement => "invalid_attestation_statement",
+        .UnsupportedAttestationFormat => "unsupported_attestation_format",
+        .InvalidAuthData => "invalid_auth_data",
+        .RpIdMismatch => "rp_id_mismatch",
+        .UserNotPresent => "user_not_present",
+        .UserNotVerified => "user_not_verified",
+        .InvalidBackupFlags => "invalid_backup_flags",
+        .BackupEligibilityChanged => "backup_eligibility_changed",
+        .MissingAttestedCredentialData => "missing_attested_credential_data",
+        .UnexpectedAttestedCredentialData => "unexpected_attested_credential_data",
+        .InvalidPublicKey => "invalid_public_key",
+        .UnsupportedAlgorithm => "unsupported_algorithm",
+        .AlgorithmNotAllowed => "algorithm_not_allowed",
+        .InvalidSignature => "invalid_signature",
+        .SignatureMismatch => "signature_mismatch",
+        .SignCountRegressed => "sign_count_regressed",
+        .CredentialNotAllowed => "credential_not_allowed",
+        .CredentialNotFound => "credential_not_found",
+        .DuplicateCredential => "duplicate_credential",
+        .UserHandleMismatch => "user_handle_mismatch",
+        .CryptoFailed => "crypto_failed",
+        .StoreFailed(_) => "store_failed",
+    }
+}
+
+/// Relying Party identity and exact-match allowed origins.
+///
+/// `id` must be equal to or a registrable domain suffix of each origin's host (enforced by
+/// browsers; callers must configure matching values).
+@derive(Eq, Show)
+pub struct RelyingParty {
+    pub id: str
+    pub name: str
+    pub origins: Vec<str>
+}
+
+priv fn has_ws_or_ctrl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_hostname(host: str) -> bool {
+    if host.is_empty() || host.len() > MAX_HOSTNAME_LEN {
+        return false
+    }
+    let label_len: u64 = 0u64
+    let prev_hyphen = false
+    for i in 0u64..host.len() {
+        let b = host.byte(i)
+        if b == '.' {
+            if label_len == 0u64 || label_len > MAX_HOSTNAME_LABEL_LEN || prev_hyphen {
+                return false
+            }
+            label_len = 0u64
+            prev_hyphen = false
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            label_len += 1u64
+            prev_hyphen = false
+        } else if b == '-' {
+            if label_len == 0u64 {
+                return false
+            }
+            label_len += 1u64
+            prev_hyphen = true
+        } else {
+            return false
+        }
+    }
+    label_len > 0u64 && label_len <= MAX_HOSTNAME_LABEL_LEN && !prev_hyphen
+}
+
+priv fn is_valid_ipv6_literal(inner: str) -> bool {
+    if inner.len() < 2u64 || inner.len() > MAX_IPV6_LITERAL_LEN {
+        return false
+    }
+    if inner.byte(0u64) == ':' && inner.byte(1u64) != ':' {
+        return false
+    }
+    let last = inner.len() - 1u64
+    if inner.byte(last) == ':' && inner.byte(last - 1u64) != ':' {
+        return false
+    }
+    let colons: u64 = 0u64
+    let double_colons: u64 = 0u64
+    let group_len: u64 = 0u64
+    let prev_colon = false
+    for i in 0u64..inner.len() {
+        let b = inner.byte(i)
+        if b == ':' {
+            colons += 1u64
+            if prev_colon {
+                double_colons += 1u64
+                if double_colons > 1u64 {
+                    return false
+                }
+            }
+            group_len = 0u64
+            prev_colon = true
+        } else if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') {
+            group_len += 1u64
+            if group_len > 4u64 {
+                return false
+            }
+            prev_colon = false
+        } else {
+            return false
+        }
+    }
+    if double_colons == 0u64 {
+        colons == 7u64
+    } else {
+        colons >= 2u64 && colons <= 7u64
+    }
+}
+
+priv fn is_valid_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5u64 || port.byte(0u64) == '0' {
+        return false
+    }
+    let val: u64 = 0u64
+    for i in 0u64..port.len() {
+        let b = port.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        val = val * 10u64 + (b - '0').to_u64()
+    }
+    val >= 1u64 && val <= MAX_PORT
+}
+
+priv fn is_valid_origin(origin: str) -> bool {
+    if origin.is_empty() || origin.ends_with("/") || has_ws_or_ctrl(origin) {
+        return false
+    }
+    if origin.contains("?") || origin.contains("#") || origin.contains("\\") {
+        return false
+    }
+    let sep = origin.find("://") catch { NotFound {} => return false }
+    if sep == 0u64 { return false }
+    let scheme = origin[0u64..sep]
+    if scheme != "https" && scheme != "http" {
+        return false
+    }
+    let authority = origin[sep + 3u64..origin.len()]
+    if authority.is_empty() || authority.contains("/") || authority.contains("@") {
+        return false
+    }
+    if authority.byte(0u64) == '[' {
+        let close = authority.find("]") catch { NotFound {} => return false }
+        if !is_valid_ipv6_literal(authority[1u64..close]) {
+            return false
+        }
+        if close + 1u64 == authority.len() {
+            return true
+        }
+        if authority.byte(close + 1u64) != ':' {
+            return false
+        }
+        return is_valid_port(authority[close + 2u64..authority.len()])
+    }
+    let colon = authority.find(":") catch {
+        NotFound {} => return is_valid_hostname(authority),
+    }
+    is_valid_hostname(authority[0u64..colon]) && is_valid_port(authority[colon + 1u64..authority.len()])
+}
+
+/// Validates `rp`: lowercase ASCII hostname `id` (`<= 253` bytes, labels `[a-z0-9-]` of
+/// `1..=63` bytes not starting or ending with `-`, no scheme/port/path/userinfo), non-empty
+/// `name`, and non-empty `origins` containing canonical `http(s)://host[:port]` origins
+/// (lowercase hostname/IPv4 or bracketed lowercase IPv6 literal, optional port `1..=65535`,
+/// no userinfo, whitespace, trailing slash, path, query, or fragment).
+///
+/// `rp.id` must be equal to or a registrable domain suffix of each origin's host; browsers
+/// enforce that rule (this function does not bundle the Public Suffix List), so callers must
+/// configure matching values.
+pub fn RelyingParty.validate(rp: RelyingParty) fails { WebAuthnError } {
+    if !is_valid_hostname(rp.id) {
+        fail .InvalidRelyingParty
+    }
+    if rp.name.is_empty() || rp.origins.is_empty() {
+        fail .InvalidRelyingParty
+    }
+    for i in 0u64..rp.origins.len() {
+        if !is_valid_origin(rp.origins[i]) {
+            fail .InvalidRelyingParty
+        }
+    }
+}
+
+/// Returns true iff `origin` is an exact, byte-for-byte match for an entry in `rp.origins`.
+pub fn RelyingParty.matches_origin(rp: RelyingParty, origin: str) -> bool {
+    if origin.is_empty() || origin.ends_with("/") {
+        return false
+    }
+    for i in 0u64..rp.origins.len() {
+        if rp.origins[i] == origin {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes `SHA-256(rp.id)`.
+pub fn RelyingParty.id_hash(rp: RelyingParty) -> [u8; 32] {
+    std.crypto.sha256(rp.id)
+}
+
+/// User identity supplied to `begin_registration`. `id` must be `1..=64` UTF-8 bytes and is
+/// base64url-encoded into the WebAuthn `user.id` handle (and matched against `userHandle`).
+@derive(Eq, Show)
+pub struct PasskeyUser {
+    pub id: str
+    pub name: str
+    pub display_name: str
+}
+
+/// WebAuthn `AuthenticatorAttachment`.
+@derive(Copy, Eq, Show)
+pub enum AuthenticatorAttachment {
+    Platform
+    CrossPlatform
+}
+
+/// Wire string for `AuthenticatorAttachment`.
+pub fn AuthenticatorAttachment.to_wire(a: AuthenticatorAttachment) -> str {
+    match a {
+        .Platform => "platform",
+        .CrossPlatform => "cross-platform",
+    }
+}
+
+/// WebAuthn `ResidentKeyRequirement`.
+@derive(Copy, Eq, Show)
+pub enum ResidentKey {
+    Discouraged
+    Preferred
+    Required
+}
+
+/// Wire string for `ResidentKey`.
+pub fn ResidentKey.to_wire(r: ResidentKey) -> str {
+    match r {
+        .Discouraged => "discouraged",
+        .Preferred => "preferred",
+        .Required => "required",
+    }
+}
+
+/// WebAuthn `UserVerificationRequirement`.
+@derive(Copy, Eq, Show)
+pub enum UserVerification {
+    Discouraged
+    Preferred
+    Required
+}
+
+/// Wire string for `UserVerification`.
+pub fn UserVerification.to_wire(u: UserVerification) -> str {
+    match u {
+        .Discouraged => "discouraged",
+        .Preferred => "preferred",
+        .Required => "required",
+    }
+}
+
+/// WebAuthn `AttestationConveyancePreference`.
+@derive(Copy, Eq, Show)
+pub enum AttestationConveyance {
+    NoAttestation
+    Indirect
+    Direct
+    Enterprise
+}
+
+/// Wire string for `AttestationConveyance`.
+pub fn AttestationConveyance.to_wire(a: AttestationConveyance) -> str {
+    match a {
+        .NoAttestation => "none",
+        .Indirect => "indirect",
+        .Direct => "direct",
+        .Enterprise => "enterprise",
+    }
+}
+
+/// WebAuthn `PublicKeyCredentialRpEntity`.
+@derive(Eq, Show, std.Json)
+pub struct RpEntity {
+    pub id: str
+    pub name: str
+}
+
+/// WebAuthn Level 3 `PublicKeyCredentialUserEntityJSON` (`id` is base64url-encoded).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UserEntity {
+    pub id: str
+    pub name: str
+    pub display_name: str
+}
+
+/// WebAuthn `PublicKeyCredentialParameters`.
+@derive(Eq, Show, std.Json)
+pub struct PubKeyCredParam {
+    @std.Json(rename: "type")
+    pub cred_type: str = "public-key"
+    pub alg: i64
+}
+
+/// WebAuthn Level 3 `PublicKeyCredentialDescriptorJSON`.
+@derive(Eq, Show, std.Json)
+pub struct CredentialDescriptor {
+    @std.Json(rename: "type")
+    pub cred_type: str = "public-key"
+    pub id: str
+    @std.Json(omit_empty)
+    pub transports: Vec<str> = []
+}
+
+/// WebAuthn `AuthenticatorSelectionCriteria`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AuthenticatorSelection {
+    @std.Json(omit_empty)
+    pub authenticator_attachment: Option<str> = .None
+    pub resident_key: str
+    pub require_resident_key: bool
+    pub user_verification: str
+}
+
+/// WebAuthn Level 3 `PublicKeyCredentialCreationOptionsJSON`.
+/// `std.Show` redacts `challenge`; `std.json.encode` emits the wire JSON unchanged.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RegistrationOptions {
+    pub rp: RpEntity
+    pub user: UserEntity
+    pub challenge: str
+    pub pub_key_cred_params: Vec<PubKeyCredParam>
+    pub timeout: u64
+    @std.Json(omit_empty)
+    pub exclude_credentials: Vec<CredentialDescriptor> = []
+    pub authenticator_selection: AuthenticatorSelection
+    pub attestation: str
+}
+
+impl std.Show for RegistrationOptions {
+    fn show(x: Self, mut s: str) {
+        s.push("RegistrationOptions { rp: ")
+        std.Show.show(x.rp, mut s)
+        s.push(", user: ")
+        std.Show.show(x.user, mut s)
+        s.push(", challenge: \"<redacted>\", timeout: ")
+        std.Show.show(x.timeout, mut s)
+        s.push(", attestation: ")
+        std.Show.show(x.attestation, mut s)
+        s.push(" }")
+    }
+}
+
+/// WebAuthn Level 3 `PublicKeyCredentialRequestOptionsJSON`.
+/// `std.Show` redacts `challenge`; `std.json.encode` emits the wire JSON unchanged.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AuthenticationOptions {
+    pub challenge: str
+    pub timeout: u64
+    pub rp_id: str
+    @std.Json(omit_empty)
+    pub allow_credentials: Vec<CredentialDescriptor> = []
+    pub user_verification: str
+}
+
+impl std.Show for AuthenticationOptions {
+    fn show(x: Self, mut s: str) {
+        s.push("AuthenticationOptions { challenge: \"<redacted>\", timeout: ")
+        std.Show.show(x.timeout, mut s)
+        s.push(", rp_id: ")
+        std.Show.show(x.rp_id, mut s)
+        s.push(", user_verification: ")
+        std.Show.show(x.user_verification, mut s)
+        s.push(" }")
+    }
+}
+
+/// Options for `begin_registration`.
+@derive(Eq, Show)
+pub struct BeginRegistrationOptions {
+    /// Allowed algorithms in preference order; `.None` uses `default_cose_algorithms()`.
+    pub algorithms: Option<Vec<CoseAlg>> = .None
+    pub timeout_ms: u64 = 300_000u64
+    pub exclude_credentials: Vec<CredentialDescriptor> = []
+    pub authenticator_attachment: Option<AuthenticatorAttachment> = .None
+    pub resident_key: ResidentKey = .Preferred
+    pub user_verification: UserVerification = .Preferred
+    pub attestation: AttestationConveyance = .NoAttestation
+}
+
+/// Options for `begin_authentication`.
+@derive(Eq, Show)
+pub struct BeginAuthenticationOptions {
+    /// Optional user ID to bind the stored challenge to (omit for discoverable login).
+    pub user_id: Option<str> = .None
+    pub timeout_ms: u64 = 300_000u64
+    /// Leave empty for discoverable / passkey-autofill authentication.
+    pub allow_credentials: Vec<CredentialDescriptor> = []
+    pub user_verification: UserVerification = .Preferred
+}
+
+/// Options for `verify_registration` and `finish_registration`.
+@derive(Eq, Show)
+pub struct VerifyRegistrationOptions {
+    /// Allowed COSE algorithms; `.None` uses `default_cose_algorithms()`. Also intersected
+    /// with the challenge's begin-time `algorithms` when non-empty.
+    pub allowed_algorithms: Option<Vec<CoseAlg>> = .None
+    /// Require the authenticator's user-verified (`UV`) flag. Combined with the challenge's
+    /// begin-time `require_uv` via logical OR, so a ceremony started with
+    /// `user_verification: .Required` always enforces `UV=1` even when this is `false`.
+    pub require_uv: bool = false
+    /// Permit `crossOrigin: true` responses from embedded contexts. Fail-closed: when `true`,
+    /// `clientDataJSON.topOrigin` must also be present and exactly match an entry in
+    /// `allowed_top_origins`.
+    pub allow_cross_origin: bool = false
+    /// Exact-match allowlist of permitted `clientDataJSON.topOrigin` values. Required for any
+    /// `crossOrigin: true` response; on `crossOrigin: false` responses, a present `topOrigin`
+    /// must match either `origin` or an entry in this list.
+    pub allowed_top_origins: Vec<str> = []
+    pub attestation_policy: AttestationPolicy = .AcceptUntrusted
+    pub label: str = ""
+    /// Optional extra check that the consumed challenge belongs to this `user_id`.
+    pub expected_user_id: Option<str> = .None
+}
+
+/// Options for `verify_authentication` and `finish_authentication`.
+@derive(Eq, Show)
+pub struct VerifyAuthenticationOptions {
+    /// Allowed COSE algorithms; `.None` uses `default_cose_algorithms()`.
+    pub allowed_algorithms: Option<Vec<CoseAlg>> = .None
+    /// Allowed base64url credential IDs (in addition to any begin-time `allow_credentials`
+    /// bound to the challenge). `userHandle` is required only for true discoverable login,
+    /// when neither the challenge's `user_id` nor any `allow_credentials` list is set;
+    /// whenever present and non-empty, it must match `passkey.user_id` in constant time.
+    pub allow_credentials: Vec<str> = []
+    /// Require the authenticator's user-verified (`UV`) flag. Combined with the challenge's
+    /// begin-time `require_uv` via logical OR, so a ceremony started with
+    /// `user_verification: .Required` always enforces `UV=1` even when this is `false`.
+    pub require_uv: bool = false
+    /// Permit `crossOrigin: true` responses from embedded contexts. Fail-closed: when `true`,
+    /// `clientDataJSON.topOrigin` must also be present and exactly match an entry in
+    /// `allowed_top_origins`.
+    pub allow_cross_origin: bool = false
+    /// Exact-match allowlist of permitted `clientDataJSON.topOrigin` values. Required for any
+    /// `crossOrigin: true` response; on `crossOrigin: false` responses, a present `topOrigin`
+    /// must match either `origin` or an entry in this list.
+    pub allowed_top_origins: Vec<str> = []
+}
+
+/// WebAuthn Level 3 `AuthenticatorAttestationResponseJSON`.
+/// `std.Show` redacts `client_data_json` and `attestation_object`.
+@derive(Eq, std.Json)
+pub struct AuthenticatorAttestationResponse {
+    @std.Json(rename: "clientDataJSON")
+    pub client_data_json: str
+    @std.Json(rename: "attestationObject")
+    pub attestation_object: str
+    @std.Json(omit_empty)
+    pub transports: Vec<str> = []
+}
+
+impl std.Show for AuthenticatorAttestationResponse {
+    fn show(x: Self, mut s: str) {
+        s.push("AuthenticatorAttestationResponse { client_data_json: \"<redacted>\", attestation_object: \"<redacted>\", transports: ")
+        std.Show.show(x.transports, mut s)
+        s.push(" }")
+    }
+}
+
+/// WebAuthn Level 3 `RegistrationResponseJSON`.
+/// `std.Show` redacts the inner attestation response payloads.
+@derive(Eq, std.Json)
+pub struct RegistrationResponse {
+    pub id: str
+    @std.Json(rename: "rawId", omit_empty)
+    pub raw_id: Option<str> = .None
+    @std.Json(rename: "type")
+    pub cred_type: str = "public-key"
+    pub response: AuthenticatorAttestationResponse
+}
+
+impl std.Show for RegistrationResponse {
+    fn show(x: Self, mut s: str) {
+        s.push("RegistrationResponse { id: ")
+        std.Show.show(x.id, mut s)
+        s.push(", raw_id: ")
+        std.Show.show(x.raw_id, mut s)
+        s.push(", cred_type: ")
+        std.Show.show(x.cred_type, mut s)
+        s.push(", response: ")
+        std.Show.show(x.response, mut s)
+        s.push(" }")
+    }
+}
+
+/// WebAuthn Level 3 `AuthenticatorAssertionResponseJSON`.
+/// `std.Show` redacts `client_data_json`, `authenticator_data`, `signature`, and `user_handle`.
+@derive(Eq, std.Json)
+pub struct AuthenticatorAssertionResponse {
+    @std.Json(rename: "clientDataJSON")
+    pub client_data_json: str
+    @std.Json(rename: "authenticatorData")
+    pub authenticator_data: str
+    pub signature: str
+    @std.Json(rename: "userHandle", omit_empty)
+    pub user_handle: Option<str> = .None
+}
+
+impl std.Show for AuthenticatorAssertionResponse {
+    fn show(x: Self, mut s: str) {
+        s.push("AuthenticatorAssertionResponse { client_data_json: \"<redacted>\", authenticator_data: \"<redacted>\", signature: \"<redacted>\", user_handle: ")
+        if x.user_handle is .Some(_) {
+            s.push("\"<redacted>\"")
+        } else {
+            s.push("None")
+        }
+        s.push(" }")
+    }
+}
+
+/// WebAuthn Level 3 `AuthenticationResponseJSON`.
+/// `std.Show` redacts the inner assertion response payloads.
+@derive(Eq, std.Json)
+pub struct AuthenticationResponse {
+    pub id: str
+    @std.Json(rename: "rawId", omit_empty)
+    pub raw_id: Option<str> = .None
+    @std.Json(rename: "type")
+    pub cred_type: str = "public-key"
+    pub response: AuthenticatorAssertionResponse
+}
+
+impl std.Show for AuthenticationResponse {
+    fn show(x: Self, mut s: str) {
+        s.push("AuthenticationResponse { id: ")
+        std.Show.show(x.id, mut s)
+        s.push(", raw_id: ")
+        std.Show.show(x.raw_id, mut s)
+        s.push(", cred_type: ")
+        std.Show.show(x.cred_type, mut s)
+        s.push(", response: ")
+        std.Show.show(x.response, mut s)
+        s.push(" }")
+    }
+}
+
+/// Result of a verified WebAuthn authentication assertion.
+@derive(Eq, Show)
+pub struct VerifiedAuthentication {
+    pub passkey_id: str
+    pub user_id: str
+    pub sign_count: u32
+    pub user_verified: bool
+    pub backup_eligible: bool
+    pub backup_state: bool
+}
+
+/// Parsed `CollectedClientData` and the SHA-256 digest of its exact raw JSON bytes.
+@derive(Eq)
+pub struct ClientData {
+    pub kind: ChallengeKind
+    pub challenge_bytes: Vec<u8>
+    pub origin: str
+    pub cross_origin: bool
+    pub top_origin: Option<str> = .None
+    pub hash: [u8; 32]
+}
+
+impl std.Show for ClientData {
+    fn show(x: Self, mut s: str) {
+        s.push("ClientData { kind: ")
+        std.Show.show(x.kind, mut s)
+        s.push(", challenge_bytes: \"<redacted>\", origin: ")
+        std.Show.show(x.origin, mut s)
+        s.push(", cross_origin: ")
+        std.Show.show(x.cross_origin, mut s)
+        s.push(", top_origin: ")
+        std.Show.show(x.top_origin, mut s)
+        s.push(" }")
+    }
+}

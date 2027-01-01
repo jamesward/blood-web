@@ -1,0 +1,39 @@
+[package]
+name = "bench-leptos"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "lib.rs"
+
+[[bin]]
+name = "server"
+path = "server.rs"
+required-features = ["ssr"]
+
+[features]
+ssr = ["leptos/ssr"]
+hydrate = ["leptos/hydrate", "dep:wasm-bindgen"]
+csr = ["leptos/csr", "dep:wasm-bindgen"]
+# One browser module per app, so each carries only its own code.
+counter = []
+todo = []
+table = []
+
+[dependencies]
+leptos = "=0.8.23"
+wasm-bindgen = { version = "=0.2.131", optional = true }
+
+# The browser modules: smallest code.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# The server benchmark: fastest code.
+[profile.server]
+inherits = "release"
+opt-level = 3

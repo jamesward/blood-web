@@ -1,0 +1,117 @@
+/// Tap: the four things it does, one click each.
+namespace docs.site
+
+priv const TOUR_REWIND: i64 = 900
+priv const TOUR: [(str, str, i64); 4] = [
+    ("Copy", ".Copy", 1_900),
+    ("Tabs", ".Tab", 3_700),
+    ("Menu", ".Toggle", 5_300),
+    ("Theme", ".DocAttr", 6_900),
+]
+
+priv fn tap_tour(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("tap-tour", 10_800)
+    web.docs.diagram.stage(mut f, 128, 282, mut v) { wide, f, v =>
+        let buttons: Vec<web.docs.diagram.Box> = []
+        for i in 0i64..4 {
+            let b = if wide { web.docs.diagram.Box { x: i * 178, y: 22, w: 160, h: 106 } }
+                else { web.docs.diagram.Box { x: i % 2 * 172, y: i / 2 * 154 + 22, w: 152, h: 106 } }
+            let (name, action, _) = TOUR[i.to_u64()]
+            web.docs.diagram.say("head", b.x, b.y - 11, name, mut v)
+            web.docs.diagram.end("mono dim", b.right(), b.y - 11, action, mut v)
+            buttons.push(tour_page(mut f, i, b, mut v))
+        }
+        tour_pointer(mut f, buttons, mut v)
+    }
+    f
+}
+
+/// One small page. Returns the button that gets the click.
+priv fn tour_page(mut f: web.docs.diagram.Film, i: i64, b: web.docs.diagram.Box, mut v: web.View<()>) -> web.docs.diagram.Box {
+    let at = TOUR[i.to_u64()].2
+    let left = b.x + 14
+    web.docs.diagram.frame("window", b, web.docs.diagram.CARD, mut v)
+    match i {
+        0 => {
+            let copy = web.docs.diagram.Box { x: b.right() - 68, y: b.y + 42, w: 50, h: 24 }
+            web.docs.diagram.say("small head", left, b.y + 26, "Your voucher", mut v)
+            web.docs.diagram.frame("control", web.docs.diagram.Box { x: left, y: b.y + 38, w: b.w - 28, h: 32 }, web.docs.diagram.CONTROL, mut v)
+            web.docs.diagram.say("mono small", left + 10, b.y + 58, "WINTER", mut v)
+            web.docs.diagram.frame("key", copy, web.docs.diagram.CONTROL, mut v)
+            web.docs.diagram.reads(mut f, "middle", "small", web.docs.diagram.Spot { x: copy.cx(), y: copy.cy() + 4 }, "Copy", [
+                (at, "Copied"), (at + 1_400, "Copy"),
+            ], mut v)
+            web.docs.diagram.say("small quiet", left, b.y + 90, "Until 31 January", mut v)
+            web.docs.diagram.lit(mut f, copy, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: copy.cx(), y: copy.cy() }, [at], mut v)
+            copy
+        },
+        1 => {
+            let (mac, linux) = (web.docs.diagram.Box { x: left, y: b.y + 11, w: 44, h: 26 }, web.docs.diagram.Box { x: left + 56, y: b.y + 11, w: 32, h: 26 })
+            web.docs.diagram.fill("rule", web.docs.diagram.Box { x: b.x + 1, y: b.y + 36, w: b.w - 2, h: 1 }, 0, mut v)
+            for (n, tab, name, line) in [(0i64, mac, "macOS", "Open app.dmg."), (1, linux, "Linux", "Run install.sh.")] {
+                web.docs.diagram.say("small quiet", tab.x, tab.y + 16, name, mut v)
+                v.tag("g") { v =>
+                    if n == 0 { v.attr("opacity", "0") }
+                    f.play([web.docs.diagram.flips(n == 1, [TOUR_REWIND + 200, at])], mut v)
+                    web.docs.diagram.say("small", tab.x, tab.y + 16, name, mut v)
+                    web.docs.diagram.fill("code", web.docs.diagram.Box { x: tab.x, y: tab.bottom() - 2, w: tab.w, h: 2 }, 0, mut v)
+                    web.docs.diagram.say("small", left, b.y + 62, line, mut v)
+                }
+            }
+            web.docs.diagram.fill("line", web.docs.diagram.Box { x: left, y: b.y + 78, w: b.w - 52, h: 4 }, 2, mut v)
+            web.docs.diagram.fill("line", web.docs.diagram.Box { x: left, y: b.y + 88, w: b.w - 84, h: 4 }, 2, mut v)
+            linux
+        },
+        2 => {
+            let menu = web.docs.diagram.Box { x: b.right() - 62, y: b.y + 12, w: 48, h: 24 }
+            web.docs.diagram.say("small head", left, b.y + 28, "Lamps", mut v)
+            for n in 0i64..4 { web.docs.diagram.fill("line", web.docs.diagram.Box { x: left, y: b.y + 52 + n * 12, w: b.w - 42 - n % 3 * 22, h: 4 }, 2, mut v) }
+            web.docs.diagram.button(menu, "Menu", mut v)
+            v.tag("g") { v =>
+                f.play([web.docs.diagram.returns(TOUR_REWIND, at)], mut v)
+                let panel = web.docs.diagram.Box { x: b.right() - 90, y: menu.bottom() + 4, w: 76, h: 58 }
+                web.docs.diagram.frame("control", panel, web.docs.diagram.CONTROL, mut v)
+                for (n, name) in [(0i64, "Shop"), (1, "Cart"), (2, "Help")] {
+                    web.docs.diagram.say("small", panel.x + 11, panel.y + 18 + n * 16, name, mut v)
+                }
+            }
+            web.docs.diagram.lit(mut f, menu, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: menu.cx(), y: menu.cy() }, [at], mut v)
+            menu
+        },
+        _ => {
+            let theme = web.docs.diagram.Box { x: left, y: b.y + 68, w: 100, h: 24 }
+            v.tag("g") { v =>
+                v.attr("opacity", "0")
+                f.play([web.docs.diagram.flips(false, [TOUR_REWIND + 200, at])], mut v)
+                night_or_day("control", "small", "line", b, theme, mut v)
+            }
+            v.tag("g") { v =>
+                f.play([web.docs.diagram.flips(true, [TOUR_REWIND + 200, at])], mut v)
+                web.docs.diagram.frame("flipped", b, web.docs.diagram.CARD, mut v)
+                night_or_day("flipped-control", "small flipped-text", "flipped-line", b, theme, mut v)
+            }
+            theme
+        },
+    }
+}
+
+priv fn night_or_day(control: str, text: str, line: str, b: web.docs.diagram.Box, theme: web.docs.diagram.Box, mut v: web.View<()>) {
+    web.docs.diagram.say("${text} head", theme.x, b.y + 26, "Good evening", mut v)
+    web.docs.diagram.fill(line, web.docs.diagram.Box { x: theme.x, y: b.y + 40, w: b.w - 36, h: 4 }, 2, mut v)
+    web.docs.diagram.fill(line, web.docs.diagram.Box { x: theme.x, y: b.y + 50, w: b.w - 66, h: 4 }, 2, mut v)
+    web.docs.diagram.frame(control, theme, web.docs.diagram.CONTROL, mut v)
+    web.docs.diagram.mid(text, theme.cx(), theme.cy() + 4, "Switch theme", mut v)
+}
+
+priv fn tour_pointer(mut f: web.docs.diagram.Film, buttons: [web.docs.diagram.Box], mut v: web.View<()>) {
+    let hops: Vec<web.docs.diagram.Hop> = []
+    let presses: Vec<i64> = []
+    for i in 0..4 {
+        let at = TOUR[i].2
+        // The first hop is the long way back from the end.
+        hops.push(if i == 0 { web.docs.diagram.Hop { at: TOUR_REWIND, over: 880, to: web.docs.diagram.press_on(buttons[0]) } }
+            else { web.docs.diagram.Hop { at: at - 820, over: 680, to: web.docs.diagram.press_on(buttons[i]) } })
+        presses.push(at)
+    }
+    web.docs.diagram.pointer(mut f, web.docs.diagram.press_on(buttons[3]), hops, presses, mut v)
+}

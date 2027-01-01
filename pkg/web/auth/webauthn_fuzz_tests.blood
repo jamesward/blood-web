@@ -1,0 +1,129 @@
+/// `std.Tape` binary fuzz tests verifying that WebAuthn's ASN.1 DER, `authenticatorData`,
+/// `attestationObject` CBOR, `COSE_Key`, `clientDataJSON`, and base64url parsers never
+/// panic or trap on arbitrary or mutated inputs.
+namespace web.auth
+
+priv fn wa_mutate(mut t: std.Tape, move base: Vec<u8>) -> Vec<u8> {
+    let mode = std.draw.pick_tag(mut t, 4u64, 0u64)
+    if mode == 0u64 || base.is_empty() {
+        return std.draw.bytes(mut t, 256u64)
+    }
+    if mode == 1u64 {
+        // Truncate to a random prefix.
+        let cut = std.draw.pick_tag(mut t, base.len() + 1u64, 0u64)
+        return base[0u64..cut].to_vec()
+    }
+    if mode == 2u64 {
+        // Flip/overwrite 1..=6 bytes.
+        let edits = std.draw.pick_tag(mut t, 6u64, 1u64)
+        for _ in 0u64..edits {
+            let idx = std.draw.pick_tag(mut t, base.len(), 0u64)
+            let v = std.draw.pick_tag(mut t, 256u64, 0u64).to_u8()
+            base[idx] = v
+        }
+        return base
+    }
+    // Append trailing garbage.
+    let tail = std.draw.bytes(mut t, 16u64)
+    for i in 0u64..tail.len() {
+        base.push(tail[i])
+    }
+    base
+}
+
+priv fn wa_sample_cose_bytes() -> Vec<u8> {
+    let x: [u8; 32] = [0x11u8; 32]
+    let y: [u8; 32] = [0x22u8; 32]
+    CoseKey.Es256 { x, y }.encode_cbor()
+}
+
+test "tape: parse_ecdsa_der never traps and round-trips canonical DER" (_seed: u64, mut t: std.Tape) {
+    let palette = [0x00u8, 0x01u8, 0x02u8, 0x06u8, 0x20u8, 0x21u8, 0x30u8, 0x7fu8, 0x80u8, 0x81u8, 0xffu8]
+    for _ in 0u64..64u64 {
+        let raw = std.draw.bytes_biased(mut t, 128u64, palette, 60u64)
+        let r32: Result<Vec<u8>, WebAuthnError> = try parse_ecdsa_der(raw, 32u64)
+        if r32 is .Ok(rs) {
+            assert rs.len() == 64u64
+            // Canonical DER must re-encode identically to the input.
+            assert wa_encode_ecdsa_der(rs, 32u64) == raw
+        }
+        let r48: Result<Vec<u8>, WebAuthnError> = try parse_ecdsa_der(raw, 48u64)
+        if r48 is .Ok(rs) {
+            assert rs.len() == 96u64
+            assert wa_encode_ecdsa_der(rs, 48u64) == raw
+        }
+    }
+    // Mutate a valid DER signature.
+    let valid = [0x30u8, 0x08u8, 0x02u8, 0x02u8, 0x00u8, 0x80u8, 0x02u8, 0x02u8, 0x00u8, 0x90u8].to_vec()
+    assert parse_ecdsa_der(valid, 32u64)?.len() == 64u64
+    for _ in 0u64..32u64 {
+        let m = wa_mutate(mut t, valid.clone())
+        let _: Result<Vec<u8>, WebAuthnError> = try parse_ecdsa_der(m, 32u64)
+    }
+}
+
+test "tape: parse_auth_data and CoseKey.decode_cbor never trap" (_seed: u64, mut t: std.Tape) {
+    let aaguid: [u8; 16] = [0x0au8; 16]
+    let cose = wa_sample_cose_bytes()
+    let valid_reg = wa_auth_data_reg("example.com", 0x45u8, 1u32, aaguid, b"cred-fuzz", cose)
+    let valid_auth = wa_auth_data_auth("example.com", 0x05u8, 2u32)
+    assert parse_auth_data(valid_reg, true)?.attested.is_some()
+    assert parse_auth_data(valid_auth, false)?.sign_count == 2u32
+
+    for _ in 0u64..48u64 {
+        let mr = wa_mutate(mut t, valid_reg.clone())
+        let rr: Result<AuthenticatorData, WebAuthnError> = try parse_auth_data(mr, true)
+        if rr is .Ok(ad) {
+            assert ad.backup_eligible || !ad.backup_state
+            assert ad.attested.is_some()
+        }
+        let ma = wa_mutate(mut t, valid_auth.clone())
+        let ra: Result<AuthenticatorData, WebAuthnError> = try parse_auth_data(ma, false)
+        if ra is .Ok(ad) {
+            assert ad.backup_eligible || !ad.backup_state
+            assert ad.attested.is_none()
+            if !ad.has_extensions {
+                assert ma.len() == 37u64
+            }
+        }
+        let mc = wa_mutate(mut t, cose.clone())
+        let _: Result<CoseKey, WebAuthnError> = try CoseKey.decode_cbor(mc)
+    }
+}
+
+test "tape: parse_attestation_object never traps" (_seed: u64, mut t: std.Tape) {
+    let aaguid: [u8; 16] = [0u8; 16]
+    let cose = wa_sample_cose_bytes()
+    let valid_att = wa_attestation_none(wa_auth_data_reg("example.com", 0x41u8, 0u32, aaguid, b"c", cose))
+    assert parse_attestation_object(valid_att, .NoneOnly)?.fmt == "none"
+    let palette = [0x00u8, 0x01u8, 0x20u8, 0x40u8, 0x5fu8, 0x60u8, 0x7fu8, 0x80u8, 0x9fu8, 0xa0u8, 0xa3u8, 0xbfu8, 0xffu8]
+
+    for _ in 0u64..48u64 {
+        let m = wa_mutate(mut t, valid_att.clone())
+        let _: Result<AttestationObject, WebAuthnError> = try parse_attestation_object(m, .AcceptUntrusted)
+        let rn: Result<AttestationObject, WebAuthnError> = try parse_attestation_object(m, .NoneOnly)
+        if rn is .Ok(att) {
+            assert att.fmt == "none"
+        }
+        let raw = std.draw.bytes_biased(mut t, 256u64, palette, 50u64)
+        let _: Result<AttestationObject, WebAuthnError> = try parse_attestation_object(raw, .AcceptUntrusted)
+    }
+}
+
+test "tape: parse_client_data_json and base64url_decode_strict never trap" (_seed: u64, mut t: std.Tape) {
+    let valid_cd = std.bytes.of_str(wa_client_data_str("webauthn.get", base64url_encode(wa_entropy(77u8)), "https://example.com"))
+    assert parse_client_data_json(valid_cd)?.kind == .Authenticate
+    for _ in 0u64..64u64 {
+        let m = wa_mutate(mut t, valid_cd.clone())
+        let r: Result<ClientData, WebAuthnError> = try parse_client_data_json(m)
+        if r is .Ok(cd) {
+            assert cd.hash == std.crypto.sha256(m)
+        }
+        let s = std.draw.ascii_str(mut t, 96u64)
+        let b: Result<Vec<u8>, WebAuthnError> = try base64url_decode_strict(s, 64u64)
+        if b is .Ok(dec) {
+            assert dec.len() <= 64u64
+            assert base64url_encode(dec) == s
+        }
+    }
+}

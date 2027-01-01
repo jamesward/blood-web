@@ -67,68 +67,50 @@ pub fn Reconciler.take_spare(mut r: Reconciler) -> Tree {
     t
 }
 
-priv struct DiffCtx {
-    next_id: u32
-    ns: u8
-    tpls: TplCache
-    memos: MemoStore
-    subs: Vec<Option<MemoSub>>
+priv struct DiffContext {
+    priv next_id: u32
+    priv ns: u8 = web.internal.NS_HTML
+    priv tpls: TplCache
+    priv memos: MemoStore
+    priv subs: Vec<Option<MemoSub>>
+    priv hooks: Option<DiffHooks> = .None
 }
 
-priv fn elem_ns(parent_ns: u8, t: Tree, tag: StrSpan) -> u8 {
-    if Tree.span_eq_str(t, tag, "svg") { web.internal.NS_SVG }
-    else if Tree.span_eq_str(t, tag, "math") { web.internal.NS_MATH }
-    else { parent_ns }
-}
-
-priv fn child_ns(ns: u8, t: Tree, tag: StrSpan) -> u8 {
-    if ns == web.internal.NS_SVG && Tree.span_eq_str(t, tag, "foreignObject") { web.internal.NS_HTML } else { ns }
-}
-
-priv fn alloc_id(mut ctx: DiffCtx) -> u32 {
+priv fn alloc_id(mut ctx: DiffContext) -> u32 {
     let id = ctx.next_id
     ctx.next_id += 1u32
     id
 }
 
-priv fn memo_free_subtree(t: Tree, ni: u64, mut memos: MemoStore) {
-    if MemoStore.is_empty(memos) { return }
-    let n = t.nodes[ni]
-    if n.kind is .Memo {
-        MemoStore.remove(mut memos, n.key_id, n.dom_id)
-        return
-    }
-    let ch = n.first_child
-    while ch != NO_NODE {
-        let ci = ch.to_u64()
-        memo_free_subtree(t, ci, mut memos)
-        ch = t.nodes[ci].next_sib
+priv fn ctx_free_sub(t: Tree, ni: u64, mut ctx: DiffContext) {
+    if ctx.hooks is .Some(hk) {
+        let f = hk.memo_free_sub
+        f(t, ni, mut ctx.memos)
     }
 }
 
-priv fn memo_free_siblings(t: Tree, first: u32, mut memos: MemoStore) {
-    if MemoStore.is_empty(memos) { return }
-    let ch = first
-    while ch != NO_NODE {
-        let ci = ch.to_u64()
-        memo_free_subtree(t, ci, mut memos)
-        ch = t.nodes[ci].next_sib
+priv fn ctx_free_sibs(t: Tree, first: u32, mut ctx: DiffContext) {
+    if ctx.hooks is .Some(hk) {
+        let f = hk.memo_free_sibs
+        f(t, first, mut ctx.memos)
     }
 }
 
-priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffCtx, mut ops: OpBuffer) -> u32 {
+priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffContext, mut ops: OpBuffer) -> u32 {
     let n = tree.nodes[idx]
     if n.kind is .Memo {
-        return memo_create_detached(mut tree, idx, use_tpl, mut ctx, mut ops)
+        if ctx.hooks is .Some(hk) {
+            let f = hk.memo_create
+            return f(mut tree, idx, use_tpl, mut ctx, mut ops)
+        }
+        return 0u32
     }
     if use_tpl && ctx.ns == web.internal.NS_HTML && (n.kind is .Elem) {
-        if tpl_lookup_or_define(mut ctx.tpls, tree, idx, mut ops) is .Some(hit) {
-            let base = ctx.next_id
-            ctx.next_id += hit.node_count
-            ops.clone_seq(hit.id, base, n.key_id)
-            let cur = base
-            tpl_bind_dfs(mut tree, idx, mut cur, mut ops)
-            return base
+        if ctx.hooks is .Some(hk) {
+            let f = hk.try_tpl
+            if f(mut ctx.tpls, mut tree, idx, mut ctx.next_id, mut ops) is .Some(base) {
+                return base
+            }
         }
     }
     let h = alloc_id(mut ctx)
@@ -139,9 +121,7 @@ priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
         .Text => ops.create_text_b(h, tree.strs.view_of()[tlo..thi]),
         .RawHtml => ops.create_html_b(h, tree.strs.view_of()[tlo..thi]),
         .Elem => {
-            let ns = elem_ns(ctx.ns, tree, n.text)
-            if ns == web.internal.NS_HTML { ops.create_el_b(h, tree.strs.view_of()[tlo..thi], n.key_id) }
-            else { ops.create_el_ns_b(h, ns, tree.strs.view_of()[tlo..thi], n.key_id) }
+            let ns = emit_el_in_ns(mut ops, h, ctx.ns, tree, n.text, n.key_id)
             let ao = n.attr_off.to_u64()
             let al = n.attr_len.to_u64()
             for i in 0..al {
@@ -195,81 +175,7 @@ priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
     h
 }
 
-priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffCtx, mut ops: OpBuffer) -> u32 {
-    let n = tree.nodes[idx]
-    let sub_i = n.attr_off
-    if sub_i != MEMO_RETAINED && sub_i.to_u64() < ctx.subs.len() {
-        if std.mem.replace(mut ctx.subs[sub_i.to_u64()], .None) is .Some(sub) {
-            let MemoSub { key, rev, tree: st } = sub
-            let root_i = st.first_root.to_u64()
-            let did = emit_create_detached(mut st, root_i, use_tpl, mut ctx, mut ops)
-            MemoStore.put(mut ctx.memos, key, rev, move st, did)
-            tree.nodes[idx].dom_id = did
-            return did
-        }
-    }
-    // Retained memo moved to a brand-new parent: rebuild from cached tree if present.
-    if ctx.memos.by_key.lookup(n.key_id) is .Some(si) {
-        if std.mem.replace(mut ctx.memos.entries[si], .None) is .Some(old) {
-            let MemoEntry { key, rev, tree: st, .. } = old
-            let root_i = st.first_root.to_u64()
-            let did = emit_create_detached(mut st, root_i, use_tpl, mut ctx, mut ops)
-            ctx.memos.entries[si] = .Some(MemoEntry { key, rev, tree: move st, root_did: did })
-            tree.nodes[idx].dom_id = did
-            return did
-        }
-    }
-    let h = alloc_id(mut ctx)
-    ops.create_el(h, "span", 0u64)
-    tree.nodes[idx].dom_id = h
-    h
-}
-
-priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
-    let prev_did = old_t.nodes[oi].dom_id
-    let nn = new_t.nodes[ni]
-    if nn.attr_off == MEMO_RETAINED {
-        new_t.nodes[ni].dom_id = prev_did
-        return
-    }
-    let sub_i = nn.attr_off.to_u64()
-    if sub_i >= ctx.subs.len() {
-        new_t.nodes[ni].dom_id = prev_did
-        return
-    }
-    let .Some(sub) = std.mem.replace(mut ctx.subs[sub_i], .None) else {
-        new_t.nodes[ni].dom_id = prev_did
-        return
-    }
-    let MemoSub { key, rev, tree: next_st } = sub
-    let nroot = next_st.first_root.to_u64()
-    if ctx.memos.by_key.lookup(key) is .Some(si) {
-        if std.mem.replace(mut ctx.memos.entries[si], .None) is .Some(old_e) {
-            let oroot = old_e.tree.first_root.to_u64()
-            let did = if same_shape(old_e.tree, oroot, next_st, nroot) {
-                diff_node(old_e.tree, oroot, mut next_st, nroot, parent_dom, mut ctx, mut ops)
-                old_e.root_did
-            } else {
-                let nd = emit_create_detached(mut next_st, nroot, false, mut ctx, mut ops)
-                ops.insert_before(parent_dom, nd, old_e.root_did)
-                ops.remove(old_e.root_did)
-                nd
-            }
-            // Restore old entry briefly so MemoStore.put unindexes old handlers cleanly.
-            ctx.memos.entries[si] = .Some(move old_e)
-            MemoStore.put(mut ctx.memos, key, rev, move next_st, did)
-            new_t.nodes[ni].dom_id = did
-            return
-        }
-    }
-    let did = emit_create_detached(mut next_st, nroot, false, mut ctx, mut ops)
-    ops.insert_before(parent_dom, did, prev_did)
-    ops.remove(prev_did)
-    MemoStore.put(mut ctx.memos, key, rev, move next_st, did)
-    new_t.nodes[ni].dom_id = did
-}
-
-priv fn emit_create_chain(mut tree: Tree, first: u32, count: u32, parent_dom: u32, before_dom: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
+priv fn emit_create_chain(mut tree: Tree, first: u32, count: u32, parent_dom: u32, before_dom: u32, mut ctx: DiffContext, mut ops: OpBuffer) {
     let use_tpl = ctx.tpls.enabled && count >= 4u32
     let ch = first
     while ch != NO_NODE {
@@ -285,19 +191,21 @@ priv fn emit_create_chain(mut tree: Tree, first: u32, count: u32, parent_dom: u3
     }
 }
 
-priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
+/// `data-bw-island` name of `n`, or empty when `n` is not the root of a nested island.
+priv fn island_name(tree: Tree, n: Node) -> StrSpan {
+    let ao = n.attr_off.to_u64()
+    for i in 0..n.attr_len.to_u64() {
+        let a = tree.attrs[ao + i]
+        if Tree.span_eq_str(tree, a.name, "data-bw-island") { break a.val }
+    } else { StrSpan.empty() }
+}
+
+priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, place: HtmlPlace, mut ctx: DiffContext, mut ops: OpBuffer) {
     let n = tree.nodes[idx]
     if n.kind is .Memo {
-        let sub_i = n.attr_off.to_u64()
-        if sub_i < ctx.subs.len() {
-            if std.mem.replace(mut ctx.subs[sub_i], .None) is .Some(sub) {
-                let MemoSub { key, rev, tree: st } = sub
-                let ri = st.first_root.to_u64()
-                emit_adopt(mut st, ri, parent_dom, child_idx, mut ctx, mut ops)
-                let did = st.nodes[ri].dom_id
-                MemoStore.put(mut ctx.memos, key, rev, move st, did)
-                tree.nodes[idx].dom_id = did
-            }
+        if ctx.hooks is .Some(hk) {
+            let f = hk.memo_adopt
+            f(mut tree, idx, parent_dom, child_idx, place, mut ctx, mut ops)
         }
         return
     }
@@ -307,9 +215,14 @@ priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mu
     let thi = tlo + n.text.len.to_u64()
     match n.kind {
         .Text => ops.adopt_text_b(h, parent_dom, child_idx, tree.strs.view_of()[tlo..thi]),
-        .RawHtml => {
+        // Island SSR wraps raw HTML in the same `<span>` that `OP_CREATE_HTML` creates, except
+        // where `HtmlPlace` leaves it bare; only bare text can be adopted.
+        .RawHtml => if !(place is .Wrapped) {
             let empty: [u8; 0] = []
             ops.adopt_text_b(h, parent_dom, child_idx, empty)
+        } else {
+            let tag: [u8; 4] = ['s', 'p', 'a', 'n']
+            ops.adopt_el_b(h, parent_dom, child_idx, tag, 0u64)
         },
         .Elem => {
             ops.adopt_el_b(h, parent_dom, child_idx, tree.strs.view_of()[tlo..thi], n.key_id)
@@ -318,12 +231,16 @@ priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mu
                 let hl = n.handler_len.to_u64()
                 op_set_handlers(mut ops, h, tree.handlers.view_of()[ho..(ho + hl)])
             }
+            if n.first_child == NO_NODE { return }
+            // A nested island hydrates and owns its content, which keeps `dom_id == 0` here.
+            if island_name(tree, n).len > 0u32 { return }
+            let inner = HtmlPlace.inside_bytes(place, tree.strs.view_of()[tlo..thi])
             let ch = n.first_child
             let ci_ord: u32 = 0u32
             while ch != NO_NODE {
                 let ci = ch.to_u64()
                 let next = tree.nodes[ci].next_sib
-                emit_adopt(mut tree, ci, h, ci_ord, mut ctx, mut ops)
+                emit_adopt(mut tree, ci, h, ci_ord, inner, mut ctx, mut ops)
                 ci_ord += 1u32
                 ch = next
             }
@@ -337,23 +254,29 @@ priv fn same_shape(ot: Tree, oi: u64, nt: Tree, ni: u64) -> bool {
     let b = nt.nodes[ni]
     if a.kind != b.kind || a.key_id != b.key_id { return false }
     match a.kind {
-        .Elem | .RawHtml => tree_span_eq(ot, a.text, nt, b.text),
+        .Elem => tree_span_eq(ot, a.text, nt, b.text) && tree_span_eq(ot, island_name(ot, a), nt, island_name(nt, b)) && same_iframe_sandbox(ot, a, nt, b),
+        .RawHtml => tree_span_eq(ot, a.text, nt, b.text),
         .Text | .Memo => true,
     }
 }
 
-priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
+priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffContext, mut ops: OpBuffer) {
     let on = old_t.nodes[oi]
     let nn = new_t.nodes[ni]
     if nn.kind is .Memo {
-        memo_patch(old_t, oi, mut new_t, ni, parent_dom, mut ctx, mut ops)
+        if ctx.hooks is .Some(hk) {
+            let f = hk.memo_patch
+            f(old_t, oi, mut new_t, ni, parent_dom, mut ctx, mut ops)
+        }
         return
     }
     let h = on.dom_id
     new_t.nodes[ni].dom_id = h
     match nn.kind {
         .Text => {
-            if !tree_span_eq(old_t, on.text, new_t, nn.text) {
+            // Force SET_TEXT when TEXT_BOUND changes: a TextCell may have mutated the DOM
+            // node via Frame.set_text without updating its initial span in old_t.
+            if on.attr_off != nn.attr_off || !tree_span_eq(old_t, on.text, new_t, nn.text) {
                 let lo = nn.text.off.to_u64()
                 ops.set_text_b(h, new_t.strs.view_of()[lo..(lo + nn.text.len.to_u64())])
             }
@@ -434,6 +357,9 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
             } else {
                 new_t.nodes[ni].bindings_dirty = false
             }
+
+            // Handle 0 is the island root, so never diff a nested island's unadopted content.
+            if on.first_child != NO_NODE && old_t.nodes[on.first_child.to_u64()].dom_id == 0u32 { return }
 
             // Children (zero-alloc intrusive walk!)
             if on.child_count > 0u32 || nn.child_count > 0u32 {
@@ -526,7 +452,7 @@ priv fn diff_children(
     new_first: u32,
     nlen: u32,
     parent_dom: u32,
-    mut ctx: DiffCtx,
+    mut ctx: DiffContext,
     mut ops: OpBuffer,
 ) {
     if olen == 0u32 {
@@ -536,7 +462,7 @@ priv fn diff_children(
         return
     }
     if nlen == 0u32 {
-        memo_free_siblings(old_t, old_first, mut ctx.memos)
+        ctx_free_sibs(old_t, old_first, mut ctx)
         if olen >= 2u32 {
             ops.clear_children(parent_dom)
         } else {
@@ -570,7 +496,7 @@ priv fn diff_children(
         // Pure trailing removal.
         while oc != NO_NODE {
             let oi = oc.to_u64()
-            memo_free_subtree(old_t, oi, mut ctx.memos)
+            ctx_free_sub(old_t, oi, mut ctx)
             ops.remove(old_t.nodes[oi].dom_id)
             oc = old_t.nodes[oi].next_sib
         }
@@ -609,7 +535,7 @@ priv fn diff_children(
     if ne == 0u64 {
         for i in 0..pe {
             let oi = orem[i].to_u64()
-            memo_free_subtree(old_t, oi, mut ctx.memos)
+            ctx_free_sub(old_t, oi, mut ctx)
             ops.remove(old_t.nodes[oi].dom_id)
         }
         return
@@ -669,7 +595,7 @@ priv fn diff_children(
 
     // Full disjoint replacement: single OP_CLEAR_CHILDREN + batched template create!
     if pref == 0u32 && pe == orem.len() && matched_count == 0u64 && olen >= 2u32 {
-        memo_free_siblings(old_t, old_first, mut ctx.memos)
+        ctx_free_sibs(old_t, old_first, mut ctx)
         ops.clear_children(parent_dom)
         emit_create_chain(mut new_t, new_first, nlen, parent_dom, 0u32, mut ctx, mut ops)
         return
@@ -678,7 +604,7 @@ priv fn diff_children(
     for i in 0..pe {
         if !old_used[i] {
             let oi = orem[i].to_u64()
-            memo_free_subtree(old_t, oi, mut ctx.memos)
+            ctx_free_sub(old_t, oi, mut ctx)
             ops.remove(old_t.nodes[oi].dom_id)
         }
     }
@@ -713,26 +639,35 @@ pub fn Reconciler.adopt(mut r: Reconciler, move next: Tree, mut ops: OpBuffer) {
 }
 
 pub fn Reconciler.adopt_with_memos(mut r: Reconciler, move next: Tree, move subs: Vec<Option<MemoSub>>, mut ops: OpBuffer) {
+    adopt_inner(mut r, move next, move subs, .Some(full_diff_hooks()), mut ops)
+}
+
+pub fn Reconciler.adopt_bare(mut r: Reconciler, move next: Tree, mut ops: OpBuffer) {
+    let subs: Vec<Option<MemoSub>> = []
+    adopt_inner(mut r, move next, move subs, .None, mut ops)
+}
+
+priv fn adopt_inner(mut r: Reconciler, move next: Tree, move subs: Vec<Option<MemoSub>>, move hooks: Option<DiffHooks>, mut ops: OpBuffer) {
     r.next_dom_id = 1u32
     r.epoch += 1u32
     ops.clear(r.epoch)
-    let ctx = DiffCtx {
+    let ctx = DiffContext {
         next_id: 1u32,
-        ns: web.internal.NS_HTML,
         tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
         memos: MemoStore.new(),
         subs: move subs,
+        hooks: move hooks,
     }
     let ch = next.first_root
     let ord: u32 = 0u32
     while ch != NO_NODE {
         let ci = ch.to_u64()
         let nxt = next.nodes[ci].next_sib
-        emit_adopt(mut next, ci, 0u32, ord, mut ctx, mut ops)
+        emit_adopt(mut next, ci, 0u32, ord, .Wrapped, mut ctx, mut ops)
         ord += 1u32
         ch = nxt
     }
-    let DiffCtx { next_id, tpls, memos, .. } = ctx
+    let DiffContext { next_id, tpls, memos, .. } = ctx
     r.next_dom_id = next_id
     r.tpls = move tpls
     r.memos = move memos
@@ -747,44 +682,38 @@ pub fn Reconciler.commit(mut r: Reconciler, move next: Tree, mut ops: OpBuffer) 
 }
 
 pub fn Reconciler.commit_with_memos(mut r: Reconciler, move next: Tree, move subs: Vec<Option<MemoSub>>, mut ops: OpBuffer) {
+    if r.force_clear { MemoStore.clear(mut r.memos) }
+    commit_inner(mut r, move next, move subs, .Some(full_diff_hooks()), mut ops)
+}
+
+pub fn Reconciler.commit_bare(mut r: Reconciler, move next: Tree, mut ops: OpBuffer) {
+    let subs: Vec<Option<MemoSub>> = []
+    commit_inner(mut r, move next, move subs, .None, mut ops)
+}
+
+priv fn commit_inner(mut r: Reconciler, move next: Tree, move subs: Vec<Option<MemoSub>>, move hooks: Option<DiffHooks>, mut ops: OpBuffer) {
     r.epoch += 1u32
     ops.clear(r.epoch)
-    if !r.mounted || r.force_clear {
-        if r.force_clear {
-            ops.clear_root()
-            r.next_dom_id = 1u32
-            MemoStore.clear(mut r.memos)
-        }
-        let ctx = DiffCtx {
-            next_id: r.next_dom_id,
-            ns: web.internal.NS_HTML,
-            tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
-            memos: std.mem.replace(mut r.memos, MemoStore.new()),
-            subs: move subs,
-        }
-        emit_create_chain(mut next, next.first_root, next.root_count, 0u32, 0u32, mut ctx, mut ops)
-        let DiffCtx { next_id, tpls, memos, .. } = ctx
-        r.next_dom_id = next_id
-        r.tpls = move tpls
-        r.memos = move memos
-        swap_current(mut r, move next)
-        r.mounted = true
-        r.force_clear = false
-        return
-    }
-    let ctx = DiffCtx {
-        next_id: r.next_dom_id,
-        ns: web.internal.NS_HTML,
+    let ctx = DiffContext {
+        next_id: if r.force_clear { 1u32 } else { r.next_dom_id },
         tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
         memos: std.mem.replace(mut r.memos, MemoStore.new()),
         subs: move subs,
+        hooks: move hooks,
     }
-    diff_children(
-        r.current, r.current.first_root, r.current.root_count,
-        mut next, next.first_root, next.root_count,
-        0u32, mut ctx, mut ops,
-    )
-    let DiffCtx { next_id, tpls, memos, .. } = ctx
+    if !r.mounted || r.force_clear {
+        if r.force_clear { ops.clear_root() }
+        emit_create_chain(mut next, next.first_root, next.root_count, 0u32, 0u32, mut ctx, mut ops)
+        r.mounted = true
+        r.force_clear = false
+    } else {
+        diff_children(
+            r.current, r.current.first_root, r.current.root_count,
+            mut next, next.first_root, next.root_count,
+            0u32, mut ctx, mut ops,
+        )
+    }
+    let DiffContext { next_id, tpls, memos, .. } = ctx
     r.next_dom_id = next_id
     r.tpls = move tpls
     r.memos = move memos

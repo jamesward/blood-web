@@ -1,0 +1,37 @@
+// docs:start file
+namespace tasks6
+
+pub const ROOM_URL: str = "/sync/tasks" //!hl
+
+@derive(std.Json, web.Wire, sql.Row) //!hl
+pub struct Task {
+    pub id: str //!hl
+    pub title: str
+    pub done: bool
+}
+
+@derive(std.Json, web.Wire) //!hl
+pub enum Change {
+    Add(str, str) //!hl
+    SetDone(str, bool)
+    Remove(str)
+}
+
+// docs:start apply
+impl sync.Apply<Vec<Task>> for Change {
+    fn apply(change: Self, mut tasks: Vec<Task>) {
+        match change {
+            .Add(id, title) => {
+                tasks.push(Task { id: id.clone(), title: title.clone(), done: false })
+            },
+            .SetDone(id, done) => {
+                for i in 0..tasks.len() {
+                    if tasks[i].id == id { tasks[i].done = done }
+                }
+            },
+            .Remove(id) => tasks.retain({ t => t.id != id }),
+        }
+    }
+}
+// docs:end apply
+// docs:end file

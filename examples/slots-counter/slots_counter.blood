@@ -41,7 +41,10 @@ pub fn mount(mut s: State, mut arena: web.slots.Arena<Msg>) {
     s.inst = inst
 }
 
-pub fn on_event(mut s: State, move msg: Msg, _ev: u8, _payload: [u8], mut arena: web.slots.Arena<Msg>) {
+pub fn on_event(
+    mut s: State, move msg: Msg, _ev: u8, _payload: [u8],
+    mut arena: web.slots.Arena<Msg>,
+) {
     match msg {
         .Dec => s.count -= 1i64,
         .Inc => s.count += 1i64,

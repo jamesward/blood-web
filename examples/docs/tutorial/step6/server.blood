@@ -1,0 +1,126 @@
+namespace tasks6
+
+// docs:start routes
+priv const HOME: u32 = 1
+priv const SCRIPT: u32 = 2
+priv const WASM: u32 = 3
+priv const PUSH: u32 = 4 //!hl
+priv const PULL: u32 = 5 //!hl
+priv const LIVE: u32 = 6 //!hl
+
+priv const TOPIC: str = "tasks" //!hl
+
+pub layer Site: http.Exchange //!hl
+    needs { std.sys.Fs, std.sys.Stdio, sql.Db, http.SseHub } //!hl
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", HOME)?
+        b.add(.Get, "/assets/{name}", SCRIPT)?
+        b.add(.Get, "/tasks.wasm", WASM)?
+        b.add(.Post, ROOM_URL, PUSH)? //!hl
+        b.add(.Get, ROOM_URL, PULL)? //!hl
+        b.add_stream(.Get, "${ROOM_URL}/live", LIVE)? //!hl
+    }
+
+    fn handle(
+        meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody,
+    ) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(r) { return .Reply(r) }
+        if req.route_id() == LIVE { //!hl
+            return web.http.sse_subscribe(meta.conn_id, TOPIC) //!hl
+        } //!hl
+        .Reply(match req.route_id() {
+            PUSH => push_route(req), //!hl
+            PULL => pull_route(req), //!hl
+            WASM => web.http.serve_file_request(req, "target/tasks.wasm", true),
+            SCRIPT => web.http.serve_runtime_prefix(req) ?? http.Response.status(404),
+            _ => home(),
+        })
+    }
+
+    fn on_close(meta: http.RequestMeta, _why: http.StreamCloseReason) { //!hl
+        http.SseHub.unsubscribe_all(meta.conn_id) //!hl
+    } //!hl
+}
+// docs:end routes
+
+// docs:start handlers
+priv fn push_route(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Stdio, http.SseHub }
+{
+    web.http.room_push<Change>(req, SCHEMA, TOPIC) { move changes =>
+        .Ok(push(changes)?)
+    } catch {
+        sync.ServerError.Gap { .. } | sync.ServerError.SchemaMismatch { .. } => {
+            http.Response.status(409)
+        },
+        sync.sql.BatchTooLarge { .. } => http.Response.status(413),
+        e => failed("${e}"),
+    }
+}
+
+priv fn pull_route(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Stdio }
+{
+    web.http.room_pull<Vec<Task>, Change>(req, SCHEMA) { move since =>
+        .Ok(pull(since)?)
+    } catch {
+        sync.ServerError.Gap { .. } | sync.ServerError.SchemaMismatch { .. } => {
+            http.Response.status(409)
+        },
+        std.json.Bad { .. } => failed("a saved change can't be read"),
+        e => failed("${e}"),
+    }
+}
+
+priv fn failed(why: str) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("tasks: ${why}")
+    web.http.rpc_error_response(500, "something went wrong")
+}
+// docs:end handlers
+
+priv fn home() -> http.Response {
+    let head = web.Head {
+        title: "Tasks",
+        more: [
+            web.Head.Tag.script(web.runtime.tap_url()),
+            web.Head.Tag.script(web.runtime.boot_url()),
+        ],
+    }
+    web.http.page(head, .Island) { v =>
+        v.main { v =>
+            v.h1 { v => v.text("Tasks") }
+            v.mount(app(), src: "/tasks.wasm")
+            v.tap_button(.Copy { text: "http://localhost:8080" }) { v =>
+                v.text("Copy link")
+            }
+        }
+    }
+}
+
+// docs:start main
+/// Tells every open tab that the stream is still alive.
+pub layer Ping: http.Ticker needs { http.SseHub } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let ping = http.SseFrame { event: "ping", id: "", data: "{}" }
+        let _ = http.SseHub.publish(TOPIC, ping)
+        .Continue
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Open("tasks.db", .{}),
+        http.SseHub.Memory(.{}), //!hl
+        http.WorkerLane.None, //!hl
+        http.PipeLane.None, //!hl
+        Ping, //!hl
+        Site,
+    } {
+        create_tables()?
+        std.sys.Stdio.eprintln("http://localhost:8080")
+        http.serve_exchange(8080, tick_ms: .Some(15_000))? //!hl
+    }
+}
+// docs:end main

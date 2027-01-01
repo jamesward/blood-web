@@ -1,5 +1,5 @@
 /// `verify.Model`, `Named`, `Symmetric`, and `Temporal` impls for `SyncModel`.
-namespace sync;
+namespace sync
 
 impl verify.Model<MState, MAct> for SyncModel {
     fn init(m: Self, mut out: Vec<MState>) {
@@ -93,7 +93,7 @@ impl verify.Model<MState, MAct> for SyncModel {
     }
 
     fn step(m: Self, s0: MState, a: MAct) -> Option<MState> {
-        let s: MState = s0
+        let s: MState = s0.clone()
         match a {
             .IdleTick => .Some(s),
             .TruncateTail => {
@@ -534,7 +534,7 @@ impl verify.Symmetric<MState> for SyncModel {
             faults_left: s.faults_left,
             poke_pending: [s.poke_pending[1], s.poke_pending[0]],
         }
-        if sw < s { sw } else { s }
+        if sw < s { sw } else { s.clone() }
     }
 }
 

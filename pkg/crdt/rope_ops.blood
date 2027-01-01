@@ -1,0 +1,561 @@
+/// Edit, materialization, and UTF-16 offset-mapping operations for `TextRope`.
+namespace crdt
+
+/// Ultra-fast path for inserting a single ASCII byte (`b < 0x80`) at `pos`.
+@inline
+pub fn TextRope.insert_ascii_byte(mut r: TextRope, pos: u32, b: u8) {
+    if r.cur_valid && pos == r.cur_gap_pos && r.cur_gs < r.cur_ge {
+        r.cur_buf.items.set(r.cur_gs.to_u64(), b)
+        r.cur_gs = r.cur_gs + 1
+        r.cur_gc = r.cur_gc + 1
+        r.cur_cl = r.cur_cl + 1
+        r.cur_gap_pos = pos + 1
+        r.total_chars = r.total_chars + 1
+        r.total_bytes = r.total_bytes + 1
+        r.cur_delta_chars = r.cur_delta_chars + 1
+        return
+    }
+    let one: [u8; 1] = [b]
+    r.insert_utf8_range(pos, one, 0, 1, 1)
+}
+
+/// Ultra-fast path for deleting a single character at `pos`.
+@inline
+pub fn TextRope.delete_one(mut r: TextRope, pos: u32) {
+    if r.cur_valid && r.cur_ascii && pos >= r.cur_char_start {
+        let lc: u32 = pos - r.cur_char_start
+        let cl: u32 = r.cur_cl.to_u32()
+        if lc < cl && (cl > 1 || r.root_is_leaf) {
+            if lc + 1 == r.cur_gc.to_u32() {
+                r.cur_gs = r.cur_gs - 1
+                r.cur_gc = r.cur_gc - 1
+                r.cur_cl = r.cur_cl - 1
+                r.cur_gap_pos = pos
+                r.total_chars = r.total_chars - 1
+                r.total_bytes = r.total_bytes - 1
+                r.cur_delta_chars = r.cur_delta_chars - 1
+                return
+            }
+            if lc == r.cur_gc.to_u32() {
+                r.cur_ge = r.cur_ge + 1
+                r.cur_cl = r.cur_cl - 1
+                r.total_chars = r.total_chars - 1
+                r.total_bytes = r.total_bytes - 1
+                r.cur_delta_chars = r.cur_delta_chars - 1
+                return
+            }
+        }
+    }
+    r.delete(pos, 1)
+}
+
+/// Inserts validated UTF-8 bytes `src[from .. from + count]` (`char_count` Unicode scalars)
+/// at character offset `pos` (`0 <= pos <= r.len_chars()`).
+/// Caller guarantees `fits_max_bytes(r.len_bytes().to_u64(), count)` and `char_count <= MAX_LV - r.len_chars()`.
+pub fn TextRope.insert_utf8_range(mut r: TextRope, pos: u32, src: [u8], from: u64, count: u64, char_count: u32) {
+    if count == 0 { return }
+    assert(fits_max_bytes(r.total_bytes.to_u64(), count))
+    assert(char_count <= MAX_LV - r.total_chars)
+    if r.cur_valid {
+        let cs: u32 = r.cur_char_start
+        if pos >= cs && pos <= cs + r.cur_cl.to_u32() && count <= (r.cur_ge - r.cur_gs).to_u64() {
+            let local_c: u16 = (pos - cs).to_u16()
+            cur_insert_fits(mut r, local_c, src, from, count, char_count.to_u16())
+            r.total_chars = r.total_chars + char_count
+            r.total_bytes = r.total_bytes + count.to_u32()
+            r.cur_delta_chars = r.cur_delta_chars + char_count.to_i32()
+            return
+        }
+    }
+    if r.root == NONE_U32 {
+        let lid: u32 = alloc_leaf(mut r)
+        r.root = lid
+        r.root_is_leaf = true
+        checkout_leaf(mut r, lid, 0, 0)
+    }
+    let all_ascii: bool = count == char_count.to_u64()
+    let end_all: u64 = from + count
+    let off: u64 = from
+    let cur_pos: u32 = pos
+    while off < end_all {
+        let cend: u64 = if all_ascii {
+            min_u64(off + LEAF_CAP, end_all)
+        } else {
+            utf8_chunk_end(src[0..end_all], off, LEAF_CAP)
+        }
+        let cbytes: u64 = cend - off
+        let cchars: u32 = if all_ascii {
+            cbytes.to_u32()
+        } else {
+            utf8_count_and_ascii(src[off..cend])
+        }
+        if !r.cur_valid || cur_pos < r.cur_char_start || cur_pos > r.cur_char_start + r.cur_cl.to_u32() {
+            checkin_cursor(mut r)
+            seek_leaf(mut r, cur_pos, true)
+        }
+        let local_c: u16 = (cur_pos - r.cur_char_start).to_u16()
+        let gap: u64 = (r.cur_ge - r.cur_gs).to_u64()
+        if cbytes <= gap {
+            cur_insert_fits(mut r, local_c, src, off, cbytes, cchars.to_u16())
+            r.total_chars = r.total_chars + cchars
+            r.total_bytes = r.total_bytes + cbytes.to_u32()
+            r.cur_delta_chars = r.cur_delta_chars + cchars.to_i32()
+        } else if local_c == r.cur_cl {
+            let _ = insert_new_leaf_after_cur(mut r, r.cur_cl.to_u32(), src, off, cbytes, cchars.to_u16())
+        } else if local_c == 0 && cbytes > LEAF_CAP / 2 {
+            let lid: u32 = r.cur_leaf
+            let _ = split_cur_leaf(mut r, 0)
+            let bs: [Vec<u8>] = r.leaf_bufs.slice_mut(lid.to_u64(), lid.to_u64() + 1)
+            bs[0].items.copy_from_slice(0, src, off, cbytes)
+            r.leaf_meta.set(lid.to_u64(), LeafMeta {
+                gap_start: cbytes.to_u16(),
+                gap_end: LEAF_CAP_U16,
+                gap_chars: cchars.to_u16(),
+                char_len: cchars.to_u16(),
+            }) ?? ()
+            r.total_chars = r.total_chars + cchars
+            r.total_bytes = r.total_bytes + cbytes.to_u32()
+            update_leaf_weight_in_tree(mut r, lid, cur_pos, cchars)
+        } else {
+            let sp: u16 = if cbytes > LEAF_CAP / 2 || r.cur_cl <= 2 { local_c } else { r.cur_cl / 2 }
+            let _ = split_cur_leaf(mut r, sp)
+            seek_leaf(mut r, cur_pos, true)
+            if cbytes <= (r.cur_ge - r.cur_gs).to_u64() {
+                let lc2: u16 = (cur_pos - r.cur_char_start).to_u16()
+                cur_insert_fits(mut r, lc2, src, off, cbytes, cchars.to_u16())
+                r.total_chars = r.total_chars + cchars
+                r.total_bytes = r.total_bytes + cbytes.to_u32()
+                r.cur_delta_chars = r.cur_delta_chars + cchars.to_i32()
+            } else {
+                let lc2: u16 = (cur_pos - r.cur_char_start).to_u16()
+                if lc2 == r.cur_cl {
+                    let _ = insert_new_leaf_after_cur(mut r, lc2.to_u32(), src, off, cbytes, cchars.to_u16())
+                } else if lc2 == 0 {
+                    let lid2: u32 = r.cur_leaf
+                    let _ = split_cur_leaf(mut r, 0)
+                    let bs: [Vec<u8>] = r.leaf_bufs.slice_mut(lid2.to_u64(), lid2.to_u64() + 1)
+                    bs[0].items.copy_from_slice(0, src, off, cbytes)
+                    r.leaf_meta.set(lid2.to_u64(), LeafMeta {
+                        gap_start: cbytes.to_u16(),
+                        gap_end: LEAF_CAP_U16,
+                        gap_chars: cchars.to_u16(),
+                        char_len: cchars.to_u16(),
+                    }) ?? ()
+                    r.total_chars = r.total_chars + cchars
+                    r.total_bytes = r.total_bytes + cbytes.to_u32()
+                    update_leaf_weight_in_tree(mut r, lid2, cur_pos, cchars)
+                } else {
+                    let lid2: u32 = r.cur_leaf
+                    let _ = split_cur_leaf(mut r, lc2)
+                    seek_leaf_exact_id(mut r, lid2, cur_pos)
+                    let _ = insert_new_leaf_after_cur(mut r, lc2.to_u32(), src, off, cbytes, cchars.to_u16())
+                }
+            }
+        }
+        off = cend
+        cur_pos = cur_pos + cchars
+    }
+}
+
+/// Inserts a `str` at character offset `pos`.
+@inline
+pub fn TextRope.insert(mut r: TextRope, pos: u32, text: str) {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0 { return }
+    if n == 1 {
+        r.insert_ascii_byte(pos, bs[0])
+        return
+    }
+    let cc: u32 = utf8_count_and_ascii(bs)
+    r.insert_utf8_range(pos, bs, 0, n, cc)
+}
+
+/// Removes the leaf currently pointed to by `r.cur_path` (checks it back in first).
+priv fn remove_cur_leaf(mut r: TextRope) {
+    let old_leaf: u32 = r.cur_leaf
+    let depth: u64 = r.cur_depth.to_u64()
+    checkin_cursor(mut r)
+    if depth == 0 {
+        free_leaf(mut r, old_leaf)
+        r.root = NONE_U32
+        r.root_is_leaf = true
+        return
+    }
+    free_leaf(mut r, old_leaf)
+    let level: u64 = depth
+    let removing: bool = true
+    while level > 0 && removing {
+        level = level - 1
+        let ni: u64 = r.cur_path_node[level].to_u64()
+        let sl: u64 = r.cur_path_slot[level].to_u64()
+        let ns: [RopeNode] = r.nodes.slice_mut(0, r.nodes.len())
+        let nlen: u64 = ns[ni].len.to_u64()
+        let removed_w: u32 = ns[ni].chars[sl]
+        for j: u64 in sl..(nlen - 1) {
+            ns[ni].children[j] = ns[ni].children[j + 1]
+            ns[ni].chars[j] = ns[ni].chars[j + 1]
+        }
+        ns[ni].len = (nlen - 1).to_u8()
+        if nlen - 1 == 0 {
+            free_node(mut r, ni.to_u32())
+            if level == 0 {
+                r.root = NONE_U32
+                r.root_is_leaf = true
+            }
+        } else {
+            let p: u64 = level
+            while p > 0 {
+                p = p - 1
+                let pni: u64 = r.cur_path_node[p].to_u64()
+                let psl: u64 = r.cur_path_slot[p].to_u64()
+                ns[pni].chars[psl] = ns[pni].chars[psl] - removed_w
+            }
+            removing = false
+        }
+    }
+    while r.root != NONE_U32 && !r.root_is_leaf {
+        let rti: u64 = r.root.to_u64()
+        if r.nodes[rti].len != 1 { break }
+        let old_rt: u32 = r.root
+        r.root = r.nodes[rti].children[0]
+        r.root_is_leaf = r.nodes[rti].height == 1
+        free_node(mut r, old_rt)
+    }
+}
+
+priv fn try_merge_right_sibling(mut r: TextRope) {
+    if !r.cur_valid || r.cur_depth == 0 { return }
+    let lb: u16 = LEAF_CAP_U16 - (r.cur_ge - r.cur_gs)
+    if lb >= MERGE_LOW { return }
+    let d: u64 = r.cur_depth.to_u64() - 1
+    let pni: u64 = r.cur_path_node[d].to_u64()
+    let psl: u64 = r.cur_path_slot[d].to_u64()
+    if psl + 1 >= r.nodes[pni].len.to_u64() { return }
+    let rid: u32 = r.nodes[pni].children[psl + 1]
+    let ri: u64 = rid.to_u64()
+    let rm: LeafMeta = r.leaf_meta[ri]
+    let rb: u16 = meta_byte_len(rm)
+    if lb + rb > MERGE_SUM_MAX { return }
+    flush_cursor_weights(mut r)
+    let lm2: LeafMeta = leaf_move_gap(mut r.cur_buf, cur_meta(r), r.cur_cl)
+    set_cur_meta(mut r, lm2)
+    let rgs: u64 = rm.gap_start.to_u64()
+    let rge: u64 = rm.gap_end.to_u64()
+    let rtail: u64 = LEAF_CAP - rge
+    let rv: [u8] = r.leaf_bufs[ri].view_of()
+    let dst: u64 = r.cur_gs.to_u64()
+    if rgs > 0 {
+        r.cur_buf.items.copy_from_slice(dst, rv, 0, rgs)
+    }
+    if rtail > 0 {
+        r.cur_buf.items.copy_from_slice(dst + rgs, rv, rge, rtail)
+    }
+    r.cur_gs = r.cur_gs + rb
+    r.cur_ge = LEAF_CAP_U16
+    r.cur_gc = r.cur_gc + rm.char_len
+    r.cur_cl = r.cur_cl + rm.char_len
+    r.cur_gap_pos = r.cur_char_start + r.cur_gc.to_u32()
+    r.cur_ascii = r.cur_gs == r.cur_cl
+    let new_cl: u32 = r.cur_cl.to_u32()
+    {
+        let ns: [RopeNode] = r.nodes.slice_mut(0, r.nodes.len())
+        ns[pni].chars[psl] = new_cl
+        let nlen: u64 = ns[pni].len.to_u64()
+        for j: u64 in (psl + 1)..(nlen - 1) {
+            ns[pni].children[j] = ns[pni].children[j + 1]
+            ns[pni].chars[j] = ns[pni].chars[j + 1]
+        }
+        ns[pni].len = (nlen - 1).to_u8()
+    }
+    free_leaf(mut r, rid)
+    while r.root != NONE_U32 && !r.root_is_leaf {
+        let rti: u64 = r.root.to_u64()
+        if r.nodes[rti].len != 1 { break }
+        let old_rt: u32 = r.root
+        r.root = r.nodes[rti].children[0]
+        r.root_is_leaf = r.nodes[rti].height == 1
+        free_node(mut r, old_rt)
+        r.cur_depth = r.cur_depth - 1
+        for k: u64 in 0..r.cur_depth.to_u64() {
+            r.cur_path_node[k] = r.cur_path_node[k + 1]
+            r.cur_path_slot[k] = r.cur_path_slot[k + 1]
+        }
+    }
+}
+
+/// Deletes `del_len` Unicode scalars starting at character offset `pos`
+/// (`pos + del_len <= r.len_chars()`).
+pub fn TextRope.delete(mut r: TextRope, pos: u32, del_len: u32) {
+    if del_len == 0 { return }
+    if r.cur_valid {
+        let cs: u32 = r.cur_char_start
+        let mc: u32 = r.cur_cl.to_u32()
+        if pos >= cs && pos + del_len <= cs + mc && (del_len < mc || r.root_is_leaf) {
+            let local_c: u16 = (pos - cs).to_u16()
+            let rem_b: u32 = cur_delete_in(mut r, local_c, del_len.to_u16())
+            r.total_chars = r.total_chars - del_len
+            r.total_bytes = r.total_bytes - rem_b
+            r.cur_delta_chars = r.cur_delta_chars - del_len.to_i32()
+            return
+        }
+    }
+    let rem: u32 = del_len
+    while rem > 0 {
+        checkin_cursor(mut r)
+        seek_leaf(mut r, pos, false)
+        let local_c: u32 = pos - r.cur_char_start
+        let avail: u32 = r.cur_cl.to_u32() - local_c
+        let take: u32 = min_u32(rem, avail)
+        if take == r.cur_cl.to_u32() {
+            let rem_b: u32 = (LEAF_CAP_U16 - (r.cur_ge - r.cur_gs)).to_u32()
+            remove_cur_leaf(mut r)
+            r.total_chars = r.total_chars - take
+            r.total_bytes = r.total_bytes - rem_b
+        } else {
+            let rem_b: u32 = cur_delete_in(mut r, local_c.to_u16(), take.to_u16())
+            r.total_chars = r.total_chars - take
+            r.total_bytes = r.total_bytes - rem_b
+            r.cur_delta_chars = r.cur_delta_chars - take.to_i32()
+            try_merge_right_sibling(mut r)
+        }
+        rem = rem - take
+    }
+}
+
+priv fn append_leaf_bytes(r: TextRope, li: u64, mut out: Vec<u8>) {
+    if r.cur_valid && li == r.cur_leaf.to_u64() {
+        let gs: u64 = r.cur_gs.to_u64()
+        let ge: u64 = r.cur_ge.to_u64()
+        let tail: u64 = LEAF_CAP - ge
+        let v: [u8] = r.cur_buf.view_of()
+        if gs > 0 { out.push_bytes(v[0..gs]) }
+        if tail > 0 { out.push_bytes(v[ge..LEAF_CAP]) }
+        return
+    }
+    let m: LeafMeta = r.leaf_meta[li]
+    let gs: u64 = m.gap_start.to_u64()
+    let ge: u64 = m.gap_end.to_u64()
+    let tail: u64 = LEAF_CAP - ge
+    let v: [u8] = r.leaf_bufs[li].view_of()
+    if gs > 0 { out.push_bytes(v[0..gs]) }
+    if tail > 0 { out.push_bytes(v[ge..LEAF_CAP]) }
+}
+
+priv fn collect_node_bytes(r: TextRope, ni: u64, mut out: Vec<u8>) {
+    let nlen: u64 = r.nodes[ni].len.to_u64()
+    if r.nodes[ni].height == 1 {
+        for i: u64 in 0..nlen {
+            append_leaf_bytes(r, r.nodes[ni].children[i].to_u64(), mut out)
+        }
+        return
+    }
+    for i: u64 in 0..nlen {
+        collect_node_bytes(r, r.nodes[ni].children[i].to_u64(), mut out)
+    }
+}
+
+/// Copies the full UTF-8 content into a contiguous `Vec<u8>`.
+pub fn TextRope.to_bytes(r: TextRope) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(r.total_bytes.to_u64())
+    if r.root == NONE_U32 || r.total_bytes == 0 {
+        return out
+    }
+    if r.root_is_leaf {
+        append_leaf_bytes(r, r.root.to_u64(), mut out)
+        return out
+    }
+    collect_node_bytes(r, r.root.to_u64(), mut out)
+    out
+}
+
+/// Materializes the full UTF-8 content as an owned `str`.
+pub fn TextRope.to_string(r: TextRope) -> str {
+    let b: Vec<u8> = r.to_bytes()
+    if b.len() == 0 { return "" }
+    std.bytes.Bytes.from_vec(move b).to_str() ?? ""
+}
+
+priv fn leaf_utf16_len(r: TextRope, li: u64) -> u64 {
+    if r.cur_valid && li == r.cur_leaf.to_u64() {
+        if r.cur_ascii { return r.cur_cl.to_u64() }
+        let v: [u8] = r.cur_buf.view_of()
+        let gs: u64 = r.cur_gs.to_u64()
+        let ge: u64 = r.cur_ge.to_u64()
+        return utf8_utf16_len(v[0..gs]) + utf8_utf16_len(v[ge..LEAF_CAP])
+    }
+    let m: LeafMeta = r.leaf_meta[li]
+    if meta_is_ascii(m) { return m.char_len.to_u64() }
+    let v: [u8] = r.leaf_bufs[li].view_of()
+    let gs: u64 = m.gap_start.to_u64()
+    let ge: u64 = m.gap_end.to_u64()
+    utf8_utf16_len(v[0..gs]) + utf8_utf16_len(v[ge..LEAF_CAP])
+}
+
+priv fn node_utf16_len(r: TextRope, ni: u64) -> u64 {
+    let nlen: u64 = r.nodes[ni].len.to_u64()
+    let acc: u64 = 0
+    if r.nodes[ni].height == 1 {
+        for i: u64 in 0..nlen {
+            acc += leaf_utf16_len(r, r.nodes[ni].children[i].to_u64())
+        }
+        return acc
+    }
+    for i: u64 in 0..nlen {
+        acc += node_utf16_len(r, r.nodes[ni].children[i].to_u64())
+    }
+    acc
+}
+
+/// Returns total UTF-16 code units in `r` without allocating.
+pub fn TextRope.utf16_len(r: TextRope) -> u64 {
+    if r.total_bytes == r.total_chars { return r.total_chars.to_u64() }
+    if r.root == NONE_U32 || r.total_bytes == 0 { return 0 }
+    if r.root_is_leaf { return leaf_utf16_len(r, r.root.to_u64()) }
+    node_utf16_len(r, r.root.to_u64())
+}
+
+priv fn leaf_utf16_to_char_step(r: TextRope, li: u64, mut rem_u16: u64, mut acc_c: u64) -> bool {
+    let is_cur: bool = r.cur_valid && li == r.cur_leaf.to_u64()
+    let is_ascii: bool = if is_cur { r.cur_ascii } else { meta_is_ascii(r.leaf_meta[li]) }
+    let cl: u64 = if is_cur { r.cur_cl.to_u64() } else { r.leaf_meta[li].char_len.to_u64() }
+    if is_ascii {
+        if rem_u16 <= cl {
+            acc_c += rem_u16
+            rem_u16 = 0
+            return true
+        }
+        rem_u16 -= cl
+        acc_c += cl
+        return false
+    }
+    let gs: u64 = if is_cur { r.cur_gs.to_u64() } else { r.leaf_meta[li].gap_start.to_u64() }
+    let ge: u64 = if is_cur { r.cur_ge.to_u64() } else { r.leaf_meta[li].gap_end.to_u64() }
+    let gc: u64 = if is_cur { r.cur_gc.to_u64() } else { r.leaf_meta[li].gap_chars.to_u64() }
+    let v: [u8] = if is_cur { r.cur_buf.view_of() } else { r.leaf_bufs[li].view_of() }
+    if gs > 0 {
+        let s0: [u8] = v[0..gs]
+        let u0: u64 = utf8_utf16_len(s0)
+        if rem_u16 <= u0 {
+            acc_c += utf8_utf16_to_char(s0, rem_u16)
+            rem_u16 = 0
+            return true
+        }
+        rem_u16 -= u0
+        acc_c += gc
+    }
+    if ge < LEAF_CAP {
+        let s1: [u8] = v[ge..LEAF_CAP]
+        let u1: u64 = utf8_utf16_len(s1)
+        if rem_u16 <= u1 {
+            acc_c += utf8_utf16_to_char(s1, rem_u16)
+            rem_u16 = 0
+            return true
+        }
+        rem_u16 -= u1
+        acc_c += cl - gc
+    }
+    false
+}
+
+priv fn node_utf16_to_char_step(r: TextRope, ni: u64, mut rem_u16: u64, mut acc_c: u64) -> bool {
+    let nlen: u64 = r.nodes[ni].len.to_u64()
+    if r.nodes[ni].height == 1 {
+        for i: u64 in 0..nlen {
+            if leaf_utf16_to_char_step(r, r.nodes[ni].children[i].to_u64(), mut rem_u16, mut acc_c) {
+                return true
+            }
+        }
+        return false
+    }
+    for i: u64 in 0..nlen {
+        if node_utf16_to_char_step(r, r.nodes[ni].children[i].to_u64(), mut rem_u16, mut acc_c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Converts a UTF-16 code-unit offset to a Unicode scalar offset without allocating.
+/// Mid-surrogate offsets clamp down to the scalar start; out-of-range offsets clamp to `len_chars`.
+pub fn TextRope.utf16_to_char(r: TextRope, u16_off: u64) -> u64 {
+    if u16_off == 0 || r.root == NONE_U32 || r.total_chars == 0 { return 0 }
+    if r.total_bytes == r.total_chars { return min_u64(u16_off, r.total_chars.to_u64()) }
+    let rem: u64 = u16_off
+    let acc: u64 = 0
+    if r.root_is_leaf {
+        let _ = leaf_utf16_to_char_step(r, r.root.to_u64(), mut rem, mut acc)
+    } else {
+        let _ = node_utf16_to_char_step(r, r.root.to_u64(), mut rem, mut acc)
+    }
+    acc
+}
+
+priv fn leaf_char_to_utf16_step(r: TextRope, li: u64, mut rem_c: u64, mut acc_u16: u64) -> bool {
+    let is_cur: bool = r.cur_valid && li == r.cur_leaf.to_u64()
+    let is_ascii: bool = if is_cur { r.cur_ascii } else { meta_is_ascii(r.leaf_meta[li]) }
+    let cl: u64 = if is_cur { r.cur_cl.to_u64() } else { r.leaf_meta[li].char_len.to_u64() }
+    if is_ascii {
+        if rem_c <= cl {
+            acc_u16 += rem_c
+            rem_c = 0
+            return true
+        }
+        rem_c -= cl
+        acc_u16 += cl
+        return false
+    }
+    let gs: u64 = if is_cur { r.cur_gs.to_u64() } else { r.leaf_meta[li].gap_start.to_u64() }
+    let ge: u64 = if is_cur { r.cur_ge.to_u64() } else { r.leaf_meta[li].gap_end.to_u64() }
+    let gc: u64 = if is_cur { r.cur_gc.to_u64() } else { r.leaf_meta[li].gap_chars.to_u64() }
+    let v: [u8] = if is_cur { r.cur_buf.view_of() } else { r.leaf_bufs[li].view_of() }
+    if rem_c <= gc {
+        if gs > 0 { acc_u16 += utf8_char_to_utf16(v[0..gs], rem_c) }
+        rem_c = 0
+        return true
+    }
+    if gs > 0 { acc_u16 += utf8_utf16_len(v[0..gs]) }
+    rem_c -= gc
+    let tc: u64 = cl - gc
+    if rem_c <= tc {
+        if ge < LEAF_CAP { acc_u16 += utf8_char_to_utf16(v[ge..LEAF_CAP], rem_c) }
+        rem_c = 0
+        return true
+    }
+    if ge < LEAF_CAP { acc_u16 += utf8_utf16_len(v[ge..LEAF_CAP]) }
+    rem_c -= tc
+    false
+}
+
+priv fn node_char_to_utf16_step(r: TextRope, ni: u64, mut rem_c: u64, mut acc_u16: u64) -> bool {
+    let nlen: u64 = r.nodes[ni].len.to_u64()
+    if r.nodes[ni].height == 1 {
+        for i: u64 in 0..nlen {
+            if leaf_char_to_utf16_step(r, r.nodes[ni].children[i].to_u64(), mut rem_c, mut acc_u16) {
+                return true
+            }
+        }
+        return false
+    }
+    for i: u64 in 0..nlen {
+        if node_char_to_utf16_step(r, r.nodes[ni].children[i].to_u64(), mut rem_c, mut acc_u16) {
+            return true
+        }
+    }
+    false
+}
+
+/// Converts a Unicode scalar offset to a UTF-16 code-unit offset without allocating.
+/// Out-of-range offsets clamp to `utf16_len`.
+pub fn TextRope.char_to_utf16(r: TextRope, char_off: u64) -> u64 {
+    if char_off == 0 || r.root == NONE_U32 || r.total_chars == 0 { return 0 }
+    if r.total_bytes == r.total_chars { return min_u64(char_off, r.total_chars.to_u64()) }
+    let rem: u64 = char_off
+    let acc: u64 = 0
+    if r.root_is_leaf {
+        let _ = leaf_char_to_utf16_step(r, r.root.to_u64(), mut rem, mut acc)
+    } else {
+        let _ = node_char_to_utf16_step(r, r.root.to_u64(), mut rem, mut acc)
+    }
+    acc
+}

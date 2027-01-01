@@ -1,0 +1,145 @@
+/// Sync: one change, from this tab to everyone else's, with a lost connection on the way.
+namespace docs.site
+
+priv const SYNC_REWIND: i64 = 900
+priv const DROPS: i64 = 1_500
+priv const TYPED: i64 = 2_300
+priv const TRY: web.docs.diagram.Send = web.docs.diagram.Send { at: 2_400, flight: 320 }
+priv const BACK: i64 = 4_100
+priv const PUSH: web.docs.diagram.Send = web.docs.diagram.Send { at: 4_500, flight: 440 }
+priv const SAVED: web.docs.diagram.Send = web.docs.diagram.Send { at: 5_350, flight: 440 }
+priv const NEWS: web.docs.diagram.Send = web.docs.diagram.Send { at: 6_350, flight: 440 }
+priv const ASK: web.docs.diagram.Send = web.docs.diagram.Send { at: 7_200, flight: 440 }
+priv const SHARE: web.docs.diagram.Send = web.docs.diagram.Send { at: 8_050, flight: 440 }
+
+/// The three places, and the five ways between them.
+pub struct Round { me: web.docs.diagram.Box, server: web.docs.diagram.Box, other: web.docs.diagram.Box, ways: [Vec<web.docs.diagram.Spot>; 5] }
+
+priv fn sync_round(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("sync-round", 12_800)
+    web.docs.diagram.stage(mut f, 152, 330, mut v) { wide, f, v =>
+        if wide { round_wide(mut f, mut v) } else { round_narrow(mut f, mut v) }
+    }
+    f
+}
+
+priv fn round_wide(mut f: web.docs.diagram.Film, mut v: web.View<()>) {
+    let level: fn(i64, i64, i64) -> Vec<web.docs.diagram.Spot> = { a, b, y => [web.docs.diagram.Spot { x: a, y }, web.docs.diagram.Spot { x: b, y }] }
+    let r = Round {
+        me: web.docs.diagram.Box { x: 0, y: 22, w: 192, h: 130 },
+        server: web.docs.diagram.Box { x: 290, y: 22, w: 114, h: 130 },
+        other: web.docs.diagram.Box { x: 502, y: 22, w: 192, h: 130 },
+        ways: [level(192, 290, 68), level(290, 192, 116), level(404, 502, 56), level(502, 404, 92), level(404, 502, 128)],
+    }
+    web.docs.diagram.say("head", 0, 11, "Your tab", mut v)
+    web.docs.diagram.say("head", 290, 11, "Your server", mut v)
+    web.docs.diagram.say("head", 502, 11, "Another tab", mut v)
+    round_parts(mut f, r, 24, [
+        web.docs.diagram.Spot { x: 239, y: 60 }, web.docs.diagram.Spot { x: 243, y: 108 },
+        web.docs.diagram.Spot { x: 451, y: 48 }, web.docs.diagram.Spot { x: 455, y: 84 }, web.docs.diagram.Spot { x: 451, y: 120 },
+    ], "middle", mut v)
+    lost(mut f, [web.docs.diagram.Spot { x: 241, y: 68 }, web.docs.diagram.Spot { x: 241, y: 116 }], web.docs.diagram.Spot { x: 241, y: 96 }, mut v)
+    web.docs.diagram.signal(mut f, [TRY], level(192, 234, 68), mut v, .No)
+}
+
+priv fn round_narrow(mut f: web.docs.diagram.Film, mut v: web.View<()>) {
+    let plumb: fn(i64, i64, i64) -> Vec<web.docs.diagram.Spot> = { x, a, b => [web.docs.diagram.Spot { x, y: a }, web.docs.diagram.Spot { x, y: b }] }
+    let r = Round {
+        me: web.docs.diagram.Box { x: 0, y: 20, w: 152, h: 128 },
+        server: web.docs.diagram.Box { x: 0, y: 238, w: 324, h: 92 },
+        other: web.docs.diagram.Box { x: 172, y: 20, w: 152, h: 128 },
+        ways: [plumb(20, 148, 238), plumb(92, 238, 148), plumb(182, 238, 148), plumb(222, 148, 238), plumb(316, 238, 148)],
+    }
+    web.docs.diagram.say("head", 0, 11, "Your tab", mut v)
+    web.docs.diagram.say("head", 172, 11, "Another tab", mut v)
+    round_parts(mut f, r, 18, [
+        web.docs.diagram.Spot { x: 29, y: 197 }, web.docs.diagram.Spot { x: 101, y: 197 },
+        web.docs.diagram.Spot { x: 190, y: 197 }, web.docs.diagram.Spot { x: 231, y: 186 }, web.docs.diagram.Spot { x: 255, y: 209 },
+    ], "start", mut v)
+    web.docs.diagram.say("small head", 14, 258, "Your server", mut v)
+    lost(mut f, [web.docs.diagram.Spot { x: 20, y: 193 }, web.docs.diagram.Spot { x: 92, y: 193 }], web.docs.diagram.Spot { x: 56, y: 197 }, mut v)
+    web.docs.diagram.signal(mut f, [TRY], plumb(20, 148, 186), mut v, .No)
+}
+
+priv fn round_parts(mut f: web.docs.diagram.Film, r: Round, row: i64, labels: [web.docs.diagram.Spot; 5], side: str, mut v: web.View<()>) {
+    let texts = ["Add Milk", "saved", "news", "what's new?", "Add Milk"]
+    let sends = [PUSH, SAVED, NEWS, ASK, SHARE]
+    synced_tab(mut f, r.me, TYPED, mut v)
+    synced_tab(mut f, r.other, SHARE.lands(), mut v)
+    change_log(mut f, r.server, row, mut v)
+    for i in 0..5 {
+        // While the connection is gone, its two ways fade and their labels make room.
+        let (line, label): (Vec<web.docs.diagram.Track>, Vec<web.docs.diagram.Track>) = if i < 2 {(
+            [web.docs.diagram.track("opacity", "1", [web.docs.diagram.go(DROPS, 160, "0.25", .Exit), web.docs.diagram.go(BACK, 200, "1", .Enter)])],
+            [web.docs.diagram.flips(true, [DROPS + 160, BACK])],
+        )} else { ([], []) }
+        v.tag("g") { v =>
+            f.play(line, mut v)
+            web.docs.diagram.wire(r.ways[i], mut v)
+            web.docs.diagram.plug(mut f, r.ways[i], mut v)
+        }
+        v.tag("g") { v =>
+            f.play(label, mut v)
+            web.docs.diagram.anchored(side, "small quiet", labels[i].x, labels[i].y, texts[i], mut v)
+        }
+    }
+
+    let me = r.me
+    web.docs.diagram.lit(mut f, me, web.docs.diagram.CARD, web.docs.diagram.Spot { x: me.x + 20, y: me.y + 74 }, [TYPED], mut v)
+    for i in 0..5 { web.docs.diagram.signal(mut f, [sends[i]], r.ways[i], mut v) }
+
+    // Only the tab that made the change has to wait for an answer.
+    let foot = me.bottom() - 15
+    v.tag("g") { v =>
+        v.attr("opacity", "0")
+        f.play([web.docs.diagram.flips(false, [TYPED, SAVED.lands()])], mut v)
+        web.docs.diagram.end("small bad", me.right() - 14, me.y + 78, "waiting", mut v)
+    }
+    web.docs.diagram.reads(mut f, "start", "small quiet", web.docs.diagram.Spot { x: me.x + 14, y: foot }, "All saved", [
+        (DROPS, "No connection"), (BACK, "Saving"), (SAVED.lands(), "All saved"),
+    ], mut v)
+    web.docs.diagram.say("small quiet", r.other.x + 14, foot, "All saved", mut v)
+}
+
+/// The list in a tab. Its last row arrives at `milk`.
+priv fn synced_tab(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, milk: i64, mut v: web.View<()>) {
+    web.docs.diagram.card(mut f, "window", b, web.docs.diagram.CARD, mut v)
+    for (i, name) in [(0i64, "Bread"), (1, "Eggs"), (2, "Milk")] {
+        let y = b.y + 30 + i * 24
+        let shown: Vec<web.docs.diagram.Track> = if i == 2 { [web.docs.diagram.returns(SYNC_REWIND, milk)] } else { [] }
+        v.tag("g") { v =>
+            f.play(shown, mut v)
+            web.docs.diagram.task_box(web.docs.diagram.Spot { x: b.x + 14, y: y - 9 }, false, mut v)
+            web.docs.diagram.say("small", b.x + 33, y, name, mut v)
+        }
+    }
+    web.docs.diagram.fill("rule", web.docs.diagram.Box { x: b.x + 14, y: b.bottom() - 34, w: b.w - 28, h: 1 }, 0, mut v)
+}
+
+/// What the server keeps: every change, numbered in the order it arrived.
+priv fn change_log(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, row: i64, mut v: web.View<()>) {
+    web.docs.diagram.card(mut f, "card", b, web.docs.diagram.CARD, mut v)
+    let first = b.bottom() - 2 * row - if row > 20 { 52 } else { 16 }
+    for (i, change) in [(0i64, "Add Bread"), (1, "Add Eggs"), (2, "Add Milk")] {
+        let y = first + i * row
+        let shown: Vec<web.docs.diagram.Track> = if i == 2 { [web.docs.diagram.returns(SYNC_REWIND, PUSH.lands())] } else { [] }
+        v.tag("g") { v =>
+            f.play(shown, mut v)
+            web.docs.diagram.say("small quiet number", b.x + 14, y, "${i + 1}", mut v)
+            web.docs.diagram.say("small", b.x + 30, y, change, mut v)
+        }
+    }
+}
+
+/// The break in the connection, while there is one.
+priv fn lost(mut f: web.docs.diagram.Film, breaks: [web.docs.diagram.Spot], label: web.docs.diagram.Spot, mut v: web.View<()>) {
+    v.tag("g") { v =>
+        v.attr("opacity", "0")
+        f.play([web.docs.diagram.flips(false, [DROPS + 160, BACK])], mut v)
+        for s in breaks {
+            web.docs.diagram.fill("gap", web.docs.diagram.Box { x: s.x - 7, y: s.y - 7, w: 14, h: 14 }, 0, mut v)
+            web.docs.diagram.verdict(false, s, mut v)
+        }
+        web.docs.diagram.mid("small bad", label.x, label.y, "offline", mut v)
+    }
+}

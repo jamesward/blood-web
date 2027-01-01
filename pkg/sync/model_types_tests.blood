@@ -1,6 +1,6 @@
 /// Exhaustive model checking, symmetry folding, liveness (including dead SSE), conformance against
 /// the real `Room` + `Overlay` + `ServerCore`, and `verify.breaks` mutation gates.
-namespace sync;
+namespace sync
 
 // ============================================================================
 // 1. Compact register domain for SyncModel & RealSyncSut conformance
@@ -83,7 +83,7 @@ priv fn op_of(slot: u8, epoch: u8, id: u8, bad_mask: u8) -> MOp {
 /// Planted protocol bugs for `verify.breaks` mutation testing.
 @derive(Copy, Eq, std.Show)
 priv enum Mutant {
-    None,
+    Baseline,
     /// M1: Snapshot omits `through` (client keeps old `pulled_through`).
     SnapshotOmitsThrough,
     /// M2: Drop head pending op on 401/429.
@@ -220,7 +220,7 @@ priv fn mc_pump(mut c: MClient) {
     }
 }
 
-@derive(Copy, Eq, Ord, Hash, std.Show)
+@derive(Eq, Ord, Hash, std.Show)
 priv struct MState {
     priv srv_val: u8,
     priv srv_seq: u8,
@@ -287,7 +287,7 @@ priv struct SyncModel {
     priv allow_dup: bool = false,
     priv sse_alive: bool = true,
     priv allow_fallback: bool = true,
-    priv mutant: Mutant = .None,
+    priv mutant: Mutant = .Baseline,
 }
 
 priv fn max_ops_for(m: SyncModel, slot: u8) -> u8 {

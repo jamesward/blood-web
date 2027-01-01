@@ -88,6 +88,11 @@ async function swapAllWasm(url, meta) {
   const islands = window.__bwIslands || [];
   for (const isl of islands) {
     const res = await isl.swap(url, meta);
+    if (res.reload) {
+      setBadge("reloading (no HMR in prod entry)", "warn");
+      location.reload();
+      return;
+    }
     const label = res.status === 0 ? "state preserved" : res.status === 1 ? "migrated" : "reset";
     setBadge(`WASM ${meta.elapsed_ms} ms · ${label}`, res.status === 2 ? "warn" : "ok");
     setDemoNote(`WASM rebuilt ${meta.elapsed_ms} ms, swapped ${res.swapMs} ms · ${label} (${res.snapBytes} B snap)`);

@@ -1,0 +1,166 @@
+/// State and events: every change goes around the same way, whoever starts it.
+namespace docs.site
+
+/// When a message leaves the page, what it is and what the page shows once it has gone around.
+/// The last turn undoes the first, so the loop has no seam.
+priv const TURNS: [(i64, str, str); 4] = [
+    (700, ".Toggle", "Pause"),
+    (3_900, ".Tick", "1 s"),
+    (7_100, ".Reset", "0 s"),
+    (10_300, ".Toggle", "Start"),
+]
+
+/// One lap. Each part starts when the signal reaches it.
+@derive(Copy)
+pub struct Lap { to_on: web.docs.diagram.Send, to_state: web.docs.diagram.Send, to_draw: web.docs.diagram.Send, to_page: web.docs.diagram.Send }
+
+priv fn lap(at: i64) -> Lap {
+    let to_on = web.docs.diagram.Send { at: at + 40, flight: 400 }
+    let to_state = web.docs.diagram.Send { at: to_on.lands(), flight: 400 }
+    let to_draw = web.docs.diagram.Send { at: to_state.lands(), flight: 400 }
+    Lap { to_on, to_state, to_draw, to_page: web.docs.diagram.Send { at: to_draw.lands(), flight: 400 } }
+}
+
+/// Where the parts sit and how the signal gets from one to the next.
+pub struct Track4 { page: web.docs.diagram.Box, draw: web.docs.diagram.Box, state: web.docs.diagram.Box, on: web.docs.diagram.Box, ways: [Vec<web.docs.diagram.Spot>; 4] }
+
+priv fn update_loop(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("loop", 14_600)
+    web.docs.diagram.stage(mut f, 206, 356, mut v) { wide, f, v =>
+        if wide { loop_wide(mut f, mut v) } else { loop_narrow(mut f, mut v) }
+    }
+    f
+}
+
+priv fn loop_wide(mut f: web.docs.diagram.Film, mut v: web.View<()>) {
+    let t = Track4 {
+        page: web.docs.diagram.Box { x: 0, y: 22, w: 214, h: 184 },
+        draw: web.docs.diagram.Box { x: 350, y: 37, w: 138, h: 42 },
+        state: web.docs.diagram.Box { x: 532, y: 81, w: 144, h: 66 },
+        on: web.docs.diagram.Box { x: 350, y: 149, w: 138, h: 42 },
+        ways: [
+            [web.docs.diagram.Spot { x: 214, y: 170 }, web.docs.diagram.Spot { x: 350, y: 170 }],
+            [web.docs.diagram.Spot { x: 488, y: 170 }, web.docs.diagram.Spot { x: 604, y: 170 }, web.docs.diagram.Spot { x: 604, y: 147 }],
+            [web.docs.diagram.Spot { x: 604, y: 81 }, web.docs.diagram.Spot { x: 604, y: 58 }, web.docs.diagram.Spot { x: 488, y: 58 }],
+            [web.docs.diagram.Spot { x: 350, y: 58 }, web.docs.diagram.Spot { x: 214, y: 58 }],
+        ],
+    }
+    web.docs.diagram.say("head", 0, 11, "The page", mut v)
+    web.docs.diagram.say("head", 332, 11, "Your code, in WebAssembly", mut v)
+    web.docs.diagram.card(mut f, "zone", web.docs.diagram.Box { x: 332, y: 22, w: 362, h: 184 }, web.docs.diagram.PANEL, mut v)
+    web.docs.diagram.mid("dim", 273, 188, "what happened", mut v)
+    web.docs.diagram.mid("dim", 273, 76, "what changed", mut v)
+    message_label(mut f, "middle", web.docs.diagram.Spot { x: 273, y: 160 }, mut v)
+    change_label(mut f, "middle", web.docs.diagram.Spot { x: 273, y: 48 }, mut v)
+    loop_parts(mut f, t, mut v)
+}
+
+priv fn loop_narrow(mut f: web.docs.diagram.Film, mut v: web.View<()>) {
+    let t = Track4 {
+        page: web.docs.diagram.Box { x: 0, y: 20, w: 324, h: 86 },
+        draw: web.docs.diagram.Box { x: 12, y: 190, w: 134, h: 42 },
+        state: web.docs.diagram.Box { x: 90, y: 254, w: 144, h: 66 },
+        on: web.docs.diagram.Box { x: 178, y: 190, w: 134, h: 42 },
+        ways: [
+            [web.docs.diagram.Spot { x: 262, y: 106 }, web.docs.diagram.Spot { x: 262, y: 190 }],
+            [web.docs.diagram.Spot { x: 262, y: 232 }, web.docs.diagram.Spot { x: 262, y: 287 }, web.docs.diagram.Spot { x: 234, y: 287 }],
+            [web.docs.diagram.Spot { x: 90, y: 287 }, web.docs.diagram.Spot { x: 62, y: 287 }, web.docs.diagram.Spot { x: 62, y: 232 }],
+            [web.docs.diagram.Spot { x: 62, y: 190 }, web.docs.diagram.Spot { x: 62, y: 106 }],
+        ],
+    }
+    web.docs.diagram.say("head", 0, 11, "The page", mut v)
+    web.docs.diagram.card(mut f, "zone", web.docs.diagram.Box { x: 0, y: 176, w: 324, h: 180 }, web.docs.diagram.PANEL, mut v)
+    web.docs.diagram.mid("head", 162, 343, "Your code, in WebAssembly", mut v)
+    web.docs.diagram.end("small quiet", 250, 156, "happened", mut v)
+    web.docs.diagram.say("small quiet", 74, 156, "changed", mut v)
+    message_label(mut f, "end", web.docs.diagram.Spot { x: 250, y: 138 }, mut v)
+    change_label(mut f, "start", web.docs.diagram.Spot { x: 74, y: 138 }, mut v)
+    loop_parts(mut f, t, mut v)
+}
+
+priv fn message_label(mut f: web.docs.diagram.Film, side: str, at: web.docs.diagram.Spot, mut v: web.View<()>) {
+    let lines: Vec<(i64, str)> = []
+    for (time, message, _) in TURNS { lines.push((time, message.clone())) }
+    web.docs.diagram.reads(mut f, side, "mono strong", at, ".Toggle", lines, mut v)
+}
+
+priv fn change_label(mut f: web.docs.diagram.Film, side: str, at: web.docs.diagram.Spot, mut v: web.View<()>) {
+    let lines: Vec<(i64, str)> = []
+    for (time, _, now) in TURNS { lines.push((lap(time).to_page.at, "\"${now}\"")) }
+    web.docs.diagram.reads(mut f, side, "mono strong", at, "\"Start\"", lines, mut v)
+}
+
+priv fn loop_parts(mut f: web.docs.diagram.Film, t: Track4, mut v: web.View<()>) {
+    for way in t.ways { web.docs.diagram.wire(way, mut v) }
+    timer_page(mut f, t.page, mut v)
+    station(mut f, "draw", "writes the HTML", t.draw, mut v)
+    station(mut f, "on", "changes the state", t.on, mut v)
+    timer_state(mut f, t.state, mut v)
+
+    let to: [fn(Lap) -> web.docs.diagram.Send; 4] = [{ l => l.to_on }, { l => l.to_state }, { l => l.to_draw }, { l => l.to_page }]
+    for i in 0..4 {
+        let sends: Vec<web.docs.diagram.Send> = []
+        let pick = to[i]
+        for (time, _, _) in TURNS { sends.push(pick(lap(time))) }
+        web.docs.diagram.signal(mut f, sends, t.ways[i], mut v)
+    }
+    let start = start_button(t.page)
+    let reset = reset_button(t.page)
+    let home = web.docs.diagram.press_on(start)
+    web.docs.diagram.pointer(mut f, home, [
+        web.docs.diagram.Hop { at: 6_400, over: 480, to: web.docs.diagram.press_on(reset) },
+        web.docs.diagram.Hop { at: 9_700, over: 440, to: home },
+    ], [TURNS[0].0, TURNS[2].0, TURNS[3].0], mut v)
+}
+
+/// One of the two functions.
+priv fn station(mut f: web.docs.diagram.Film, name: str, does: str, b: web.docs.diagram.Box, mut v: web.View<()>) {
+    web.docs.diagram.card(mut f, "card", b, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.mid("mono strong", b.cx(), b.y + 17, name, mut v)
+    web.docs.diagram.mid("small quiet", b.cx(), b.y + 32, does, mut v)
+}
+
+priv fn timer_state(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, mut v: web.View<()>) {
+    let hits: Vec<i64> = []
+    for (time, _, _) in TURNS { hits.push(lap(time).to_state.lands()) }
+    web.docs.diagram.card(mut f, "card", b, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.say("mono strong", b.x + 12, b.y + 19, "State", mut v)
+    web.docs.diagram.say("mono", b.x + 12, b.y + 39, "seconds", mut v)
+    web.docs.diagram.say("mono", b.x + 12, b.y + 55, "running", mut v)
+    let right = b.right() - 12
+    web.docs.diagram.reads(mut f, "end", "mono strong", web.docs.diagram.Spot { x: right, y: b.y + 39 }, "0", [(hits[1], "1"), (hits[2], "0")], mut v)
+    web.docs.diagram.reads(mut f, "end", "mono strong", web.docs.diagram.Spot { x: right, y: b.y + 55 }, "false", [(hits[0], "true"), (hits[3], "false")], mut v)
+}
+
+priv fn start_button(page: web.docs.diagram.Box) -> web.docs.diagram.Box {
+    web.docs.diagram.Box { x: page.x + 16, y: page.bottom() - if page.h > 120 { 49 } else { 38 }, w: 60, h: 26 }
+}
+
+priv fn reset_button(page: web.docs.diagram.Box) -> web.docs.diagram.Box {
+    let start = start_button(page)
+    web.docs.diagram.Box { x: start.right() + 8, y: start.y, w: 60, h: 26 }
+}
+
+/// The timer from the code above the picture.
+priv fn timer_page(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, mut v: web.View<()>) {
+    let shown: Vec<i64> = []
+    for (time, _, _) in TURNS { shown.push(lap(time).to_page.lands()) }
+    let (start, reset) = (start_button(b), reset_button(b))
+    web.docs.diagram.card(mut f, "window", b, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.reads(mut f, "start", "big", web.docs.diagram.Spot { x: start.x, y: b.y + if b.h > 120 { 42 } else { 32 } }, "0 s", [
+        (shown[1], "1 s"), (shown[2], "0 s"),
+    ], mut v)
+    web.docs.diagram.frame("control", start, web.docs.diagram.CONTROL, mut v)
+    web.docs.diagram.reads(mut f, "middle", "", web.docs.diagram.Spot { x: start.cx(), y: start.y + 17 }, "Start", [
+        (shown[0], "Pause"), (shown[3], "Start"),
+    ], mut v)
+    // The button is off while there is nothing to reset.
+    v.tag("g") { v =>
+        v.attr("opacity", "0.4")
+        f.play([web.docs.diagram.track("opacity", "0.4", [web.docs.diagram.cut(shown[1], "1"), web.docs.diagram.cut(shown[2], "0.4")])], mut v)
+        web.docs.diagram.frame("control", reset, web.docs.diagram.CONTROL, mut v)
+        web.docs.diagram.mid("", reset.cx(), reset.y + 17, "Reset", mut v)
+    }
+    web.docs.diagram.lit(mut f, start, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: start.cx(), y: start.cy() }, [TURNS[0].0, TURNS[3].0], mut v)
+    web.docs.diagram.lit(mut f, reset, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: reset.cx(), y: reset.cy() }, [TURNS[2].0], mut v)
+}

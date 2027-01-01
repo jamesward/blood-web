@@ -1,0 +1,11 @@
+/// Two islands sharing one WebAssembly file.
+Package {
+    name: "samples.many"
+    src: "."
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "samples" }
+    ]
+}

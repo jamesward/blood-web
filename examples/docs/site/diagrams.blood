@@ -1,0 +1,129 @@
+/// The figures a page can ask for: `![caption](diagram:page-life)` or `![caption](demo:kit)`.
+namespace docs.site
+
+/// Draws a diagram and returns its timeline.
+priv fn diagram(name: str, mut v: web.View<()>) -> Option<web.docs.diagram.Film> {
+    match name {
+        "adopt" => .Some(adopt(mut v)),
+        "app-vs-slots" => .Some(app_vs_slots(mut v)),
+        "command-buffer" => .Some(command_buffer(mut v)),
+        "contract" => .Some(contract(mut v)),
+        "first-part" => .Some(first_part(mut v)),
+        "islands" => .Some(islands(mut v)),
+        "levels" => .Some(levels(mut v)),
+        "live" => .Some(live(mut v)),
+        "loop" => .Some(update_loop(mut v)),
+        "page-life" => .Some(page_life(mut v)),
+        "passkey" => .Some(passkey(mut v)),
+        "sync-overlay" => .Some(sync_overlay(mut v)),
+        "sync-round" => .Some(sync_round(mut v)),
+        "tap-tour" => .Some(tap_tour(mut v)),
+        _ => .None,
+    }
+}
+
+pub fn draw_figure(site: web.docs.Site, f: web.docs.Figure, mut v: web.View<()>) {
+    if diagram_name(f.name) is .Some(name) {
+        v.class("film")
+        v.class("film-${name}")
+        let _ = diagram(name, mut v)
+    } else {
+        demo(site, f.name, mut v)
+    }
+    v.figcaption { v => v.text(f.alt) }
+    if f.name.starts_with("diagram:") { draw_pause(mut v) }
+}
+
+priv fn diagram_name(figure: str) -> Option<str> {
+    if !figure.starts_with("diagram:") { return .None }
+    .Some(figure["diagram:".len()..].clone())
+}
+
+/// A checkbox, so pausing takes no script. CSS stops everything next to a checked one.
+priv fn draw_pause(mut v: web.View<()>) {
+    v.el("input", class: "pause", label: "Pause this animation") { v => v.attr("type", "checkbox") }
+}
+
+/// The keyframes of the diagrams on a page. The only way to know them is to draw it.
+priv fn motion_css(page: web.docs.Page) -> str fails { BuildError } {
+    let out = ""
+    for block in page.blocks {
+        let .Figure { name: figure, .. } = block else { continue }
+        let .Some(name) = diagram_name(figure) else { continue }
+        let .Some(film) = film_of(name) else {
+            fail BuildError { why: "${page.slug}.md: there is no diagram named ${name}" }
+        }
+        if film.fault is .Some(why) { fail BuildError { why: "diagram:${name}: ${why}" } }
+        out.push(film.css())
+    }
+    if out.is_empty() { return out }
+    "@media screen and (prefers-reduced-motion:no-preference){${out}}"
+}
+
+priv fn film_of(name: str) -> Option<web.docs.diagram.Film> {
+    let film: Option<web.docs.diagram.Film> = .None
+    let _ = web.render_html { v => film = diagram(name, mut v) }
+    film
+}
+
+priv fn demo(site: web.docs.Site, name: str, mut v: web.View<()>) {
+    match name {
+        "demo:counters" => counters(site.asset("demo-app"), site.asset("demo-slots"), mut v),
+        "demo:tasks" => v.cls("div", "demo demo-tasks") { v =>
+            v.mount(demo.tasks.app(), src: site.asset("demo-tasks"), boot: .Interact)
+        },
+        "demo:kit" => v.cls("div", "demo demo-kit") { v =>
+            v.el("link") { v =>
+                v.attr("rel", "stylesheet")
+                v.attr("href", site.asset("ui-css"))
+            }
+            v.mount(demo.kit.app(), src: site.asset("demo-kit"), boot: .Interact)
+        },
+        _ => v.text("Missing ${name}"),
+    }
+}
+
+/// The two live counters on the Slots page.
+priv fn counters(app_src: str, slots_src: str, mut v: web.View<()>) {
+    v.cls("div", "demo") { v =>
+        v.cls("div", "demo-cell") { v =>
+            v.cls_text("span", "demo-name", "App")
+            v.mount(demo.app.app(), src: app_src, boot: .Interact)
+        }
+        v.cls("div", "demo-cell") { v =>
+            v.cls_text("span", "demo-name", "Slots")
+            slots_counter(slots_src, mut v)
+        }
+    }
+}
+
+// docs:start slots-island
+priv fn slots_counter(src: str, mut v: web.View<()>) {
+    v.div { v =>
+        v.attr("data-bw-island", "demo-slots")
+        v.attr("data-bw-src", src)
+        v.attr("data-bw-boot", "interact")
+        // The HTML has to match the template that `mount` builds.
+        v.cls("div", "counter") { v =>
+            v.tag("button") { v => v.text("-") }
+            v.tag("output") { v => v.text("0") }
+            v.tag("button") { v => v.text("+") }
+        }
+    }
+}
+// docs:end slots-island
+
+priv fn page_with(figure: str) -> web.docs.Page fails { web.docs.BadPage } {
+    web.docs.parse("page", "---\ntitle: Page\ndescription: One.\n---\n\n![A caption](${figure})\n")?
+}
+
+test "a page can't ask for a diagram that isn't there" {
+    let got: Option<str> = try motion_css(page_with("diagram:nothing")?)
+    assert got is .None
+    assert motion_css(page_with("demo:kit")?)?.is_empty()
+}
+
+test "nothing moves for someone who asked for less motion" {
+    let css = motion_css(page_with("diagram:levels")?)?
+    assert css.starts_with("@media screen and (prefers-reduced-motion:no-preference){.film-levels .m{")
+}

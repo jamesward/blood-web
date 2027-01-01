@@ -1,0 +1,503 @@
+/// Compact, self-verifying binary delta and snapshot codec (`BCRD` v1).
+///
+/// Format layout:
+/// - Magic `BCRD` (4 bytes), version `1` (1 byte), flags `0` (1 byte)
+/// - Agent table: ULEB128 count, then `(len, UTF-8 bytes)` per distinct agent
+/// - External parents table: ULEB128 count, then `(delta_agent, seq)` per parent
+/// - RLE causal graph entries: `(agent, zigzag(seq_delta), span_len, parent_tag, parents...)`
+///   where `parent_tag == 0` means `[delta_lv - 1]` (or `[]` when `delta_lv == 0`),
+///   `1` means explicit `[]`, and `k >= 2` means `k - 1` parents (`(idx << 1)` external,
+///   `((delta_lv - 1 - p) << 1) | 1` delta-local relative)
+/// - RLE op runs: `((len << 2) | kind, zigzag(pos_delta))`
+/// - Flat inserted UTF-8 payload: `total_ins_bytes`, raw UTF-8 bytes
+/// - Trailer: CRC32 (4 bytes LE) over all preceding bytes
+namespace crdt
+
+priv const CODEC_MAGIC_0: u8 = 0x42
+priv const CODEC_MAGIC_1: u8 = 0x43
+priv const CODEC_MAGIC_2: u8 = 0x52
+priv const CODEC_MAGIC_3: u8 = 0x44
+priv const CODEC_VERSION: u8 = 1
+
+@inline
+priv fn write_u32_leb(mut out: Vec<u8>, v: u32) {
+    let x: u32 = v
+    while x >= 0x80 {
+        out.push(((x & 0x7f) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+@inline
+priv fn write_u64_leb(mut out: Vec<u8>, v: u64) {
+    let x: u64 = v
+    while x >= 0x80 {
+        out.push(((x & 0x7f) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+@inline
+priv fn zigzag_enc(x: i64) -> u64 {
+    if x >= 0 {
+        (x.to_u64()) << 1
+    } else {
+        let neg: u64 = (-(x + 1)).to_u64()
+        (neg << 1) | 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn zigzag_dec(u: u64) -> i64 {
+    ((u >> 1) ^ (0u64 - (u & 1))).to_i64()
+}
+
+@inline
+@overflow(wrap)
+priv fn neg_mag_u64(delta: i64) -> u64 {
+    0u64 - delta.to_u64()
+}
+
+@inline
+priv fn add_signed_u32_bounded(prev: u64, delta: i64, max_val: u64, err: Error) -> Result<u32, Error> {
+    if delta >= 0 {
+        let mag: u64 = delta.to_u64()
+        if prev > max_val || mag > max_val - prev { return .Err(err) }
+        return .Ok((prev + mag).to_u32())
+    }
+    let mag: u64 = neg_mag_u64(delta)
+    if mag > prev { return .Err(err) }
+    let res: u64 = prev - mag
+    if res > max_val { return .Err(err) }
+    .Ok(res.to_u32())
+}
+
+@derive(Copy, Eq)
+priv struct Reader {
+    off: u64
+    end: u64
+}
+
+@inline
+priv fn read_u32_leb(bs: [u8], mut rd: Reader) -> Result<u32, Error> {
+    let res: u32 = 0
+    let shift: u32 = 0
+    for step: u64 in 0..5 {
+        if rd.off >= rd.end { return .Err(.UnexpectedEof) }
+        let b: u8 = bs[rd.off]
+        rd.off = rd.off + 1
+        if step == 4 && b > 0x0f { return .Err(.InvalidVarint) }
+        res = res | (((b & 0x7f).to_u32()) << shift)
+        if b < 0x80 { return .Ok(res) }
+        shift = shift + 7
+    }
+    .Err(.InvalidVarint)
+}
+
+@inline
+priv fn read_u64_leb(bs: [u8], mut rd: Reader) -> Result<u64, Error> {
+    let res: u64 = 0
+    let shift: u64 = 0
+    for step: u64 in 0..10 {
+        if rd.off >= rd.end { return .Err(.UnexpectedEof) }
+        let b: u8 = bs[rd.off]
+        rd.off = rd.off + 1
+        if step == 9 && b > 0x01 { return .Err(.InvalidVarint) }
+        res = res | (((b & 0x7f).to_u64()) << shift)
+        if b < 0x80 { return .Ok(res) }
+        shift = shift + 7
+    }
+    .Err(.InvalidVarint)
+}
+
+priv fn write_header(mut out: Vec<u8>) {
+    out.push(CODEC_MAGIC_0)
+    out.push(CODEC_MAGIC_1)
+    out.push(CODEC_MAGIC_2)
+    out.push(CODEC_MAGIC_3)
+    out.push(CODEC_VERSION)
+    out.push(0)
+}
+
+priv fn write_crc_trailer(mut out: Vec<u8>) {
+    let crc: u32 = std.hash.crc32(out.view_of())
+    out.push((crc & 0xff).to_u8())
+    out.push(((crc >> 8) & 0xff).to_u8())
+    out.push(((crc >> 16) & 0xff).to_u8())
+    out.push(((crc >> 24) & 0xff).to_u8())
+}
+
+@inline
+priv fn op_next_pos(kind: u8, pos: u32, len: u32) -> u32 {
+    if kind == OP_INS { pos + len } else { pos }
+}
+
+/// Maps a local LV to its delta-local LV if it lies inside sorted `spans`.
+priv fn local_to_delta_lv(spans: [Span], prefix: [u32], lv: u32) -> Option<u32> {
+    let n: u64 = spans.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let sp: Span = spans[mid]
+        if lv < sp.start {
+            hi = mid
+        } else if lv >= sp.start + sp.len {
+            lo = mid + 1
+        } else {
+            return .Some(prefix[mid] + (lv - sp.start))
+        }
+    }
+    .None
+}
+
+/// Fast snapshot encoder for the complete `OpLog` `[0 .. next_lv)` plus an optional unflushed
+/// trailing coalesced delta on the final `CgEntry` and `OpRun`.
+pub fn encode_full_oplog_tail(ol: OpLog, extra_kind: u8, extra_pos: u32, extra_len: u32, extra_bytes: u32) -> Vec<u8> {
+    if extra_len == 0 {
+        return encode_full_oplog(ol)
+    }
+    let est: u64 = 32 + ol.cg.entries.len() * 6 + ol.ops.len() * 4 + ol.ins_content.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(est)
+    write_header(mut out)
+    let na: u64 = ol.cg.agent_names.len()
+    write_u32_leb(mut out, na.to_u32())
+    for i: u64 in 0..na {
+        let name: [u8] = ol.cg.agent_names[i]
+        write_u32_leb(mut out, name.len().to_u32())
+        out.push_bytes(name)
+    }
+    write_u32_leb(mut out, 0)
+    let ncg: u64 = ol.cg.entries.len()
+    write_u32_leb(mut out, ncg.to_u32())
+    let last_seq: Vec<i64> = Vec.filled<i64>(na, 0)
+    let es: [CgEntry] = ol.cg.entries.view_of()
+    for i: u64 in 0..ncg {
+        let e: CgEntry = es[i]
+        let slen: u32 = if i + 1 == ncg { e.span_len + extra_len } else { e.span_len }
+        write_u32_leb(mut out, e.agent)
+        let ai: u64 = e.agent.to_u64()
+        write_u64_leb(mut out, zigzag_enc(e.seq.to_i64() - last_seq[ai]))
+        last_seq.set(ai, (e.seq + slen).to_i64()) ?? ()
+        write_u32_leb(mut out, slen)
+        let pc: u64 = entry_parent_count(ol.cg, e)
+        if e.span_start == 0 && pc == 0 {
+            write_u32_leb(mut out, 0)
+        } else if pc == 0 {
+            write_u32_leb(mut out, 1)
+        } else if pc == 1 && entry_parent_at(ol.cg, e, 0) + 1 == e.span_start {
+            write_u32_leb(mut out, 0)
+        } else {
+            write_u32_leb(mut out, (pc + 1).to_u32())
+            for j: u64 in 0..pc {
+                let p: u32 = entry_parent_at(ol.cg, e, j)
+                let rel: u32 = e.span_start - 1 - p
+                write_u32_leb(mut out, (rel << 1) | 1)
+            }
+        }
+    }
+    let nop: u64 = ol.ops.len()
+    write_u32_leb(mut out, nop.to_u32())
+    let prev_pos: i64 = 0
+    let os: [OpRun] = ol.ops.view_of()
+    let _ = extra_bytes
+    for i: u64 in 0..nop {
+        let r: OpRun = os[i]
+        let rk: u8 = if i + 1 == nop { extra_kind } else { r.kind }
+        let rp: u32 = if i + 1 == nop { extra_pos } else { r.pos }
+        let rl: u32 = if i + 1 == nop { r.len + extra_len } else { r.len }
+        write_u64_leb(mut out, (rl.to_u64() << 2) | rk.to_u64())
+        write_u64_leb(mut out, zigzag_enc(rp.to_i64() - prev_pos))
+        prev_pos = op_next_pos(rk, rp, rl).to_i64()
+    }
+    let ib: [u8] = ol.ins_content.view_of()
+    write_u32_leb(mut out, ib.len().to_u32())
+    if ib.len() > 0 {
+        out.push_bytes(ib)
+    }
+    write_crc_trailer(mut out)
+    out
+}
+/// Fast snapshot encoder for the complete `OpLog` `[0 .. next_lv)`.
+pub fn encode_full_oplog(ol: OpLog) -> Vec<u8> {
+    let est: u64 = 32 + ol.cg.entries.len() * 6 + ol.ops.len() * 4 + ol.ins_content.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(est)
+    write_header(mut out)
+    let na: u64 = ol.cg.agent_names.len()
+    write_u32_leb(mut out, na.to_u32())
+    for i: u64 in 0..na {
+        let name: [u8] = ol.cg.agent_names[i]
+        write_u32_leb(mut out, name.len().to_u32())
+        out.push_bytes(name)
+    }
+    // Zero external parents in a full snapshot.
+    write_u32_leb(mut out, 0)
+    // Causal graph entries.
+    let ncg: u64 = ol.cg.entries.len()
+    write_u32_leb(mut out, ncg.to_u32())
+    let last_seq: Vec<i64> = Vec.filled<i64>(na, 0)
+    let es: [CgEntry] = ol.cg.entries.view_of()
+    for i: u64 in 0..ncg {
+        let e: CgEntry = es[i]
+        write_u32_leb(mut out, e.agent)
+        let ai: u64 = e.agent.to_u64()
+        let ds: i64 = e.seq.to_i64() - last_seq[ai]
+        write_u64_leb(mut out, zigzag_enc(ds))
+        last_seq.set(ai, (e.seq + e.span_len).to_i64()) ?? ()
+        write_u32_leb(mut out, e.span_len)
+        let pc: u64 = entry_parent_count(ol.cg, e)
+        if e.span_start == 0 && pc == 0 {
+            write_u32_leb(mut out, 0)
+        } else if pc == 0 {
+            write_u32_leb(mut out, 1)
+        } else if pc == 1 && entry_parent_at(ol.cg, e, 0) + 1 == e.span_start {
+            write_u32_leb(mut out, 0)
+        } else {
+            write_u32_leb(mut out, (pc + 1).to_u32())
+            for j: u64 in 0..pc {
+                let p: u32 = entry_parent_at(ol.cg, e, j)
+                let rel: u32 = e.span_start - 1 - p
+                write_u32_leb(mut out, (rel << 1) | 1)
+            }
+        }
+    }
+    // Op runs.
+    let nop: u64 = ol.ops.len()
+    write_u32_leb(mut out, nop.to_u32())
+    let prev_pos: i64 = 0
+    let os: [OpRun] = ol.ops.view_of()
+    for i: u64 in 0..nop {
+        let r: OpRun = os[i]
+        let hdr: u64 = (r.len.to_u64() << 2) | r.kind.to_u64()
+        write_u64_leb(mut out, hdr)
+        write_u64_leb(mut out, zigzag_enc(r.pos.to_i64() - prev_pos))
+        prev_pos = op_next_pos(r.kind, r.pos, r.len).to_i64()
+    }
+    // Flat inserted UTF-8 buffer.
+    let ib: [u8] = ol.ins_content.view_of()
+    write_u32_leb(mut out, ib.len().to_u32())
+    if ib.len() > 0 {
+        out.push_bytes(ib)
+    }
+    write_crc_trailer(mut out)
+    out
+}
+
+@derive(Copy, Eq)
+priv struct EncCg {
+    delta_lv: u32
+    agent: u32
+    seq: u32
+    len: u32
+    p_start: u32
+    p_len: u32
+    is_default_parent: bool
+}
+
+@derive(Copy, Eq)
+priv struct EncOp {
+    kind: u8
+    pos: u32
+    len: u32
+}
+
+priv fn get_or_add_enc_agent(local_agent: u32, mut agent_remap: Vec<u32>, mut used_agents: Vec<u32>) -> u32 {
+    let cur: u32 = agent_remap[local_agent.to_u64()]
+    if cur != NONE_U32 { return cur }
+    let da: u32 = used_agents.len().to_u32()
+    agent_remap.set(local_agent.to_u64(), da) ?? ()
+    used_agents.push(local_agent)
+    da
+}
+
+/// Encodes all operations in `history(head_frontier) \ history(since_frontier)` into `BCRD` v1.
+pub fn encode_delta_since(ol: OpLog, since_frontier: [u32], head_frontier: [u32]) -> Result<Vec<u8>, Error> {
+    for i: u64 in 0..since_frontier.len() {
+        if since_frontier[i] >= ol.cg.next_lv {
+            return .Err(.InvalidParent)
+        }
+    }
+    for i: u64 in 0..head_frontier.len() {
+        if head_frontier[i] >= ol.cg.next_lv {
+            return .Err(.InvalidParent)
+        }
+    }
+    let d: DiffResult = ol.cg.diff(since_frontier, head_frontier)
+    let spans: [Span] = d.only_b.view_of()
+    if since_frontier.len() == 0 && spans.len() == 1 && spans[0].start == 0 && spans[0].len == ol.cg.next_lv {
+        return .Ok(encode_full_oplog(ol))
+    }
+    let prefix: Vec<u32> = Vec.with_capacity<u32>(spans.len())
+    let total_lvs: u32 = 0
+    for i: u64 in 0..spans.len() {
+        prefix.push(total_lvs)
+        total_lvs = total_lvs + spans[i].len
+    }
+    let agent_remap: Vec<u32> = Vec.filled<u32>(ol.cg.agent_names.len(), NONE_U32)
+    let used_agents: Vec<u32> = Vec.new<u32>()
+    let ext_map: Map<u64, u32> = Map.new<u64, u32>()
+    let ext_parents: Vec<RawVersion> = Vec.new<RawVersion>()
+    let enc_cgs: Vec<EncCg> = Vec.new<EncCg>()
+    let enc_parents: Vec<u32> = Vec.new<u32>()
+    let tmp_p: Vec<u32> = Vec.new<u32>()
+    let pv: [u32] = prefix.view_of()
+
+    for si: u64 in 0..spans.len() {
+        let sp: Span = spans[si]
+        let cur: u32 = sp.start
+        let end: u32 = sp.start + sp.len
+        let dlv_base: u32 = pv[si]
+        let ci: u64 = ol.cg.entry_index_of(cur)
+        while cur < end {
+            let e: CgEntry = ol.cg.entries[ci]
+            let r_end: u32 = min_u32(end, e.span_start + e.span_len)
+            let off: u32 = cur - e.span_start
+            let take: u32 = r_end - cur
+            let dlv: u32 = dlv_base + (cur - sp.start)
+            let da: u32 = get_or_add_enc_agent(e.agent, mut agent_remap, mut used_agents)
+            let seq: u32 = e.seq + off
+            ol.cg.parents_of_into(cur, mut tmp_p)
+            let pc: u64 = tmp_p.len()
+            let is_def: bool = false
+            let ps: u32 = enc_parents.len().to_u32()
+            let pl: u32 = 0
+            if dlv == 0 && pc == 0 {
+                is_def = true
+            } else if pc == 1 {
+                if local_to_delta_lv(spans, pv, tmp_p[0]) is .Some(dp) {
+                    if dp + 1 == dlv {
+                        is_def = true
+                    } else {
+                        let rel: u32 = dlv - 1 - dp
+                        enc_parents.push((rel << 1) | 1)
+                        pl = 1
+                    }
+                } else {
+                    let rv: RawVersion = ol.cg.lv_to_raw(tmp_p[0])
+                    let pda: u32 = get_or_add_enc_agent(rv.agent, mut agent_remap, mut used_agents)
+                    let key: u64 = (pda.to_u64() << 32) | rv.seq.to_u64()
+                    let eidx: u32 = if ext_map.lookup(key) is .Some(k) {
+                        k
+                    } else {
+                        let k: u32 = ext_parents.len().to_u32()
+                        ext_map.insert(key, k)
+                        ext_parents.push(RawVersion { agent: pda, seq: rv.seq })
+                        k
+                    }
+                    enc_parents.push(eidx << 1)
+                    pl = 1
+                }
+            } else if pc > 1 {
+                for j: u64 in 0..pc {
+                    let lp: u32 = tmp_p[j]
+                    if local_to_delta_lv(spans, pv, lp) is .Some(dp) {
+                        let rel: u32 = dlv - 1 - dp
+                        enc_parents.push((rel << 1) | 1)
+                    } else {
+                        let rv: RawVersion = ol.cg.lv_to_raw(lp)
+                        let pda: u32 = get_or_add_enc_agent(rv.agent, mut agent_remap, mut used_agents)
+                        let key: u64 = (pda.to_u64() << 32) | rv.seq.to_u64()
+                        let eidx: u32 = if ext_map.lookup(key) is .Some(k) {
+                            k
+                        } else {
+                            let k: u32 = ext_parents.len().to_u32()
+                            ext_map.insert(key, k)
+                            ext_parents.push(RawVersion { agent: pda, seq: rv.seq })
+                            k
+                        }
+                        enc_parents.push(eidx << 1)
+                    }
+                    pl = pl + 1
+                }
+            }
+            enc_cgs.push(EncCg {
+                delta_lv: dlv,
+                agent: da,
+                seq,
+                len: take,
+                p_start: ps,
+                p_len: pl,
+                is_default_parent: is_def,
+            })
+            cur = r_end
+            ci = ci + 1
+        }
+    }
+    let enc_ops: Vec<EncOp> = Vec.new<EncOp>()
+    let ins_out: Vec<u8> = Vec.new<u8>()
+    let ins_buf: [u8] = ol.ins_content.view_of()
+    for si: u64 in 0..spans.len() {
+        let sp: Span = spans[si]
+        let cur: u32 = sp.start
+        let end: u32 = sp.start + sp.len
+        let oi: u64 = ol.op_index_of(cur)
+        while cur < end {
+            let r: OpRun = ol.ops[oi]
+            let r_end: u32 = min_u32(end, r.lv_start + r.len)
+            let off: u32 = cur - r.lv_start
+            let take: u32 = r_end - cur
+            let p: u32 = op_sub_pos(r, off, take)
+            enc_ops.push(EncOp { kind: r.kind, pos: p, len: take })
+            if r.kind == OP_INS {
+                let (b0, b1): (u64, u64) = ol.ins_byte_range(r, off, take)
+                ins_out.push_bytes(ins_buf[b0..b1])
+            }
+            cur = r_end
+            oi = oi + 1
+        }
+    }
+    let est: u64 = 32 + enc_cgs.len() * 6 + enc_ops.len() * 4 + ins_out.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(est)
+    write_header(mut out)
+    let na: u64 = used_agents.len()
+    write_u32_leb(mut out, na.to_u32())
+    for i: u64 in 0..na {
+        let name: [u8] = ol.cg.agent_names[used_agents[i].to_u64()]
+        write_u32_leb(mut out, name.len().to_u32())
+        out.push_bytes(name)
+    }
+    write_u32_leb(mut out, ext_parents.len().to_u32())
+    for i: u64 in 0..ext_parents.len() {
+        let ep: RawVersion = ext_parents[i]
+        write_u32_leb(mut out, ep.agent)
+        write_u32_leb(mut out, ep.seq)
+    }
+    write_u32_leb(mut out, enc_cgs.len().to_u32())
+    let last_seq: Vec<i64> = Vec.filled<i64>(na, 0)
+    for i: u64 in 0..enc_cgs.len() {
+        let ec: EncCg = enc_cgs[i]
+        write_u32_leb(mut out, ec.agent)
+        let ai: u64 = ec.agent.to_u64()
+        write_u64_leb(mut out, zigzag_enc(ec.seq.to_i64() - last_seq[ai]))
+        last_seq.set(ai, (ec.seq + ec.len).to_i64()) ?? ()
+        write_u32_leb(mut out, ec.len)
+        if ec.is_default_parent {
+            write_u32_leb(mut out, 0)
+        } else if ec.p_len == 0 {
+            write_u32_leb(mut out, 1)
+        } else {
+            write_u32_leb(mut out, ec.p_len + 1)
+            let ps: u64 = ec.p_start.to_u64()
+            for j: u64 in 0..ec.p_len.to_u64() {
+                write_u32_leb(mut out, enc_parents[ps + j])
+            }
+        }
+    }
+    write_u32_leb(mut out, enc_ops.len().to_u32())
+    let prev_pos: i64 = 0
+    for i: u64 in 0..enc_ops.len() {
+        let eo: EncOp = enc_ops[i]
+        write_u64_leb(mut out, (eo.len.to_u64() << 2) | eo.kind.to_u64())
+        write_u64_leb(mut out, zigzag_enc(eo.pos.to_i64() - prev_pos))
+        prev_pos = op_next_pos(eo.kind, eo.pos, eo.len).to_i64()
+    }
+    write_u32_leb(mut out, ins_out.len().to_u32())
+    if ins_out.len() > 0 {
+        out.push_bytes(ins_out.view_of())
+    }
+    write_crc_trailer(mut out)
+    .Ok(move out)
+}

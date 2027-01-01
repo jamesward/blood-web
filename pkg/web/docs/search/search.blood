@@ -1,0 +1,197 @@
+/// The `Cmd+K` palette: one small island shared by every page.
+/// The button opens the panel with plain HTML (`popovertarget`), before any of this has loaded.
+namespace web.docs.search
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Props {
+    pub index_url: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Load { Waiting, Busy, Ready, Failed }
+
+pub struct State {
+    pub index_url: str
+    pub load: Load
+    pub index: web.docs.Index
+    pub query: str
+    pub hits: Vec<u64>
+    pub at: u64
+}
+
+pub enum Msg {
+    Open
+    Warm
+    Loaded(Result<web.Response, web.NetError>)
+    Type(str)
+    Move(i64)
+    Go
+    Picked
+}
+
+priv const MAX_HITS: u64 = 8
+
+pub fn init(move p: Props) -> State {
+    State { index_url: move p.index_url, load: .Waiting, index: web.docs.Index {}, query: "", hits: [], at: 0 }
+}
+
+priv fn panel() -> web.Id { web.Id.root().child("panel") }
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Open => {
+            c.show_popover(panel())
+            warm(mut s, mut c)
+        },
+        .Warm => warm(mut s, mut c),
+        .Loaded(.Ok(r)) => {
+            match try web.decode<web.docs.Index>(r.body) {
+                .Ok(index) => { s.index = move index; s.load = .Ready },
+                .Err(_) => { s.load = .Failed },
+            }
+            search(mut s)
+        },
+        .Loaded(.Err(_)) => { s.load = .Failed },
+        .Type(text) => {
+            s.query = move text
+            warm(mut s, mut c)
+            search(mut s)
+        },
+        .Move(step) => {
+            c.prevent_default()
+            let n = s.hits.len().to_i64()
+            if n > 0 { s.at = ((s.at.to_i64() + step + n) % n).to_u64() }
+        },
+        .Go => {
+            if s.at < s.hits.len() {
+                c.hide_popover(panel())
+                c.load(s.index.url(s.hits[s.at]))
+            }
+        },
+        .Picked => c.hide_popover(panel()),
+    }
+}
+
+/// Fetches the index the first time the panel is used, and again after a failure.
+priv fn warm(mut s: State, mut c: web.Cmds<Msg>) {
+    if s.load is .Waiting | .Failed {
+        s.load = .Busy
+        let _ = c.fetch(web.Request.get(s.index_url))
+    }
+}
+
+priv fn search(mut s: State) {
+    s.hits = s.index.find(s.query, if s.query.is_empty() { 20 } else { MAX_HITS })
+    s.at = 0
+}
+
+pub fn listen(_s: State, mut sub: web.Subs<Msg>) {
+    sub.shortcut("k", .Open, meta: true, ignore_inputs: false)
+    sub.shortcut("k", .Open, ctrl: true, ignore_inputs: false)
+    sub.responses { _id, move r => .Loaded(move r) }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.el("div", key: "panel", id: "docs_search", class: "search", role: "dialog", label: "Search docs") { v =>
+        v.attr("popover", "auto")
+        v.on(web.FOCUS_IN) { _ => .Some(.Warm) }
+        v.on(web.KEY_DOWN) { ev =>
+            match ev.key {
+                "ArrowDown" => .Some(.Move(1)),
+                "ArrowUp" => .Some(.Move(-1)),
+                "Enter" => .Some(.Go),
+                _ => .None,
+            }
+        }
+        let active = if s.hits.is_empty() { "" } else { "docs_hit_${s.at}" }
+        v.field("q", "Search docs", s.query,
+            role: "combobox",
+            placeholder: "Search pages, headings and API names",
+            autocomplete: "off",
+            attrs: [
+                ("autofocus", ""),
+                ("aria-expanded", "true"),
+                ("aria-controls", "docs_hits"),
+                ("aria-activedescendant", active),
+            ],
+        ) { move text => .Type(move text) }
+        v.ul(id: "docs_hits", class: "hits", role: "listbox", label: "Results") { v =>
+            for i in 0..s.hits.len() { draw_hit(s, i, mut v) }
+        }
+        v.p(class: "search-note", role: "status") { v => v.text(note(s)) }
+    }
+}
+
+priv fn draw_hit(s: State, i: u64, mut v: web.View<Msg>) {
+    let e = s.index.entries[s.hits[i]]
+    let id = "docs_hit_${i}"
+    v.li(key: e.path, id: id, class: "hit", role: "option") { v =>
+        v.aria(.Selected(i == s.at))
+        v.link(s.index.url(s.hits[i]), tab: .Skip) { v =>
+            v.on_click(.Picked)
+            v.cls("span", "hit-title") { v =>
+                if e.heading.is_empty() {
+                    v.text(e.page)
+                } else {
+                    v.text(e.heading)
+                    v.cls_text("span", "hit-page", e.page)
+                }
+            }
+            v.cls_text("span", "hit-text", e.text)
+        }
+    }
+}
+
+priv fn note(s: State) -> str {
+    match s.load {
+        .Failed => "Search could not load. Type again to retry.",
+        .Ready => if s.hits.is_empty() { "No results for “${s.query}”." } else { "" },
+        _ => if s.query.is_empty() { "" } else { "Loading…" },
+    }
+}
+
+pub fn app(index_url: str) -> web.App<State, Msg, Props> {
+    web.App.from("search", init, draw, on).listen(listen).with(Props { index_url: index_url.clone() })
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_prod(app(""), op, h, arg, input, mut out)
+}
+
+priv fn hit(path: str, page: str) -> web.docs.Entry {
+    web.docs.Entry {
+        path: path.clone(), page: page.clone(), heading: "", text: "", terms: "", words: "",
+    }
+}
+
+test "arrows wrap around the results and Enter opens one" {
+    let t = web.TestApp.new(app("/search.bin"), Props { index_url: "/search.bin" })?
+    t.send(.Open)
+    assert t.pending_fetches().len() == 1
+    let index = web.docs.Index {
+        base: "/docs/web",
+        entries: [hit("/sync/", "Sync"), hit("/slots/", "Slots")],
+    }
+    let id = t.pending_fetches()[0].0
+    t.reply(id, .Ok(web.Response { body: web.encode(index) }))
+
+    t.send(.Type("s"))
+    assert t.state().hits.len() == 2
+    let last = t.state().index.url(t.state().hits[1])
+    assert last.starts_with("/docs/web/s")
+    t.send(.Move(-1))
+    t.send(.Go)
+    assert t.loads().len() == 1
+    assert t.loads()[0] == last
+}
+
+test "typing again retries an index that failed to load" {
+    let t = web.TestApp.new(app("/search.bin"), Props { index_url: "/search.bin" })?
+    t.send(.Open)
+    let id = t.pending_fetches()[0].0
+    t.reply_error(id, .Offline)
+    assert t.render_html().contains("Search could not load")
+    t.send(.Type("s"))
+    assert t.pending_fetches().len() == 1
+}

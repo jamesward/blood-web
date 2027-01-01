@@ -1,0 +1,331 @@
+/// Tests for `crdt` editor-ready hooks: UTF-16 mapping, `merge_bytes_with_patches`,
+/// `RawFrontier` sync, `IdMap`, stable `Anchor`s, and `std.Storable`.
+namespace crdt
+
+priv fn assert_storable<T: std.Storable>(_x: T) {}
+
+priv fn apply_patches_to_str(base: str, patches: [MergePatch]) -> str {
+    let cur: Vec<u8> = std.bytes.of_str(base)
+    for i: u64 in 0..patches.len() {
+        let p: MergePatch = patches[i].clone()
+        let v: [u8] = cur.view_of()
+        let b0: u64 = utf8_char_to_byte(v, p.pos.to_u64())
+        let b1: u64 = utf8_advance_chars(v, b0, p.del_len.to_u64())
+        let ins: [u8] = p.ins_text
+        let next: Vec<u8> = Vec.with_capacity<u8>(b0 + ins.len() + (v.len() - b1))
+        if b0 > 0 { next.push_bytes(v[0..b0]) }
+        if ins.len() > 0 { next.push_bytes(ins) }
+        if b1 < v.len() { next.push_bytes(v[b1..v.len()]) }
+        cur = move next
+    }
+    std.text.from_utf8(cur) ?? ""
+}
+
+@inline
+@overflow(wrap)
+priv fn ed_rng(mut s: u64) -> u64 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    let x: u64 = ((s >> 18) ^ s) >> 27
+    let r: u64 = s >> 59
+    (x >> r) | (x << ((64 - r) & 63))
+}
+
+priv fn ed_tok(k: u64) -> str {
+    match k % 8 {
+        0 => "a",
+        1 => "b",
+        2 => "é",
+        3 => "中",
+        4 => "✨",
+        5 => "🦀",
+        6 => "\n",
+        _ => "z",
+    }
+}
+
+test "editor_storable_check" {
+    let d: Doc = Doc.new()
+    let m: IdMap = IdMap.new()
+    let a: Anchor = Anchor.start()
+    let rf: RawFrontier = RawFrontier.new()
+    assert_storable(d)
+    assert_storable(m)
+    assert_storable(a)
+    assert_storable(rf)
+}
+
+test "editor_utf16_mapping_bmp_astral_zwj_and_multileaf" {
+    let d: Doc = Doc.new()
+    let a: u32 = d.get_or_create_agent("alice")
+    assert(d.utf16_len() == 0)
+    assert(d.utf16_to_char(0) == 0 && d.utf16_to_char(99) == 0)
+    assert(d.char_to_utf16(0) == 0 && d.char_to_utf16(99) == 0)
+
+    // "a" (1c,1u) + "中" (1c,1u) + "✨" (1c,1u, U+2728 BMP) + "🦀" (1c,2u, U+1F980) + "b" (1c,1u)
+    assert(d.insert(a, 0, "a中✨🦀b").is_ok())
+    assert(d.len_chars() == 5)
+    assert(d.utf16_len() == 6)
+
+    assert(d.char_to_utf16(0) == 0)
+    assert(d.char_to_utf16(1) == 1)
+    assert(d.char_to_utf16(2) == 2)
+    assert(d.char_to_utf16(3) == 3)
+    assert(d.char_to_utf16(4) == 5)
+    assert(d.char_to_utf16(5) == 6)
+    assert(d.char_to_utf16(42) == 6)
+
+    assert(d.utf16_to_char(0) == 0)
+    assert(d.utf16_to_char(1) == 1)
+    assert(d.utf16_to_char(2) == 2)
+    assert(d.utf16_to_char(3) == 3)
+    // Mid-surrogate inside 🦀 clamps down to scalar 3.
+    assert(d.utf16_to_char(4) == 3)
+    assert(d.utf16_to_char(5) == 4)
+    assert(d.utf16_to_char(6) == 5)
+    assert(d.utf16_to_char(999) == 5)
+
+    // ZWJ family sequence: 👨(2) + ZWJ(1) + 👩(2) + ZWJ(1) + 👧(2) + ZWJ(1) + 👦(2) = 7 scalars, 11 UTF-16.
+    let z: Doc = Doc.new()
+    let za: u32 = z.get_or_create_agent("z")
+    assert(z.insert(za, 0, "👨‍👩‍👧‍👦").is_ok())
+    assert(z.len_chars() == 7)
+    assert(z.utf16_len() == 11)
+    assert(z.utf16_to_char(0) == 0)
+    assert(z.utf16_to_char(1) == 0) // mid 👨
+    assert(z.utf16_to_char(2) == 1) // ZWJ
+    assert(z.utf16_to_char(3) == 2) // 👩
+    assert(z.utf16_to_char(4) == 2) // mid 👩
+    assert(z.utf16_to_char(5) == 3) // ZWJ
+    assert(z.utf16_to_char(10) == 6) // mid 👦
+    assert(z.utf16_to_char(11) == 7)
+    assert(z.char_to_utf16(7) == 11)
+
+    // Multi-leaf rope with active gap cursor in the middle + mixed ASCII and astral leaves.
+    let big: Doc = Doc.new()
+    let ba: u32 = big.get_or_create_agent("big")
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8000)
+    for i: u64 in 0..2000 {
+        if i % 5 == 0 { sb.push_str("🦀") } else if i % 3 == 0 { sb.push_str("中") } else { sb.push_str("x") }
+    }
+    let s: str = sb.to_str() ?? ""
+    assert(big.insert(ba, 0, s).is_ok())
+    // Edit in the middle to move the checked-out leaf gap inside a non-ASCII leaf.
+    assert(big.insert(ba, 500, "✨🚀ok").is_ok())
+    assert(big.delete(ba, 502, 1).is_ok())
+    let raw: Vec<u8> = big.to_bytes()
+    let rv: [u8] = raw.view_of()
+    assert(big.utf16_len() == utf8_utf16_len(rv))
+    for c: u64 in 0..=big.len_chars().to_u64() {
+        if c % 17 == 0 || (c >= 498 && c <= 506) {
+            assert(big.char_to_utf16(c) == utf8_char_to_utf16(rv, c))
+        }
+    }
+    for u: u64 in 0..=big.utf16_len() {
+        if u % 19 == 0 || (u >= 590 && u <= 620) {
+            assert(big.utf16_to_char(u) == utf8_utf16_to_char(rv, u))
+        }
+    }
+}
+
+test "editor_merge_bytes_with_patches_parity_and_rollback" {
+    // 40 randomized 3-peer concurrent sessions verifying mirror string parity AND IdMap parity.
+    for seed: u64 in 1..=40 {
+        let st: u64 = seed ^ 0x9e37_79b9_7f4a_7c15
+        let _ = ed_rng(mut st)
+        let d0: Doc = Doc.new()
+        let m0: IdMap = IdMap.new()
+        let a0: u32 = d0.get_or_create_agent("alice")
+        assert(d0.insert_tracked(mut m0, a0, 0, "hello 🦀 world").is_ok())
+
+        let d1: Doc = d0.fork()
+        let m1: IdMap = m0.clone()
+        let a1: u32 = d1.get_or_create_agent("bob")
+
+        let d2: Doc = d0.fork()
+        let m2: IdMap = m0.clone()
+        let a2: u32 = d2.get_or_create_agent("carol")
+
+        for _step: u64 in 0..12 {
+            let who: u64 = ed_rng(mut st) % 3
+            let is_del: bool = (ed_rng(mut st) % 3) == 0
+            if who == 0 {
+                let n: u32 = d0.len_chars()
+                if is_del && n > 0 {
+                    let p: u32 = (ed_rng(mut st) % n.to_u64()).to_u32()
+                    let l: u32 = min_u32(n - p, ((ed_rng(mut st) % 3) + 1).to_u32())
+                    assert(d0.delete_tracked(mut m0, a0, p, l).is_ok())
+                } else {
+                    let p: u32 = (ed_rng(mut st) % (n.to_u64() + 1)).to_u32()
+                    assert(d0.insert_tracked(mut m0, a0, p, ed_tok(ed_rng(mut st))).is_ok())
+                }
+            } else if who == 1 {
+                let n: u32 = d1.len_chars()
+                if is_del && n > 0 {
+                    let p: u32 = (ed_rng(mut st) % n.to_u64()).to_u32()
+                    let l: u32 = min_u32(n - p, ((ed_rng(mut st) % 3) + 1).to_u32())
+                    assert(d1.delete_tracked(mut m1, a1, p, l).is_ok())
+                } else {
+                    let p: u32 = (ed_rng(mut st) % (n.to_u64() + 1)).to_u32()
+                    assert(d1.insert_tracked(mut m1, a1, p, ed_tok(ed_rng(mut st))).is_ok())
+                }
+            } else {
+                let n: u32 = d2.len_chars()
+                if is_del && n > 0 {
+                    let p: u32 = (ed_rng(mut st) % n.to_u64()).to_u32()
+                    let l: u32 = min_u32(n - p, ((ed_rng(mut st) % 3) + 1).to_u32())
+                    assert(d2.delete_tracked(mut m2, a2, p, l).is_ok())
+                } else {
+                    let p: u32 = (ed_rng(mut st) % (n.to_u64() + 1)).to_u32()
+                    assert(d2.insert_tracked(mut m2, a2, p, ed_tok(ed_rng(mut st))).is_ok())
+                }
+            }
+        }
+
+        let b0: Vec<u8> = d0.encode()
+        let b1: Vec<u8> = d1.encode()
+        let b2: Vec<u8> = d2.encode()
+
+        let mir0: str = d0.to_string()
+        let .Ok(p01) = d0.merge_bytes_tracked(mut m0, b1.view_of()) else { assert(false); return }
+        mir0 = apply_patches_to_str(mir0, p01.view_of())
+        assert(mir0 == d0.to_string())
+        let .Ok(p02) = d0.merge_bytes_tracked(mut m0, b2.view_of()) else { assert(false); return }
+        mir0 = apply_patches_to_str(mir0, p02.view_of())
+        assert(mir0 == d0.to_string())
+
+        let mir1: str = d1.to_string()
+        let .Ok(p12) = d1.merge_bytes_tracked(mut m1, b2.view_of()) else { assert(false); return }
+        mir1 = apply_patches_to_str(mir1, p12.view_of())
+        assert(mir1 == d1.to_string())
+        let .Ok(p10) = d1.merge_bytes_tracked(mut m1, b0.view_of()) else { assert(false); return }
+        mir1 = apply_patches_to_str(mir1, p10.view_of())
+        assert(mir1 == d1.to_string())
+
+        assert(d0.to_string() == d1.to_string())
+        // Verify incremental IdMap matches canonical full-replay IdMap exactly!
+        let .Ok(canon0) = IdMap.from_doc(d0) else { assert(false); return }
+        let .Ok(canon1) = IdMap.from_doc(d1) else { assert(false); return }
+        assert(m0 == canon0)
+        assert(m1 == canon1)
+
+        // Fresh-empty-doc decode fast path must also emit exact patches and IdMap.
+        let fresh: Doc = Doc.new()
+        let mf: IdMap = IdMap.new()
+        let snap0: Vec<u8> = d0.encode()
+        let .Ok(pf) = fresh.merge_bytes_tracked(mut mf, snap0.view_of()) else { assert(false); return }
+        assert(apply_patches_to_str("", pf.view_of()) == d0.to_string())
+        let .Ok(canonf) = IdMap.from_doc(fresh) else { assert(false); return }
+        assert(mf == canonf)
+    }
+
+    // Atomic rollback on corrupt payload.
+    let d: Doc = Doc.new()
+    let m: IdMap = IdMap.new()
+    let a: u32 = d.get_or_create_agent("alice")
+    assert(d.insert_tracked(mut m, a, 0, "keep").is_ok())
+    let before_m: IdMap = m.clone()
+    let bad: Vec<u8> = d.encode()
+    let last: u64 = bad.len() - 1
+    bad.set(last, bad[last] ^ 0xff) ?? ()
+    assert(d.merge_bytes_with_patches(bad.view_of()) is .Err(.InvalidChecksum))
+    assert(d.merge_bytes_tracked(mut m, bad.view_of()) is .Err(.InvalidChecksum))
+    assert(d.to_string() == "keep")
+    assert(m == before_m)
+}
+
+test "editor_raw_frontier_sync_and_codec" {
+    let a: Doc = Doc.new()
+    let aa: u32 = a.get_or_create_agent("alice")
+    assert(a.insert(aa, 0, "hello").is_ok())
+
+    let b: Doc = a.fork()
+    let bb: u32 = b.get_or_create_agent("bob")
+    let f_base: RawFrontier = b.raw_frontier()
+
+    // Round-trip encode/decode + trailing-byte and truncation rejection.
+    let enc: Vec<u8> = f_base.encode()
+    let .Ok(dec) = RawFrontier.decode(enc.view_of()) else { assert(false); return }
+    assert(dec == f_base)
+    let trail: Vec<u8> = enc.clone()
+    trail.push(0)
+    assert(RawFrontier.decode(trail.view_of()) is .Err(.TrailingBytes))
+    assert(RawFrontier.decode(enc[0..(enc.len() - 1)]) is .Err(.UnexpectedEof))
+
+    // Both peers advance concurrently; Bob is ahead on unknown agent "bob".
+    assert(a.insert(aa, 5, " world").is_ok())
+    assert(b.insert(bb, 0, "hi ").is_ok())
+
+    // Unknown agent + peer-ahead seq in raw_frontier must not panic or error.
+    let bf: RawFrontier = b.raw_frontier()
+    assert(a.resolve_raw_frontier(bf).is_empty())
+    let .Ok(delta_full) = a.encode_since_raw(bf) else { assert(false); return }
+    let b_copy: Doc = b.fork()
+    assert(b_copy.merge_bytes(delta_full.view_of()).is_ok())
+    assert(b_copy.to_string() == "hi hello world")
+
+    // Using raw_version_vector sends only Alice's new " world" delta!
+    let bvv: RawFrontier = b.raw_version_vector()
+    let .Ok(delta_small) = a.encode_since_raw(bvv) else { assert(false); return }
+    assert(delta_small.len() < a.encode().len())
+    assert(b.merge_bytes(delta_small.view_of()).is_ok())
+    assert(b.to_string() == "hi hello world")
+
+    // Peer-ahead on a known agent (seq way past what Alice has) is skipped cleanly.
+    let ahead: RawFrontier = RawFrontier {
+        entries: [NamedVersion { agent: "alice", seq: 9999 }, NamedVersion { agent: "ghost", seq: 0 }],
+    }
+    assert(a.resolve_raw_frontier(ahead).is_empty())
+}
+
+test "editor_anchor_stability_and_deleted_char" {
+    let a: Doc = Doc.new()
+    let ma: IdMap = IdMap.new()
+    let aa: u32 = a.get_or_create_agent("alice")
+    assert(a.insert_tracked(mut ma, aa, 0, "abcd").is_ok())
+    // Sequential insert coalesces into a single RLE span.
+    assert(ma.span_count() == 1)
+
+    let a_start: Anchor = ma.pos_to_anchor(a, 0, .After)
+    let a_end: Anchor = ma.pos_to_anchor(a, 4, .Before)
+    assert(a_start.is_start() && a_end.is_end())
+
+    // Pin at pos 2 (between 'b' and 'c'):
+    let stick_b: Anchor = ma.pos_to_anchor(a, 2, .After)  // After('b')
+    let stick_c: Anchor = ma.pos_to_anchor(a, 2, .Before) // Before('c')
+    // Pin on 'd' (pos 3) which Alice will delete while Bob inserts before and after 'd'.
+    let before_d: Anchor = ma.pos_to_anchor(a, 3, .Before)
+
+    let b: Doc = a.fork()
+    let mb: IdMap = ma.clone()
+    let bb: u32 = b.get_or_create_agent("bob")
+
+    // Alice deletes 'd' and inserts "X" at pos 2 (between 'b' and 'c').
+    assert(a.delete_tracked(mut ma, aa, 3, 1).is_ok())
+    assert(a.insert_tracked(mut ma, aa, 2, "X").is_ok())
+    assert(a.to_string() == "abXc")
+    assert(ma.anchor_to_pos(a, stick_b) == .Some(2)) // stays left of X
+    assert(ma.anchor_to_pos(a, stick_c) == .Some(3)) // moves right of X
+
+    // Bob concurrently inserts "1" before 'd' (pos 3) and "2" after 'd' (pos 5).
+    assert(b.insert_tracked(mut mb, bb, 3, "1").is_ok())
+    assert(b.insert_tracked(mut mb, bb, 5, "2").is_ok())
+    assert(b.to_string() == "abc1d2")
+
+    // Merge both ways.
+    let ba: Vec<u8> = a.encode()
+    let bb_bytes: Vec<u8> = b.encode()
+    assert(a.merge_bytes_tracked(mut ma, bb_bytes.view_of()).is_ok())
+    assert(b.merge_bytes_tracked(mut mb, ba.view_of()).is_ok())
+    assert(a.to_string() == "abXc12")
+    assert(b.to_string() == "abXc12")
+
+    // Dead 'd' sits strictly between '1' (idx 4) and '2' (idx 5) on BOTH replicas!
+    assert(ma.anchor_to_pos(a, before_d) == .Some(5))
+    assert(mb.anchor_to_pos(b, before_d) == .Some(5))
+    assert(ma.anchor_to_pos(a, a_start) == .Some(0))
+    assert(ma.anchor_to_pos(a, a_end) == .Some(6))
+
+    // Unknown RawVersion returns .None cleanly.
+    let ghost: Anchor = Anchor.before(RawVersion { agent: 99, seq: 0 })
+    assert(ma.anchor_to_pos(a, ghost).is_none())
+}

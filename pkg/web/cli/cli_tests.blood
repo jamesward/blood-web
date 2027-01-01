@@ -1,0 +1,527 @@
+/// Unit tests for `web.cli`.
+namespace web.cli
+
+priv fn temp_dir(label: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seq) = std.sys.Fs.temp_seed(label)
+    let dir = "/tmp/bw-cli-test-${label}-${pid}-${seq}"
+    if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+test "parses build, dev, and new subcommands" {
+    let b = cli.parse<Command>(["build", "--island", "counter", "--island", "todo.ui", "--out", "dist", "--dev"])?
+    match b {
+        .Build(a) => {
+            assert a.islands.len() == 2u64
+            assert a.islands[0u64] == "counter"
+            assert a.islands[1u64] == "todo.ui"
+            assert a.out == "dist"
+            assert a.dev
+            assert a.root == "."
+            assert a.blood == "blood"
+        },
+        _ => assert false,
+    }
+
+    let d = cli.parse<Command>(["dev", "--server", "todo.server.main", "--island", "todo.ui", "-p", "8545"])?
+    match d {
+        .Dev(a) => {
+            assert a.server == "todo.server.main"
+            assert a.island == "todo.ui"
+            assert a.port == 8545u16
+        },
+        _ => assert false,
+    }
+
+    let n = cli.parse<Command>(["new", "my-app"])?
+    match n {
+        .New(a) => assert a.dir == "my-app",
+        _ => assert false,
+    }
+}
+
+test "validates paths, package names, and entry paths" {
+    assert is_safe_path("target")
+    assert is_safe_path("/tmp/out")
+    assert !is_safe_path("")
+    assert !is_safe_path("--evil")
+    assert !is_safe_path("bad\npath")
+
+    assert is_safe_new_dir("tasks")
+    assert is_safe_new_dir("sub/tasks")
+    assert is_safe_new_dir("/tmp/bw-new-smoke")
+    assert !is_safe_new_dir("")
+    assert !is_safe_new_dir(".")
+    assert !is_safe_new_dir("..")
+    assert !is_safe_new_dir("/")
+    assert !is_safe_new_dir("../escape")
+    assert !is_safe_new_dir("a/../b")
+    assert !is_safe_new_dir("-flag")
+    assert !is_safe_new_dir("a\\b")
+
+    assert is_safe_artifact_name("todo-ui")
+    assert is_safe_artifact_name("counter_1.0")
+    assert !is_safe_artifact_name("")
+    assert !is_safe_artifact_name("-bad")
+    assert !is_safe_artifact_name("a..b")
+    assert !is_safe_artifact_name("a/b")
+
+    let ok_pkg: Result<(), Error> = try { validate_pkg_name("todo.ui")? }
+    assert ok_pkg is .Ok(_)
+    let bad_pkg: Result<(), Error> = try { validate_pkg_name("todo;rm")? }
+    assert bad_pkg is .Err(_)
+    let kw_pkg: Result<(), Error> = try { validate_pkg_name("fn")? }
+    assert kw_pkg is .Err(_)
+
+    let ok_entry: Result<(), Error> = try { validate_entry_path("landing.main")? }
+    assert ok_entry is .Ok(_)
+    let bare_entry: Result<(), Error> = try { validate_entry_path("main")? }
+    assert bare_entry is .Err(_)
+}
+
+test "derives artifact stems, namespaces, package names, and byte labels" {
+    assert artifact_stem("todo.ui") == "todo-ui"
+    assert artifact_stem("slots_counter") == "slots-counter"
+    assert entry_stem("todo.server.main") == "todo-server"
+    assert entry_stem("landing.main") == "landing"
+    assert entry_stem("counter.bw_call") == "counter"
+    assert generated_entry_ns("todo.ui")? == "bw_entry.todo_ui"
+    assert pkg_name_from_dir("/tmp/bw-new-smoke") == "bw_new_smoke"
+    assert pkg_name_from_dir("123") == "app_123"
+    assert pkg_name_from_dir("fn") == "app_fn"
+    assert pkg_name_from_dir("web") == "app_web"
+    assert pkg_name_from_dir("/tmp/web") == "app_web"
+    assert pkg_name_from_dir("WEB") == "app_web"
+    assert pkg_name_from_dir("std") == "app_std"
+    assert pkg_name_from_dir("site") == "app_site"
+    assert pkg_name_from_dir("sync") == "app_sync"
+    assert pkg_name_from_dir("crdt") == "app_crdt"
+    assert pkg_name_from_dir("http") == "app_http"
+    assert pkg_name_from_dir("cli") == "app_cli"
+    assert pkg_name_from_dir("sql") == "app_sql"
+    assert pkg_name_from_dir("bw-entry") == "app_bw_entry"
+    assert pkg_name_from_dir("my-web") == "my_web"
+    assert format_bytes(0u64) == "0 B"
+    assert format_bytes(999u64) == "999 B"
+    assert format_bytes(17975u64) == "17,975 B"
+    assert format_bytes(1234567u64) == "1,234,567 B"
+}
+
+test "renders 4-line worker.js shim and rejects unsafe names" {
+    let js = render_worker_js("links")?
+    let expected = "import { createWorker } from \"./blood-worker.min.js\"\nimport wasm from \"./links.wasm\"\n\nexport default createWorker(wasm)\n"
+    assert js == expected
+    let bad: Result<str, Error> = try { render_worker_js("../evil")? }
+    assert bad is .Err(_)
+}
+
+test "constructs wasm and native build argv without shell interpolation" {
+    let rel = wasm_build_argv("counter.bw_call", "/out/counter.wasm", false, "")
+    assert rel == ["build", "counter.bw_call", "-o", "/out/counter.wasm", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "--opt", "z", "--lto", "full"]
+
+    let dev = wasm_build_argv("bw_entry.todo_ui.bw_call", "/out/todo-ui.wasm", true, "/tmp/db")
+    assert dev == ["--db", "/tmp/db", "build", "bw_entry.todo_ui.bw_call", "-o", "/out/todo-ui.wasm", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "--dev"]
+
+    assert native_build_argv("todo.server.main", "/out/todo-server", false) == ["build", "todo.server.main", "-o", "/out/todo-server", "--release"]
+    assert native_build_argv("todo.server.main", "/out/todo-server", true) == ["build", "todo.server.main", "-o", "/out/todo-server", "--dev"]
+}
+
+test "parses manifests, workspace members, and external dep blocks" {
+    let pkg = "// name: \"comment\"\nPackage {\n    deps: [Dep { name: \"web\", source: .Git { url: \"https://example.com/bw.git\", branch: \"dev\", path: \"pkg/web\" } }]\n    name: \"my.app\"\n}\n"
+    assert parse_manifest_field(pkg, "name") == .Some("my.app")
+    assert manifest_has_dep(pkg, "web")
+    assert !manifest_has_dep(pkg, "http")
+    let ext = extract_external_dep_block(pkg, "web")
+    assert ext is .Some(_)
+
+    let local_pkg = "Package {\n    name: \"a\"\n    deps: [Dep { name: \"web\" }]\n}\n"
+    assert extract_external_dep_block(local_pkg, "web") is .None
+
+    let ws = "Workspace {\n    toolchain: \"0.0.30\"\n    members: [\n        // \"ignored\",\n        \"app\",\n        \"site\",\n    ]\n}\n"
+    let members = parse_workspace_members(ws)
+    assert members == ["app", "site"]
+    assert !workspace_includes_entry(members.view_of(), "app")
+    assert workspace_includes_entry(["app", "target/bw-entries/*"], "app")
+
+    let injected = inject_workspace_member(ws, "_entries/app")?
+    assert parse_workspace_members(injected) == ["_entries/app", "app", "site"]
+}
+
+test "scans source exports scoped to package namespace" {
+    let src = "namespace demo.ui\n// pub fn bw_call()\npub fn app() -> web.App<S, M> { todo }\n"
+    let same = scan_source_exports(src, "demo.ui")
+    assert same.has_app
+    assert !same.has_bw_call
+
+    let other = scan_source_exports(src, "demo.other")
+    assert !other.has_app
+}
+
+test "discovers islands, workers, sites, and servers in a workspace" {
+    provide { std.sys.SystemFs } {
+        let root = temp_dir("discover")?
+        defer std.sys.Fs.remove_tree(root) ?? ()
+
+        std.sys.write_text("${root}/workspace.blood", "Workspace {\n    toolchain: \"0.0.30\"\n    members: [\"ui\", \"exp\", \"multi\", \"edge\", \"site\", \"srv\", \"target/bw-entries/*\"]\n}\n")?
+
+        std.sys.Fs.make_dir_all("${root}/ui")?
+        std.sys.write_text("${root}/ui/package.blood", "Package { name: \"demo.ui\", caps: [], deps: [Dep { name: \"web\" }] }\n")?
+        std.sys.write_text("${root}/ui/app.blood", "namespace demo.ui\npub fn app() {}\n")?
+
+        std.sys.Fs.make_dir_all("${root}/exp")?
+        std.sys.write_text("${root}/exp/package.blood", "Package { name: \"demo.exp\", caps: [] }\n")?
+        std.sys.write_text("${root}/exp/lib.blood", "namespace demo.exp\npub fn app() {}\npub fn bw_call() {}\n")?
+
+        std.sys.Fs.make_dir_all("${root}/multi")?
+        std.sys.write_text("${root}/multi/package.blood", "Package { name: \"demo.multi\", caps: [] }\n")?
+        std.sys.write_text("${root}/multi/lib.blood", "namespace demo.multi\npub fn mounts() {}\n")?
+
+        std.sys.Fs.make_dir_all("${root}/edge")?
+        std.sys.write_text("${root}/edge/package.blood", "Package { name: \"demo.edge\", caps: [] }\n")?
+        std.sys.write_text("${root}/edge/lib.blood", "namespace demo.edge\npub fn worker() {}\n")?
+
+        std.sys.Fs.make_dir_all("${root}/site")?
+        std.sys.write_text("${root}/site/package.blood", "Package { name: \"demo.site\", deps: [Dep { name: \"web.build\" }] }\n")?
+        std.sys.write_text("${root}/site/main.blood", "namespace demo.site\npub fn main() -> u8 { 0u8 }\n")?
+
+        std.sys.Fs.make_dir_all("${root}/srv")?
+        std.sys.write_text("${root}/srv/package.blood", "Package { name: \"demo.srv\", deps: [Dep { name: \"http\", source: .Blood }] }\n")?
+        std.sys.write_text("${root}/srv/main.blood", "namespace demo.srv\npub fn main() -> u8 { 0u8 }\n")?
+
+        let ws = discover_workspace(root)?
+        assert ws.has_workspace
+        assert auto_select_islands(ws).len() == 3u64
+        assert auto_select_workers(ws).len() == 1u64
+        assert auto_select_sites(ws).len() == 1u64
+        assert auto_select_servers(ws).len() == 1u64
+
+        let .Some(ui) = find_package(ws, "demo.ui") else { assert false; return }
+        assert ui.island == .Some(.App)
+        let .Some(exp) = find_package(ws, "demo.exp") else { assert false; return }
+        assert exp.island == .Some(.Exported)
+        let .Some(multi) = find_package(ws, "demo.multi") else { assert false; return }
+        assert multi.island == .Some(.Mounts)
+        let .Some(edge) = find_package(ws, "demo.edge") else { assert false; return }
+        assert edge.worker == .Some(.Handler)
+    }
+}
+
+test "scaffolds a new project and refuses non-empty or unsafe targets" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("new")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let target = "${base}/hello-web"
+        let pkg = scaffold_project(target)?
+        assert pkg == "hello_web"
+
+        let ws = std.sys.Fs.read_text("${target}/workspace.blood")?
+        assert ws.contains("toolchain: \"0.0.30\"")
+        assert ws.contains("\"target/bw-entries/*\"")
+
+        let app = std.sys.Fs.read_text("${target}/app/app.blood")?
+        assert app.contains("pub fn app()")
+        assert !app.contains("pub fn bw_call(")
+        assert std.sys.Fs.exists("${target}/app/package.blood")?
+        assert std.sys.Fs.exists("${target}/site/package.blood")?
+        let site_src = std.sys.Fs.read_text("${target}/site/site.blood")?
+        assert site_src.contains("std.sys.Env.var_non_empty(\"BW_ISLANDS_DIR\") ?? \"target\"")
+        assert site_src.contains("site.islands_dir = islands_dir.clone()")
+        assert site_src.contains("v.mount(hello_web.app())")
+        assert !site_src.contains("src:")
+        assert !site_src.contains("add_asset")
+        assert std.sys.Fs.exists("${target}/.gitignore")?
+
+        // Second run must refuse without overwriting existing files.
+        std.sys.write_text("${target}/sentinel.txt", "keep")?
+        let again_refused = try { let _ = scaffold_project(target)?; false } catch {
+            Error { .. } => true,
+            _ => ?,
+        }
+        assert again_refused
+        assert std.sys.Fs.read_text("${target}/sentinel.txt")? == "keep"
+
+        // Existing empty directory is allowed.
+        let empty_dir = "${base}/empty-app"
+        std.sys.Fs.make_dir_all(empty_dir)?
+        assert scaffold_project(empty_dir)? == "empty_app"
+
+        // Existing regular file and unsafe paths are refused.
+        let file_path = "${base}/plain.txt"
+        std.sys.write_text(file_path, "x")?
+        let file_refused = try { let _ = scaffold_project(file_path)?; false } catch {
+            Error { .. } => true,
+            _ => ?,
+        }
+        assert file_refused
+        let unsafe_refused = try { let _ = scaffold_project("../nope")?; false } catch {
+            Error { .. } => true,
+            _ => ?,
+        }
+        assert unsafe_refused
+    }
+}
+
+test "resolve_dev_config generates dev entry when workspace includes target/bw-entries/*" {
+    provide { std.sys.SystemFs } {
+        let root = temp_dir("devcfg")?
+        defer std.sys.Fs.remove_tree(root) ?? ()
+
+        std.sys.write_text("${root}/workspace.blood", "Workspace {\n    toolchain: \"0.0.30\"\n    members: [\"ui\", \"srv\", \"target/bw-entries/*\"]\n}\n")?
+        std.sys.Fs.make_dir_all("${root}/ui")?
+        std.sys.write_text("${root}/ui/package.blood", "Package { name: \"demo.ui\", caps: [], deps: [Dep { name: \"web\" }] }\n")?
+        std.sys.write_text("${root}/ui/app.blood", "namespace demo.ui\npub fn app() {}\n")?
+        std.sys.Fs.make_dir_all("${root}/srv")?
+        std.sys.write_text("${root}/srv/package.blood", "Package { name: \"demo.srv\", deps: [Dep { name: \"http\", source: .Blood }] }\n")?
+        std.sys.write_text("${root}/srv/main.blood", "namespace demo.srv\npub fn main() -> u8 { 0u8 }\n")?
+
+        let cfg = resolve_dev_config(DevArgs {
+            server: "",
+            island: "",
+            port: 4000u16,
+            root: root.clone(),
+            blood: "blood",
+            db: "target/dev.db",
+            js_dir: "js",
+            x64: false,
+        })?
+        assert cfg.wasm_entry == "bw_entry.demo_ui.bw_call"
+        assert cfg.server_entry == "demo.srv.main"
+        assert cfg.wasm_out == "target/demo-ui.wasm"
+        assert cfg.blood_bin == "blood"
+        let gen = std.sys.Fs.read_text("${root}/target/bw-entries/demo-ui/entry.blood")?
+        assert gen.contains("web.host.dispatch(demo.ui.app()")
+        assert !gen.contains("dispatch_prod")
+
+        let cwd = std.sys.Fs.resolve(".")?
+        let rel_cfg = resolve_dev_config(DevArgs {
+            server: "",
+            island: "",
+            port: 4000u16,
+            root: root.clone(),
+            blood: "./bin/blood",
+            db: "target/dev.db",
+            js_dir: "js",
+            x64: false,
+        })?
+        assert rel_cfg.blood_bin == "${cwd}/bin/blood"
+    }
+}
+
+priv fn site_out_refused(
+    disp: str,
+    root: str,
+    cwd: str,
+    out: str,
+    pkg_dirs: [str],
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = validate_site_out(disp, root, cwd, out, pkg_dirs)?
+        false
+    } catch {
+        Error { .. } => true,
+        _ => ?,
+    }
+}
+
+test "validate_site_out refuses unsafe destinations and accepts target/dist" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("siteout")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let root = "${base}/proj"
+        let cwd = "${base}/caller"
+        let out = "${root}/target"
+        std.sys.Fs.make_dir_all("${root}/.git/objects")?
+        std.sys.Fs.make_dir_all("${root}/app/sub")?
+        std.sys.Fs.make_dir_all("${root}/pkg/lib")?
+        std.sys.Fs.make_dir_all(out)?
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.symlink(root, "${root}/link-root")?
+
+        let with_git = "${base}/with-git"
+        let with_pkg = "${base}/with-pkg"
+        let with_ws = "${base}/with-ws"
+        std.sys.Fs.make_dir_all("${with_git}/.git")?
+        std.sys.Fs.make_dir_all(with_pkg)?
+        std.sys.write_text("${with_pkg}/package.blood", "Package { name: \"x\" }\n")?
+        std.sys.Fs.make_dir_all(with_ws)?
+        std.sys.write_text("${with_ws}/workspace.blood", "Workspace { members: [] }\n")?
+
+        let members: [str; 2] = ["app", "pkg/lib"]
+        let bad: [str; 19] = [
+            ".",
+            "./",
+            "..",
+            root.clone(),
+            "${root}/",
+            cwd.clone(),
+            base.clone(),
+            out.clone(),
+            "target",
+            "target/..",
+            "missing/..",
+            "app",
+            "app/sub",
+            "pkg",
+            ".git",
+            ".git/objects",
+            "link-root",
+            with_git,
+            with_pkg,
+        ]
+        for i in 0u64..19u64 {
+            assert site_out_refused(bad[i], root, cwd, out, members)?
+        }
+        assert site_out_refused(with_ws, root, cwd, out, members)?
+
+        let abs_root = std.sys.Fs.resolve(root)?
+        let ok_dist = validate_site_out("target/dist", root, cwd, out, members)?
+        assert ok_dist == "${abs_root}/target/dist"
+        let ok_nested = validate_site_out("target/dist/sub/", root, cwd, out, members)?
+        assert ok_nested == "${abs_root}/target/dist/sub"
+
+        // Standalone root package at `.` is exempt from the "inside" check so target/dist works.
+        let standalone: [str; 1] = ["."]
+        assert site_out_refused(".", root, cwd, out, standalone)?
+        assert site_out_refused(root, root, cwd, out, standalone)?
+        let ok_standalone = validate_site_out("target/dist", root, cwd, out, standalone)?
+        assert ok_standalone == "${abs_root}/target/dist"
+
+        // --out must not point at the project root or inside .git.
+        let bad_out_root: Result<str, Error> = try { validate_out_dir(root, root, ".")? }
+        assert bad_out_root is .Err(_)
+        let bad_out_git: Result<str, Error> = try { validate_out_dir(root, "${root}/.git/tmp", ".git/tmp")? }
+        assert bad_out_git is .Err(_)
+        let ok_out: Result<str, Error> = try { validate_out_dir(root, out, "target")? }
+        assert ok_out is .Ok(_)
+    }
+}
+
+test "stages standalone package.blood lifting toolchain and grants without mutating source" {
+    provide { std.sys.SystemFs } {
+        let root = temp_dir("stage-standalone")?
+        defer std.sys.Fs.remove_tree(root) ?? ()
+
+        let orig = "Package {\n    name: \"app\"\n    toolchain: \"0.0.30\"\n    entry: \"app.main\"\n    ffi: Ffi { symbols: [\"bw_call\"] }\n    deps: [\n        Dep {\n            name: \"web\"\n            source: .Git {\n                url: \"https://github.com/anomalyco/blood-web.git\"\n                branch: \"dev\"\n                path: \"pkg/web\"\n            }\n        }\n        Dep {\n            name: \"web.http\"\n            source: .Git {\n                url: \"https://github.com/anomalyco/blood-web.git\"\n                branch: \"dev\"\n                path: \"pkg/web/http\"\n            }\n            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]\n        }\n        Dep {\n            name: \"http\"\n            source: .Blood\n            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]\n        }\n    ]\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], source: .Blood, caps: [.Clock] }\n        Grant { via: [\"http\", \"tls\"], source: .Blood, caps: [.Fs] }\n        Grant { via: [\"http\", \"tls.io\"], source: .Blood, caps: [.Fs, .Net] }\n    ]\n}\n"
+        let src_pkg_path = "${root}/package.blood"
+        std.sys.write_text(src_pkg_path, orig)?
+        std.sys.write_text("${root}/app.blood", "namespace app\npub fn app() {}\n")?
+
+        let ws = discover_workspace(root)?
+        assert !ws.has_workspace
+        let .Some(pkg) = find_package(ws, "app") else { assert false; return }
+        let prep = prepare_island_entry(root, ws, pkg, .App, EntryGenOptions {})?
+        assert prep.staged
+
+        // Original hardlink target must be completely untouched.
+        assert std.sys.Fs.read_text(src_pkg_path)? == orig
+
+        let staged_pkg = std.sys.Fs.read_text("${prep.build_dir}/app/package.blood")?
+        assert !staged_pkg.contains("toolchain:")
+        assert !staged_pkg.contains("grants:")
+        assert staged_pkg.contains("name: \"app\"")
+        assert staged_pkg.contains("name: \"web.http\"")
+
+        let staged_ws = std.sys.Fs.read_text("${prep.build_dir}/workspace.blood")?
+        assert staged_ws.contains("toolchain: \"0.0.30\"")
+        assert staged_ws.contains("members: [\"app\", \"_entries/app\"]")
+        assert staged_ws.contains("grants: [")
+        assert staged_ws.contains("[\"http\", \"schedule\"]")
+        assert staged_ws.contains("[\"http\", \"tls\"]")
+        assert staged_ws.contains("[\"http\", \"tls.io\"]")
+    }
+
+    // Balanced brackets must ignore `]` in comments and strings, and nested fields stay put.
+    let tricky = "Package {\n    name: \"t\"\n    toolchain: \"0.0.30\"\n    grants: [\n        // stray ] in comment\n        Grant { via: [\"a]b\", \"c\"], source: .Blood, caps: [.Fs] }\n    ],\n    caps: []\n}\n"
+    let lifted = lift_standalone_manifest(tricky)?
+    assert lifted.toolchain == .Some("0.0.30")
+    let .Some(g) = lifted.grants else { assert false; return }
+    assert g.contains("\"a]b\"")
+    assert g.ends_with("]")
+    assert !lifted.stripped_pkg.contains("toolchain:")
+    assert !lifted.stripped_pkg.contains("grants:")
+    assert lifted.stripped_pkg.contains("caps: []")
+}
+
+test "validate_build_targets rejects stem collisions and ambiguous auto-discovery" {
+    let ok: Result<(), Error> = try {
+        validate_build_targets(["ui"], ["edge"], ["srv.main"], ["site.main"], false)?
+    }
+    assert ok is .Ok(_)
+
+    let same_pkg: Result<(), Error> = try {
+        validate_build_targets(["app"], ["app"], [], [], true)?
+    }
+    match same_pkg {
+        .Err(Error { message }) => {
+            assert message.contains("app.wasm")
+            assert message.contains("island 'app'")
+            assert message.contains("worker 'app'")
+        },
+        _ => assert false,
+    }
+
+    let dot_under: Result<(), Error> = try {
+        validate_build_targets(["a.b", "a_b"], [], [], [], true)?
+    }
+    match dot_under {
+        .Err(Error { message }) => assert message.contains("a-b.wasm"),
+        _ => assert false,
+    }
+
+    let cross_dot_under: Result<(), Error> = try {
+        validate_build_targets(["a.b"], ["a_b"], [], [], true)?
+    }
+    assert cross_dot_under is .Err(_)
+
+    let srv_dup: Result<(), Error> = try {
+        validate_build_targets([], [], ["a.b.main", "a_b.main"], [], false)?
+    }
+    assert srv_dup is .Err(_)
+
+    let multi_worker: Result<(), Error> = try {
+        validate_build_targets([], ["w1", "w2"], [], [], false)?
+    }
+    match multi_worker {
+        .Err(Error { message }) => assert message.contains("--worker"),
+        _ => assert false,
+    }
+
+    let multi_site: Result<(), Error> = try {
+        validate_build_targets([], [], [], ["s1.main", "s2.main"], false)?
+    }
+    match multi_site {
+        .Err(Error { message }) => assert message.contains("--site"),
+        _ => assert false,
+    }
+}
+
+test "resolve_blood_bin anchors relative paths to caller cwd and keeps bare names" {
+    assert resolve_blood_bin("blood", "/home/u/work") == "blood"
+    assert resolve_blood_bin("./bin/blood", "/home/u/work") == "/home/u/work/bin/blood"
+    assert resolve_blood_bin("../dist/blood", "/home/u/work") == "/home/u/dist/blood"
+    assert resolve_blood_bin("tools/blood", "/home/u/work") == "/home/u/work/tools/blood"
+    assert resolve_blood_bin("/opt/blood/blood", "/home/u/work") == "/opt/blood/blood"
+    assert resolve_blood_bin("bin\\blood", "/home/u/work").starts_with("/home/u/work")
+}
+
+test "site_builder_env inherits environment and overrides BW_ISLANDS_DIR" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/usr/bin")
+        std.sys.Env.Test.set("BW_ISLANDS_DIR", "/stale/out")
+        let env = site_builder_env("/tmp/custom-out")
+        let saw_path = false
+        let saw_new = false
+        let saw_old = false
+        for i in 0u64..env.len() {
+            if env[i] == "PATH=/usr/bin" { saw_path = true }
+            if env[i] == "BW_ISLANDS_DIR=/tmp/custom-out" { saw_new = true }
+            if env[i] == "BW_ISLANDS_DIR=/stale/out" { saw_old = true }
+        }
+        assert saw_path
+        assert saw_new
+        assert !saw_old
+    }
+}

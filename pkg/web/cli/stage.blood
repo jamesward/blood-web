@@ -1,0 +1,439 @@
+/// Generated `bw_call` / `bw_worker_call` entry preparation and shadow-workspace staging.
+///
+/// Blood 0.0.30 requires every workspace member to be a real directory inside the workspace root
+/// (rejecting `..` members and symlinked directories or manifests). When a project's
+/// `workspace.blood` already lists `"target/bw-entries/*"`, generated entries compile directly in
+/// the project root. Otherwise `blood-web build` mirrors `.blood` files (via hardlinks, falling
+/// back to copy) into `target/bw-stage/` with the generated entry added to the staged
+/// `workspace.blood`, leaving the user's tracked `workspace.blood` untouched.
+namespace web.cli
+
+/// Resolved compiler target for an island or worker build.
+@derive(Eq, Show)
+pub struct PreparedEntry {
+    /// Qualified symbol passed to `blood build` (e.g. `counter.bw_call` or `bw_entry.todo_ui.bw_call`).
+    pub entry_sym: str
+    /// Working directory in which `blood build` runs.
+    pub build_dir: str
+    /// Optional dedicated `--db` directory (non-empty when using `target/bw-stage/`).
+    pub db_dir: str
+    /// `true` when `target/bw-entries/<stem>/` was generated.
+    pub generated: bool
+    /// `true` when a shadow workspace in `target/bw-stage/` is used.
+    pub staged: bool
+}
+
+/// Writes `content` to `path` only when missing or different, preserving mtimes.
+pub fn write_if_changed(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        let existing = std.sys.Fs.read_text(path) ?? ""
+        if existing == content { return }
+    }
+    std.sys.write_text(path, content)?
+}
+
+/// When `web` is fetched from an external source (e.g. `.Git`) rather than being a local workspace
+/// member, propagates the island's `Dep { name: "web" source: ... }` block into the generated
+/// `package.blood` so Blood can resolve `web` without a local member.
+priv fn propagate_external_web_dep(entry_dir: str, ws: WorkspaceInfo, pkg: PkgInfo)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if ws.has_local_web { return }
+    let .Some(dep_block) = extract_external_dep_block(pkg.manifest_src, "web") else { return }
+    let pkg_path = join_path(entry_dir, "package.blood")
+    let cur = std.sys.Fs.read_text(pkg_path) ?? ""
+    let needle = "Dep { name: \"web\" }"
+    if cur.contains(needle) {
+        let next = cur.replace(needle, dep_block)
+        write_if_changed(pkg_path, next)?
+    }
+}
+
+/// Profile and feature toggles for a generated `bw_call` island entry.
+@derive(Copy, Eq, Show)
+pub struct EntryGenOptions {
+    pub profile: web.build.EntryProfile = .Prod
+    pub motion: bool = false
+    pub bare: bool = false
+}
+
+/// Writes a generated `bw_call` entry package into `<root>/target/bw-entries/<stem>/` using
+/// `web.build.write_entry_package` as the single source of truth.
+pub fn write_island_entry(
+    root: str,
+    ws: WorkspaceInfo,
+    pkg: PkgInfo,
+    kind: IslandKind,
+    gen: EntryGenOptions,
+) -> (str, str, str)
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let stem = artifact_stem(pkg.name)
+    let ns = generated_entry_ns(pkg.name)?
+    let mode: web.build.EntryMode = match kind {
+        .Mounts => .Mounts,
+        .App => if gen.bare && gen.profile is .Prod { .Bare } else { .App },
+        .Exported => .App,
+    }
+    let target = match kind {
+        .Mounts => "${pkg.name}.mounts",
+        .App | .Exported => "${pkg.name}.app()",
+    }
+    let opts = web.build.EntryOptions {
+        ns: ns.clone(),
+        target,
+        mode,
+        profile: gen.profile,
+        motion: gen.motion,
+    }
+    let entry_dir = resolve_under(root, "target/bw-entries/${stem}")
+    web.build.write_entry_package(entry_dir, opts, pkg.name) catch {
+        web.build.EntryError.InvalidIdent { field, value } => {
+            fail Error { message: "invalid ${field} '${value}' while generating entry for '${pkg.name}'" }
+        },
+        web.build.EntryError.InvalidTarget { value } => {
+            fail Error { message: "invalid target '${value}' while generating entry for '${pkg.name}'" }
+        },
+        web.build.EntryError.InvalidDep { value } => {
+            fail Error { message: "invalid dependency '${value}' while generating entry for '${pkg.name}'" }
+        },
+        _ => ?,
+    }
+    propagate_external_web_dep(entry_dir, ws, pkg)?
+    (stem, ns, entry_dir)
+}
+
+/// Prepares an island package for `blood build`, generating and staging a `bw_call` entry when needed.
+pub fn prepare_island_entry(
+    root: str,
+    ws: WorkspaceInfo,
+    pkg: PkgInfo,
+    kind: IslandKind,
+    gen: EntryGenOptions,
+) -> PreparedEntry
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    if kind is .Exported {
+        return PreparedEntry {
+            entry_sym: "${pkg.name}.bw_call",
+            build_dir: root.clone(),
+            db_dir: "",
+            generated: false,
+            staged: false,
+        }
+    }
+    let (stem, ns, entry_dir) = write_island_entry(root, ws, pkg, kind, gen)?
+    finish_prepared(root, ws, stem, "${ns}.bw_call", entry_dir)?
+}
+
+/// Prepares a worker package for `blood build`, generating a `bw_worker_call` entry when the
+/// package exposes `pub fn worker()` without `bw_worker_call`.
+pub fn prepare_worker_entry(
+    root: str,
+    ws: WorkspaceInfo,
+    pkg: PkgInfo,
+    kind: WorkerKind,
+) -> PreparedEntry
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    if kind is .Exported {
+        return PreparedEntry {
+            entry_sym: "${pkg.name}.bw_worker_call",
+            build_dir: root.clone(),
+            db_dir: "",
+            generated: false,
+            staged: false,
+        }
+    }
+    let stem = artifact_stem(pkg.name)
+    let ns = generated_entry_ns(pkg.name)?
+    let entry_dir = resolve_under(root, "target/bw-entries/${stem}")
+    std.sys.Fs.make_dir_all(entry_dir)?
+    let entry_src = "// Generated by blood-web; do not edit.\nnamespace ${ns}\n\n@export(\"bw_worker_call\")\npub fn bw_worker_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {\n    web.worker.dispatch(${pkg.name}.worker(), op, h, arg, input, mut out)\n}\n"
+    let pkg_src = "// Generated by blood-web; do not edit.\nPackage {\n    name: \"${ns}\"\n    src: \".\"\n    caps: []\n    ffi: Ffi { symbols: [\"bw_worker_call\"] }\n    deps: [\n        Dep { name: \"web\" }\n        Dep { name: \"${pkg.name}\" }\n    ]\n}\n"
+    write_if_changed(join_path(entry_dir, "entry.blood"), entry_src)?
+    write_if_changed(join_path(entry_dir, "package.blood"), pkg_src)?
+    propagate_external_web_dep(entry_dir, ws, pkg)?
+    finish_prepared(root, ws, stem, "${ns}.bw_worker_call", entry_dir)?
+}
+
+priv fn finish_prepared(
+    root: str,
+    ws: WorkspaceInfo,
+    stem: str,
+    entry_sym: str,
+    entry_dir: str,
+) -> PreparedEntry
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    if ws.has_workspace && workspace_includes_entry(ws.members.view_of(), stem) {
+        return PreparedEntry {
+            entry_sym: entry_sym.clone(),
+            build_dir: root.clone(),
+            db_dir: "",
+            generated: true,
+            staged: false,
+        }
+    }
+    let (stage_dir, db_dir) = stage_shadow_workspace(root, ws, stem, entry_dir)?
+    PreparedEntry {
+        entry_sym: entry_sym.clone(),
+        build_dir: stage_dir,
+        db_dir,
+        generated: true,
+        staged: true,
+    }
+}
+
+priv fn link_or_copy(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let linked: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))?
+    }
+    if linked is .Ok(_) { return }
+    let _ = std.sys.Fs.copy_file(src, dst)?
+}
+
+priv fn mirror_blood_tree(src_dir: str, dst_dir: str, is_root: bool)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let entries = std.sys.Fs.list(src_dir)?
+    let created = false
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let s = join_path(src_dir, e.name)
+        let d = join_path(dst_dir, e.name)
+        match e.kind {
+            .Dir => {
+                if !is_ignored_dir(e.name) {
+                    mirror_blood_tree(s, d, false)?
+                }
+            },
+            .File => {
+                if !e.name.ends_with(".blood") { continue }
+                if is_root && e.name == "workspace.blood" { continue }
+                if !created {
+                    std.sys.Fs.make_dir_all(dst_dir)?
+                    created = true
+                }
+                link_or_copy(s, d)?
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Workspace-only fields lifted out of a standalone `package.blood` when staging a shadow workspace.
+@derive(Eq, Show)
+pub struct LiftedManifest {
+    pub toolchain: Option<str>
+    pub grants: Option<str>
+    pub stripped_pkg: str
+}
+
+priv fn find_matching_delim(s: str, open: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let depth: u64 = 0u64
+    let i = open
+    let in_str = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_str {
+            if b == '\\' && i + 1u64 < s.len() { i += 2u64; continue }
+            if b == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' { in_str = true; i += 1u64; continue }
+        if b == open_ch {
+            depth += 1u64
+        } else if b == close_ch {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Removes the first top-level (brace depth 1, bracket depth 0) `key: <value>` field from a
+/// comment-stripped manifest, returning its raw value text and the remaining manifest source.
+priv fn take_field_at_depth1(src: str, key: str) -> (Option<str>, str) fails { Error } {
+    let brace_depth: u64 = 0u64
+    let bracket_depth: u64 = 0u64
+    let i: u64 = 0u64
+    let in_str = false
+    while i < src.len() {
+        let b = src.byte(i)
+        if in_str {
+            if b == '\\' && i + 1u64 < src.len() { i += 2u64; continue }
+            if b == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' { in_str = true; i += 1u64; continue }
+        if b == '{' { brace_depth += 1u64; i += 1u64; continue }
+        if b == '}' { if brace_depth > 0u64 { brace_depth -= 1u64 }; i += 1u64; continue }
+        if b == '[' { bracket_depth += 1u64; i += 1u64; continue }
+        if b == ']' { if bracket_depth > 0u64 { bracket_depth -= 1u64 }; i += 1u64; continue }
+        if brace_depth == 1u64
+            && bracket_depth == 0u64
+            && i + key.len() < src.len()
+            && src[i..(i + key.len())] == key
+        {
+            let prev_ok = i == 0u64 || !is_ident_byte(src.byte(i - 1u64))
+            let next_ok = !is_ident_byte(src.byte(i + key.len()))
+            if prev_ok && next_ok {
+                let colon = skip_ws(src, i + key.len())
+                if colon < src.len() && src.byte(colon) == ':' {
+                    let val_start = skip_ws(src, colon + 1u64)
+                    if val_start >= src.len() {
+                        fail Error { message: "package.blood field '${key}' is missing a value" }
+                    }
+                    let vb = src.byte(val_start)
+                    let val_end = if vb == '"' {
+                        let .Some((_, next)) = read_quoted(src, val_start) else {
+                            fail Error { message: "unterminated string in package.blood '${key}' field" }
+                        }
+                        next
+                    } else if vb == '[' {
+                        let .Some(close) = find_matching_delim(src, val_start, '[', ']') else {
+                            fail Error { message: "unterminated '[...]' in package.blood '${key}' field" }
+                        }
+                        close + 1u64
+                    } else if vb == '{' {
+                        let .Some(close) = find_matching_delim(src, val_start, '{', '}') else {
+                            fail Error { message: "unterminated '{...}' in package.blood '${key}' field" }
+                        }
+                        close + 1u64
+                    } else {
+                        let j = val_start
+                        while j < src.len() {
+                            let c = src.byte(j)
+                            if c == ',' || c == '\n' || c == '\r' || c == '}' { break }
+                            j += 1u64
+                        }
+                        j
+                    }
+                    let raw_val = src[val_start..val_end].trim().clone()
+
+                    let line_start = i
+                    while line_start > 0u64 {
+                        let c = src.byte(line_start - 1u64)
+                        if c == ' ' || c == '\t' { line_start -= 1u64 } else { break }
+                    }
+                    let starts_line = line_start == 0u64 || src.byte(line_start - 1u64) == '\n'
+                    let rm_start = if starts_line { line_start } else { i }
+
+                    let rm_end = val_end
+                    while rm_end < src.len() && (src.byte(rm_end) == ' ' || src.byte(rm_end) == '\t') {
+                        rm_end += 1u64
+                    }
+                    if rm_end < src.len() && src.byte(rm_end) == ',' {
+                        rm_end += 1u64
+                        while rm_end < src.len() && (src.byte(rm_end) == ' ' || src.byte(rm_end) == '\t') {
+                            rm_end += 1u64
+                        }
+                    }
+                    if starts_line {
+                        if rm_end < src.len() && src.byte(rm_end) == '\r' { rm_end += 1u64 }
+                        if rm_end < src.len() && src.byte(rm_end) == '\n' { rm_end += 1u64 }
+                    }
+
+                    let head = src[0u64..rm_start]
+                    let tail = src[rm_end..src.len()]
+                    return (.Some(raw_val), "${head}${tail}")
+                }
+            }
+        }
+        i += 1u64
+    }
+    (.None, src.clone())
+}
+
+/// Lifts workspace-only `toolchain:` and `grants:` fields (including multi-line `grants: [ ... ]`
+/// with balanced brackets, ignoring `//` comments and double-quoted strings) out of a standalone
+/// `package.blood` so it can be staged as a member of `target/bw-stage/workspace.blood`.
+pub fn lift_standalone_manifest(pkg_src: str) -> LiftedManifest fails { Error } {
+    let clean = strip_line_comments(pkg_src)
+    let (tc_raw, after_tc) = take_field_at_depth1(clean, "toolchain")?
+    let (grants, stripped_pkg) = take_field_at_depth1(after_tc, "grants")?
+    let toolchain: Option<str> = match tc_raw {
+        .Some(raw) => {
+            let .Some((val, _)) = read_quoted(raw, 0u64) else {
+                fail Error { message: "package.blood 'toolchain' field must be a quoted string" }
+            }
+            if val.contains("\"") || val.contains("\\") || !has_no_control_bytes(val) {
+                fail Error { message: "invalid package.blood 'toolchain' value '${val}'" }
+            }
+            .Some(val)
+        },
+        .None => .None,
+    }
+    LiftedManifest { toolchain, grants, stripped_pkg }
+}
+
+/// Stages a shadow workspace in `<root>/target/bw-stage/` with its own `--db` at
+/// `<root>/target/bw-stage-db/`, without touching the user's tracked `workspace.blood` or
+/// standalone `package.blood`.
+priv fn stage_shadow_workspace(
+    root: str,
+    ws: WorkspaceInfo,
+    stem: str,
+    entry_dir: str,
+) -> (str, str)
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let stage_dir = resolve_under(root, "target/bw-stage")
+    let db_dir = resolve_under(root, "target/bw-stage-db")
+    if std.sys.Fs.exists(stage_dir)? {
+        std.sys.Fs.remove_tree(stage_dir)?
+    }
+    std.sys.Fs.make_dir_all(stage_dir)?
+    std.sys.Fs.make_dir_all(db_dir)?
+
+    let staged_entry = join_path(stage_dir, "_entries/${stem}")
+    std.sys.Fs.make_dir_all(staged_entry)?
+    let _ = std.sys.Fs.copy_file(join_path(entry_dir, "entry.blood"), join_path(staged_entry, "entry.blood"))?
+    let _ = std.sys.Fs.copy_file(join_path(entry_dir, "package.blood"), join_path(staged_entry, "package.blood"))?
+
+    let lock_src = join_path(root, "package.lock")
+    if std.sys.Fs.exists(lock_src)? {
+        let _ = std.sys.Fs.copy_file(lock_src, join_path(stage_dir, "package.lock"))?
+    }
+
+    if ws.has_workspace {
+        mirror_blood_tree(root, stage_dir, true)?
+        let staged_ws = inject_workspace_member(ws.workspace_src, "_entries/${stem}")?
+        std.sys.write_text(join_path(stage_dir, "workspace.blood"), staged_ws)?
+    } else {
+        let app_dir = join_path(stage_dir, "app")
+        mirror_blood_tree(root, app_dir, true)?
+        let pkg_src = std.sys.Fs.read_text(join_path(root, "package.blood")) ?? ""
+        let lifted = lift_standalone_manifest(pkg_src)?
+        if lifted.toolchain is .Some(_) || lifted.grants is .Some(_) {
+            let staged_pkg = join_path(app_dir, "package.blood")
+            // Unlink the hardlinked manifest first so we never write through to the user's file.
+            if std.sys.Fs.exists(staged_pkg)? {
+                std.sys.Fs.remove(staged_pkg)?
+            }
+            std.sys.write_text(staged_pkg, lifted.stripped_pkg)?
+        }
+        let tc = lifted.toolchain ?? "0.0.30"
+        let grants_line = match lifted.grants {
+            .Some(g) => "    grants: ${g}\n",
+            .None => "",
+        }
+        let staged_ws = "Workspace {\n    toolchain: \"${tc}\"\n    members: [\"app\", \"_entries/${stem}\"]\n${grants_line}}\n"
+        std.sys.write_text(join_path(stage_dir, "workspace.blood"), staged_ws)?
+    }
+
+    let abs_stage = std.sys.Fs.resolve(stage_dir) ?? stage_dir
+    let abs_db = std.sys.Fs.resolve(db_dir) ?? db_dir
+    (abs_stage, abs_db)
+}

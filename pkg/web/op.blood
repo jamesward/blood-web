@@ -4,7 +4,7 @@
 /// Frame layout (24-byte little-endian header):
 ///   0..4    magic    "BWOP" (0x504f_5742 LE)
 ///   4..6    version  u16 (4)
-///   6..8    flags    u16 (FLAG_UTF16_OFFSETS | FLAG_NON_ASCII | FLAG_HAS_BIN)
+///   6..8    flags    u16 (FLAG_UTF16_OFFSETS | FLAG_NON_ASCII | FLAG_HAS_BIN | FLAG_POST_MOUNT)
 ///   8..12   epoch    u32
 ///   12..16  count    u32 (opcode count)
 ///   16..20  ops_len  u32
@@ -262,6 +262,8 @@ pub fn OpBuffer.set_text_i64(mut b: OpBuffer, h: u32, val: i64) {
     b.count += 1u32
 }
 
+/// Low-level trusted primitive: emits `OP_SET_ATTR` without validation.
+/// Callers must validate `name` and `val` (including URL and `sandbox` sanitization).
 pub fn OpBuffer.set_attr(mut b: OpBuffer, h: u32, name: str, val: str) {
     b.body.push_byte(web.internal.OP_SET_ATTR)
     b.body.push_u32_le(h)
@@ -278,6 +280,8 @@ pub fn OpBuffer.set_attr_b(mut b: OpBuffer, h: u32, name: [u8], val: [u8]) {
     b.count += 1u32
 }
 
+/// Low-level trusted primitive: emits `OP_DEL_ATTR` without validation.
+/// Callers must validate `name` (and never strip `sandbox` from a reused `<iframe>`).
 pub fn OpBuffer.del_attr(mut b: OpBuffer, h: u32, name: str) {
     b.body.push_byte(web.internal.OP_DEL_ATTR)
     b.body.push_u32_le(h)
@@ -292,6 +296,8 @@ pub fn OpBuffer.del_attr_b(mut b: OpBuffer, h: u32, name: [u8]) {
     b.count += 1u32
 }
 
+/// Low-level trusted primitive: emits `OP_SET_PROP_STR` without validation.
+/// Callers must validate `name` and `val` (refusing `on*`, `innerHTML`, `outerHTML`, `srcdoc`, `sandbox`).
 pub fn OpBuffer.set_prop_str(mut b: OpBuffer, h: u32, name: str, val: str) {
     b.body.push_byte(web.internal.OP_SET_PROP_STR)
     b.body.push_u32_le(h)
@@ -517,6 +523,19 @@ pub fn OpBuffer.cmd_cap(mut b: OpBuffer, kind: u8, selector: str, payload: [u8])
     b.body.push_byte(kind)
     b.push_str(selector)
     b.push_bin(payload)
+    b.count += 1u32
+}
+
+pub fn OpBuffer.cmd_host(mut b: OpBuffer, sub_op: u8, payload: [u8]) {
+    b.body.push_byte(web.internal.OP_CMD_HOST)
+    b.body.push_byte(sub_op)
+    b.push_bin(payload)
+    b.count += 1u32
+}
+
+pub fn OpBuffer.cmd_event_ctrl(mut b: OpBuffer, flags: u8) {
+    b.body.push_byte(web.internal.OP_CMD_EVENT_CTRL)
+    b.body.push_byte(flags)
     b.count += 1u32
 }
 

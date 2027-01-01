@@ -1,0 +1,389 @@
+/// Builds the docs site. Run from the root of the repository.
+namespace docs.site
+
+priv const ROOT: str = "examples/docs"
+priv const REPO: str = "https://github.com/anomalyco/blood-web"
+
+/// Builds the blood-web docs as static files.
+@derive(cli.Command)
+priv struct Options {
+    @cli.Command(positional: true, default: "target/docs-dist", help: "Folder to write")
+    pub out_dir: str
+    @cli.Command(long: "base-path", default: "", help: "Where the docs sit on the site, such as /docs/web")
+    pub base_path: str
+    @cli.Command(long: "origin", default: "", help: "Address of the site, such as https://example.com")
+    pub origin: str
+    @cli.Command(long: "sections", default: "", help: "Sibling docs links as Label=/path,Label=/path")
+    pub sections: str
+    @cli.Command(long: "brand-href", default: "", help: "Target path for the top-bar brand link, such as /")
+    pub brand_href: str
+    @cli.Command(long: "extra-css", default: "", help: "Extra stylesheet appended after the default docs CSS")
+    pub extra_css: str
+    @cli.Command(long: "clean", help: "Replace the output folder before writing")
+    pub clean: bool
+}
+
+@derive(Show)
+pub struct BuildError { pub why: str }
+
+/// Sidebar order. Each slug is a file in `content/`.
+priv fn groups() -> Vec<web.docs.Group> {
+    [
+        web.docs.Group { title: "Start here", slugs: ["index", "how-it-works", "tutorial"] },
+        web.docs.Group { title: "Building UI", slugs: ["views", "state", "islands", "components", "tap", "browser"] },
+        web.docs.Group { title: "Full-stack and data", slugs: ["rpc", "sync", "websockets", "auth"] },
+        web.docs.Group { title: "Deploy and reference", slugs: ["deploy", "limits", "slots"] },
+    ]
+}
+
+/// `pkg/...` paths read framework source; everything else lives next to this site.
+/// The tutorial's packages are named `tasks1` to `tasks6`, since a workspace can't hold six
+/// packages with one name. Readers write a single app, so they see `tasks`.
+priv fn safe_source_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("//") {
+        return false
+    }
+    let allowed = path.starts_with("pkg/")
+        || path.starts_with("content/")
+        || path.starts_with("demos/")
+        || path.starts_with("samples/")
+        || path.starts_with("site/")
+        || path.starts_with("tutorial/")
+    if !allowed { return false }
+    !has_bad_segment(path)
+}
+
+priv fn source_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !safe_source_path(path) { return .None }
+    let full = if path.starts_with("pkg/") { path.clone() } else { "${ROOT}/${path}" }
+    let text: Option<str> = try std.sys.Fs.read_text(full)
+    let .Some(found) = text else { return .None }
+    if path.starts_with("pkg/") || path.starts_with("content/") { return .Some(found) }
+    if !path.starts_with("tutorial/step") { return .Some(as_app(found)) }
+    let step = path["tutorial/step".len()..("tutorial/step".len() + 1)]
+    .Some(found.replace("tasks${step}", "tasks"))
+}
+
+/// The samples and demos live in packages of their own. On the page they read like parts of one
+/// app.
+priv fn as_app(code: str) -> str {
+    code
+        .replace("samples.sync.", "notes.")
+        .replace("samples.notes.", "notes.")
+        .replace("samples.intro.", "counter.")
+        .replace("samples.parts.", "tasks.")
+        .replace("samples.state.", "timer.")
+        .replace("samples.views.", "bookings.")
+        .replace("samples.server.auth.", "auth.")
+        .replace("samples.server.passkey.", "passkey.")
+        .replace("samples.hot.", "timer.")
+        .replace("samples.dev", "timer.dev")
+        .replace("samples.site", "site")
+        .replace("demo.app", "counter")
+        .replace("demo-app", "counter")
+        .replace("demo-slots", "counter")
+        .replace("name: \"samples\"", "name: \"timer\"")
+}
+
+priv fn load_pages(gs: [web.docs.Group], base: str) -> Vec<web.docs.Page>
+    needs { std.sys.Fs }
+    fails { BuildError }
+{
+    let out: Vec<web.docs.Page> = []
+    for g in gs {
+        for slug in g.slugs {
+            let text = markdown(slug, base)?
+            if long_line(text) is .Some(line) {
+                fail BuildError { why: "${slug}.md: this code is longer than ${CODE_WIDTH} characters: ${line}" }
+            }
+            let page = web.docs.parse(slug, text) catch { e => fail bad_page(e) }
+            out.push(move page)
+        }
+    }
+    out
+}
+
+/// The longest line of code that shows in full on a laptop. Anything longer makes its block scroll.
+priv const CODE_WIDTH: u64 = 86
+
+priv fn long_line(markdown: str) -> Option<str> {
+    let in_code = false
+    for line in markdown.lines() {
+        if line.trim().starts_with("```") {
+            in_code = !in_code
+            continue
+        }
+        let n: u64 = 0
+        for _ in line.chars() { n += 1 }
+        if in_code && n > CODE_WIDTH { return .Some(line.trim()) }
+    }
+    .None
+}
+
+/// One file from `content/` with its code and sizes filled in and its links under `base`.
+priv fn markdown(slug: str, base: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    let .Some(raw) = source_file("content/${slug}.md") else {
+        fail BuildError { why: "missing content/${slug}.md" }
+    }
+    let full = web.docs.expand(slug, raw, { path => source_file(path) }, { name => size_of(name) }) catch {
+        e => fail bad_page(e),
+    }
+    web.docs.rebase(full, base)
+}
+
+priv fn bad_page(e: web.docs.BadPage) -> BuildError {
+    BuildError { why: "${e.page}.md:${e.line}: ${e.why}" }
+}
+
+/// The tutorial shows step 4 and runs `demos/tasks`. A package with a `main` can't be a
+/// dependency, so the second is a copy of the first, and this keeps them the same.
+priv fn check_live_copy() needs { std.sys.Fs } fails { BuildError } {
+    let shown = source_file("tutorial/step4/tasks.blood") ?? ""
+    let live = source_file("demos/tasks/tasks.blood") ?? ""
+    if live.replace("demo.tasks", "tasks") != shown {
+        fail BuildError { why: "demos/tasks/tasks.blood no longer matches tutorial/step4/tasks.blood" }
+    }
+}
+
+priv fn has_bad_segment(s: str) -> bool {
+    let start = 0
+    for i in 0..=s.len() {
+        if i == s.len() || s.byte(i) == '/' {
+            let n = i - start
+            if n == 0 { return true }
+            if n == 1 && s.byte(start) == '.' { return true }
+            if n == 2 && s.byte(start) == '.' && s.byte(start + 1) == '.' { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn is_base_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '/' || b == '-' || b == '_' || b == '.'
+}
+
+priv fn is_host_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '.' || b == '-' || b == '_' || b == ':' || b == '[' || b == ']'
+}
+
+/// `/docs/web/` -> `/docs/web`, and `/` -> nothing.
+priv fn clean_base(raw: str) -> str fails { BuildError } {
+    let base = cut_slash(raw)
+    if base.is_empty() { return base }
+    if !base.starts_with("/") || base.contains("//") {
+        fail BuildError { why: "--base-path has to look like /docs/web, not ${raw}" }
+    }
+    for i in 0..base.len() {
+        if !is_base_byte(base.byte(i)) {
+            fail BuildError { why: "--base-path has to look like /docs/web, not ${raw}" }
+        }
+    }
+    if has_bad_segment(base[1..]) {
+        fail BuildError { why: "--base-path has to look like /docs/web, not ${raw}" }
+    }
+    base
+}
+
+/// `https://blood-lang.org/` -> `https://blood-lang.org`, and empty stays empty.
+priv fn clean_origin(raw: str) -> str fails { BuildError } {
+    let origin = cut_slash(raw)
+    if origin.is_empty() { return origin }
+    let host = if origin.starts_with("https://") {
+        origin["https://".len()..]
+    } else if origin.starts_with("http://") {
+        origin["http://".len()..]
+    } else {
+        fail BuildError { why: "--origin has to start with https:// or http://, not ${raw}" }
+    }
+    if host.is_empty() {
+        fail BuildError { why: "--origin needs a host name, not ${raw}" }
+    }
+    for i in 0..host.len() {
+        if !is_host_byte(host.byte(i)) {
+            fail BuildError { why: "--origin has to be a bare origin like https://example.com, not ${raw}" }
+        }
+    }
+    origin
+}
+
+/// Parses `Blood=/docs/,Web=/docs/web/` into validated `(label, href)` pairs.
+priv fn parse_sections(raw: str) -> Vec<(str, str)> fails { BuildError } {
+    let out: Vec<(str, str)> = []
+    if raw.trim().is_empty() { return out }
+    for item in raw.split(",") {
+        let entry = item.trim()
+        let eq_opt: Option<u64> = try entry.find("=")
+        let .Some(eq) = eq_opt else {
+            fail BuildError { why: "--sections entries have to look like Label=/path, not ${entry}" }
+        }
+        let label = entry[..eq].trim()
+        let path_raw = entry[(eq + 1)..].trim()
+        if label.is_empty() || path_raw.is_empty() {
+            fail BuildError { why: "--sections entries have to look like Label=/path, not ${entry}" }
+        }
+        let cleaned = clean_base(path_raw)?
+        let href = if cleaned.is_empty() { "/" } else { "${cleaned}/" }
+        out.push((label.clone(), href))
+    }
+    out
+}
+
+priv fn cut_slash(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '/' { end -= 1 }
+    raw[..end].clone()
+}
+
+/// Inside a bigger site, that site owns `robots.txt` and `_headers`.
+priv fn open_site(o: Options, base: str, origin: str) -> web.build.Site {
+    let out = if base.is_empty() {
+        web.build.Site.new(o.out_dir)
+    } else {
+        web.build.Site.for_subpath(o.out_dir, base)
+    }
+    out.origin = origin.clone()
+    out.clean = o.clean
+    out.prune = false // Keep `.bw-manifest` out of the published folder; pass `--clean` to replace it.
+    out.public_dir = "${ROOT}/site/public"
+    out
+}
+
+priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let base = clean_base(o.base_path)?
+    let origin = clean_origin(o.origin)?
+    let sections = parse_sections(o.sections)?
+    let brand_href = if o.brand_href.is_empty() {
+        ""
+    } else {
+        let cleaned = clean_base(o.brand_href)?
+        if cleaned.is_empty() { "/" } else { "${cleaned}/" }
+    }
+    let out = open_site(o, base, origin)
+
+    let css_buf = std.bytes.Bytes.new()
+    css_buf.push_bytes(std.bytes.of_str(web.docs.stylesheet()))
+    css_buf.push_byte('\n')
+    css_buf.push_bytes(std.sys.Fs.read("${ROOT}/site/styles.css")?)
+    css_buf.push_byte('\n')
+    css_buf.push_bytes(std.bytes.of_str(web.docs.diagram.figures_stylesheet()))
+    if !o.extra_css.is_empty() {
+        css_buf.push_byte('\n')
+        css_buf.push_bytes(std.sys.Fs.read(o.extra_css)?)
+    }
+    let css = out.add_asset_bytes("docs.css", std.bytes.Bytes.into_vec(move css_buf))
+    let search = out.add_asset("search.wasm", "target/docs-search.wasm")?
+    let app = out.add_asset("counter-app.wasm", "target/demo-app.wasm")?
+    let slots = out.add_asset("counter-slots.wasm", "target/demo-slots.wasm")?
+    let tasks = out.add_asset("tasks.wasm", "target/demo-tasks.wasm")?
+    let kit = out.add_asset("kit.wasm", "target/demo-kit.wasm")?
+    let kit_css = out.add_asset_bytes("ui.css", std.bytes.of_str(web.ui.stylesheet()))
+
+    check_live_copy()?
+    let gs = groups()
+    let pages = load_pages(gs, base)?
+    let index = out.add_asset_bytes("search.bin", web.encode(web.docs.Index.build(pages, base)))
+
+    let site = web.docs.Site {
+        name: "blood-web",
+        description: "Build websites and full-stack apps in Blood.",
+        repo: REPO,
+        origin: out.origin.clone(),
+        base: base.clone(),
+        brand_href,
+        parent: if base.is_empty() { "" } else { "Blood" },
+        sections: move sections,
+        groups: move gs,
+        assets: [
+            ("search", search), ("index", index),
+            ("demo-app", app), ("demo-slots", slots), ("demo-tasks", tasks),
+            ("demo-kit", kit), ("ui-css", kit_css),
+        ],
+        figure: draw_figure,
+    }
+    let chrome = web.docs.Chrome { tail: draw_search }
+
+    for i in 0..pages.len() {
+        let page = pages[i]
+        let styles: Vec<str> = [css.clone()]
+        let motion = motion_css(page)?
+        if !motion.is_empty() {
+            styles.push(out.add_asset_bytes("${page.slug}.css", std.bytes.of_str(motion)))
+        }
+        web.docs.with_head(site, page, move styles) { head =>
+            out.add_page(page.path(), head) { v => web.docs.draw_page(site, pages, i, chrome, mut v) }
+        }
+        out.add_raw("${page.slug}.md", page.markdown)
+    }
+    out.add_raw("llms.txt", web.docs.llms_txt(site, pages, markdown("cheatsheet", base)?))
+    out.build()?.format_table()
+}
+
+/// The search island. `.Idle`, because an island has to be awake to hear Cmd+K.
+priv fn draw_search(site: web.docs.Site, mut v: web.View<()>) {
+    let src = site.asset("search")
+    v.mount(web.docs.search.app(site.asset("index")), src: src, boot: .Idle)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let options = cli.parse_self<Options>() catch { wrong => return cli.report(move wrong) }
+        let sizes = build(options) catch {
+            BuildError { why } => return stop(why),
+            std.sys.IoError { path, kind } => return stop("${path}: ${kind}"),
+        }
+        std.sys.Stdio.write_out(sizes) catch { e => return stop("can't print the sizes: ${e}") }
+        0
+    }
+}
+
+priv fn stop(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+test "a base path is taken with or without its last slash" {
+    assert clean_base("")? == ""
+    assert clean_base("/")? == ""
+    assert clean_base("/docs/web")? == "/docs/web"
+    assert clean_base("/docs/web/")? == "/docs/web"
+    for bad in ["docs/web", "//docs", "https://blood-lang.org/docs", "/docs/../web", "/docs/./web", "/docs?x=1", "/docs#top", "/docs web", "/docs\\web"] {
+        let got: Option<str> = try clean_base(bad)
+        assert got is .None
+    }
+}
+
+test "origins and included source paths are checked" {
+    assert clean_origin("")? == ""
+    assert clean_origin("https://blood-lang.org/")? == "https://blood-lang.org"
+    assert clean_origin("http://127.0.0.1:8080")? == "http://127.0.0.1:8080"
+    for bad in ["blood-lang.org", "javascript:alert(1)", "https://", "https://blood-lang.org/docs", "https://blood-lang.org?x=1", "https://blood-lang.org#a", "https://a b.com"] {
+        let got: Option<str> = try clean_origin(bad)
+        assert got is .None
+    }
+    assert safe_source_path("samples/ui/intro.blood")
+    assert safe_source_path("pkg/web/app.blood")
+    for bad in ["", "/etc/passwd", "../secret", "samples/../secret", "samples/./a.blood", "samples\\a.blood", "other/a.blood", "samples//a.blood", "samples/"] {
+        assert !safe_source_path(bad)
+    }
+    assert parse_sections("")?.is_empty()
+    let secs = parse_sections("Blood=/docs/, Web=/docs/web, Home=/")?
+    assert secs.len() == 3
+    assert secs[0].0 == "Blood" && secs[0].1 == "/docs/"
+    assert secs[1].0 == "Web" && secs[1].1 == "/docs/web/"
+    assert secs[2].0 == "Home" && secs[2].1 == "/"
+    for bad in ["Blood", "=/docs/", "Blood=", "Blood=https://evil.test", "Blood=/docs/../x"] {
+        let got: Option<Vec<(str, str)>> = try parse_sections(bad)
+        assert got is .None
+    }
+}
+
+test "only code has to fit on a line" {
+    let long = "Eighty-seven characters, which is one more than fits. This is what such a line is like."
+    let fits = long[1..].clone()
+    assert long_line(long) is .None
+    assert long_line("```text\n${fits}\n```\n") is .None
+    assert long_line("```text\n${long}\n```\n") is .Some(_)
+}

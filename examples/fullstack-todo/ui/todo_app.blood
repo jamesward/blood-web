@@ -27,10 +27,10 @@ priv const CHECK_MOTION: motion.Token = .{
 
 @derive(Eq, Show, web.Wire)
 pub struct State {
-    pub room: web.sync.Room<todo.TodoState, todo.TodoOp, todo.TodoEvent>
+    pub room: web.sync.Room<todo.State, todo.Op, todo.Event>
     pub filter: todo.Filter
     pub draft: str
-    pub editing: Option<todo.TodoId>
+    pub editing: Option<todo.Id>
     pub meta: web.Query<todo.ServerMeta, web.NetError>
     pub error: str
     pub nojs: bool
@@ -39,12 +39,12 @@ pub struct State {
 pub enum Msg {
     Draft(str)
     SubmitNew(web.Form)
-    Toggle(todo.TodoId)
-    Delete(todo.TodoId)
+    Toggle(todo.Id)
+    Delete(todo.Id)
     ClearDone
-    StartEdit(todo.TodoId)
+    StartEdit(todo.Id)
     CancelEdit
-    CommitEdit(todo.TodoId, str)
+    CommitEdit(todo.Id, str)
     SetFilter(todo.Filter)
     Sync(web.sync.Msg)
     Meta(web.Query.Reply)
@@ -54,11 +54,12 @@ pub enum Msg {
 }
 
 pub fn init(move p: todo.InitialProps) -> State {
-    let initial = todo.TodoState.from_vec(move p.todos)
-    let room = web.sync.Room.seeded<todo.TodoState, todo.TodoOp, todo.TodoEvent>(
+    let initial = todo.State.from_vec(move p.todos)
+    let room = web.sync.Room.seeded<todo.State, todo.Op, todo.Event>(
         todo.SYNC_PATH,
         move initial,
         p.seq,
+        p.gen,
         config: sync.RoomConfig { schema: todo.SYNC_SCHEMA },
     )
     .{
@@ -81,7 +82,7 @@ pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
     handle_outcomes(mut s, move outs)
 }
 
-priv fn handle_outcomes(mut s: State, move outs: Vec<sync.Outcome<todo.TodoOp>>) {
+priv fn handle_outcomes(mut s: State, move outs: Vec<sync.Outcome<todo.Op>>) {
     for o in move outs {
         if move o is .Rejected { op, reason, .. } {
             if move op is .Create { title, .. } && s.draft.is_empty() {
@@ -92,7 +93,7 @@ priv fn handle_outcomes(mut s: State, move outs: Vec<sync.Outcome<todo.TodoOp>>)
     }
 }
 
-priv fn submit(mut s: State, move op: todo.TodoOp, mut c: web.Cmds<Msg>) {
+priv fn submit(mut s: State, move op: todo.Op, mut c: web.Cmds<Msg>) {
     let (_id, outs) = s.room.submit(move op, mut c)
     handle_outcomes(mut s, move outs)
 }
@@ -106,7 +107,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             if title.is_empty() { c.skip_draw(); return }
             s.draft = ""
             s.error = ""
-            let id = todo.TodoId.from_entity(s.room.next_entity_id())
+            let id = todo.Id.from_entity(s.room.next_entity_id())
             submit(mut s, .Create { id, title: move title }, mut c)
         },
         .Toggle(id) => {
@@ -142,10 +143,11 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .SetFilter(f) => { s.filter = f },
         .Sync(sm) => {
             let prev_seq = s.room.base_seq()
+            let prev_gen = s.room.gen()
             let was_live = s.room.is_live_open()
             let outs = s.room.step(move sm, mut c)
             handle_outcomes(mut s, move outs)
-            if s.room.base_seq() > prev_seq || (!was_live && s.room.is_live_open()) {
+            if s.room.base_seq() != prev_seq || s.room.gen() != prev_gen || (!was_live && s.room.is_live_open()) {
                 s.meta.refresh(mut c)
             }
         },

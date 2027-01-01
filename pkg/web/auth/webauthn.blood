@@ -1,0 +1,640 @@
+/// Pure, capability-free W3C WebAuthn Level 2/3 (passkey) registration and authentication
+/// ceremony builders and fail-closed verifiers.
+namespace web.auth
+
+@derive(std.Json)
+priv struct RawTokenBinding {
+    pub status: str
+    pub id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RawClientData {
+    @std.Json(rename: "type")
+    pub data_type: str
+    pub challenge: str
+    pub origin: str
+    @std.Json(rename: "crossOrigin")
+    pub cross_origin: bool = false
+    @std.Json(rename: "topOrigin")
+    pub top_origin: Option<str> = .None
+    @std.Json(rename: "tokenBinding")
+    pub token_binding: Option<RawTokenBinding> = .None
+}
+
+/// Strictly parses raw (already base64url-decoded) `clientDataJSON` bytes and computes
+/// `SHA-256(raw)` over the exact input bytes (including any leading UTF-8 BOM, never
+/// re-serialized JSON). Strips a single leading UTF-8 BOM (`0xEF 0xBB 0xBF`) before JSON
+/// parsing per WebAuthn L3 sections 7.1–7.2. Rejects duplicate known fields, wrong field
+/// types, invalid UTF-8, trailing garbage, and `tokenBinding.status == "present"` (or any
+/// status other than `"supported"`).
+pub fn parse_client_data_json(raw: [u8]) -> ClientData fails { WebAuthnError } {
+    if raw.len() > MAX_CLIENT_DATA_BYTES {
+        fail .InputTooLarge
+    }
+    let json_bytes = if raw.len() >= 3u64 && raw[0u64] == 0xefu8 && raw[1u64] == 0xbbu8 && raw[2u64] == 0xbfu8 {
+        raw[3u64..raw.len()]
+    } else {
+        raw
+    }
+    if json_bytes.is_empty() {
+        fail .InvalidClientData
+    }
+    let text = std.text.from_utf8_slice(json_bytes) catch {
+        std.Malformed { .. } => fail .InvalidClientData,
+    }
+    let parsed = std.json.decode<RawClientData>(text) catch {
+        std.json.Bad { .. } => fail .InvalidClientData,
+    }
+    let kind: ChallengeKind = match parsed.data_type {
+        "webauthn.create" => .Register,
+        "webauthn.get" => .Authenticate,
+        _ => fail .InvalidClientDataType,
+    }
+    if parsed.token_binding is .Some(tb) {
+        if tb.status == "present" {
+            fail .UnsupportedTokenBinding
+        }
+        if tb.status != "supported" {
+            fail .InvalidClientData
+        }
+    }
+    let challenge_bytes = base64url_decode_strict(parsed.challenge, MAX_CHALLENGE_BYTES)?
+    if challenge_bytes.is_empty() {
+        fail .InvalidChallenge
+    }
+    let hash: [u8; 32] = std.crypto.sha256(raw)
+    ClientData {
+        kind,
+        challenge_bytes: move challenge_bytes,
+        origin: parsed.origin,
+        cross_origin: parsed.cross_origin,
+        top_origin: parsed.top_origin,
+        hash,
+    }
+}
+
+priv fn resolve_algorithms(spec: Option<Vec<CoseAlg>>) -> Vec<CoseAlg> fails { WebAuthnError } {
+    match spec {
+        .None => default_cose_algorithms(),
+        .Some(algs) => {
+            if algs.is_empty() { fail .InvalidOptions }
+            algs.clone()
+        },
+    }
+}
+
+priv fn contains_str(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn contains_i32(xs: [i32], target: i32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn alg_allowed(algs: [CoseAlg], target: CoseAlg) -> bool {
+    for i in 0u64..algs.len() {
+        if algs[i] == target { return true }
+    }
+    false
+}
+
+priv fn validate_timeout(timeout_ms: u64) -> i64 fails { WebAuthnError } {
+    if timeout_ms == 0u64 || timeout_ms > MAX_TIMEOUT_MS {
+        fail .InvalidOptions
+    }
+    timeout_ms.to_i64()
+}
+
+priv fn validate_descriptors(ds: [CredentialDescriptor]) fails { WebAuthnError } {
+    for i in 0u64..ds.len() {
+        if ds[i].cred_type != PUBLIC_KEY_TYPE {
+            fail .InvalidOptions
+        }
+        let raw_id = base64url_decode_strict(ds[i].id, MAX_CREDENTIAL_ID_BYTES)?
+        if raw_id.is_empty() {
+            fail .InvalidOptions
+        }
+    }
+}
+
+priv fn validate_envelope(id: str, raw_id: Option<str>, cred_type: str) -> Vec<u8> fails { WebAuthnError } {
+    if cred_type != PUBLIC_KEY_TYPE {
+        fail .InvalidCredentialType
+    }
+    if raw_id is .Some(r) {
+        if r != id {
+            fail .CredentialIdMismatch
+        }
+    }
+    let decoded = base64url_decode_strict(id, MAX_CREDENTIAL_ID_BYTES)?
+    if decoded.is_empty() {
+        fail .CredentialIdMismatch
+    }
+    decoded
+}
+
+priv fn verify_client_data(
+    rp: RelyingParty,
+    client_data_b64: str,
+    expected_kind: ChallengeKind,
+    allow_cross_origin: bool,
+    allowed_top_origins: [str],
+) -> ClientData fails { WebAuthnError } {
+    let raw = base64url_decode_strict(client_data_b64, MAX_CLIENT_DATA_BYTES)?
+    let cd = parse_client_data_json(raw)?
+    if cd.kind != expected_kind {
+        fail .InvalidClientDataType
+    }
+    if !rp.matches_origin(cd.origin) {
+        fail .OriginMismatch
+    }
+    if cd.cross_origin {
+        if !allow_cross_origin {
+            fail .CrossOriginRejected
+        }
+        let .Some(top) = cd.top_origin else {
+            fail .CrossOriginRejected
+        }
+        if top.is_empty() || !contains_str(allowed_top_origins, top) {
+            fail .CrossOriginRejected
+        }
+    } else if cd.top_origin is .Some(top) {
+        if top.is_empty() || (top != cd.origin && !contains_str(allowed_top_origins, top)) {
+            fail .CrossOriginRejected
+        }
+    }
+    cd
+}
+
+priv fn validate_transports(transports: [str]) -> Vec<str> fails { WebAuthnError } {
+    if transports.len() > MAX_TRANSPORTS {
+        fail .InputTooLarge
+    }
+    let out: Vec<str> = Vec.with_capacity(transports.len())
+    for i in 0u64..transports.len() {
+        let t = transports[i]
+        if t.is_empty() || t.len() > MAX_TRANSPORT_LEN || has_ws_or_ctrl(t) {
+            fail .InvalidOptions
+        }
+        out.push(t.clone())
+    }
+    out
+}
+
+/// Starts a WebAuthn registration ceremony, returning WebAuthn Level 3
+/// `RegistrationOptions` (for `std.json.encode`) and a single-use `Challenge`.
+/// Persist `challenge.to_stored()` in `PasskeyStore` before sending options to the client.
+pub fn begin_registration(
+    rp: RelyingParty,
+    user: PasskeyUser,
+    entropy: [u8],
+    now_ms: i64,
+    options: BeginRegistrationOptions = BeginRegistrationOptions {},
+) -> (RegistrationOptions, Challenge) fails { WebAuthnError } {
+    rp.validate()?
+    if user.id.is_empty() || user.id.len() > MAX_USER_HANDLE_BYTES || user.name.is_empty() || user.display_name.is_empty() {
+        fail .InvalidUser
+    }
+    let ttl_ms = validate_timeout(options.timeout_ms)?
+    let algs = resolve_algorithms(options.algorithms)?
+    validate_descriptors(options.exclude_credentials)?
+
+    let challenge = Challenge.new(entropy, .Register, .Some(user.id.clone()), now_ms, ttl_ms)?
+    challenge.require_uv = options.user_verification is .Required
+    let params: Vec<PubKeyCredParam> = Vec.with_capacity(algs.len())
+    let alg_ids: Vec<i32> = Vec.with_capacity(algs.len())
+    for i in 0u64..algs.len() {
+        let alg_i64 = algs[i].to_i64()
+        params.push(PubKeyCredParam { cred_type: PUBLIC_KEY_TYPE, alg: alg_i64 })
+        alg_ids.push(alg_i64.to_i32())
+    }
+    challenge.algorithms = move alg_ids
+    let attachment: Option<str> = match options.authenticator_attachment {
+        .None => .None,
+        .Some(a) => .Some(a.to_wire()),
+    }
+    let reg = RegistrationOptions {
+        rp: RpEntity { id: rp.id.clone(), name: rp.name.clone() },
+        user: UserEntity {
+            id: base64url_encode(user.id),
+            name: user.name.clone(),
+            display_name: user.display_name.clone(),
+        },
+        challenge: challenge.encoded.clone(),
+        pub_key_cred_params: move params,
+        timeout: options.timeout_ms,
+        exclude_credentials: options.exclude_credentials.clone(),
+        authenticator_selection: AuthenticatorSelection {
+            authenticator_attachment: attachment,
+            resident_key: options.resident_key.to_wire(),
+            require_resident_key: options.resident_key == .Required,
+            user_verification: options.user_verification.to_wire(),
+        },
+        attestation: options.attestation.to_wire(),
+    }
+    (reg, challenge)
+}
+
+/// Starts a WebAuthn authentication ceremony, returning WebAuthn Level 3
+/// `AuthenticationOptions` (for `std.json.encode`) and a single-use `Challenge`.
+/// Supports both discoverable login (empty `allow_credentials`) and non-discoverable login.
+pub fn begin_authentication(
+    rp: RelyingParty,
+    entropy: [u8],
+    now_ms: i64,
+    options: BeginAuthenticationOptions = BeginAuthenticationOptions {},
+) -> (AuthenticationOptions, Challenge) fails { WebAuthnError } {
+    rp.validate()?
+    if options.user_id is .Some(uid) {
+        if uid.is_empty() || uid.len() > MAX_USER_HANDLE_BYTES {
+            fail .InvalidUser
+        }
+    }
+    let ttl_ms = validate_timeout(options.timeout_ms)?
+    validate_descriptors(options.allow_credentials)?
+
+    let challenge = Challenge.new(entropy, .Authenticate, options.user_id, now_ms, ttl_ms)?
+    challenge.require_uv = options.user_verification is .Required
+    let allow_ids: Vec<str> = Vec.with_capacity(options.allow_credentials.len())
+    for i in 0u64..options.allow_credentials.len() {
+        allow_ids.push(options.allow_credentials[i].id.clone())
+    }
+    challenge.allow_credentials = move allow_ids
+    let auth = AuthenticationOptions {
+        challenge: challenge.encoded.clone(),
+        timeout: options.timeout_ms,
+        rp_id: rp.id.clone(),
+        allow_credentials: options.allow_credentials.clone(),
+        user_verification: options.user_verification.to_wire(),
+    }
+    (auth, challenge)
+}
+
+priv fn verify_registration_core(
+    rp: RelyingParty,
+    user_id: str,
+    challenge_require_uv: bool,
+    challenge_algorithms: [i32],
+    envelope_id_bytes: [u8],
+    resp: RegistrationResponse,
+    options: VerifyRegistrationOptions,
+    now_ms: i64,
+) -> Passkey needs { crypto.Crypto } fails { WebAuthnError } {
+    let allowed = resolve_algorithms(options.allowed_algorithms)?
+    let transports = validate_transports(resp.response.transports)?
+    let att_raw = base64url_decode_strict(resp.response.attestation_object, MAX_ATTESTATION_OBJECT_BYTES)?
+    let att = parse_attestation_object(att_raw, options.attestation_policy)?
+    let ad = att.auth_data
+
+    let expected_rp_hash = rp.id_hash()
+    if !ct_eq(ad.rp_id_hash, expected_rp_hash) {
+        fail .RpIdMismatch
+    }
+    if !ad.user_present {
+        fail .UserNotPresent
+    }
+    if (challenge_require_uv || options.require_uv) && !ad.user_verified {
+        fail .UserNotVerified
+    }
+    let .Some(cred) = ad.attested else {
+        fail .MissingAttestedCredentialData
+    }
+    if !ct_eq(envelope_id_bytes, cred.credential_id) {
+        fail .CredentialIdMismatch
+    }
+    let alg = cred.public_key.alg()
+    if !alg_allowed(allowed, alg) {
+        fail .AlgorithmNotAllowed
+    }
+    if !challenge_algorithms.is_empty() && !contains_i32(challenge_algorithms, alg.to_i64().to_i32()) {
+        fail .AlgorithmNotAllowed
+    }
+    validate_cose_key(cred.public_key)?
+
+    Passkey {
+        id: base64url_encode(cred.credential_id),
+        user_id: user_id.clone(),
+        label: options.label.clone(),
+        public_key: cred.public_key.encode_cbor(),
+        alg,
+        sign_count: ad.sign_count,
+        backup_eligible: ad.backup_eligible,
+        backup_state: ad.backup_state,
+        transports: move transports,
+        aaguid_hex: std.enc.hex_str(cred.aaguid),
+        created_at_ms: now_ms,
+        last_used_at_ms: .None,
+    }
+}
+
+/// Statelessly verifies a registration response against an expected `Challenge` (comparing
+/// decoded challenge bytes in constant time). Callers using `PasskeyStore` should prefer
+/// `finish_registration`, which atomically consumes the stored challenge and rejects
+/// duplicate credential IDs.
+pub fn verify_registration(
+    rp: RelyingParty,
+    expected: Challenge,
+    resp: RegistrationResponse,
+    now_ms: i64,
+    options: VerifyRegistrationOptions = VerifyRegistrationOptions {},
+) -> Passkey needs { crypto.Crypto } fails { WebAuthnError } {
+    rp.validate()?
+    let id_bytes = validate_envelope(resp.id, resp.raw_id, resp.cred_type)?
+    let cd = verify_client_data(
+        rp,
+        resp.response.client_data_json,
+        .Register,
+        options.allow_cross_origin,
+        options.allowed_top_origins,
+    )?
+    if expected.kind != .Register {
+        fail .ChallengeMismatch
+    }
+    if expected.is_expired(now_ms) {
+        fail .ChallengeExpired
+    }
+    if !expected.matches_bytes(cd.challenge_bytes) {
+        fail .ChallengeMismatch
+    }
+    let .Some(user_id) = expected.user_id else {
+        fail .InvalidChallenge
+    }
+    if options.expected_user_id is .Some(want_uid) {
+        if !ct_eq_str(user_id, want_uid) {
+            fail .UserHandleMismatch
+        }
+    }
+    verify_registration_core(
+        rp,
+        user_id,
+        expected.require_uv,
+        expected.algorithms,
+        id_bytes,
+        resp,
+        options,
+        now_ms,
+    )?
+}
+
+/// Completes a registration ceremony against the active `PasskeyStore`: atomically
+/// consumes the single-use hashed challenge, verifies the attestation response (including
+/// on-curve key validation), and inserts the new `Passkey` (rejecting duplicate credential
+/// IDs across all users).
+pub fn finish_registration(
+    rp: RelyingParty,
+    resp: RegistrationResponse,
+    now_ms: i64,
+    options: VerifyRegistrationOptions = VerifyRegistrationOptions {},
+) -> Passkey needs { crypto.Crypto, PasskeyStore } fails { WebAuthnError } {
+    rp.validate()?
+    let id_bytes = validate_envelope(resp.id, resp.raw_id, resp.cred_type)?
+    let cd = verify_client_data(
+        rp,
+        resp.response.client_data_json,
+        .Register,
+        options.allow_cross_origin,
+        options.allowed_top_origins,
+    )?
+    let ch_hash = hash_challenge_bytes(cd.challenge_bytes)
+    let .Some(stored) = PasskeyStore.consume_challenge(ch_hash, now_ms)? else {
+        fail .ChallengeNotFound
+    }
+    if !ct_eq_str(ch_hash, stored.hash_hex) || stored.kind != .Register {
+        fail .ChallengeMismatch
+    }
+    if stored.is_expired(now_ms) {
+        fail .ChallengeExpired
+    }
+    let .Some(user_id) = stored.user_id else {
+        fail .InvalidChallenge
+    }
+    if options.expected_user_id is .Some(want_uid) {
+        if !ct_eq_str(user_id, want_uid) {
+            fail .UserHandleMismatch
+        }
+    }
+    let passkey = verify_registration_core(
+        rp,
+        user_id,
+        stored.require_uv,
+        stored.algorithms,
+        id_bytes,
+        resp,
+        options,
+        now_ms,
+    )?
+    PasskeyStore.put_passkey(passkey)?
+    passkey
+}
+
+priv fn verify_authentication_core(
+    rp: RelyingParty,
+    cd: ClientData,
+    challenge_user_id: Option<str>,
+    challenge_require_uv: bool,
+    challenge_allow_credentials: [str],
+    passkey: Passkey,
+    resp: AuthenticationResponse,
+    options: VerifyAuthenticationOptions,
+) -> VerifiedAuthentication needs { crypto.Crypto } fails { WebAuthnError } {
+    let allowed = resolve_algorithms(options.allowed_algorithms)?
+    if resp.id != passkey.id {
+        fail .CredentialIdMismatch
+    }
+    if !challenge_allow_credentials.is_empty() && !contains_str(challenge_allow_credentials, resp.id) {
+        fail .CredentialNotAllowed
+    }
+    if !options.allow_credentials.is_empty() && !contains_str(options.allow_credentials, resp.id) {
+        fail .CredentialNotAllowed
+    }
+    let user_identified = challenge_user_id is .Some(_)
+        || !challenge_allow_credentials.is_empty()
+        || !options.allow_credentials.is_empty()
+    if !user_identified {
+        // Discoverable login: userHandle is required and must match stored user_id.
+        let .Some(uh_b64) = resp.response.user_handle else {
+            fail .UserHandleMismatch
+        }
+        if uh_b64.is_empty() {
+            fail .UserHandleMismatch
+        }
+        let uh_bytes = base64url_decode_strict(uh_b64, MAX_USER_HANDLE_BYTES)?
+        if !ct_eq(uh_bytes, passkey.user_id) {
+            fail .UserHandleMismatch
+        }
+    } else if resp.response.user_handle is .Some(uh_b64) {
+        if !uh_b64.is_empty() {
+            let uh_bytes = base64url_decode_strict(uh_b64, MAX_USER_HANDLE_BYTES)?
+            if !ct_eq(uh_bytes, passkey.user_id) {
+                fail .UserHandleMismatch
+            }
+        }
+    }
+
+    let ad_raw = base64url_decode_strict(resp.response.authenticator_data, MAX_AUTH_DATA_BYTES)?
+    let ad = parse_auth_data(ad_raw, false)?
+    let expected_rp_hash = rp.id_hash()
+    if !ct_eq(ad.rp_id_hash, expected_rp_hash) {
+        fail .RpIdMismatch
+    }
+    if !ad.user_present {
+        fail .UserNotPresent
+    }
+    if (challenge_require_uv || options.require_uv) && !ad.user_verified {
+        fail .UserNotVerified
+    }
+    // WebAuthn L3 section 7.2 step 17: backup eligibility (BE) is immutable.
+    if ad.backup_eligible != passkey.backup_eligible {
+        fail .BackupEligibilityChanged
+    }
+
+    if !alg_allowed(allowed, passkey.alg) {
+        fail .AlgorithmNotAllowed
+    }
+    let key = CoseKey.decode_cbor(passkey.public_key)?
+    if key.alg() != passkey.alg {
+        fail .InvalidPublicKey
+    }
+
+    let sig_raw = base64url_decode_strict(resp.response.signature, MAX_SIGNATURE_BYTES)?
+    let signed = std.bytes.Bytes.with_capacity(ad_raw.len() + 32u64)
+    signed.push_bytes(ad_raw)
+    signed.push_bytes(cd.hash)
+    let ok = verify_cose_signature(key, signed.view_of(), sig_raw)?
+    if !ok {
+        fail .SignatureMismatch
+    }
+
+    // WebAuthn L3 section 7.2 step 21: clone detection via monotonic signCount.
+    if !is_valid_sign_count_advance(passkey.sign_count, ad.sign_count) {
+        fail .SignCountRegressed
+    }
+
+    VerifiedAuthentication {
+        passkey_id: passkey.id.clone(),
+        user_id: passkey.user_id.clone(),
+        sign_count: ad.sign_count,
+        user_verified: ad.user_verified,
+        backup_eligible: ad.backup_eligible,
+        backup_state: ad.backup_state,
+    }
+}
+
+/// Statelessly verifies an authentication assertion against an expected `Challenge` and
+/// stored `Passkey`. Callers using `PasskeyStore` should prefer `finish_authentication`,
+/// which atomically consumes the challenge and compare-and-swaps `sign_count`.
+pub fn verify_authentication(
+    rp: RelyingParty,
+    expected: Challenge,
+    passkey: Passkey,
+    resp: AuthenticationResponse,
+    now_ms: i64,
+    options: VerifyAuthenticationOptions = VerifyAuthenticationOptions {},
+) -> VerifiedAuthentication needs { crypto.Crypto } fails { WebAuthnError } {
+    rp.validate()?
+    let _ = validate_envelope(resp.id, resp.raw_id, resp.cred_type)?
+    let cd = verify_client_data(
+        rp,
+        resp.response.client_data_json,
+        .Authenticate,
+        options.allow_cross_origin,
+        options.allowed_top_origins,
+    )?
+    if expected.kind != .Authenticate {
+        fail .ChallengeMismatch
+    }
+    if expected.is_expired(now_ms) {
+        fail .ChallengeExpired
+    }
+    if !expected.matches_bytes(cd.challenge_bytes) {
+        fail .ChallengeMismatch
+    }
+    if expected.user_id is .Some(want_uid) {
+        if !ct_eq_str(passkey.user_id, want_uid) {
+            fail .UserHandleMismatch
+        }
+    }
+    verify_authentication_core(
+        rp,
+        cd,
+        expected.user_id,
+        expected.require_uv,
+        expected.allow_credentials,
+        passkey,
+        resp,
+        options,
+    )?
+}
+
+/// Completes an authentication ceremony against the active `PasskeyStore`: atomically
+/// consumes the single-use hashed challenge, loads the passkey, verifies the assertion and
+/// signature over `authData || clientDataHash`, and atomically compare-and-swaps
+/// `sign_count`, `backup_state`, and `last_used_at_ms`.
+pub fn finish_authentication(
+    rp: RelyingParty,
+    resp: AuthenticationResponse,
+    now_ms: i64,
+    options: VerifyAuthenticationOptions = VerifyAuthenticationOptions {},
+) -> VerifiedAuthentication needs { crypto.Crypto, PasskeyStore } fails { WebAuthnError } {
+    rp.validate()?
+    let _ = validate_envelope(resp.id, resp.raw_id, resp.cred_type)?
+    let cd = verify_client_data(
+        rp,
+        resp.response.client_data_json,
+        .Authenticate,
+        options.allow_cross_origin,
+        options.allowed_top_origins,
+    )?
+    let ch_hash = hash_challenge_bytes(cd.challenge_bytes)
+    let .Some(stored) = PasskeyStore.consume_challenge(ch_hash, now_ms)? else {
+        fail .ChallengeNotFound
+    }
+    if !ct_eq_str(ch_hash, stored.hash_hex) || stored.kind != .Authenticate {
+        fail .ChallengeMismatch
+    }
+    if stored.is_expired(now_ms) {
+        fail .ChallengeExpired
+    }
+    if !stored.allow_credentials.is_empty() && !contains_str(stored.allow_credentials, resp.id) {
+        fail .CredentialNotAllowed
+    }
+    if !options.allow_credentials.is_empty() && !contains_str(options.allow_credentials, resp.id) {
+        fail .CredentialNotAllowed
+    }
+    let .Some(passkey) = PasskeyStore.get_passkey(resp.id)? else {
+        fail .CredentialNotFound
+    }
+    if stored.user_id is .Some(want_uid) {
+        if !ct_eq_str(passkey.user_id, want_uid) {
+            fail .UserHandleMismatch
+        }
+    }
+    let verified = verify_authentication_core(
+        rp,
+        cd,
+        stored.user_id,
+        stored.require_uv,
+        stored.allow_credentials,
+        passkey,
+        resp,
+        options,
+    )?
+    let updated = PasskeyStore.record_passkey_use(
+        passkey.id,
+        passkey.sign_count,
+        verified.sign_count,
+        verified.backup_state,
+        now_ms,
+    )?
+    if !updated {
+        fail .SignCountRegressed
+    }
+    verified
+}

@@ -1,0 +1,11 @@
+/// The browser module: one Wasm file that hosts all three islands.
+Package {
+    name: "showcase.wasm"
+    src: "."
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "showcase.ui" }
+    ]
+}

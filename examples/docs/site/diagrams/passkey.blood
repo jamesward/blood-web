@@ -1,0 +1,82 @@
+/// Passkeys: a challenge goes out, comes back signed, and the private key stays where it is.
+namespace docs.site
+
+priv const KEY_REWIND: i64 = 900
+
+/// The four messages, and what happens in between.
+pub struct SignIn { ask: web.docs.diagram.Send, challenge: web.docs.diagram.Send, touch: i64, signs: i64, signed: web.docs.diagram.Send, cookie: web.docs.diagram.Send }
+
+priv fn sign_in() -> SignIn {
+    let ask = web.docs.diagram.Send { at: 1_500, flight: 520 }
+    let challenge = web.docs.diagram.Send { at: ask.lands() + 620, flight: 520 }
+    let touch = challenge.lands() + 120
+    let signs = touch + 900
+    let signed = web.docs.diagram.Send { at: signs + 380, flight: 520 }
+    SignIn { ask, challenge, touch, signs, signed, cookie: web.docs.diagram.Send { at: signed.lands() + 900, flight: 520 } }
+}
+
+priv fn passkey(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("passkey", 12_400)
+    web.docs.diagram.stage(mut f, 268, 268, mut v) { wide, f, v =>
+        let w = if wide { 186i64 } else { 122 }
+        let h: i64 = if wide { 694 } else { 324 }
+        let device = web.docs.diagram.Box { x: 0, y: 22, w, h: 246 }
+        let server = web.docs.diagram.Box { x: h - w, y: 22, w, h: 246 }
+        web.docs.diagram.say("head", device.x, 11, if wide { "Phone or laptop" } else { "Phone" }, mut v)
+        web.docs.diagram.say("head", server.x, 11, "Your server", mut v)
+        ceremony(mut f, device, server, wide, mut v)
+    }
+    f
+}
+
+priv fn ceremony(mut f: web.docs.diagram.Film, device: web.docs.diagram.Box, server: web.docs.diagram.Box, wide: bool, mut v: web.View<()>) {
+    let t = sign_in()
+    web.docs.diagram.card(mut f, "window", device, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.card(mut f, "card", server, web.docs.diagram.CARD, mut v)
+    key_row(mut f, device, if wide { "private key" } else { "private" }, "private", t.signs, mut v)
+    key_row(mut f, server, if wide { "public key" } else { "public" }, "public", t.signed.lands() + 220, mut v)
+
+    // Time runs down. A step sits between the message that caused it and the one it sends.
+    step(mut f, server, 105, if wide { "makes a new challenge" } else { "new challenge" }, t.ask.lands() + 160, mut v)
+    step(mut f, device, 151, if wide { "asks for face or finger" } else { "fingerprint" }, t.touch, mut v)
+    step(mut f, server, 197, if wide { "checks the signature" } else { "checks it" }, t.signed.lands() + 160, mut v)
+    step(mut f, device, 243, "signed in", t.cookie.lands(), mut v)
+
+    let (a, b) = (device.right(), server.x)
+    let messages = [
+        (82i64, true, "sign me in", "sign in", t.ask),
+        (128, false, "challenge q7Rk", "challenge", t.challenge),
+        (174, true, "q7Rk, signed", "signed", t.signed),
+        (220, false, "session cookie", "cookie", t.cookie),
+    ]
+    for (y, right, long, short, send) in messages {
+        let way = if right { [web.docs.diagram.Spot { x: a, y }, web.docs.diagram.Spot { x: b, y }] } else { [web.docs.diagram.Spot { x: b, y }, web.docs.diagram.Spot { x: a, y }] }
+        v.tag("g") { v =>
+            f.play([web.docs.diagram.track("opacity", "1", [web.docs.diagram.go(KEY_REWIND, 320, "0.25", .Exit), web.docs.diagram.go(send.at, 220, "1", .Enter)])], mut v)
+            web.docs.diagram.wire(way, mut v)
+            web.docs.diagram.plug(mut f, way, mut v)
+            web.docs.diagram.mid(if wide { "" } else { "small soft" }, (a + b) / 2, y - 8, if wide { long } else { short }, mut v)
+        }
+        web.docs.diagram.signal(mut f, [send], way, mut v)
+    }
+}
+
+/// A key at the top of its box. It lights up when it's used.
+priv fn key_row(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, name: str, class: str, used: i64, mut v: web.View<()>) {
+    let row = web.docs.diagram.Box { x: b.x + 8, y: b.y + 8, w: b.w - 16, h: 28 }
+    web.docs.diagram.frame("shelf", row, web.docs.diagram.CONTROL, mut v)
+    v.cls("path", class) { v =>
+        v.attr("transform", "translate(${row.x + 13} ${row.cy()})")
+        v.attr("d", "M3.5 0A3.5 3.5 0 1 1 -3.5 0A3.5 3.5 0 1 1 3.5 0H12.5V3.5M9 0V3")
+    }
+    web.docs.diagram.say("small", row.x + 32, row.cy() + 4, name, mut v)
+    web.docs.diagram.lit(mut f, row, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: row.x + 13, y: row.cy() }, [used], mut v)
+}
+
+priv fn step(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, middle: i64, text: str, at: i64, mut v: web.View<()>) {
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.returns(KEY_REWIND, at)], mut v)
+        web.docs.diagram.frame("control", web.docs.diagram.Box { x: b.x + 8, y: middle - 13, w: b.w - 16, h: 26 }, web.docs.diagram.CONTROL, mut v)
+        web.docs.diagram.say("small", b.x + 16, middle + 4, text, mut v)
+    }
+}

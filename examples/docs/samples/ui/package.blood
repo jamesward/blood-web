@@ -1,0 +1,14 @@
+/// Every browser-side example in the docs. If one stops compiling, the docs stop building.
+Package {
+    name: "samples"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "web.slots" }
+        Dep { name: "web.ui" }
+        Dep { name: "sync" }
+        Dep { name: "web.sync" }
+        Dep { name: "web.auth" }
+    ]
+}

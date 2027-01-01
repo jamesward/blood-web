@@ -1,0 +1,102 @@
+/// Tests for the charts, and for the sentences that measurements could contradict.
+namespace showcase.site
+
+/// One row of test data: id, bytes, and nanoseconds to render, change one row, and build.
+priv const ROWS: [(str, u64, f64, f64, f64); 5] = [
+    ("slots", 15, 0.0, 3.0, 0.0), ("app", 36, 10.0, 5.0, 90.0), ("react", 58, 70.0, 8.0, 10.0),
+    ("leptos", 45, 12.0, 1.0, 400.0), ("solid-1", 5, 12.0, 2.0, 10.0),
+]
+
+priv fn sample() -> Measured {
+    let frameworks: Vec<Framework> = []
+    let timings: Vec<Timing> = []
+    for i in 0..ROWS.len() {
+        let (id, br, page, click, build) = ROWS[i]
+        let size: Option<Size> = .Some(Size { raw: 0, br })
+        let ours = id == "app" || id == "slots"
+        frameworks.push(Framework {
+            id: id.clone(), name: id.clone(), version: if id == "solid-1" { "1.9.21" } else { "19.3.1" }, ours, counter: size, todo: size,
+            table: size, smaller: .None, packages: 0, disk: 0,
+        })
+        let ops: [(str, f64); 5] = [("ssr-1000", page), ("ssr-10000", page * 10.0), ("mark", click), ("swap", click), ("build", build)]
+        for k in 0..5u64 {
+            let ns = Spread { median: ops[k].1, min: 0.0, p95: 0.0, samples: 1 }
+            timings.push(Timing { name: id.clone(), op: ops[k].0.clone(), bytes: 0, ns })
+        }
+    }
+    let run = Source { date: "", blood: "", commit: "" }
+    Measured {
+        speeds: run.clone(), sizes: move run, cpu: "", os: "", node: "", bun: "", rust: "", browser: "", frameworks: move frameworks,
+        everything: Size.zero(), timings: move timings, patches: [], wire: Size.zero(), json: Size.zero(),
+    }
+}
+
+priv fn row(bars: [Bar], id: str) -> u64 {
+    for i in 0..bars.len() { if bars[i].id == id { return i } }
+    bars.len()
+}
+
+test "labels keep the part of a version people say out loud" {
+    let m = sample()
+    assert m.framework("react").label() == "react 19" && m.framework("solid-1").label() == "solid-1 1.9"
+    assert m.framework("app").label() == "app"
+}
+
+test "a row knows its place and its length in every tab" {
+    let bars = click_bars(sample(), ["mark", "build"])
+    // Nobody timed a build for `slots`, so it has no row here.
+    assert bars.len() == 4 && row(bars, "slots") == 4
+    assert places(bars, row(bars, "app")) == "--y0:2;--w0:62.5%;--y1:2;--w1:22.5%"
+    assert places(bars, row(bars, "leptos")) == "--y0:0;--w0:12.5%;--y1:3;--w1:100.0%"
+    // Two builds took equally long. They still get a place each.
+    assert rank(bars, row(bars, "react"), 1) == 0 && rank(bars, row(bars, "solid-1"), 1) == 1
+}
+
+test "only our own rows are compared with React, and only when they lead" {
+    let sizes = size_bars(sample(), [.Counter])
+    assert sizes[row(sizes, "app")].cells[0].lead == "1.6× smaller"
+    assert sizes[row(sizes, "solid-1")].cells[0].lead.is_empty()
+    let builds = click_bars(sample(), ["build"])
+    assert builds[row(builds, "app")].cells[0].lead.is_empty()
+}
+
+test "a chart draws each framework once and opens on the tab it’s told to" {
+    let tabs: Vec<Tab> = [Tab { id: "a", label: "A", about: "First." }, Tab { id: "b", label: "B", about: "Second." }]
+    let c = Chart {
+        id: "c", title: "T", choice: "Rows", tabs: move tabs, start: 1, bars: page_bars(sample(), ["ssr-1000", "ssr-10000"]),
+    }
+    let html = web.render_html { v => chart(c, mut v) }
+    assert html.split("bar__name").len() == 5 && html.split("class=\"cell\"").len() == 9
+    assert html.contains(">blood-web<") && html.contains("native code") && html.contains("7.0× faster than React")
+    assert html.contains("hidden=\"\"") || html.contains(" hidden")
+    // Only one of our modes renders pages, so there's nothing to explain.
+    assert !html.contains("opt-in")
+}
+
+test "a number’s digits line up by place, and wheels it doesn’t need fold away" {
+    let html = web.render_html { v => rolling(["25 µs", "237 µs", "3.0 ms"], mut v) }
+    // Hundreds, tens, and ones, then the point, the tenths, and the unit.
+    let wheels = ["--d0:-1;--d1:2;--d2:-1", "--d0:2;--d1:3;--d2:-1", "--d0:5;--d1:7;--d2:3", "--d0:-1;--d1:-1;--d2:0", "--d0:0;--d1:0;--d2:1"]
+    for want in wheels { assert html.contains(want) }
+    assert html.split("<i").len() == 7 && html.contains("µs") && html.contains("ms")
+    assert !web.render_html { v => rolling(["1.6", "3.9"], mut v) }.contains("num__u")
+}
+
+test "a long bar has its badge inside, and a short one after the number" {
+    let bars = size_bars(sample(), [.Counter])
+    let long = web.render_html { v => bar(bars, row(bars, "app"), mut v) }
+    let short = web.render_html { v => bar(bars, row(bars, "slots"), mut v) }
+    assert long.contains("class=\"lead is-in\"") && !long.contains("class=\"lead\"")
+    assert short.contains("class=\"lead\"") && !short.contains("lead is-in")
+    assert long.contains("36 B, 1.6× smaller than React")
+}
+
+test "a sentence the numbers contradict is caught" {
+    let m = sample()
+    assert m.false_claim() is .None
+    m.frameworks[3].todo = .Some(Size { raw: 0, br: 30 })
+    assert m.false_claim() is .Some(what) && what == "both modes are smaller than leptos"
+    m.frameworks[3].todo = m.frameworks[3].counter
+    m.timings[4 * 5].ns.median = 10.2
+    assert m.false_claim() is .Some(what) && what == "ssr-1000 is fastest with blood-web, not solid-1"
+}

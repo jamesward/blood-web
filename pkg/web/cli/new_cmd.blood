@@ -1,0 +1,86 @@
+/// `blood-web new <dir>`: scaffolds a minimal, no-`bw_call` blood-web starter workspace.
+namespace web.cli
+
+priv const BLOOD_TOOLCHAIN_PIN: str = "0.0.30"
+priv const BLOOD_WEB_REPO: str = "https://github.com/anomalyco/blood-web.git"
+
+/// Flags for `blood-web new`.
+@derive(cli.Command, Eq, Show)
+pub struct NewArgs {
+    @cli.Command(positional: true, value_name: "DIR", help: "Directory to create for the new project")
+    pub dir: str
+}
+
+priv fn render_starter_workspace() -> str {
+    "Workspace {\n    toolchain: \"${BLOOD_TOOLCHAIN_PIN}\"\n    members: [\n        \"app\",\n        \"site\",\n        \"target/bw-entries/*\",\n    ]\n}\n"
+}
+
+priv fn render_starter_app_pkg(pkg_name: str) -> str {
+    "/// Pure `caps: []` counter island (no hand-written `bw_call`).\nPackage {\n    name: \"${pkg_name}\"\n    src: \".\"\n    caps: []\n    deps: [\n        Dep {\n            name: \"web\"\n            source: .Git {\n                url: \"${BLOOD_WEB_REPO}\"\n                branch: \"dev\"\n                path: \"pkg/web\"\n            }\n        }\n    ]\n}\n"
+}
+
+priv fn render_starter_app(pkg_name: str, stem: str) -> str {
+    "/// Counter island. `blood-web build` generates the `bw_call` entry from `app()`.\nnamespace ${pkg_name}\n\n@derive(Eq, Show, Default, web.Wire)\npub struct State {\n    pub count: i64 = 0i64\n}\n\n@derive(Copy, Eq, Show)\npub enum Msg {\n    Dec\n    Inc\n}\n\npub fn on(mut s: State, move msg: Msg, mut _cmds: web.Cmds<Msg>) {\n    match msg {\n        .Dec => s.count -= 1i64,\n        .Inc => s.count += 1i64,\n    }\n}\n\npub fn draw(s: State, mut v: web.View<Msg>) {\n    v.cls(\"div\", \"counter\") { v =>\n        v.button(\"dec\", \"-\", .Dec, label: \"Decrement\")\n        v.cls_text(\"span\", \"count\", \"$${s.count}\")\n        v.button(\"inc\", \"+\", .Inc, label: \"Increment\")\n    }\n}\n\npub fn app() -> web.App<State, Msg> {\n    web.App.new(\"${stem}\", draw, on)\n}\n"
+}
+
+priv fn render_starter_site_pkg(pkg_name: str) -> str {
+    "/// Static site builder mounting `${pkg_name}.app()`.\nPackage {\n    name: \"${pkg_name}.site\"\n    src: \".\"\n    entry: \"${pkg_name}.site.main\"\n    caps: [.Env, .Fs, .Stdio]\n    deps: [\n        Dep { name: \"${pkg_name}\" }\n        Dep {\n            name: \"web\"\n            source: .Git {\n                url: \"${BLOOD_WEB_REPO}\"\n                branch: \"dev\"\n                path: \"pkg/web\"\n            }\n        }\n        Dep {\n            name: \"web.build\"\n            source: .Git {\n                url: \"${BLOOD_WEB_REPO}\"\n                branch: \"dev\"\n                path: \"pkg/web/build\"\n            }\n            caps: [.Fs, .Stdio]\n        }\n    ]\n}\n"
+}
+
+priv fn render_starter_site(pkg_name: str, stem: str) -> str {
+    "/// Builds the static site into `target/dist` (or the first CLI argument).\nnamespace ${pkg_name}.site\n\npriv fn build(out_dir: str, islands_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {\n    let site = web.build.Site.new(out_dir)\n    site.clean = true\n    site.islands_dir = islands_dir.clone()\n    let head = web.Head { title: \"${stem}\" }\n    site.add_page(\"/\", head) { v =>\n        v.main { v =>\n            v.h1 { v => v.text(\"${stem}\") }\n            v.mount(${pkg_name}.app())\n        }\n    }\n    let report = site.build()?\n    std.sys.Stdio.write_out(report.format_table())?\n}\n\npub fn main() -> u8 {\n    provide { std.sys.Host } {\n        let args = std.os.args()\n        let out_dir = if args.len() > 0u64 { args[0u64].clone() } else { \"target/dist\" }\n        let islands_dir = std.sys.Env.var_non_empty(\"BW_ISLANDS_DIR\") ?? \"target\"\n        let ok = try { build(out_dir, islands_dir)?; true } catch {\n            e => {\n                std.sys.Stdio.eprintln(\"site build failed: $${e}\")\n                false\n            }\n        }\n        if ok { 0u8 } else { 1u8 }\n    }\n}\n"
+}
+
+priv fn render_starter_gitignore() -> str {
+    "/target/\n/.blood/\n*.db\n*.db-shm\n*.db-wal\n"
+}
+
+/// Scaffolds a new blood-web starter workspace at `dir`.
+/// Refuses unsafe paths, existing files, and non-empty existing directories.
+pub fn scaffold_project(dir: str) -> str
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    if !is_safe_new_dir(dir) {
+        fail Error { message: "refusing unsafe target directory '${dir}'" }
+    }
+    let clean_dir = trim_trailing_slashes(dir)
+    if std.sys.Fs.exists(clean_dir)? {
+        let st = std.sys.Fs.stat(clean_dir)?
+        if !(st.kind is .Dir) {
+            fail Error { message: "target '${clean_dir}' already exists and is not a directory" }
+        }
+        let entries = std.sys.Fs.list(clean_dir)?
+        if !entries.is_empty() {
+            fail Error { message: "refusing to overwrite non-empty directory '${clean_dir}'" }
+        }
+    }
+
+    let pkg_name = pkg_name_from_dir(clean_dir)
+    let stem = artifact_stem(pkg_name)
+    let app_dir = join_path(clean_dir, "app")
+    let site_dir = join_path(clean_dir, "site")
+    std.sys.Fs.make_dir_all(app_dir)?
+    std.sys.Fs.make_dir_all(site_dir)?
+
+    std.sys.write_text(join_path(clean_dir, "workspace.blood"), render_starter_workspace())?
+    std.sys.write_text(join_path(clean_dir, ".gitignore"), render_starter_gitignore())?
+    std.sys.write_text(join_path(app_dir, "package.blood"), render_starter_app_pkg(pkg_name))?
+    std.sys.write_text(join_path(app_dir, "app.blood"), render_starter_app(pkg_name, stem))?
+    std.sys.write_text(join_path(site_dir, "package.blood"), render_starter_site_pkg(pkg_name))?
+    std.sys.write_text(join_path(site_dir, "site.blood"), render_starter_site(pkg_name, stem))?
+    pkg_name
+}
+
+/// Runs `blood-web new <dir>`.
+pub fn run_new(args: NewArgs)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Error, std.sys.IoError }
+{
+    let pkg_name = scaffold_project(args.dir)?
+    let clean_dir = trim_trailing_slashes(args.dir)
+    std.sys.Stdio.write_out("created ${clean_dir} (package ${pkg_name}, Blood ${BLOOD_TOOLCHAIN_PIN})\n")?
+    std.sys.Stdio.write_out("  cd ${clean_dir}\n")?
+    std.sys.Stdio.write_out("  blood pkg lock\n")?
+    std.sys.Stdio.write_out("  blood-web build\n")?
+}

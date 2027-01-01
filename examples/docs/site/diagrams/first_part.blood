@@ -1,0 +1,80 @@
+/// Servers: the same slow page twice, sent in one piece and sent in two.
+namespace docs.site
+
+/// The bar under each page is a stretch of time, in milliseconds after the visitor asked. The
+/// heading can leave at once, and the rows have to wait for the query.
+priv const HEADING: i64 = 450
+priv const ROWS: i64 = 4_700
+priv const BAR: i64 = 6_500
+/// The moment that says the most: one page is still blank, and the other has its heading.
+priv const STILL: i64 = 2_600
+
+/// The loop starts and ends at that moment, with time running.
+priv const PART_REWIND: i64 = 6_600
+priv const ASKED: i64 = 8_000
+
+priv fn first_part(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("first-part", ASKED + STILL)
+    web.docs.diagram.stage(mut f, 196, 416, mut v) { wide, f, v =>
+        let w = if wide { 332i64 } else { 324 }
+        let second = if wide { web.docs.diagram.Spot { x: 362, y: 0 } } else { web.docs.diagram.Spot { x: 0, y: 220 } }
+        slow_page(mut f, web.docs.diagram.Spot { x: 0, y: 0 }, w, "In one piece", ROWS, mut v)
+        slow_page(mut f, second, w, "Heading first", HEADING, mut v)
+    }
+    f
+}
+
+/// The page as the visitor sees it, over its bar of time. `heading` is when that part arrives.
+priv fn slow_page(mut f: web.docs.diagram.Film, corner: web.docs.diagram.Spot, w: i64, title: str, heading: i64, mut v: web.View<()>) {
+    let b = web.docs.diagram.Box { x: corner.x, y: corner.y + 22, w, h: 110 }
+    let (left, right) = (b.x + 16, b.right() - 16)
+    let early = heading < STILL
+    web.docs.diagram.say("head", corner.x, corner.y + 11, title, mut v)
+    web.docs.diagram.frame("window", b, web.docs.diagram.CARD, mut v)
+    v.tag("g") { v =>
+        if !early { v.attr("opacity", "0") }
+        f.play([if early { web.docs.diagram.returns(PART_REWIND, ASKED + heading) } else { comes(ROWS - STILL) }], mut v)
+        web.docs.diagram.say("big", left, b.y + 31, "Report", mut v)
+    }
+    v.tag("g") { v =>
+        v.attr("opacity", "0")
+        f.play([comes(ROWS - STILL)], mut v)
+        for (i, month, sold) in [(0i64, "January", "1,204"), (1, "February", "1,318"), (2, "March", "1,466")] {
+            web.docs.diagram.say("small quiet", left, b.y + 55 + i * 18, month, mut v)
+            web.docs.diagram.end("small number", right, b.y + 55 + i * 18, sold, mut v)
+        }
+    }
+    let arrivals: Vec<i64> = [ROWS - STILL]
+    if early { arrivals.push(ASKED + heading) }
+    web.docs.diagram.lit(mut f, b, web.docs.diagram.CARD, web.docs.diagram.Spot { x: b.x + 40, y: b.y }, arrivals, mut v)
+
+    let x: fn(i64, i64) -> i64 = { w, t => t * w / BAR }
+    let bar = b.bottom() + 16
+    let (shown, done) = (corner.x + x(w, heading), corner.x + x(w, ROWS))
+    span("Nothing yet", "empty", corner.x, shown - 1, bar, mut v)
+    if early { span("Heading", "awake", shown + 1, done - 1, bar, mut v) }
+    span("Whole page", "awake", done + 1, corner.x + w, bar, mut v)
+    web.docs.diagram.say("small quiet", corner.x + x(w, HEADING) + 10, bar + 42, "the query runs", mut v)
+
+    let now = x(w, STILL)
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.track("translate", "0px 0px", [
+            web.docs.diagram.go(0, BAR - STILL, "${w - now}px 0px", .Even),
+            web.docs.diagram.go(PART_REWIND, 560, "-${now}px 0px", .Glide),
+            web.docs.diagram.go(ASKED, STILL, "0px 0px", .Even),
+        ])], mut v)
+        web.docs.diagram.fill("playhead", web.docs.diagram.Box { x: corner.x + now - 1, y: bar - 5, w: 2, h: 34 }, 1, mut v)
+    }
+}
+
+/// Not in the still picture. It shows up at `at` and stays until the rewind.
+priv fn comes(at: i64) -> web.docs.diagram.Track {
+    web.docs.diagram.track("opacity", "0", [web.docs.diagram.go(at, 220, "1", .Enter), web.docs.diagram.go(PART_REWIND, 320, "0", .Exit)])
+}
+
+/// A stretch of time, named if the name fits.
+priv fn span(name: str, class: str, from: i64, to: i64, y: i64, mut v: web.View<()>) {
+    let b = web.docs.diagram.Box { x: from, y, w: to - from, h: 24 }
+    web.docs.diagram.frame(class, b, web.docs.diagram.CONTROL, mut v)
+    if b.w > 70 { web.docs.diagram.say("small", b.x + 10, b.cy() + 4, name, mut v) }
+}

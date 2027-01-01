@@ -1,0 +1,358 @@
+/// A network slow enough to read: two `sync.Room` clients, one `sync.ServerCore`, and packets that
+/// take real time to cross. Time only moves through `Sim.advance`, so tests are exact.
+namespace showcase.ui
+
+@derive(Copy, Eq, Show)
+pub enum Way { Up, Down }
+
+/// What a packet means to a reader. `Quiet` ones are the engine's own bookkeeping and aren't drawn.
+@derive(Copy, Eq, Show)
+pub enum Note { Quiet, Edit, Saved, Refused, News }
+
+/// The words on a packet, and whose edit it's about.
+@derive(Eq, Show)
+pub struct Tag { pub note: Note, pub text: str, pub who: u8 }
+
+priv fn quiet() -> Tag { Tag { note: .Quiet, text: "", who: FREE } }
+
+priv enum Cargo {
+    PushReq { attempt: sync.AttemptId, req: sync.PushRequest<SeatOp> }
+    PushRes { attempt: sync.AttemptId, res: sync.PushResponse }
+    PullReq { attempt: sync.AttemptId, req: sync.PullRequest }
+    PullRes { attempt: sync.AttemptId, res: sync.PullResponse<Board, SeatOp> }
+    LiveReq { attempt: sync.AttemptId }
+    LiveOk { attempt: sync.AttemptId }
+    Poke { poke: sync.Poke }
+}
+
+pub struct Packet {
+    pub id: u64
+    pub client: u64
+    pub way: Way
+    pub tag: Tag
+    priv sent: f64
+    priv due: f64
+    /// Where a cut wire stopped this packet (`0..=1`), or a negative number while it moves.
+    priv held: f32
+    priv cargo: Cargo
+}
+
+priv fn Packet.age(p: Packet, now: f64) -> f32 {
+    let span = p.due - p.sent
+    if span <= 0.0 { return 1.0 }
+    std.f32.clamp(((now - p.sent) / span).to_f32(), 0.0, 1.0)
+}
+
+/// True once its wire was cut. The packet stays where it was, fades, and never arrives.
+pub fn Packet.lost(p: Packet) -> bool { p.held >= 0.0 }
+/// Fraction of the trip completed, `0..=1`.
+pub fn Packet.progress(p: Packet, now: f64) -> f32 { if p.lost() { p.held } else { p.age(now) } }
+pub fn Packet.opacity(p: Packet, now: f64) -> f32 { if p.lost() { 1.0 - p.age(now) } else { 1.0 } }
+
+/// An edit the server hasn't answered yet.
+@derive(Copy, Eq, Show)
+pub struct Waiting { priv id: u64, pub op: SeatOp }
+
+/// An edit the server refused, and why.
+@derive(Eq, Show)
+pub struct Refusal { pub op: SeatOp, pub reason: str }
+
+/// A line in the server's log. Only saved edits have a number.
+@derive(Copy, Eq, Show)
+pub struct Entry { pub id: u64, pub seq: Option<u64>, pub op: SeatOp }
+
+pub struct Client {
+    pub who: u8
+    pub online: bool
+    /// True from reconnecting until the server has answered every edit that waited.
+    pub back: bool
+    pub room: sync.Room<Board, SeatOp>
+    /// Oldest first.
+    pub waiting: Vec<Waiting>
+    pub refused: Option<Refusal>
+    /// When a restored connection can carry packets again.
+    priv ready: f64
+}
+
+pub struct Sim {
+    pub now: f64
+    pub clients: Vec<Client>
+    pub server: sync.ServerCore<Board, SeatOp>
+    pub packets: Vec<Packet>
+    /// The newest lines of the server's log, newest last.
+    pub log: Vec<Entry>
+    priv next_id: u64
+}
+
+/// Milliseconds a packet takes when there are words on it, and when there aren't.
+pub const HOP_MS: f64 = 900.0
+priv const QUIET_MS: f64 = 150.0
+/// How long packets take to fade after their wire is cut, and how long the cut takes to mend.
+priv const CUT_MS: f64 = 220.0
+priv const MEND_MS: f64 = 260.0
+/// The log shows four lines. The fifth is on its way out.
+pub const LOG_LINES: u64 = 4u64
+
+/// Two connected clients and a server with two seats already booked over the same network.
+pub fn Sim.new() -> Sim {
+    let s = Sim {
+        now: 0.0,
+        clients: [],
+        server: sync.ServerCore.new<Board, SeatOp, SeatOp>(Board.empty()),
+        packets: [],
+        log: [],
+        next_id: 1u64,
+    }
+    for who in ANA..(BEN + 1u8) {
+        let id = sync.ClientId.new(0x5eedu64, who.to_u64())
+        let room = sync.Room.new<Board, SeatOp, SeatOp>(id, Board.empty())
+        s.clients.push(Client { who, online: true, back: false, room: move room, waiting: [], refused: .None, ready: 0.0 })
+        let c = s.clients.len() - 1u64
+        let step = s.clients[c].room.start()
+        run(mut s, c, move step)
+    }
+    s.finish()
+    s.tap(0u64, 0u8)
+    s.finish()
+    s.tap(1u64, 2u8)
+    s.finish()
+    s
+}
+
+/// Runs until nothing is in flight.
+priv fn Sim.finish(mut s: Sim) {
+    for _i in 0..200u32 {
+        if !s.busy() { return }
+        let _ = s.advance(HOP_MS)
+    }
+}
+
+priv fn send(mut s: Sim, client: u64, way: Way, move tag: Tag, move cargo: Cargo) {
+    let id = s.next_id
+    s.next_id += 1u64
+    let sent = std.f64.max(s.now, s.clients[client].ready)
+    let due = sent + if tag.note is .Quiet { QUIET_MS } else { HOP_MS }
+    // A connection keeps its messages in order, so a small one can't pass a big one.
+    for i in 0..s.packets.len() {
+        if s.packets[i].client == client && s.packets[i].way == way { due = std.f64.max(due, s.packets[i].due) }
+    }
+    s.packets.push(Packet { id, client, way, tag: move tag, sent, due, held: -1.0, cargo: move cargo })
+}
+
+priv fn edit_tag(ops: [sync.PushOp<SeatOp>]) -> Tag {
+    let op = ops[0u64].op
+    let text = if ops.len() > 1u64 { "${ops.len()} edits" } else if op.to == FREE { "Free #${op.seat + 1u8}" } else { "Book #${op.seat + 1u8}" }
+    Tag { note: .Edit, text, who: op.by() }
+}
+
+/// What `who` learns from `events`. Their own edits aren't news.
+priv fn news_tag(who: u8, events: [sync.StampedEvent<SeatOp>]) -> Tag {
+    let tag = quiet()
+    let n: u64 = 0u64
+    for i in 0..events.len() {
+        let op = events[i].event
+        if op.by() == who { continue }
+        n += 1u64
+        let text = if n > 1u64 {
+            "${n} updates"
+        } else if op.to == FREE { "#${op.seat + 1u8} is free" } else { "${person(op.to)} has #${op.seat + 1u8}" }
+        tag = Tag { note: .News, text, who: op.by() }
+    }
+    tag
+}
+
+/// Carries out what a room asked for. Requests become packets. Retry timers are left out, because
+/// this network loses packets only when a wire is cut, and reconnecting retries at once.
+priv fn run(mut s: Sim, c: u64, move step: sync.Step<SeatOp>) {
+    let sync.Step { effects, outcomes } = step
+    for oc in move outcomes {
+        if move oc is .Rejected { op, reason, .. } { s.clients[c].refused = .Some(Refusal { op, reason: move reason }) }
+    }
+    let online = s.clients[c].online
+    for ef in move effects {
+        match move ef {
+            .Push { attempt, request } => if online {
+                send(mut s, c, .Up, edit_tag(request.ops), .PushReq { attempt, req: move request })
+            } else {
+                let next = s.clients[c].room.on_push_err(attempt, .Offline)
+                run(mut s, c, move next)
+            },
+            .Pull { attempt, request } => if online {
+                send(mut s, c, .Up, quiet(), .PullReq { attempt, req: request })
+            } else {
+                let next = s.clients[c].room.on_pull_err(attempt, .Offline)
+                run(mut s, c, move next)
+            },
+            .OpenLive { attempt } => if online { send(mut s, c, .Up, quiet(), .LiveReq { attempt }) },
+            .ScheduleRetry { .. } | .CloseLive => (),
+        }
+    }
+    // Everything up to here has an answer.
+    let done = s.clients[c].room.pushed_through()
+    s.clients[c].waiting.retain { w => w.id > done }
+    if s.clients[c].waiting.is_empty() { s.clients[c].back = false }
+}
+
+priv fn serve_push(mut s: Sim, c: u64, attempt: sync.AttemptId, req: sync.PushRequest<SeatOp>) {
+    let who = s.clients[c].who
+    let user = sync.UserId.new(who.to_u64())
+    let seen = s.server.through_for(user, req.client)
+    let seq = s.server.seq()
+    let res: Result<sync.PushOutcome, sync.ServerError> = try { s.server.push(SeatPolicy {}, user, req)? }
+    let .Ok(out) = move res else { return }
+    let sync.PushOutcome { response, poke } = out
+    for i in 0..req.ops.len() {
+        let id = req.ops[i].id
+        // The answer to this one got lost. It's already in the log.
+        if id <= seen { continue }
+        let refused = false
+        for k in 0..response.rejected.len() { if response.rejected[k].id == id { refused = true } }
+        if !refused { seq += 1u64 }
+        s.next_id += 1u64
+        s.log.push(Entry { id: s.next_id, seq: if refused { .None } else { .Some(seq) }, op: req.ops[i].op })
+        if s.log.len() > LOG_LINES + 1u64 { let _ = s.log.try_remove(0u64) }
+    }
+    let no = response.rejected.len()
+    let tag = if no == 0u64 {
+        Tag { note: .Saved, text: "Saved", who }
+    } else {
+        Tag { note: .Refused, text: if req.ops.len() == 1u64 { "Rejected" } else { "${no} rejected" }, who }
+    }
+    send(mut s, c, .Down, move tag, .PushRes { attempt, res: move response })
+    if poke is .Some(p) {
+        for k in 0..s.clients.len() { if s.clients[k].online { send(mut s, k, .Down, quiet(), .Poke { poke: p }) } }
+    }
+}
+
+priv fn serve_pull(mut s: Sim, c: u64, attempt: sync.AttemptId, req: sync.PullRequest) {
+    let user = sync.UserId.new(s.clients[c].who.to_u64())
+    let res: Result<sync.PullResponse<Board, SeatOp>, sync.ServerError> = try { s.server.pull(SeatPolicy {}, user, req)? }
+    let .Ok(out) = move res else { return }
+    // An answer already on this wire says it better, and both arrive together.
+    let tag = quiet()
+    if !s.talking(c, .Down) { if out.body is .Changes { events, .. } { tag = news_tag(s.clients[c].who, events) } }
+    send(mut s, c, .Down, move tag, .PullRes { attempt, res: move out })
+}
+
+priv fn Sim.talking(s: Sim, c: u64, way: Way) -> bool {
+    for i in 0..s.packets.len() {
+        if s.packets[i].client == c && s.packets[i].way == way && s.packets[i].tag.note != .Quiet { return true }
+    }
+    false
+}
+
+priv fn deliver(mut s: Sim, move p: Packet) {
+    if p.lost() { return }
+    let Packet { client: c, cargo, .. } = p
+    let step = match move cargo {
+        .PushReq { attempt, req } => { serve_push(mut s, c, attempt, req); return },
+        .PullReq { attempt, req } => { serve_pull(mut s, c, attempt, req); return },
+        .LiveReq { attempt } => { send(mut s, c, .Down, quiet(), .LiveOk { attempt }); return },
+        .PushRes { attempt, res } => s.clients[c].room.on_push_ok(attempt, res),
+        .PullRes { attempt, res } => s.clients[c].room.on_pull_ok(attempt, move res),
+        .LiveOk { attempt } => s.clients[c].room.on_live_open(attempt),
+        .Poke { poke } => s.clients[c].room.on_poke(poke),
+    }
+    run(mut s, c, move step)
+}
+
+/// Moves time forward by `ms`, delivering everything due in order. Returns true when something
+/// arrived, so the page has to draw again.
+pub fn Sim.advance(mut s: Sim, ms: f64) -> bool {
+    let until = s.now + ms
+    let arrived = false
+    for _turn in 0..256u32 {
+        let next: Option<u64> = .None
+        let at = until
+        for i in 0..s.packets.len() {
+            if s.packets[i].due < at || (s.packets[i].due <= until && next is .None) { at = s.packets[i].due; next = .Some(i) }
+        }
+        let .Some(i) = next else { break }
+        s.now = std.f64.max(at, s.now)
+        if s.packets.try_remove(i) is .Some(p) { deliver(mut s, move p) }
+        arrived = true
+    }
+    s.now = until
+    arrived
+}
+
+pub fn Sim.busy(s: Sim) -> bool { !s.packets.is_empty() }
+
+/// Books a free seat or gives back one of your own. A seat someone else holds does nothing.
+pub fn Sim.tap(mut s: Sim, c: u64, seat: u8) {
+    let who = s.clients[c].who
+    let holder = s.clients[c].room.get().holder(seat)
+    if holder != FREE && holder != who { return }
+    let op = SeatOp { seat, from: holder, to: if holder == FREE { who } else { FREE } }
+    let (id, step) = s.clients[c].room.submit(op)
+    s.clients[c].waiting.push(Waiting { id: id.raw, op })
+    run(mut s, c, move step)
+}
+
+/// Cuts or restores a client's connection. Packets on a cut wire never arrive.
+pub fn Sim.set_online(mut s: Sim, c: u64, online: bool) {
+    if s.clients[c].online == online { return }
+    s.clients[c].online = online
+    s.clients[c].back = online && !s.clients[c].waiting.is_empty()
+    if online {
+        s.clients[c].ready = s.now + MEND_MS
+        let step = s.clients[c].room.retry_now()
+        run(mut s, c, move step)
+        return
+    }
+    for i in 0..s.packets.len() {
+        if s.packets[i].client != c || s.packets[i].lost() { continue }
+        s.packets[i].held = s.packets[i].progress(s.now)
+        s.packets[i].sent = s.now
+        s.packets[i].due = s.now + CUT_MS
+    }
+    if s.clients[c].room.in_flight_push_id() is .Some(a) {
+        let step = s.clients[c].room.on_push_err(a, .Offline)
+        run(mut s, c, move step)
+    }
+    if s.clients[c].room.in_flight_pull_id() is .Some(a) {
+        let step = s.clients[c].room.on_pull_err(a, .Offline)
+        run(mut s, c, move step)
+    }
+    if s.clients[c].room.live_attempt_id() is .Some(a) {
+        let step = s.clients[c].room.on_live_closed(a)
+        run(mut s, c, move step)
+    }
+}
+
+/// A seat both screens show as free. The story is about seat 5 when it can be.
+pub fn Sim.open_seat(s: Sim) -> Option<u8> {
+    for i in 0..SEAT_COUNT {
+        let seat = ((i * 5u64 + 4u64) % SEAT_COUNT).to_u8()
+        if s.clients[0u64].room.get().holder(seat) == FREE && s.clients[1u64].room.get().holder(seat) == FREE { return .Some(seat) }
+    }
+    .None
+}
+
+/// True while client `c` has changed `seat` and the server hasn't answered.
+pub fn Sim.is_waiting(s: Sim, c: u64, seat: u8) -> bool {
+    for i in 0..s.clients[c].waiting.len() { if s.clients[c].waiting[i].op.seat == seat { return true } }
+    false
+}
+
+/// A seat client `c` has booked that the server hasn't answered for. One that the other person has
+/// too comes first, and then the newest.
+pub fn Sim.wanted(s: Sim, c: u64) -> Option<u8> {
+    let found: Option<u8> = .None
+    for i in 0..s.clients[c].waiting.len() {
+        let seat = s.clients[c].waiting[i].op.seat
+        if s.clients[c].room.get().holder(seat) != s.clients[c].who { continue }
+        found = .Some(seat)
+        if s.clients[1u64 - c].room.get().holder(seat) == s.clients[1u64 - c].who { return found }
+    }
+    found
+}
+
+/// True when both clients and the server agree and nothing is waiting.
+pub fn Sim.settled(s: Sim) -> bool {
+    let truth = s.server.state()
+    for c in 0..s.clients.len() {
+        if !s.clients[c].waiting.is_empty() || s.clients[c].room.get().seats != truth.seats { return false }
+    }
+    true
+}

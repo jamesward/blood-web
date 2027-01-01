@@ -1,0 +1,257 @@
+/// Examples for the Browser page.
+namespace samples.browser
+
+pub struct State {
+    pub open: bool
+    pub tab: str
+    pub draft: str
+    pub cart: u64
+    pub copied: bool
+    pub prices: Vec<str>
+}
+
+pub enum Msg {
+    Show(str)
+    Opened
+    Ask
+    Keep
+    Delete
+    Search
+    Next
+    Previous
+    Narrow(bool)
+    More
+    Restore(Option<str>)
+    Type(str)
+    Copy
+    Copied(bool)
+    Cart(str)
+    Pick
+    Picked(Result<Vec<web.FileData>, web.FileError>)
+    Export
+    Preview
+    Formatted(web.IntlResult)
+    Back
+    Found(Draft)
+    Nothing
+}
+
+// docs:start animate
+pub fn draw_card(mut v: web.View<Msg>) {
+    v.section(class: "card") { v =>
+        v.animate(.Y(.Px), 0.0, from: .Some(16.0))
+        v.animate(.Opacity, 1.0, from: .Some(0.0))
+        v.text("Slides up when it appears")
+    }
+    v.el("button", class: "buy") { v =>
+        v.animate(.Scale, 0.96, when: .Press)
+        v.text("Buy")
+    }
+}
+// docs:end animate
+
+// docs:start show
+pub fn draw_details(s: State, mut v: web.View<Msg>) {
+    v.show("details", s.open, fit_height: true) { move _, v =>
+        v.p { v => v.text("Stays on the page until the closing animation ends.") }
+    }
+}
+// docs:end show
+
+// docs:start follow
+pub fn draw_tabs(s: State, mut v: web.View<Msg>) {
+    v.div(class: "tabs") { v =>
+        for name in ["Overview", "Reviews"] {
+            v.button(name, name, .Show(name.clone()))
+        }
+        let active = v.child_id(s.tab)
+        let left = v.follow("left", active.edge(.Left))
+        let width = v.follow("width", active.edge(.Width))
+        v.div(class: "underline") { v =>
+            v.bind(.X(.Px), left)
+            v.bind(.Width(.Px), width)
+        }
+    }
+}
+// docs:end follow
+
+// docs:start dialog
+pub fn draw_confirm(mut v: web.View<Msg>) {
+    v.button("delete", "Delete", .Ask)
+    v.el("dialog", key: "confirm", label: "Delete task") { v =>
+        v.p { v => v.text("Delete this task?") }
+        v.button("keep", "Keep it", .Keep)
+        v.button("yes", "Delete", .Delete)
+    }
+}
+
+pub fn on_confirm(msg: Msg, mut c: web.Cmds<Msg>) {
+    let dialog = web.Id.root().child("confirm")
+    match msg {
+        .Ask => c.show_modal(dialog),
+        .Keep | .Delete => c.close_dialog(dialog),
+        _ => (),
+    }
+}
+// docs:end dialog
+
+// docs:start keys
+pub fn listen_keys(mut sub: web.Subs<Msg>) {
+    sub.shortcut("k", .Search, meta: true)
+    sub.shortcut("k", .Search, ctrl: true)
+    sub.window_key("arrows") { move ev =>
+        if ev.in_widget { return .Nothing }
+        match ev.key.key {
+            "ArrowRight" => .Next,
+            "ArrowLeft" => .Previous,
+            _ => .Nothing,
+        }
+    }
+}
+// docs:end keys
+
+// docs:start observe
+pub fn listen_page(mut sub: web.Subs<Msg>) {
+    sub.media("(max-width: 40rem)") { narrow => .Narrow(narrow) }
+    sub.intersect("end", .Select("#end")) { e =>
+        if e.visible { .More } else { .Nothing }
+    }
+    sub.page_restore(.Back)
+}
+// docs:end observe
+
+// docs:start storage
+pub fn on_draft(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Type(text) => {
+            c.storage_set("draft", text)
+            s.draft = move text
+        },
+        .Restore(.Some(text)) => s.draft = move text,
+        .Copy => c.clipboard_write(s.draft, reply_key: "draft"),
+        .Copied(ok) => s.copied = ok,
+        _ => (),
+    }
+}
+
+pub fn on_mount(mut _s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
+    c.storage_get("draft")
+}
+
+pub fn listen_draft(mut sub: web.Subs<Msg>) {
+    sub.storage("draft") { move saved => .Restore(move saved) }
+    sub.clipboard("draft") { ok => .Copied(ok) }
+}
+// docs:end storage
+
+// docs:start idb
+@derive(Default, web.Wire)
+pub struct Draft { pub title: str, pub body: str }
+
+pub fn keep_draft(d: Draft, mut c: web.Cmds<Msg>) {
+    c.idb_put("", "notes", "draft", web.encode(d)) // "" means no reply is needed
+}
+
+pub fn ask_for_draft(mut c: web.Cmds<Msg>) {
+    c.idb_get("draft", "notes", "draft") // reply key, database, key
+}
+
+pub fn listen_saved(mut sub: web.Subs<Msg>) {
+    sub.idb("draft") { move reply =>
+        let .Ok(.Value(.Some(bytes))) = reply else { return .Nothing }
+        let .Ok(draft) = try web.decode<Draft>(bytes) else { return .Nothing }
+        .Found(draft)
+    }
+}
+// docs:end idb
+
+// docs:start broadcast
+/// In the product island.
+pub fn on_buy(mut s: State, mut c: web.Cmds<Msg>) {
+    s.cart += 1
+    c.broadcast("cart", "${s.cart}", sticky: true)
+}
+
+/// In the header island.
+pub fn listen_cart(mut sub: web.Subs<Msg>) {
+    sub.broadcast("cart") { move count => .Cart(move count) }
+}
+// docs:end broadcast
+
+// docs:start files
+pub fn draw_upload(mut v: web.View<Msg>) {
+    v.el("input", id: "photo", label: "Photo") { v =>
+        v.attr("type", "file")
+        v.attr("accept", "image/*")
+        v.on(web.CHANGE) { _ => .Some(.Pick) }
+    }
+}
+
+pub fn on_upload(move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Pick => c.read_files("photo", .Select("#photo"), max_bytes: 5_000_000),
+        .Picked(.Ok(files)) => {
+            let form = web.Multipart.new()
+            for f in files { form.file("photo", f.name, f.mime, f.bytes.clone()) }
+            let _ = c.fetch(form.to_request("/api/photos"))
+        },
+        .Export => c.download_text("tasks.csv", "id,title\n1,Milk\n", "text/csv"),
+        _ => (),
+    }
+}
+
+pub fn listen_upload(mut sub: web.Subs<Msg>) {
+    sub.files("photo") { move result => .Picked(move result) }
+}
+// docs:end files
+
+// docs:start sandbox
+pub fn draw_preview(mut v: web.View<Msg>) {
+    v.sandbox_frame(id: "preview", title: "Email preview")
+}
+
+pub fn on_preview(html: str, mut c: web.Cmds<Msg>) {
+    c.set_sandbox_html(.Select("#preview"), html)
+}
+// docs:end sandbox
+
+// docs:start intl
+pub fn on_prices(mut c: web.Cmds<Msg>) {
+    let euro = web.NumberOptions { style: .Currency, currency: "EUR" }
+    let long = web.DateTimeOptions { date_style: .Long }
+    c.format_intl("order", [
+        .Number { value: 1299.5, options: euro },
+        .DateTime { epoch_ms: 1_767_139_200_000, options: long },
+        .RelativeTime { value: -3.0, unit: .Day },
+    ])
+}
+
+pub fn listen_prices(mut sub: web.Subs<Msg>) {
+    sub.intl("order") { move r => .Formatted(move r) }
+}
+// docs:end intl
+
+// docs:start frame
+pub fn on_open(mut c: web.Cmds<Msg>) {
+    c.request_frame("opened")
+}
+
+pub fn listen_frame(mut sub: web.Subs<Msg>) {
+    sub.frame("opened") { _ => .Opened }
+}
+// docs:end frame
+
+// docs:start tick
+pub struct Meter { pub level: f32, pub target: f32 }
+
+pub fn draw_meter(_m: Meter, mut v: web.View<()>) {
+    v.div(class: "meter") { v => v.bind_cell(.Width(.Pct), web.Cell.named("level")) }
+}
+
+/// Runs every frame while it returns true. No `draw`, no diff.
+pub fn tick(mut m: Meter, dt: f32, mut f: web.Frame) -> bool {
+    m.level += (m.target - m.level) * dt * 8.0
+    f.set(web.Cell.named("level"), m.level)
+    (m.target - m.level).abs() > 0.1
+}
+// docs:end tick

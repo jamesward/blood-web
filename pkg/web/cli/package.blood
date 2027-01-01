@@ -1,0 +1,13 @@
+/// Pure-Blood `blood-web` CLI: `build`, `dev`, and `new`.
+Package {
+    name: "web.cli"
+    src: "."
+    entry: "web.cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Fs, .Env]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "web.build", caps: [.Fs, .Stdio] }
+        Dep { name: "web.dev", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+}

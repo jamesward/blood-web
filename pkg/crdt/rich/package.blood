@@ -1,0 +1,12 @@
+/// `crdt.rich`: pure, capability-free Peritext-style rich-text CRDT layered over `crdt`.
+///
+/// Zero `unsafe`, zero FFI, and no `web` or `sync` dependency.
+Package {
+    name: "crdt.rich"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "crdt" }
+    ]
+}

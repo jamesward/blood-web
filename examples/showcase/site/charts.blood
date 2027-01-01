@@ -1,0 +1,321 @@
+/// Bar charts with tabs, and tables. Every value in them comes from `Measured`.
+namespace showcase.site
+
+/// What one tab shows in one row. `lead` says how far ahead of React the row is, like
+/// `3.9× smaller`, or is empty.
+@derive(Eq, Show)
+pub struct Cell { pub n: f64, pub text: str, pub lead: str }
+
+/// One framework. It keeps the same row in every tab, so choosing a tab slides it to a new place.
+@derive(Eq, Show)
+pub struct Bar {
+    pub id: str
+    pub name: str
+    /// How it does the work, in a few words.
+    pub how: str
+    pub cells: Vec<Cell>
+}
+
+/// One tab, and the sentence that says what it measures.
+pub struct Tab { pub id: str, pub label: str, pub about: str }
+
+pub struct Chart {
+    pub id: str
+    pub title: str
+    /// Names the tabs for screen readers.
+    pub choice: str
+    pub tabs: Vec<Tab>
+    /// The tab that's open at first. It also decides the order the rows are read in.
+    pub start: u64
+    pub bars: Vec<Bar>
+}
+
+pub fn times(x: f64) -> str { "${tenths(x)}×" }
+
+/// `React 19`, `Solid 1.9`, or our own name without a version.
+pub fn Framework.label(f: Framework) -> str {
+    if f.ours { return f.name.clone() }
+    let parts = f.version.split(".")
+    let minor = parts[0u64] == "0" || f.id == "solid-1"
+    "${f.name} ${parts[0u64]}${if minor { ".${parts[1u64]}" } else { "" }}"
+}
+
+/// Our two modes say what they're for, and the others how they update a page.
+priv fn in_browser(id: str) -> str {
+    match id {
+        "app" => "default · state, forms, routing, sync",
+        "slots" => "opt-in · tiny widgets, huge tables",
+        "react" | "vue" => "virtual DOM",
+        "svelte" => "compiled, no virtual DOM",
+        "leptos" => "Rust signals, no virtual DOM",
+        _ => "signals, no virtual DOM",
+    }
+}
+
+priv fn on_server(id: str) -> str {
+    if id == "app" { return "native code" }
+    if id == "leptos" { "Rust, native code" } else { "JavaScript on Node" }
+}
+
+/// Our own rows say how they compare with React, unless it's too close to call.
+priv fn lead(f: Framework, x: f64, word: str) -> str {
+    if f.ours && x >= 1.05 { "${times(x)} ${word}" } else { "" }
+}
+
+/// A row for every framework that was timed at all of `ops`.
+pub fn click_bars(m: Measured, ops: [str]) -> Vec<Bar> {
+    let out: Vec<Bar> = []
+    for i in 0..m.frameworks.len() {
+        let f = m.frameworks[i].clone()
+        let cells: Vec<Cell> = []
+        for k in 0..ops.len() {
+            let ns = m.median(f.id, ops[k])
+            if ns > 0.0 { cells.push(Cell { n: ns, text: duration(ns), lead: lead(f, m.median("react", ops[k]) / ns, "faster") }) }
+        }
+        if cells.len() == ops.len() { out.push(Bar { id: f.id.clone(), name: f.label(), how: in_browser(f.id), cells: move cells }) }
+    }
+    out
+}
+
+/// Rendering on a server has one mode, so our row there is just `blood-web`.
+pub fn page_bars(m: Measured, ops: [str]) -> Vec<Bar> {
+    let out = click_bars(m, ops)
+    for i in 0..out.len() {
+        out[i].how = on_server(out[i].id)
+        if out[i].id == "app" { out[i].name = "blood-web" }
+    }
+    out
+}
+
+pub fn size_bars(m: Measured, apps: [SameApp]) -> Vec<Bar> {
+    let out: Vec<Bar> = []
+    for i in 0..m.frameworks.len() {
+        let f = m.frameworks[i].clone()
+        let cells: Vec<Cell> = []
+        for k in 0..apps.len() {
+            let br = m.size_of(f.id, apps[k]).br
+            let n = br.to_f64()
+            if br > 0u64 { cells.push(Cell { n, text: kb(br), lead: lead(f, m.size_of("react", apps[k]).br.to_f64() / n, "smaller") }) }
+        }
+        if cells.len() == apps.len() { out.push(Bar { id: f.id.clone(), name: f.label(), how: in_browser(f.id), cells: move cells }) }
+    }
+    out
+}
+
+/// How long a row's bar is in one tab, as a percentage of the longest.
+priv fn share(bars: [Bar], row: u64, tab: u64) -> f64 {
+    let max = 0.0
+    for i in 0..bars.len() { max = std.f64.max(max, bars[i].cells[tab].n) }
+    bars[row].cells[tab].n / max * 100.0
+}
+
+/// How many rows stand above this one in one tab. The shortest bar comes first.
+priv fn rank(bars: [Bar], row: u64, tab: u64) -> u64 {
+    let mine = bars[row].cells[tab].n
+    let above: u64 = 0u64
+    for i in 0..bars.len() {
+        let n = bars[i].cells[tab].n
+        if n < mine || (n == mine && i < row) { above += 1u64 }
+    }
+    above
+}
+
+/// A row's place and length in every tab. The stylesheet applies the pair for the open one.
+priv fn places(bars: [Bar], row: u64) -> str {
+    let out = ""
+    for t in 0..bars[row].cells.len() {
+        if t > 0u64 { out.push(";") }
+        out.push("--y${t}:${rank(bars, row, t)};--w${t}:${tenths(share(bars, row, t))}%")
+    }
+    out
+}
+
+/// One wheel of a number, and what it shows in each tab. -1 folds it away.
+priv fn wheel(class: str, marks: [i64], mut v: web.View<()>, body: (mut web.View<()>) -> ()) {
+    let style = ""
+    for t in 0..marks.len() { style.push("${if t > 0u64 { ";" } else { "" }}--d${t}:${marks[t]}") }
+    v.cls("i", class) { v => v.attr("style", style); body(mut v) }
+}
+
+/// What the digit `place` places left of the point is in each of `whole`, or -1 where there's none.
+priv fn digits(whole: [str], place: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for t in 0..whole.len() {
+        let n = whole[t].len()
+        out.push(if place < n { (whole[t].byte(n - 1u64 - place) - '0').to_i64() } else { -1 })
+    }
+    out
+}
+
+/// A number that rolls. Every digit is a wheel with all ten on it, and a tab turns it to the one it
+/// needs. Digits line up by place, so 237 and 25 share their ones. `texts` has one number per tab,
+/// like `237 µs` or `3.9`.
+pub fn rolling(texts: [str], mut v: web.View<()>) {
+    let whole: Vec<str> = []
+    let tenth: Vec<str> = []
+    let units: Vec<str> = []
+    let unit: Vec<i64> = []
+    let point: Vec<i64> = []
+    let most: u64 = 0u64
+    for t in 0..texts.len() {
+        let words = texts[t].split(" ")
+        let number = words[0u64].split(".")
+        whole.push(number[0u64].clone())
+        tenth.push(if number.len() > 1u64 { number[1u64].clone() } else { "" })
+        point.push(if number.len() > 1u64 { 0 } else { -1 })
+        most = std.num.max(most, whole[t].len())
+        let name = if words.len() > 1u64 { words[1u64].clone() } else { "" }
+        let at: u64 = 0u64
+        while at < units.len() && units[at] != name { at += 1u64 }
+        if at == units.len() { units.push(move name) }
+        unit.push(at.to_i64())
+    }
+    v.span(class: "num", decorative: true) { v =>
+        for i in 0..most { wheel("num__d", digits(whole, most - 1u64 - i), mut v) { _v => } }
+        if point.contains(0) {
+            wheel("num__p", point, mut v) { _v => }
+            wheel("num__d", digits(tenth, 0u64), mut v) { _v => }
+        }
+        if units != [""] {
+            wheel("num__u", unit, mut v) { v => for i in 0..units.len() { v.cls_text("b", "", units[i]) } }
+        }
+    }
+}
+
+/// The badge that compares our row with React. There's room for it inside a long bar and after a
+/// short one, so a row whose length crosses the middle has one in both places and shows one of them.
+priv fn badge(bars: [Bar], row: u64, inside: bool, mut v: web.View<()>) {
+    let cells = bars[row].cells
+    let texts: Vec<str> = []
+    let says = ""
+    let last = ""
+    for t in 0..cells.len() {
+        texts.push("")
+        if cells[t].lead.is_empty() || (share(bars, row, t) >= 50.0) != inside { continue }
+        let parts = cells[t].lead.split("×")
+        texts[t] = parts[0u64].clone()
+        says = parts[1u64].clone()
+        if last.is_empty() { last = texts[t].clone() }
+    }
+    if last.is_empty() { return }
+    let style = ""
+    for t in 0..texts.len() {
+        let on = !texts[t].is_empty()
+        style.push("${if t > 0u64 { ";" } else { "" }}--o${t}:${if on { "1" } else { "0" }}")
+        // A hidden badge keeps the number it had, so nothing rolls while it fades.
+        if on { last = texts[t].clone() } else { texts[t] = last.clone() }
+    }
+    v.span(class: if inside { "lead is-in" } else { "lead" }, decorative: true) { v =>
+        v.attr("style", style)
+        rolling(texts, mut v)
+        v.text("×${says}")
+        v.cls_text("span", "wide", " than React")
+    }
+}
+
+priv fn bar(bars: [Bar], row: u64, mut v: web.View<()>) {
+    let b = bars[row]
+    let class = match b.id { "app" => "bar is-ours", "slots" => "bar is-ours is-direct", "react" => "bar is-react", _ => "bar" }
+    v.cls("li", class) { v =>
+        v.attr("style", places(bars, row))
+        v.cls("span", "bar__who") { v =>
+            v.cls_text("span", "bar__name", b.name)
+            v.cls_text("span", "bar__how", b.how)
+        }
+        v.cls("span", "bar__track") { v =>
+            v.cls("span", "bar__clip") { v => v.cls("span", "bar__fill") { _v => } }
+            // The number and the badge ride the end of the bar.
+            v.cls("span", "bar__tip") { v =>
+                badge(bars, row, true, mut v)
+                v.cls("span", "bar__read") { v =>
+                    let texts: Vec<str> = []
+                    for t in 0..b.cells.len() { texts.push(b.cells[t].text.clone()) }
+                    rolling(texts, mut v)
+                    badge(bars, row, false, mut v)
+                }
+                // Wheels mean nothing to a screen reader. It gets the open tab's words.
+                v.cls("span", "cells") { v =>
+                    for t in 0..b.cells.len() {
+                        let lead = b.cells[t].lead
+                        v.cls_text("span", "cell", "${b.cells[t].text}${if lead.is_empty() { "" } else { ", ${lead} than React" }}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Which of our two modes to use. Every chart with both in it says so.
+priv fn modes(mut v: web.View<()>) {
+    v.cls("p", "modes") { v =>
+        v.text("Use ")
+        v.cls("strong", "mode") { v => v.text("full app") }
+        v.text(" for normal apps. ")
+        v.cls("strong", "mode is-direct") { v => v.text("Direct") }
+        v.text(" is an opt-in mode with no virtual DOM: it writes straight to the spots you mark, for tiny widgets and huge tables.")
+    }
+}
+
+pub fn chart(c: Chart, mut v: web.View<()>) {
+    v.cls("article", "card race") { v =>
+        v.cls("header", "card__head") { v =>
+            v.cls("div", "card__title") { v =>
+                v.tag("h3") { v => v.text(c.title) }
+                v.cls("div", "panels") { v =>
+                    for i in 0..c.tabs.len() {
+                        panel(c.id, c.tabs[i].id, i == c.start, mut v) { v => v.tag("p") { v => v.text(c.tabs[i].about) } }
+                    }
+                }
+            }
+            let items: Vec<(str, str)> = []
+            for i in 0..c.tabs.len() { items.push((c.tabs[i].id.clone(), c.tabs[i].label.clone())) }
+            tabs(c.id, c.choice, items, c.start, mut v)
+        }
+        v.cls("ol", "bars") { v =>
+            v.attr("style", "--rows:${c.bars.len()}")
+            for place in 0..c.bars.len() {
+                for i in 0..c.bars.len() { if rank(c.bars, i, c.start) == place { bar(c.bars, i, mut v) } }
+            }
+        }
+        let both = false
+        for i in 0..c.bars.len() { if c.bars[i].id == "slots" { both = true } }
+        if both { modes(mut v) }
+    }
+}
+
+/// Two bars that make one comparison.
+pub fn duel(ours: (str, f64), theirs: (str, str, f64), mut v: web.View<()>) {
+    let max = std.f64.max(ours.1, theirs.2)
+    v.cls("dl", "duel") { v =>
+        v.cls("div", "is-ours") { v =>
+            v.attr("style", "--n:${tenths(ours.1 / max * 100.0)}%")
+            v.tag("dt") { v => v.text("blood-web") }
+            v.tag("dd") { v => v.text(ours.0) }
+        }
+        v.tag("div") { v =>
+            v.attr("style", "--n:${tenths(theirs.2 / max * 100.0)}%")
+            v.tag("dt") { v => v.text(theirs.0) }
+            v.tag("dd") { v => v.text(theirs.1) }
+        }
+    }
+}
+
+/// A table whose first column is text and whose others are numbers.
+pub fn grid(heads: [str], rows: [Vec<str>], mut v: web.View<()>) {
+    v.cls("div", "scroll") { v =>
+        v.cls("table", "grid") { v =>
+            v.tag("thead") { v =>
+                v.tag("tr") { v => for i in 0..heads.len() { v.tag("th") { v => v.attr("scope", "col"); v.text(heads[i]) } } }
+            }
+            v.tag("tbody") { v =>
+                for r in 0..rows.len() {
+                    v.tag("tr") { v =>
+                        if rows[r][0u64].starts_with("blood-web") { v.class("is-ours") }
+                        v.tag("th") { v => v.attr("scope", "row"); v.text(rows[r][0u64]) }
+                        for i in 1..rows[r].len() { v.tag("td") { v => v.text(rows[r][i]) } }
+                    }
+                }
+            }
+        }
+    }
+}

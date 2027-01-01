@@ -1,0 +1,188 @@
+/// Draws parsed blocks with plain `web.View` calls.
+namespace web.docs
+
+pub fn draw_blocks(site: Site, blocks: [Block], mut v: web.View<()>) {
+    for b in blocks { draw_block(site, b, mut v) }
+}
+
+priv fn draw_block(site: Site, b: Block, mut v: web.View<()>) {
+    match b {
+        .Heading { level, id, text } => draw_heading(level, id, text, mut v),
+        .Para(text) => v.p { v => draw_inlines(text, mut v) },
+        .List { start, items } => draw_list(site, start, items, mut v),
+        .Code(tabs) => draw_code(tabs, mut v),
+        .Callout { tone, body } => draw_callout(site, tone, body, mut v),
+        .Table { align, head, rows } => draw_table(align, head, rows, mut v),
+        .Figure { name, alt } => {
+            v.figure(class: "fig") { v =>
+                let draw = site.figure
+                draw(site, Figure { name: name.clone(), alt: alt.clone() }, mut v)
+            }
+        },
+        .Rule => v.hr(),
+    }
+}
+
+priv fn draw_heading(level: u8, id: str, text: [Inline], mut v: web.View<()>) {
+    let tag = match level { 2 => "h2", 3 => "h3", _ => "h4" }
+    v.el(tag, id: id) { v =>
+        v.link("#${id}", class: "anchor") { v => draw_inlines(text, mut v) }
+    }
+}
+
+pub fn draw_inlines(spans: [Inline], mut v: web.View<()>) {
+    for s in spans {
+        match s {
+            .Text(t) => v.text(t),
+            .Code(t) => v.code { v => v.text(t) },
+            .Break => v.text(" "),
+            .Strong(kids) => v.strong { v => draw_inlines(kids, mut v) },
+            .Em(kids) => v.em { v => draw_inlines(kids, mut v) },
+            .Link { href, body } => v.link(href) { v => draw_inlines(body, mut v) },
+        }
+    }
+}
+
+priv fn draw_list(site: Site, start: Option<u64>, items: [Vec<Block>], mut v: web.View<()>) {
+    let tag = if start is .Some(_) { "ol" } else { "ul" }
+    v.tag(tag) { v =>
+        for item in items {
+            v.li { v =>
+                // A one-paragraph item reads better without the extra <p>.
+                if item.len() > 0 && item[0] is .Para(text) {
+                    draw_inlines(text, mut v)
+                    draw_blocks(site, item[1..], mut v)
+                } else {
+                    draw_blocks(site, item, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_callout(site: Site, tone: Tone, body: [Block], mut v: web.View<()>) {
+    let (class, label) = match tone {
+        .Note => ("callout note", "Note"),
+        .Tip => ("callout tip", "Tip"),
+        .Warning => ("callout warn", "Watch out"),
+    }
+    v.aside(class: class, label: label) { v =>
+        v.cls_text("p", "callout-label", label)
+        draw_blocks(site, body, mut v)
+    }
+}
+
+priv fn align_class(a: Align) -> str {
+    match a { .Start => "", .Center => "mid", .End => "num" }
+}
+
+priv fn draw_table(
+    align: [Align],
+    head: [Vec<Inline>],
+    rows: [Vec<Vec<Inline>>],
+    mut v: web.View<()>,
+) {
+    v.cls("div", "table") { v =>
+        v.table { v =>
+            v.thead { v =>
+                v.tr { v =>
+                    for i in 0..head.len() {
+                        v.th(class: align_class(align[i])) { v => draw_inlines(head[i], mut v) }
+                    }
+                }
+            }
+            v.tbody { v =>
+                for row in rows {
+                    v.tr { v =>
+                        for i in 0..row.len() {
+                            let class = if i < align.len() { align_class(align[i]) } else { "" }
+                            v.td(class: class) { v => draw_inlines(row[i], mut v) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One listing, or a tab strip over several. Each strip has its own group, because two strips
+/// that share one cannot both keep a selected tab. They share `query`, so a link opens both.
+pub fn draw_code(tabs: [Listing], mut v: web.View<()>) {
+    if tabs.len() == 1 {
+        v.cls("div", "code") { v =>
+            draw_code_head(tabs[0], mut v)
+            draw_pre(tabs[0], mut v)
+        }
+        return
+    }
+    let group = tabs[0].id.clone()
+    let query = tab_query(tabs)
+    v.cls("div", "code tabbed") { v =>
+        v.div(class: "code-tabs", role: "tablist", label: "Code examples") { v =>
+            for i in 0..tabs.len() {
+                let panel = slug_of(tabs[i].tab)
+                let controls = "${group}-${panel}"
+                let tap: web.Tap = .Tab { group: group.clone(), panel, selected: i == 0, query: query.clone() }
+                v.tap_button(move tap) { v =>
+                    v.attr("aria-controls", controls)
+                    v.text(tabs[i].tab)
+                }
+            }
+        }
+        for i in 0..tabs.len() {
+            v.div(class: "code-panel", role: "tabpanel", label: tabs[i].tab, hidden: i > 0) { v =>
+                let panel = slug_of(tabs[i].tab)
+                v.attr("id", "${group}-${panel}")
+                v.attr("data-bw-panel-group", group)
+                v.attr("data-bw-panel-id", panel)
+                draw_copy(tabs[i].text, mut v)
+                draw_pre(tabs[i], mut v)
+            }
+        }
+    }
+}
+
+/// Strips labelled `App` and `Slots` all read `?app-slots=slots`.
+priv fn tab_query(tabs: [Listing]) -> str {
+    let out = ""
+    for t in tabs {
+        if !out.is_empty() { out.push("-") }
+        out.push(slug_of(t.tab))
+    }
+    out
+}
+
+priv fn draw_code_head(l: Listing, mut v: web.View<()>) {
+    if !l.title.is_empty() { v.cls_text("div", "code-title", l.title) }
+    draw_copy(l.text, mut v)
+}
+
+priv fn draw_copy(text: str, mut v: web.View<()>) {
+    v.tap_button(.Copy { text: text.trim_end() }, class: "copy", label: "Copy code") { v => v.text("Copy") }
+}
+
+priv fn draw_pre(l: Listing, mut v: web.View<()>) {
+    let lines = highlight(l.lang, l.text)
+    v.pre(tab: .Yes) { v =>
+        v.code { v =>
+            for i in 0..lines.len() {
+                if l.marks.any({ m => m == i + 1 }) {
+                    // The newline goes inside: `.hl` is a block, so one after it would add an empty line.
+                    v.cls("span", "hl") { v =>
+                        draw_line(lines[i], mut v)
+                        v.text("\n")
+                    }
+                } else {
+                    draw_line(lines[i], mut v)
+                    v.text("\n")
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_line(line: [Bit], mut v: web.View<()>) {
+    for b in line {
+        if b.ink is .Plain { v.text(b.text) } else { v.cls_text("span", b.ink.class(), b.text) }
+    }
+}

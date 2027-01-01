@@ -1,0 +1,13 @@
+/// The three live islands on the showcase page: `caps: []`, zero FFI, zero Wasm imports.
+/// The same code renders the server HTML and runs in the browser after hydration.
+Package {
+    name: "showcase.ui"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "sync" }
+        Dep { name: "motion", source: .Blood }
+    ]
+}

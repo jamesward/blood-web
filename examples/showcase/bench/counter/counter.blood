@@ -1,0 +1,21 @@
+/// `examples/counter` only handles clicks, so it leaves out most of the runtime. This is the same
+/// counter with requests, timers, links, motion, and `View.memo` in it.
+namespace bench_counter
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_prod(counter.app(), op, h, arg, input, mut out, true)
+}
+
+test "dispatch_prod opens the counter island name written by bench_server" {
+    let none: [u8; 0] = []
+    let out = Vec.filled<u8>(64u64, 0u8)
+    let h = bw_call(web.internal.HOST_INIT, 0u64, 0u32, none, mut out)
+    let open = web.WireOut.new()
+    open.str("counter")
+    open.u8(0u8)
+    open.bytes(none)
+    let n = bw_call(web.internal.HOST_OPEN, h, 1u32, open.into_vec(), mut out)
+    assert n == 1u64 && out[0u64] == 1u8
+    let _ = bw_call(web.internal.HOST_CLOSE, h, 1u32, none, mut out)
+}

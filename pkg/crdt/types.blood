@@ -1,0 +1,205 @@
+/// Core types, errors, constants, and UTF-8 helpers for `crdt`.
+namespace crdt
+
+/// Sentinel indicating the absence of a 32-bit arena index or local version.
+pub const NONE_U32: u32 = 0xffff_ffff
+
+/// Maximum local version or character count (bit 31 is reserved for `Underneath` keys).
+pub const MAX_LV: u32 = 0x7fff_fffe
+
+/// Maximum UTF-8 byte count stored in `TextRope` or `OpLog.ins_content` (fits in `u32`).
+pub const MAX_BYTES: u64 = 0xffff_ffff
+
+/// Operation kind: insert UTF-8 text at `pos`.
+pub const OP_INS: u8 = 0
+
+/// Operation kind: delete `len` consecutive characters starting at `pos` (forward order).
+pub const OP_DEL_FWD: u8 = 1
+
+/// Operation kind: delete `len` consecutive characters spanning `[pos .. pos + len)` in reverse order (backspace).
+pub const OP_DEL_BACK: u8 = 2
+
+
+/// Globally unique raw version pair `(agent, seq)`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RawVersion {
+    pub agent: u32
+    pub seq: u32
+}
+
+/// Half-open contiguous range of local versions `[start .. start + len)`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u32
+    pub len: u32
+}
+
+/// Symmetric causal difference between two frontiers `a` and `b`.
+pub struct DiffResult {
+    pub only_a: Vec<Span>
+    pub only_b: Vec<Span>
+}
+
+/// Typed errors returned by `crdt` operations and binary decoding.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidPosition
+    InvalidAgent
+    InvalidParent
+    MissingParent
+    DuplicateAgent
+    InvalidUtf8
+    UnexpectedEof
+    InvalidMagic
+    UnsupportedVersion
+    InvalidChecksum
+    InvalidVarint
+    InvalidOp
+    LengthMismatch
+    TrailingBytes
+    Overflow
+    ConflictingOp
+}
+
+/// Returns `true` if `b` is a UTF-8 continuation byte (`10xxxxxx`).
+@inline
+pub fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xc0) == 0x80
+}
+
+/// Returns the number of Unicode scalar values in a valid UTF-8 byte slice.
+@inline
+pub fn utf8_char_len(bytes: [u8]) -> u32 {
+    let n: u64 = bytes.len()
+    if n == 0 { return 0 }
+    if n == 1 { return 1 }
+    if std.bytes.is_ascii(bytes) {
+        return n.to_u32()
+    }
+    let count: u32 = 0
+    for i: u64 in 0..n {
+        if (bytes[i] & 0xc0) != 0x80 {
+            count = count + 1
+        }
+    }
+    count
+}
+
+/// Returns the byte offset of the `char_idx`-th Unicode scalar inside a valid UTF-8 slice.
+/// Caller guarantees `char_idx <= utf8_char_len(bytes)`.
+@inline
+pub fn utf8_char_to_byte(bytes: [u8], char_idx: u64) -> u64 {
+    if char_idx == 0 { return 0 }
+    let n: u64 = bytes.len()
+    let seen: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if (bytes[i] & 0xc0) != 0x80 {
+            if seen == char_idx { return i }
+            seen = seen + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+/// Advances from `byte_off` by `chars` Unicode scalars inside valid UTF-8 `bytes`.
+@inline
+pub fn utf8_advance_chars(bytes: [u8], byte_off: u64, chars: u64) -> u64 {
+    let n: u64 = bytes.len()
+    let i: u64 = byte_off
+    let rem: u64 = chars
+    while rem > 0 && i < n {
+        i = i + 1
+        while i < n && (bytes[i] & 0xc0) == 0x80 {
+            i = i + 1
+        }
+        rem = rem - 1
+    }
+    i
+}
+
+/// Retreats from `byte_off` by `chars` Unicode scalars inside valid UTF-8 `bytes`.
+@inline
+pub fn utf8_retreat_chars(bytes: [u8], byte_off: u64, chars: u64) -> u64 {
+    let i: u64 = byte_off
+    let rem: u64 = chars
+    while rem > 0 && i > 0 {
+        i = i - 1
+        while i > 0 && (bytes[i] & 0xc0) == 0x80 {
+            i = i - 1
+        }
+        rem = rem - 1
+    }
+    i
+}
+
+/// Returns `(end_byte, char_count)` for the largest valid UTF-8 prefix of `bytes[start..]`
+/// whose byte length is at most `max_bytes` (requires `max_bytes >= 4` and `start < bytes.len()`).
+@inline
+pub fn utf8_chunk_end(bytes: [u8], start: u64, max_bytes: u64) -> u64 {
+    let n: u64 = bytes.len()
+    let rem: u64 = n - start
+    if rem <= max_bytes { return n }
+    let end: u64 = start + max_bytes
+    while end > start && (bytes[end] & 0xc0) == 0x80 {
+        end = end - 1
+    }
+    end
+}
+
+/// Checks whether a valid UTF-8 slice is pure ASCII and returns its scalar count.
+@inline
+pub fn utf8_count_and_ascii(bytes: [u8]) -> u32 {
+    let n: u64 = bytes.len()
+    if n == 0 { return 0 }
+    if n == 1 { return 1 }
+    if std.bytes.is_ascii(bytes) { return n.to_u32() }
+    let c: u32 = 0
+    for i: u64 in 0..n {
+        if (bytes[i] & 0xc0) != 0x80 {
+            c = c + 1
+        }
+    }
+    c
+}
+
+/// Returns the smaller of two `u32` values.
+@inline
+pub fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// Returns the larger of two `u32` values.
+@inline
+pub fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+/// Returns the smaller of two `u64` values.
+@inline
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Returns the larger of two `u64` values.
+@inline
+pub fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Returns `true` if `cur_bytes + add_bytes` fits within `MAX_BYTES` without overflow.
+@inline
+pub fn fits_max_bytes(cur_bytes: u64, add_bytes: u64) -> bool {
+    cur_bytes <= MAX_BYTES && add_bytes <= MAX_BYTES - cur_bytes
+}
+
+/// Deterministic 32-bit mixing hash for treap priorities.
+@inline
+@overflow(wrap)
+pub fn mix_prio(x: u32) -> u32 {
+    let z: u32 = (x + 0x9e37_79b9) ^ ((x + 0x9e37_79b9) >> 16)
+    let w: u32 = z * 0x85eb_ca6b
+    let u: u32 = (w ^ (w >> 13)) * 0xc2b2_ae35
+    u ^ (u >> 16)
+}

@@ -281,6 +281,28 @@ test "sync_* helpers, style/event mapping, and Instance safety gates" {
     assert pps == "y" && count_opcode(ops, web.internal.OP_SET_PROP_STR) == 1u32
     ops.clear(10u32)
 
+    // Unsafe DOM property names are dropped (case-insensitive); `value` remains allowed.
+    for bad in ["sandbox", "SANDBOX", "srcdoc", "innerHTML", "innerhtml", "outerHTML", "onclick", "onError"] {
+        inst.set_prop_str(rs.a, bad, "x", mut ops)
+    }
+    let bad_prev = ""
+    sync_prop_str(mut bad_prev, "<b>x</b>", inst, rs.a, "innerHTML", mut ops)
+    assert ops.is_empty()
+    inst.set_prop_str(rs.a, "value", "ok", mut ops)
+    assert count_opcode(ops, web.internal.OP_SET_PROP_STR) == 1u32
+    ops.clear(11u32)
+
+    // `sandbox` attribute is sanitized on both Instance.set_attr and Template.Builder.attr.
+    inst.set_attr(rs.a, "SANDBOX", "allow-scripts allow-same-origin", mut ops)
+    assert count_opcode(ops, web.internal.OP_SET_ATTR) == 1u32
+    let sb_strs = std.text.from_utf8_lossy(ops.strs.view_of())
+    assert sb_strs.contains("sandbox") && sb_strs.contains("allow-scripts") && !sb_strs.contains("allow-same-origin")
+    ops.clear(12u32)
+    let tb = Template.Builder.new(99u32)
+    tb.open("iframe"); tb.attr("sandbox", "allow-same-origin"); tb.close()
+    let ftpl = tb.finish()
+    assert ftpl.html == "<iframe sandbox=\"\"></iframe>"
+
     inst.set_style(rs.a, "color", "red", mut ops)
     inst.remove_style(rs.a, "color", mut ops)
     assert count_opcode(ops, web.internal.OP_SET_STYLE) == 2u32
@@ -470,6 +492,7 @@ test "Branch set, set_instance, set_before, and clear" {
 
 // ── serve() ABI adapter test ────────────────────────────────────────────────
 
+@derive(Copy)
 priv struct CounterState {
     priv count: i64
     priv text_did: u32
@@ -713,4 +736,31 @@ priv fn run_fuzz_seed(seed: u64, steps: u64) {
 test "List randomized BWOP v4 DOM-replay fuzz (500 steps across 2 seeds)" {
     run_fuzz_seed(0x9e37_79b9_7f4a_7c15u64, 250u64)
     run_fuzz_seed(0x243f_6a88_85a3_08d3u64, 250u64)
+}
+
+test "Host.settle drains queued messages in FIFO order across re-enqueue" {
+    let h = Host.new<Vec<u64>, u64>([])
+    h.queued.push(1u64)
+    h.queued.push(2u64)
+    let changed = h.settle(false) { st, move m, q =>
+        st.push(m)
+        if m == 1u64 { q.push(3u64) }
+        m == 3u64
+    }
+    assert changed
+    assert h.state == [1u64, 2u64, 3u64]
+    assert h.queued.is_empty()
+}
+
+test "Host.settle caps drain at 64 messages and clears remaining queue" {
+    let h = Host.new<u32, u32>(0u32)
+    for i in 0u32..80u32 { h.queued.push(i) }
+    let changed = h.settle(false) { st, move _m, q =>
+        st += 1u32
+        q.push(st)
+        false
+    }
+    assert !changed
+    assert h.state == 64u32
+    assert h.queued.is_empty()
 }

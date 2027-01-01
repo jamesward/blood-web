@@ -1,6 +1,6 @@
 /// Deterministic multi-client fault-injection simulation (`Event != Op`, 4 clients, 2 users,
 /// per-user privacy filtering, server-trimmed titles & timestamps, `ReachTracker`, heal & quiesce).
-namespace sync;
+namespace sync
 
 @derive(Eq, std.Show, std.Json)
 priv struct TodoItem {

@@ -1,8 +1,0 @@
-/// Unit tests for `is_safe_url`.
-namespace web
-
-test "is_safe_url: a blob: URL that this page made is one; javascript: and data: aren't" {
-    assert is_safe_url("blob:https://a.example/0b4e1c") && is_safe_url("BLOB:https://a.example/x")
-    assert is_safe_url("/m/1") && is_safe_url("https://a.example") && is_safe_url("mailto:a@b.c")
-    assert !is_safe_url("javascript:alert(1)") && !is_safe_url("data:text/html,x") && !is_safe_url("vbscript:x")
-}

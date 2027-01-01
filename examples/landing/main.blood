@@ -186,15 +186,24 @@ priv fn add_home_page(mut site: web.build.Site, css_url: str, canonical: str) {
     }
 }
 
-priv fn add_demo_page(mut site: web.build.Site, css_url: str, counter_wasm: str, todo_wasm: str, canonical: str) {
+priv struct DemoPage {
+    pub css_url: str
+    pub counter_wasm: str
+    pub todo_wasm: str
+    pub canonical: str
+}
+
+priv fn add_demo_page(mut site: web.build.Site, page: DemoPage) {
+    let counter_wasm = page.counter_wasm
+    let todo_wasm = page.todo_wasm
     let head = web.Head {
         title: "Demo — blood-web",
         description: "Interactive zero-import Blood WebAssembly islands.",
-        canonical,
+        canonical: page.canonical,
         icons: web.Icons { svg: "/favicon.svg" },
         color_scheme: "dark light",
         theme_color: "#0b0909",
-        styles: [css_url.clone()],
+        styles: [page.css_url.clone()],
         preload: counter_wasm,
         social: site_social(),
         more: base_head_tags(),
@@ -307,7 +316,7 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
     } else {
         require_file("js/blood-tap.js", "run from the repository root")?
     }
-    let has_boot = require_file("js/blood-boot.min.js", "build js/blood-boot.min.js from js/blood-boot.js")?
+    let has_boot = require_file("js/blood-boot-prod.min.js", "run bun scripts/build-js.mjs")?
     let has_counter = require_file("target/counter.wasm", "blood build counter.bw_call -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z")?
     let has_todo = require_file("target/todo-mini.wasm", "blood build todo_mini.bw_call -o target/todo-mini.wasm --emit cdylib --target wasm32-unknown-unknown --opt z")?
     if !has_css || !has_tap || !has_boot || !has_counter || !has_todo {
@@ -319,7 +328,7 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
     site.origin = "https://anoma.ly"
     site.public_dir = "examples/landing/public"
     site.tap_file = "js/blood-tap.min.js"
-    site.runtime_file = "js/blood-boot.min.js"
+    site.runtime_file = "js/blood-boot-prod.min.js"
 
     let css_url = site.add_asset("styles.css", "examples/landing/styles.css")?
     let counter_url = site.add_asset("counter.wasm", "target/counter.wasm")?
@@ -329,7 +338,12 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
     let demo_canon = site.canonical("/demo/")
     let priv_canon = site.canonical("/privacy/")
     add_home_page(mut site, css_url, home_canon)
-    add_demo_page(mut site, css_url, counter_url, todo_url, demo_canon)
+    add_demo_page(mut site, .{
+        css_url: css_url.clone(),
+        counter_wasm: counter_url,
+        todo_wasm: todo_url,
+        canonical: demo_canon,
+    })
     add_privacy_page(mut site, css_url, priv_canon)
     add_not_found_page(mut site, css_url)
 

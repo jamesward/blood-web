@@ -1,0 +1,481 @@
+/// Causal-graph diff, frontier dominance, and Eg-walker merge planning for `crdt`.
+namespace crdt
+
+/// One step in a descending-LV max-heap (packed as `(lv << 8) | flag`).
+@inline
+priv fn pack_heap(lv: u32, flag: u8) -> u64 {
+    (lv.to_u64() << 8) | flag.to_u64()
+}
+
+@inline
+priv fn heap_lv(x: u64) -> u32 {
+    (x >> 8).to_u32()
+}
+
+@inline
+priv fn heap_flag(x: u64) -> u8 {
+    (x & 0xff).to_u8()
+}
+
+priv fn heap_push(mut h: Vec<u64>, val: u64) {
+    let i: u64 = h.len()
+    h.push(val)
+    while i > 0 {
+        let p: u64 = (i - 1) >> 1
+        let pv: u64 = h[p]
+        if pv >= val { break }
+        h.set(i, pv) ?? ()
+        h.set(p, val) ?? ()
+        i = p
+    }
+}
+
+priv fn heap_pop(mut h: Vec<u64>) -> u64 {
+    let n: u64 = h.len()
+    let top: u64 = h[0]
+    let last: u64 = h.pop() ?? 0
+    let nn: u64 = n - 1
+    if nn == 0 { return top }
+    h.set(0, last) ?? ()
+    let i: u64 = 0
+    while true {
+        let l: u64 = (i << 1) + 1
+        if l >= nn { break }
+        let r: u64 = l + 1
+        let best: u64 = if r < nn && h[r] > h[l] { r } else { l }
+        let bv: u64 = h[best]
+        if last >= bv { break }
+        h.set(i, bv) ?? ()
+        h.set(best, last) ?? ()
+        i = best
+    }
+    top
+}
+
+/// Pushes a descending span `[start .. start + len)` onto `out`, coalescing with the tail.
+priv fn push_span_desc(mut out: Vec<Span>, start: u32, len: u32) {
+    let n: u64 = out.len()
+    if n > 0 {
+        let prev: Span = out[n - 1]
+        if start + len == prev.start {
+            out.set(n - 1, Span { start, len: prev.len + len }) ?? ()
+            return
+        }
+    }
+    out.push(Span { start, len })
+}
+
+/// Computes the exact RLE symmetric difference `(only_in_a, only_in_b)` between frontiers `a` and `b`.
+pub fn CausalGraph.diff(cg: CausalGraph, a: [u32], b: [u32]) -> DiffResult {
+    let only_a: Vec<Span> = Vec.new<Span>()
+    let only_b: Vec<Span> = Vec.new<Span>()
+    if frontier_eq(a, b) {
+        return DiffResult { only_a, only_b }
+    }
+    if a.len() == 1 && b.len() == 1 {
+        let av: u32 = a[0]
+        let bv: u32 = b[0]
+        if bv > av {
+            let e: CgEntry = cg.entries[cg.entry_index_of(bv)]
+            if av >= e.span_start {
+                only_b.push(Span { start: av + 1, len: bv - av })
+                return DiffResult { only_a, only_b }
+            }
+        } else {
+            let e: CgEntry = cg.entries[cg.entry_index_of(av)]
+            if bv >= e.span_start {
+                only_a.push(Span { start: bv + 1, len: av - bv })
+                return DiffResult { only_a, only_b }
+            }
+        }
+    }
+    let heap: Vec<u64> = Vec.with_capacity<u64>(a.len() + b.len() + 8)
+    let num_only: u64 = 0
+    for i: u64 in 0..a.len() {
+        heap_push(mut heap, pack_heap(a[i], 1))
+        num_only = num_only + 1
+    }
+    for i: u64 in 0..b.len() {
+        heap_push(mut heap, pack_heap(b[i], 2))
+        num_only = num_only + 1
+    }
+    while heap.len() > 0 && num_only > 0 {
+        let first: u64 = heap_pop(mut heap)
+        let lv: u32 = heap_lv(first)
+        let flag: u8 = heap_flag(first)
+        if flag != 3 { num_only = num_only - 1 }
+        while heap.len() > 0 && heap_lv(heap[0]) == lv {
+            let dup: u64 = heap_pop(mut heap)
+            let df: u8 = heap_flag(dup)
+            if df != 3 { num_only = num_only - 1 }
+            flag = flag | df
+        }
+        if flag == 3 && num_only == 0 {
+            break
+        }
+        let e: CgEntry = cg.entries[cg.entry_index_of(lv)]
+        let run_start: u32 = e.span_start
+        if heap.len() > 0 && heap_lv(heap[0]) >= run_start {
+            let nxt: u32 = heap_lv(heap[0])
+            let stop: u32 = nxt + 1
+            let slen: u32 = lv + 1 - stop
+            if flag == 1 {
+                push_span_desc(mut only_a, stop, slen)
+            } else if flag == 2 {
+                push_span_desc(mut only_b, stop, slen)
+            }
+            heap_push(mut heap, pack_heap(nxt, flag))
+            if flag != 3 { num_only = num_only + 1 }
+        } else {
+            let slen: u32 = lv + 1 - run_start
+            if flag == 1 {
+                push_span_desc(mut only_a, run_start, slen)
+            } else if flag == 2 {
+                push_span_desc(mut only_b, run_start, slen)
+            }
+            let pc: u64 = entry_parent_count(cg, e)
+            for i: u64 in 0..pc {
+                let p: u32 = entry_parent_at(cg, e, i)
+                heap_push(mut heap, pack_heap(p, flag))
+                if flag != 3 { num_only = num_only + 1 }
+            }
+        }
+    }
+    only_a.reverse()
+    only_b.reverse()
+    DiffResult { only_a, only_b }
+}
+
+/// Returns `true` if frontier `a` causally dominates frontier `b` (`only_in_b` is empty).
+pub fn CausalGraph.frontier_dominates(cg: CausalGraph, a: [u32], b: [u32]) -> bool {
+    if b.len() == 0 { return true }
+    if a.len() == 0 { return false }
+    if frontier_eq(a, b) { return true }
+    let d: DiffResult = cg.diff(a, b)
+    d.only_b.len() == 0
+}
+
+/// One tagged RLE span emitted by `plan_merge` (`flag`: `1 = OnlyA`, `2 = OnlyB`, `3 = Shared`).
+@derive(Copy, Eq, Show)
+pub struct PlanSpan {
+    pub start: u32
+    pub len: u32
+    pub flag: u8
+}
+
+/// Output of the backwards critical-version scan for merging `b` into `a`.
+pub struct MergePlan {
+    pub base: Option<u32>
+    pub merged_frontier: Vec<u32>
+    pub spans: Vec<PlanSpan>
+    pub crit_lvs: Vec<u32>
+    pub has_only_a: bool
+    pub has_only_b: bool
+}
+
+priv fn push_plan_desc(mut out: Vec<PlanSpan>, start: u32, len: u32, flag: u8) {
+    let n: u64 = out.len()
+    if n > 0 {
+        let prev: PlanSpan = out[n - 1]
+        if prev.flag == flag && start + len == prev.start {
+            out.set(n - 1, PlanSpan { start, len: prev.len + len, flag }) ?? ()
+            return
+        }
+    }
+    out.push(PlanSpan { start, len, flag })
+}
+
+/// Performs a descending-LV traversal from `a` and `b` to locate:
+/// - the latest single-LV critical version `base` dominating all conflict spans (or `None` for root),
+/// - the minimal sorted `merged_frontier` of `a ∪ b`,
+/// - ascending `PlanSpan`s covering `(history(a) ∪ history(b)) \ history(base)`,
+/// - single-LV critical versions `crit_lvs` strictly above `max(a)` when `has_only_a == false`.
+pub fn CausalGraph.plan_merge(cg: CausalGraph, a: [u32], b: [u32]) -> MergePlan {
+    let merged: Vec<u32> = Vec.new<u32>()
+    let spans: Vec<PlanSpan> = Vec.new<PlanSpan>()
+    let crits: Vec<u32> = Vec.new<u32>()
+    let max_a: i64 = -1
+    let heap: Vec<u64> = Vec.with_capacity<u64>(a.len() + b.len() + 8)
+    let num_b: u64 = 0
+    for i: u64 in 0..a.len() {
+        let v: u32 = a[i]
+        if v.to_i64() > max_a { max_a = v.to_i64() }
+        heap_push(mut heap, pack_heap(v, 1))
+    }
+    for i: u64 in 0..b.len() {
+        heap_push(mut heap, pack_heap(b[i], 2))
+        num_b = num_b + 1
+    }
+    let has_only_a: bool = false
+    let has_only_b: bool = false
+    let saw_root: bool = false
+    let base: Option<u32> = .None
+
+    while heap.len() > 0 {
+        let first: u64 = heap_pop(mut heap)
+        let lv: u32 = heap_lv(first)
+        let flag: u8 = heap_flag(first)
+        if (flag & 2) != 0 { num_b = num_b - 1 }
+        while heap.len() > 0 && heap_lv(heap[0]) == lv {
+            let dup: u64 = heap_pop(mut heap)
+            let df: u8 = heap_flag(dup)
+            if (df & 2) != 0 { num_b = num_b - 1 }
+            flag = flag | df
+        }
+        if (flag & 4) == 0 {
+            merged.push(lv)
+        }
+        let ab: u8 = flag & 3
+        // Single Shared node remaining with no root path seen: exact critical-version base!
+        if ab == 3 && heap.len() == 0 && !saw_root {
+            base = .Some(lv)
+            break
+        }
+        // Single OnlyB node strictly above `max(a)` with no other B path in flight: critical split!
+        if ab == 2 && lv.to_i64() > max_a && num_b == 0 && !saw_root {
+            crits.push(lv)
+        }
+        if ab == 1 { has_only_a = true }
+        if ab == 2 { has_only_b = true }
+        let e: CgEntry = cg.entries[cg.entry_index_of(lv)]
+        let run_start: u32 = e.span_start
+        let child_flag: u8 = ab | 4
+        if heap.len() > 0 && heap_lv(heap[0]) >= run_start {
+            let nxt: u32 = heap_lv(heap[0])
+            let stop: u32 = nxt + 1
+            let slen: u32 = lv + 1 - stop
+            push_plan_desc(mut spans, stop, slen, ab)
+            heap_push(mut heap, pack_heap(nxt, child_flag))
+            if (child_flag & 2) != 0 { num_b = num_b + 1 }
+        } else {
+            let slen: u32 = lv + 1 - run_start
+            push_plan_desc(mut spans, run_start, slen, ab)
+            if run_start < lv && ab == 2 && num_b == 0 && !saw_root && run_start.to_i64() > max_a {
+                crits.push(run_start)
+            }
+            let pc: u64 = entry_parent_count(cg, e)
+            if pc == 0 {
+                saw_root = true
+            } else {
+                for i: u64 in 0..pc {
+                    let p: u32 = entry_parent_at(cg, e, i)
+                    heap_push(mut heap, pack_heap(p, child_flag))
+                    if (child_flag & 2) != 0 { num_b = num_b + 1 }
+                }
+            }
+        }
+    }
+    merged.reverse()
+    spans.reverse()
+    crits.reverse()
+    MergePlan {
+        base,
+        merged_frontier: merged,
+        spans,
+        crit_lvs: crits,
+        has_only_a,
+        has_only_b,
+    }
+}
+
+/// Returns `true` if the half-open LV range `[start .. end)` is strictly sequential
+/// (every `lv` in `(start .. end)` has sole parent `lv - 1`).
+pub fn CausalGraph.is_strictly_linear(cg: CausalGraph, start: u32, end: u32) -> bool {
+    if end <= start + 1 { return true }
+    let idx: u64 = cg.entry_index_of(start)
+    let n: u64 = cg.entries.len()
+    let cur_idx: u64 = idx + 1
+    while cur_idx < n {
+        let e: CgEntry = cg.entries[cur_idx]
+        if e.span_start >= end { break }
+        if e.parents_len != 1 || e.parents_idx + 1 != e.span_start {
+            return false
+        }
+        cur_idx = cur_idx + 1
+    }
+    true
+}
+
+/// Fast bounded symmetric difference between `a` and `b` using reusable `heap`, `only_a`, `only_b`.
+/// Returns `false` if traversal reaches any LV strictly below `base` or a root when `base.is_some()`.
+pub fn CausalGraph.diff_bounded(
+    cg: CausalGraph,
+    a: [u32],
+    b: [u32],
+    base: Option<u32>,
+    mut only_a: Vec<Span>,
+    mut only_b: Vec<Span>,
+    mut heap: Vec<u64>,
+) -> bool {
+    only_a.clear()
+    only_b.clear()
+    if frontier_eq(a, b) {
+        return true
+    }
+    let has_base: bool = false
+    let bv: u32 = 0
+    if base is .Some(v) {
+        has_base = true
+        bv = v
+        if b.len() == 0 { return false }
+        for i: u64 in 0..b.len() {
+            if b[i] < bv { return false }
+        }
+    }
+    if a.len() == 1 && b.len() == 1 {
+        let av: u32 = a[0]
+        let xv: u32 = b[0]
+        if xv > av {
+            let e: CgEntry = cg.entries[cg.entry_index_of(xv)]
+            if av >= e.span_start {
+                only_b.push(Span { start: av + 1, len: xv - av })
+                return true
+            }
+        } else {
+            let e: CgEntry = cg.entries[cg.entry_index_of(av)]
+            if xv >= e.span_start {
+                only_a.push(Span { start: xv + 1, len: av - xv })
+                return true
+            }
+        }
+    }
+    heap.clear()
+    let num_only: u64 = 0
+    for i: u64 in 0..a.len() {
+        heap_push(mut heap, pack_heap(a[i], 1))
+        num_only = num_only + 1
+    }
+    for i: u64 in 0..b.len() {
+        heap_push(mut heap, pack_heap(b[i], 2))
+        num_only = num_only + 1
+    }
+    while heap.len() > 0 && num_only > 0 {
+        let first: u64 = heap_pop(mut heap)
+        let lv: u32 = heap_lv(first)
+        let flag: u8 = heap_flag(first)
+        if flag != 3 { num_only = num_only - 1 }
+        while heap.len() > 0 && heap_lv(heap[0]) == lv {
+            let dup: u64 = heap_pop(mut heap)
+            let df: u8 = heap_flag(dup)
+            if df != 3 { num_only = num_only - 1 }
+            flag = flag | df
+        }
+        if has_base {
+            if lv < bv { return false }
+            if lv == bv {
+                if flag != 3 { return false }
+                if num_only == 0 { break }
+                return false
+            }
+        }
+        if flag == 3 && num_only == 0 {
+            break
+        }
+        let e: CgEntry = cg.entries[cg.entry_index_of(lv)]
+        let run_start: u32 = e.span_start
+        let eff_start: u32 = if has_base && run_start <= bv { bv + 1 } else { run_start }
+        if heap.len() > 0 && heap_lv(heap[0]) >= eff_start {
+            let nxt: u32 = heap_lv(heap[0])
+            let stop: u32 = nxt + 1
+            let slen: u32 = lv + 1 - stop
+            if flag == 1 {
+                push_span_desc(mut only_a, stop, slen)
+            } else if flag == 2 {
+                push_span_desc(mut only_b, stop, slen)
+            }
+            heap_push(mut heap, pack_heap(nxt, flag))
+            if flag != 3 { num_only = num_only + 1 }
+        } else if has_base && run_start <= bv {
+            let slen: u32 = lv + 1 - eff_start
+            if flag == 1 {
+                push_span_desc(mut only_a, eff_start, slen)
+            } else if flag == 2 {
+                push_span_desc(mut only_b, eff_start, slen)
+            }
+            heap_push(mut heap, pack_heap(bv, flag))
+            if flag != 3 { num_only = num_only + 1 }
+        } else {
+            let slen: u32 = lv + 1 - run_start
+            if flag == 1 {
+                push_span_desc(mut only_a, run_start, slen)
+            } else if flag == 2 {
+                push_span_desc(mut only_b, run_start, slen)
+            }
+            let pc: u64 = entry_parent_count(cg, e)
+            if pc == 0 && has_base { return false }
+            for i: u64 in 0..pc {
+                let p: u32 = entry_parent_at(cg, e, i)
+                heap_push(mut heap, pack_heap(p, flag))
+                if flag != 3 { num_only = num_only + 1 }
+            }
+        }
+    }
+    only_a.reverse()
+    only_b.reverse()
+    true
+}
+
+/// Removes redundant ancestors from a sorted parent list using a reusable scratch heap.
+pub fn minimize_frontier_scratch(cg: CausalGraph, mut f: Vec<u32>, mut heap: Vec<u64>) {
+    let n: u64 = f.len()
+    if n <= 1 { return }
+    if n == 2 {
+        let a: u32 = f[0]
+        let b: u32 = f[1]
+        let eb: CgEntry = cg.entries[cg.entry_index_of(b)]
+        if a >= eb.span_start {
+            let _ = f.remove(0) ?? 0
+            return
+        }
+        if eb.parents_len == 1 && eb.parents_idx == a {
+            let _ = f.remove(0) ?? 0
+            return
+        }
+        if eb.parents_len == 2 {
+            let p0: u32 = cg.parents_pool[eb.parents_idx.to_u64()]
+            let p1: u32 = cg.parents_pool[eb.parents_idx.to_u64() + 1]
+            if p0 == a || p1 == a {
+                let _ = f.remove(0) ?? 0
+                return
+            }
+        }
+    }
+    heap.clear()
+    let rem_orig: u64 = 0
+    for i: u64 in 0..n {
+        heap_push(mut heap, pack_heap(f[i], 1))
+        rem_orig = rem_orig + 1
+    }
+    let kept: Vec<u32> = Vec.with_capacity<u32>(n)
+    while heap.len() > 0 && rem_orig > 0 {
+        let first: u64 = heap_pop(mut heap)
+        let lv: u32 = heap_lv(first)
+        let flag: u8 = heap_flag(first)
+        if flag == 1 { rem_orig = rem_orig - 1 }
+        while heap.len() > 0 && heap_lv(heap[0]) == lv {
+            let dup: u64 = heap_pop(mut heap)
+            let df: u8 = heap_flag(dup)
+            if df == 1 { rem_orig = rem_orig - 1 }
+            flag = flag | df
+        }
+        if (flag & 4) == 0 {
+            kept.push(lv)
+        }
+        if rem_orig == 0 { break }
+        let e: CgEntry = cg.entries[cg.entry_index_of(lv)]
+        let run_start: u32 = e.span_start
+        if heap.len() > 0 && heap_lv(heap[0]) >= run_start {
+            heap_push(mut heap, pack_heap(heap_lv(heap[0]), 5))
+        } else {
+            let pc: u64 = entry_parent_count(cg, e)
+            for i: u64 in 0..pc {
+                heap_push(mut heap, pack_heap(entry_parent_at(cg, e, i), 5))
+            }
+        }
+    }
+    kept.reverse()
+    f.clear()
+    for i: u64 in 0..kept.len() {
+        f.push(kept[i])
+    }
+}

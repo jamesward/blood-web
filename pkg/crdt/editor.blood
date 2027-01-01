@@ -1,0 +1,621 @@
+/// Editor-ready hooks for `crdt`: UTF-16 offset mapping, merge patches,
+/// portable raw frontiers, and opt-in RLE `IdMap` with stable `Anchor`s.
+namespace crdt
+
+/// Returns the number of UTF-16 code units in a valid UTF-8 byte slice.
+pub fn utf8_utf16_len(bytes: [u8]) -> u64 {
+    let n: u64 = bytes.len()
+    if n == 0 { return 0 }
+    if std.bytes.is_ascii(bytes) { return n }
+    let u16s: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = bytes[i]
+        if b < 0x80 {
+            u16s += 1
+            i += 1
+        } else if b < 0xe0 {
+            u16s += 1
+            i += 2
+        } else if b < 0xf0 {
+            u16s += 1
+            i += 3
+        } else {
+            u16s += 2
+            i += 4
+        }
+    }
+    u16s
+}
+
+/// Converts a UTF-16 code-unit offset inside valid UTF-8 `bytes` to a Unicode scalar offset.
+/// Offsets landing inside a surrogate pair clamp down to the start of that scalar;
+/// offsets past the end clamp to the total scalar count.
+pub fn utf8_utf16_to_char(bytes: [u8], u16_off: u64) -> u64 {
+    if u16_off == 0 { return 0 }
+    let n: u64 = bytes.len()
+    if std.bytes.is_ascii(bytes) { return min_u64(u16_off, n) }
+    let cur_u16: u64 = 0
+    let cur_c: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = bytes[i]
+        let step: u64 = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+        let w: u64 = if b >= 0xf0 { 2 } else { 1 }
+        if cur_u16 + w > u16_off {
+            return cur_c
+        }
+        cur_u16 += w
+        cur_c += 1
+        if cur_u16 == u16_off {
+            return cur_c
+        }
+        i += step
+    }
+    cur_c
+}
+
+/// Converts a Unicode scalar offset inside valid UTF-8 `bytes` to a UTF-16 code-unit offset.
+/// Offsets past the end clamp to the total UTF-16 length.
+pub fn utf8_char_to_utf16(bytes: [u8], char_off: u64) -> u64 {
+    if char_off == 0 { return 0 }
+    let n: u64 = bytes.len()
+    if std.bytes.is_ascii(bytes) { return min_u64(char_off, n) }
+    let cur_u16: u64 = 0
+    let cur_c: u64 = 0
+    let i: u64 = 0
+    while i < n && cur_c < char_off {
+        let b: u8 = bytes[i]
+        if b < 0x80 {
+            cur_u16 += 1
+            i += 1
+        } else if b < 0xe0 {
+            cur_u16 += 1
+            i += 2
+        } else if b < 0xf0 {
+            cur_u16 += 1
+            i += 3
+        } else {
+            cur_u16 += 2
+            i += 4
+        }
+        cur_c += 1
+    }
+    cur_u16
+}
+
+/// Returns total UTF-16 code units in `d`'s current text.
+@inline
+pub fn Doc.utf16_len(d: Doc) -> u64 {
+    d.content.utf16_len()
+}
+
+/// Converts a UTF-16 code-unit offset to a Unicode scalar offset in `d`.
+/// Mid-surrogate offsets clamp down to the scalar start; out-of-range offsets clamp to `len_chars`.
+@inline
+pub fn Doc.utf16_to_char(d: Doc, u16_off: u64) -> u64 {
+    d.content.utf16_to_char(u16_off)
+}
+
+/// Converts a Unicode scalar offset to a UTF-16 code-unit offset in `d`.
+/// Out-of-range offsets clamp to `utf16_len`.
+@inline
+pub fn Doc.char_to_utf16(d: Doc, char_off: u64) -> u64 {
+    d.content.char_to_utf16(char_off)
+}
+
+/// Incremental visible edit emitted by `Doc.merge_bytes_with_patches`.
+///
+/// Applying the returned patches sequentially (delete `del_len` scalars at `pos`, then insert
+/// `ins_text` at `pos`) transforms the pre-merge text into the exact post-merge text.
+/// For inserts, `ins_lv` is the first LV of `[ins_lv .. ins_lv + ins_len)` and `after_lv` is the
+/// exact predecessor LV in `PrepareState` when known (including dead items created inside the
+/// conflict segment), or `NONE_U32` when at document start, after a base item, or linear.
+@derive(Eq, Show)
+pub struct MergePatch {
+    pub pos: u32
+    pub del_len: u32
+    pub ins_len: u32
+    pub ins_lv: u32
+    pub after_lv: u32
+    pub ins_text: str
+}
+
+/// Globally unique named version `(agent_name, seq)` for cross-replica frontier exchange.
+@derive(Eq, Ord, Show)
+pub struct NamedVersion {
+    pub agent: str
+    pub seq: u32
+}
+
+/// Portable causal frontier (or version vector) sorted by `(agent, seq)`.
+@derive(Eq, Show)
+pub struct RawFrontier {
+    pub entries: Vec<NamedVersion>
+}
+
+/// Creates an empty `RawFrontier`.
+pub fn RawFrontier.new() -> RawFrontier {
+    RawFrontier { entries: Vec.new<NamedVersion>() }
+}
+
+priv fn push_u32_leb(mut out: Vec<u8>, v: u32) {
+    let x: u32 = v
+    while x >= 0x80 {
+        out.push(((x & 0x7f) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+priv fn take_u32_leb(bs: [u8], mut off: u64, end: u64) -> Result<u32, Error> {
+    let res: u32 = 0
+    let shift: u32 = 0
+    for step: u64 in 0..5 {
+        if off >= end { return .Err(.UnexpectedEof) }
+        let b: u8 = bs[off]
+        off += 1
+        if step == 4 && b > 0x0f { return .Err(.InvalidVarint) }
+        res = res | (((b & 0x7f).to_u32()) << shift)
+        if b < 0x80 { return .Ok(res) }
+        shift += 7
+    }
+    .Err(.InvalidVarint)
+}
+
+/// Encodes `f` into `out` as `count: uleb32`, followed by `(name_len: uleb32, utf8, seq: uleb32)`.
+pub fn RawFrontier.encode_into(f: RawFrontier, mut out: Vec<u8>) {
+    push_u32_leb(mut out, f.entries.len().to_u32())
+    for i: u64 in 0..f.entries.len() {
+        let e: NamedVersion = f.entries[i].clone()
+        let nb: [u8] = e.agent
+        push_u32_leb(mut out, nb.len().to_u32())
+        out.push_bytes(nb)
+        push_u32_leb(mut out, e.seq)
+    }
+}
+
+/// Encodes `f` as a compact binary byte vector.
+pub fn RawFrontier.encode(f: RawFrontier) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    f.encode_into(mut out)
+    out
+}
+
+/// Decodes a `RawFrontier` starting at `off` within `bytes[..end]`, advancing `off`.
+pub fn RawFrontier.decode_at(bytes: [u8], mut off: u64, end: u64) -> Result<RawFrontier, Error> {
+    if end > bytes.len() || off > end { return .Err(.UnexpectedEof) }
+    let count: u64 = take_u32_leb(bytes, mut off, end)?.to_u64()
+    if count > end - off { return .Err(.UnexpectedEof) }
+    let entries: Vec<NamedVersion> = Vec.with_capacity<NamedVersion>(count)
+    for _i: u64 in 0..count {
+        let slen: u64 = take_u32_leb(bytes, mut off, end)?.to_u64()
+        if slen > end - off { return .Err(.UnexpectedEof) }
+        let name: str = std.text.from_utf8_slice(bytes[off..(off + slen)]) catch {
+            std.Malformed { .. } => return .Err(.InvalidUtf8)
+        }
+        off += slen
+        let seq: u32 = take_u32_leb(bytes, mut off, end)?
+        if seq > MAX_LV { return .Err(.Overflow) }
+        entries.push(NamedVersion { agent: move name, seq })
+    }
+    .Ok(RawFrontier { entries: move entries })
+}
+
+/// Decodes a `RawFrontier` from `bytes`, rejecting trailing bytes.
+pub fn RawFrontier.decode(bytes: [u8]) -> Result<RawFrontier, Error> {
+    let off: u64 = 0
+    let end: u64 = bytes.len()
+    let f: RawFrontier = RawFrontier.decode_at(bytes, mut off, end)?
+    if off != end { return .Err(.TrailingBytes) }
+    .Ok(move f)
+}
+
+/// Returns `d`'s current causal frontier as a sorted `RawFrontier`.
+pub fn Doc.raw_frontier(d: Doc) -> RawFrontier {
+    let fv: [u32] = d.frontier_view()
+    let entries: Vec<NamedVersion> = Vec.with_capacity<NamedVersion>(fv.len())
+    for i: u64 in 0..fv.len() {
+        let rv: RawVersion = d.lv_to_raw(fv[i])
+        entries.push(NamedVersion { agent: d.agent_name(rv.agent), seq: rv.seq })
+    }
+    entries.sort()
+    RawFrontier { entries: move entries }
+}
+
+/// Encodes all operations in `d` not causally known to be in `remote` as a `BCRD` v1 delta.
+/// Unknown agents and peer-ahead sequence numbers in `remote` are ignored cleanly.
+pub fn Doc.encode_since_raw(d: Doc, remote: RawFrontier) -> Result<Vec<u8>, Error> {
+    let lvs: Vec<u32> = d.resolve_raw_frontier(remote)
+    d.encode_since(lvs.view_of())
+}
+
+/// Which side of an anchored CRDT item a cursor or mark boundary attaches to.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AnchorBias {
+    Before
+    After
+}
+
+/// Stable cursor, selection, or mark boundary pinned to a CRDT item ID.
+///
+/// - `id == .None, bias == .Before`: document start (always resolves to `0`).
+/// - `id == .None, bias == .After`: document end (always resolves to `len_chars`).
+/// - `id == .Some(rv), bias == .Before`: immediately before item `rv`.
+/// - `id == .Some(rv), bias == .After`: immediately after item `rv`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Anchor {
+    pub id: Option<RawVersion>
+    pub bias: AnchorBias
+}
+
+/// Returns the document-start anchor.
+@inline
+pub fn Anchor.start() -> Anchor {
+    Anchor { id: .None, bias: .Before }
+}
+
+/// Returns the document-end anchor.
+@inline
+pub fn Anchor.end() -> Anchor {
+    Anchor { id: .None, bias: .After }
+}
+
+/// Returns an anchor immediately before item `rv`.
+@inline
+pub fn Anchor.before(rv: RawVersion) -> Anchor {
+    Anchor { id: .Some(rv), bias: .Before }
+}
+
+/// Returns an anchor immediately after item `rv`.
+@inline
+pub fn Anchor.after(rv: RawVersion) -> Anchor {
+    Anchor { id: .Some(rv), bias: .After }
+}
+
+/// Returns `true` if `a` is the document-start anchor.
+@inline
+pub fn Anchor.is_start(a: Anchor) -> bool {
+    a.id.is_none() && a.bias is .Before
+}
+
+/// Returns `true` if `a` is the document-end anchor.
+@inline
+pub fn Anchor.is_end(a: Anchor) -> bool {
+    a.id.is_none() && a.bias is .After
+}
+
+/// One RLE run of contiguous local versions in exact FugueMax document order.
+/// Dead runs (`alive == false`) have zero visible width and preserve tombstone ordering
+/// so anchors on deleted characters never diverge across replicas.
+@derive(Copy, Eq, Show)
+pub struct IdSpan {
+    pub lv_start: u32
+    pub len: u32
+    pub alive: bool
+}
+
+/// Opt-in RLE map from visible Unicode scalar offsets to CRDT local versions (and back).
+/// Structurally `std.Storable` (no function pointers).
+@derive(Eq, Show)
+pub struct IdMap {
+    priv spans: Vec<IdSpan>
+    priv alive_len: u32
+}
+
+/// Creates an empty `IdMap`.
+pub fn IdMap.new() -> IdMap {
+    IdMap { spans: Vec.new<IdSpan>(), alive_len: 0 }
+}
+
+/// Constructs an `IdMap` from pre-ordered, coalesced `IdSpan`s.
+pub fn IdMap.from_spans(move spans: Vec<IdSpan>) -> IdMap {
+    let total: u32 = 0
+    for i: u64 in 0..spans.len() {
+        if spans[i].alive {
+            total += spans[i].len
+        }
+    }
+    IdMap { spans: move spans, alive_len: total }
+}
+
+/// Rebuilds the exact canonical `IdMap` for `d`'s current frontier (including tombstones).
+pub fn IdMap.from_doc(d: Doc) -> Result<IdMap, Error> {
+    let spans: Vec<IdSpan> = d.id_spans()?
+    .Ok(IdMap.from_spans(move spans))
+}
+
+/// Returns total visible (alive) Unicode scalar count tracked by `m`.
+@inline
+pub fn IdMap.len_chars(m: IdMap) -> u32 {
+    m.alive_len
+}
+
+/// Returns the number of RLE spans (alive and dead) stored in `m`.
+@inline
+pub fn IdMap.span_count(m: IdMap) -> u64 {
+    m.spans.len()
+}
+
+/// Borrows the underlying RLE spans in FugueMax order.
+@inline
+pub fn IdMap.spans_view(m: IdMap) -> [IdSpan] {
+    m.spans.view_of()
+}
+
+priv fn push_coalesced_span(mut out: Vec<IdSpan>, sp: IdSpan) {
+    if sp.len == 0 { return }
+    let n: u64 = out.len()
+    if n > 0 {
+        let prev: IdSpan = out[n - 1]
+        if prev.alive == sp.alive && prev.lv_start + prev.len == sp.lv_start {
+            out.set(n - 1, IdSpan { lv_start: prev.lv_start, len: prev.len + sp.len, alive: prev.alive }) ?? ()
+            return
+        }
+    }
+    out.push(sp)
+}
+
+priv fn insert_span_at_index(mut spans: Vec<IdSpan>, idx: u64, sp: IdSpan) {
+    if sp.len == 0 { return }
+    let n: u64 = spans.len()
+    // Fast path: coalesce with left neighbor (sequential typing).
+    if idx > 0 {
+        let left: IdSpan = spans[idx - 1]
+        if left.alive == sp.alive && left.lv_start + left.len == sp.lv_start {
+            let merged_len: u32 = left.len + sp.len
+            spans.set(idx - 1, IdSpan { lv_start: left.lv_start, len: merged_len, alive: left.alive }) ?? ()
+            if idx < n {
+                let right: IdSpan = spans[idx]
+                if right.alive == sp.alive && left.lv_start + merged_len == right.lv_start {
+                    spans.set(idx - 1, IdSpan { lv_start: left.lv_start, len: merged_len + right.len, alive: left.alive }) ?? ()
+                    let _ = spans.remove(idx) catch { std.NotFound { .. } => sp }
+                }
+            }
+            return
+        }
+    }
+    // Coalesce with right neighbor.
+    if idx < n {
+        let right: IdSpan = spans[idx]
+        if right.alive == sp.alive && sp.lv_start + sp.len == right.lv_start {
+            spans.set(idx, IdSpan { lv_start: sp.lv_start, len: sp.len + right.len, alive: sp.alive }) ?? ()
+            return
+        }
+    }
+    if idx == n {
+        spans.push(sp)
+    } else {
+        spans.insert(idx, sp) ?? ()
+    }
+}
+
+/// Inserts an alive LV span `[lv_start .. lv_start + len)` at visible scalar offset `pos`,
+/// immediately after the `(pos - 1)`-th alive character and before any tombstones at `pos`
+/// (matching FugueMax `origin_left` placement).
+pub fn IdMap.insert(mut m: IdMap, pos: u32, lv_start: u32, len: u32) {
+    if len == 0 { return }
+    let sp: IdSpan = IdSpan { lv_start, len, alive: true }
+    let n: u64 = m.spans.len()
+    if pos == 0 || n == 0 {
+        insert_span_at_index(mut m.spans, 0, sp)
+        m.alive_len += len
+        return
+    }
+    // Fast path: append right after an alive trailing span.
+    if pos >= m.alive_len && m.spans[n - 1].alive {
+        insert_span_at_index(mut m.spans, n, sp)
+        m.alive_len += len
+        return
+    }
+    let target: u32 = min_u32(pos, m.alive_len)
+    let seen: u32 = 0
+    for i: u64 in 0..n {
+        let cur: IdSpan = m.spans[i]
+        if !cur.alive { continue }
+        if seen + cur.len == target {
+            insert_span_at_index(mut m.spans, i + 1, sp)
+            m.alive_len += len
+            return
+        }
+        if seen + cur.len > target {
+            let off: u32 = target - seen
+            let left: IdSpan = IdSpan { lv_start: cur.lv_start, len: off, alive: true }
+            let right: IdSpan = IdSpan { lv_start: cur.lv_start + off, len: cur.len - off, alive: true }
+            m.spans.set(i, left) ?? ()
+            m.spans.insert(i + 1, right) ?? ()
+            insert_span_at_index(mut m.spans, i + 1, sp)
+            m.alive_len += len
+            return
+        }
+        seen += cur.len
+    }
+    insert_span_at_index(mut m.spans, n, sp)
+    m.alive_len += len
+}
+
+/// Inserts an alive LV span `[lv_start .. lv_start + len)` immediately after `after_lv`
+/// (whether `after_lv` is alive or a tombstone). Returns `false` if `after_lv` is absent.
+pub fn IdMap.insert_after_lv(mut m: IdMap, after_lv: u32, lv_start: u32, len: u32) -> bool {
+    if len == 0 { return true }
+    let sp: IdSpan = IdSpan { lv_start, len, alive: true }
+    let n: u64 = m.spans.len()
+    for i: u64 in 0..n {
+        let cur: IdSpan = m.spans[i]
+        if after_lv >= cur.lv_start && after_lv < cur.lv_start + cur.len {
+            let off: u32 = after_lv - cur.lv_start + 1
+            if off == cur.len {
+                insert_span_at_index(mut m.spans, i + 1, sp)
+            } else {
+                let left: IdSpan = IdSpan { lv_start: cur.lv_start, len: off, alive: cur.alive }
+                let right: IdSpan = IdSpan { lv_start: cur.lv_start + off, len: cur.len - off, alive: cur.alive }
+                m.spans.set(i, left) ?? ()
+                m.spans.insert(i + 1, right) ?? ()
+                insert_span_at_index(mut m.spans, i + 1, sp)
+            }
+            m.alive_len += len
+            return true
+        }
+    }
+    false
+}
+
+/// Marks `len` alive characters starting at visible scalar offset `pos` as dead tombstones.
+pub fn IdMap.delete(mut m: IdMap, pos: u32, len: u32) {
+    if len == 0 || pos >= m.alive_len { return }
+    let del_total: u32 = min_u32(len, m.alive_len - pos)
+    let del_end: u32 = pos + del_total
+    let out: Vec<IdSpan> = Vec.with_capacity<IdSpan>(m.spans.len() + 2)
+    let seen: u32 = 0
+    for i: u64 in 0..m.spans.len() {
+        let cur: IdSpan = m.spans[i]
+        if !cur.alive {
+            push_coalesced_span(mut out, cur)
+            continue
+        }
+        let s0: u32 = seen
+        let s1: u32 = seen + cur.len
+        seen = s1
+        if s1 <= pos || s0 >= del_end {
+            push_coalesced_span(mut out, cur)
+            continue
+        }
+        let k0: u32 = max_u32(s0, pos) - s0
+        let k1: u32 = min_u32(s1, del_end) - s0
+        if k0 > 0 {
+            push_coalesced_span(mut out, IdSpan { lv_start: cur.lv_start, len: k0, alive: true })
+        }
+        push_coalesced_span(mut out, IdSpan { lv_start: cur.lv_start + k0, len: k1 - k0, alive: false })
+        if k1 < cur.len {
+            push_coalesced_span(mut out, IdSpan { lv_start: cur.lv_start + k1, len: cur.len - k1, alive: true })
+        }
+    }
+    m.spans = move out
+    m.alive_len -= del_total
+}
+
+/// Applies visible `MergePatch`es emitted by `Doc.merge_bytes_with_patches` to `m`.
+/// For guaranteed tombstone-exact ordering when concurrent merges touch deleted base items
+/// or remote-deleted inserts, prefer `Doc.merge_bytes_tracked`.
+pub fn IdMap.apply_patches(mut m: IdMap, patches: [MergePatch]) {
+    for i: u64 in 0..patches.len() {
+        let p: MergePatch = patches[i].clone()
+        if p.del_len > 0 {
+            m.delete(p.pos, p.del_len)
+        }
+        if p.ins_len > 0 {
+            if p.after_lv != NONE_U32 && m.insert_after_lv(p.after_lv, p.ins_lv, p.ins_len) {
+                continue
+            }
+            m.insert(p.pos, p.ins_lv, p.ins_len)
+        }
+    }
+}
+
+/// Returns the LV of the `pos`-th alive Unicode scalar, or `.None` if `pos >= len_chars()`.
+pub fn IdMap.lv_at_pos(m: IdMap, pos: u32) -> Option<u32> {
+    if pos >= m.alive_len { return .None }
+    let seen: u32 = 0
+    for i: u64 in 0..m.spans.len() {
+        let cur: IdSpan = m.spans[i]
+        if !cur.alive { continue }
+        if pos < seen + cur.len {
+            return .Some(cur.lv_start + (pos - seen))
+        }
+        seen += cur.len
+    }
+    .None
+}
+
+/// Resolves an item LV (alive or tombstone) and `bias` to its current visible scalar offset.
+pub fn IdMap.lv_to_pos(m: IdMap, lv: u32, bias: AnchorBias) -> Option<u32> {
+    let seen: u32 = 0
+    for i: u64 in 0..m.spans.len() {
+        let cur: IdSpan = m.spans[i]
+        if lv >= cur.lv_start && lv < cur.lv_start + cur.len {
+            if !cur.alive {
+                return .Some(seen)
+            }
+            let off: u32 = lv - cur.lv_start
+            return match bias {
+                .Before => .Some(seen + off),
+                .After => .Some(seen + off + 1),
+            }
+        }
+        if cur.alive {
+            seen += cur.len
+        }
+    }
+    .None
+}
+
+/// Converts a visible scalar offset `pos` into a stable `Anchor`.
+///
+/// - `.Before` binds to the left side of `char[pos]` (or `Anchor.end()` when `pos >= len_chars`).
+/// - `.After` binds to the right side of `char[pos - 1]` (or `Anchor.start()` when `pos == 0`).
+pub fn IdMap.pos_to_anchor(m: IdMap, d: Doc, pos: u32, bias: AnchorBias) -> Anchor {
+    let p: u32 = min_u32(pos, m.alive_len)
+    match bias {
+        .Before => {
+            if p >= m.alive_len { return Anchor.end() }
+            if m.lv_at_pos(p) is .Some(lv) {
+                return Anchor.before(d.lv_to_raw(lv))
+            }
+            Anchor.end()
+        }
+        .After => {
+            if p == 0 { return Anchor.start() }
+            if m.lv_at_pos(p - 1) is .Some(lv) {
+                return Anchor.after(d.lv_to_raw(lv))
+            }
+            Anchor.start()
+        }
+    }
+}
+
+/// Resolves a stable `Anchor` to its current visible scalar offset, or `.None` if the
+/// referenced `RawVersion` is not yet present in `d`/`m`.
+pub fn IdMap.anchor_to_pos(m: IdMap, d: Doc, a: Anchor) -> Option<u32> {
+    let .Some(rv) = a.id else {
+        return match a.bias {
+            .Before => .Some(0),
+            .After => .Some(m.alive_len),
+        }
+    }
+    let .Some(lv) = d.raw_to_lv(rv.agent, rv.seq) else {
+        return .None
+    }
+    m.lv_to_pos(lv, a.bias)
+}
+
+/// Inserts `text` at `pos` on `d` and updates `ids` in lockstep.
+pub fn Doc.insert_tracked(mut d: Doc, mut ids: IdMap, agent: u32, pos: u32, text: str) -> Result<(), Error> {
+    let lv_start: u32 = d.oplog_len()
+    let before: u32 = d.len_chars()
+    d.insert(agent, pos, text)?
+    let added: u32 = d.len_chars() - before
+    if added > 0 {
+        ids.insert(pos, lv_start, added)
+    }
+    .Ok(())
+}
+
+/// Deletes `len` scalars at `pos` on `d` and updates `ids` in lockstep.
+pub fn Doc.delete_tracked(mut d: Doc, mut ids: IdMap, agent: u32, pos: u32, len: u32) -> Result<(), Error> {
+    d.delete(agent, pos, len)?
+    if len > 0 {
+        ids.delete(pos, len)
+    }
+    .Ok(())
+}
+
+/// Splices `del_len` scalars out and `text` in at `pos` on `d`, updating `ids` in lockstep.
+pub fn Doc.splice_tracked(mut d: Doc, mut ids: IdMap, agent: u32, pos: u32, del_len: u32, text: str) -> Result<(), Error> {
+    if del_len > 0 {
+        d.delete_tracked(mut ids, agent, pos, del_len)?
+    }
+    if !text.is_empty() {
+        d.insert_tracked(mut ids, agent, pos, text)?
+    }
+    .Ok(())
+}

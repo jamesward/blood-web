@@ -1,0 +1,58 @@
+/* Site-specific demo styles for the blood-web docs (layered after `web.docs.stylesheet()`). */
+@layer docs {
+
+/* ── Demos ── */
+.demo { display: flex; flex-wrap: wrap; align-items: center; gap: 1.5rem; }
+.demo-cell { display: flex; align-items: center; gap: 0.875rem; }
+.demo-name { font-size: 0.8125rem; color: var(--ink-3); }
+.counter { display: inline-flex; align-items: center; border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden; }
+.counter button { width: 2.25rem; height: 2.25rem; font-size: 1.125rem; line-height: 1; color: var(--ink-2); }
+.counter button:hover { background: var(--raise); color: var(--ink); }
+.counter output { min-width: 3rem; text-align: center; font-variant-numeric: tabular-nums; }
+.demo-tasks > * { width: min(24rem, 100%); }
+.demo-tasks form { display: flex; gap: 0.5rem; }
+.demo-tasks form input { flex: 1; min-width: 0; height: 2.25rem; padding: 0 0.75rem; font: 400 0.9375rem/1 var(--sans); color: var(--ink); background: var(--bg); border: 1px solid var(--line-2); border-radius: 8px; }
+.demo-tasks form input::placeholder { color: var(--ink-3); }
+.demo-tasks form button { height: 2.25rem; padding: 0 0.875rem; font-size: 0.9375rem; font-weight: 550; background: var(--raise); border-radius: 8px; }
+.demo-tasks form button:hover { background: var(--line-2); }
+.demo-tasks ul { list-style: none; margin: 0.5rem 0 0; padding: 0; }
+.demo-tasks li { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.5rem; margin: 0; border-bottom: 1px solid var(--line); }
+.demo-tasks label { display: flex; align-items: center; gap: 0.625rem; min-width: 0; overflow-wrap: anywhere; }
+.demo-tasks label:has(:checked) { color: var(--ink-3); text-decoration: line-through; }
+.demo-tasks input[type="checkbox"] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); }
+.demo-tasks li button { font-size: 0.8125rem; color: var(--ink-3); }
+.demo-tasks li button:hover { color: var(--ink); }
+}
+
+/* ── The shopping list on the Components page ── */
+.demo-kit {
+  --bw-surface-sunken: var(--bg);
+  --bw-surface-raised: var(--raise);
+  --bw-surface-overlay: var(--raise);
+  --bw-surface-selected: color-mix(in oklch, var(--ink) 13%, transparent);
+  --bw-ink: var(--ink);
+  --bw-ink-quiet: var(--ink-2);
+  --bw-ink-faint: var(--ink-3);
+  --bw-accent: var(--accent);
+  --bw-success: var(--good);
+  --bw-border: var(--line);
+  --bw-border-strong: var(--line-2);
+  --bw-radius-md: 8px;
+  font-size: 0.9375rem;
+}
+.demo-kit > [data-bw-island] { width: min(36rem, 100%); }
+.list-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.625rem; }
+.list-bar .bw-combobox { flex: 1; }
+.list-bar .bw-combobox__input { height: 2.25rem; padding: 0 0.75rem; }
+.list-bar .bw-segmented { height: 2.25rem; }
+.list-bar .bw-segmented__item { height: 100%; padding: 0 0.75rem; }
+.demo-kit [data-bw-island] > ul { list-style: none; margin: 0.625rem 0 0; padding: 0; }
+.demo-kit [data-bw-island] > ul > li { display: flex; align-items: center; gap: 0.5rem; min-height: 2.75rem; max-width: none; margin: 0; padding: 0; border-bottom: 1px solid var(--line); }
+.demo-kit li:has(:checked) .bw-inline-edit__trigger { color: var(--ink-3); text-decoration: line-through; }
+.demo-kit input[type="checkbox"] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); }
+.demo-kit .bw-popover__trigger, .demo-kit .bw-dialog__body button { height: 2.25rem; padding: 0 0.75rem; border: 1px solid var(--line-2); border-radius: 8px; }
+.demo-kit .bw-popover__trigger:hover, .demo-kit .bw-dialog__body button:hover { background: var(--bw-surface-selected); }
+.demo-kit .bw-popover { padding: 0.25rem; }
+.demo-kit .bw-popover button { display: block; width: 100%; padding: 0.4375rem 0.625rem; border-radius: 6px; text-align: start; }
+.demo-kit .bw-popover button:hover { background: var(--bw-surface-selected); }
+.demo-kit .bw-dialog__body { display: flex; gap: 0.5rem; }

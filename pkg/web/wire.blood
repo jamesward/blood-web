@@ -77,18 +77,15 @@ pub fn WireOut.str(mut out: WireOut, s: str) {
 pub struct WireIn {
     priv data: Vec<u8>
     priv pos: u64
+    priv zero_items: u64
 }
 
 pub fn WireIn.new(src: [u8]) -> WireIn {
-    let data = Vec.with_capacity<u8>(src.len())
-    for i in 0..src.len() {
-        data.push(src[i])
-    }
-    WireIn { data, pos: 0u64 }
+    WireIn { data: src.to_vec(), pos: 0u64, zero_items: 0u64 }
 }
 
 pub fn WireIn.from_vec(move data: Vec<u8>) -> WireIn {
-    WireIn { data, pos: 0u64 }
+    WireIn { data, pos: 0u64, zero_items: 0u64 }
 }
 
 pub fn WireIn.remaining(src: WireIn) -> u64 {
@@ -150,12 +147,21 @@ pub fn WireIn.f64(mut src: WireIn) -> f64 fails { WireError } {
 pub fn WireIn.bytes(mut src: WireIn) -> Vec<u8> fails { WireError } {
     let n = src.u32()?.to_u64()
     if src.pos + n > src.data.len() { fail .UnexpectedEof }
-    let out = Vec.with_capacity<u8>(n)
-    for i in 0..n {
-        out.push(src.data[src.pos + i])
-    }
+    let out = src.data[src.pos..src.pos + n].to_vec()
     src.pos += n
     out
+}
+
+/// Like `WireIn.bytes` for the last field of a frame: reuses the frame's own buffer
+/// instead of copying, so large host replies are not held twice.
+priv fn wire_last_bytes(move src: WireIn) -> Vec<u8> fails { WireError } {
+    let n = src.u32()?.to_u64()
+    if n > src.remaining() { fail .UnexpectedEof }
+    let WireIn { data, pos, .. } = src
+    let buf = std.bytes.Bytes.from_vec(move data)
+    buf.truncate(pos + n)
+    buf.consume(pos)
+    buf.into_vec()
 }
 
 pub fn WireIn.str(mut src: WireIn) -> str fails { WireError } {
@@ -285,6 +291,19 @@ impl Wire for str {
     fn take(mut src: WireIn) -> Self fails { WireError } { src.str()? }
 }
 
+/// Maximum total zero-byte elements accepted across a single `WireIn` decode
+/// (`Vec<T>`, `std.OrderedMap<K, V>`, `std.BTreeMap<K, V>`, and `std.BTreeSet<T>`), preventing amplification on nested payloads.
+priv const MAX_ZERO_BYTE_ITEMS: u64 = 4096u64
+
+priv fn note_zero_item(mut src: WireIn, before: u64) fails { WireError } {
+    if src.pos == before {
+        src.zero_items += 1u64
+        if src.zero_items > MAX_ZERO_BYTE_ITEMS {
+            fail .BadData
+        }
+    }
+}
+
 impl<T: Wire> Wire for Vec<T> {
     fn schema() -> u64 { wire_mix(wire_hash(FNV_OFFSET, "Vec"), T.schema()) }
     fn put(x: Self, mut out: WireOut) {
@@ -295,9 +314,14 @@ impl<T: Wire> Wire for Vec<T> {
     }
     fn take(mut src: WireIn) -> Self fails { WireError } {
         let n = src.u32()?.to_u64()
-        let out = Vec.with_capacity<T>(if n > 4096u64 { 4096u64 } else { n })
+        let rem = src.remaining()
+        let cap = if n < rem { n } else { rem }
+        let out = Vec.with_capacity<T>(if cap > MAX_ZERO_BYTE_ITEMS { MAX_ZERO_BYTE_ITEMS } else { cap })
         for _i in 0..n {
-            out.push(T.take(mut src)?)
+            let before = src.pos
+            let item = T.take(mut src)?
+            note_zero_item(mut src, before)?
+            out.push(move item)
         }
         out
     }
@@ -337,7 +361,8 @@ impl<A: Wire, B: Wire> Wire for (A, B) {
 
 /// Binary codec for `std.OrderedMap<K, V>` preserving insertion order.
 /// Note: `std.OrderedMap` uses a deterministic unseeded hash; do not feed untrusted
-/// internet keys into it (use `std.SecureMap` instead).
+/// keys into it (prefer `std.BTreeMap` for untrusted wire payloads or `std.SecureMap`
+/// when randomness is available).
 impl<K: Wire + Eq + Hash, V: Wire> Wire for std.OrderedMap<K, V> {
     fn schema() -> u64 {
         wire_mix(wire_mix(wire_hash(FNV_OFFSET, "OrderedMap"), Wire.schema<K>()), Wire.schema<V>())
@@ -351,11 +376,65 @@ impl<K: Wire + Eq + Hash, V: Wire> Wire for std.OrderedMap<K, V> {
     }
     fn take(mut src: WireIn) -> Self fails { WireError } {
         let n = src.u32()?.to_u64()
-        let out = std.OrderedMap.with_capacity<K, V>(if n > 4096u64 { 4096u64 } else { n })
+        let rem = src.remaining()
+        let cap = if n < rem { n } else { rem }
+        let out = std.OrderedMap.with_capacity<K, V>(if cap > MAX_ZERO_BYTE_ITEMS { MAX_ZERO_BYTE_ITEMS } else { cap })
         for _i in 0..n {
+            let before = src.pos
             let k = Wire.take<K>(mut src)?
             let v = Wire.take<V>(mut src)?
+            note_zero_item(mut src, before)?
             out.insert(move k, move v)
+        }
+        out
+    }
+}
+
+/// Binary codec for `std.BTreeMap<K, V>` in sorted key order (safe for untrusted keys, `caps: []`).
+impl<K: Wire + std.Ord, V: Wire> Wire for std.BTreeMap<K, V> {
+    fn schema() -> u64 {
+        wire_mix(wire_mix(wire_hash(FNV_OFFSET, "BTreeMap"), Wire.schema<K>()), Wire.schema<V>())
+    }
+    fn put(x: Self, mut out: WireOut) {
+        out.u32(x.len().to_u32())
+        x.for_each { k, v =>
+            Wire.put<K>(k, mut out)
+            Wire.put<V>(v, mut out)
+        }
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        let n = src.u32()?.to_u64()
+        let out = std.BTreeMap.new<K, V>()
+        for _i in 0..n {
+            let before = src.pos
+            let k = Wire.take<K>(mut src)?
+            let v = Wire.take<V>(mut src)?
+            note_zero_item(mut src, before)?
+            out.insert(move k, move v)
+        }
+        out
+    }
+}
+
+/// Binary codec for `std.BTreeSet<T>` in sorted order (safe for untrusted elements, `caps: []`).
+impl<T: Wire + std.Ord> Wire for std.BTreeSet<T> {
+    fn schema() -> u64 {
+        wire_mix(wire_hash(FNV_OFFSET, "BTreeSet"), Wire.schema<T>())
+    }
+    fn put(x: Self, mut out: WireOut) {
+        out.u32(x.len().to_u32())
+        x.for_each { v =>
+            Wire.put<T>(v, mut out)
+        }
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        let n = src.u32()?.to_u64()
+        let out = std.BTreeSet.new<T>()
+        for _i in 0..n {
+            let before = src.pos
+            let v = Wire.take<T>(mut src)?
+            note_zero_item(mut src, before)?
+            let _ = out.insert(move v)
         }
         out
     }

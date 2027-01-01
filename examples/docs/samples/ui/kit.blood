@@ -1,0 +1,28 @@
+/// Examples for the Components page, one per part of `web.ui`.
+namespace samples.kit
+
+// docs:start combobox
+@derive(Default)
+pub struct State { pub city: web.ui.Combobox }
+
+pub enum Msg { City(web.ui.Combobox.Event) }
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    let .City(ev) = move msg
+    if s.city.step(move ev, cities(), mut c) is .Some(.Select(code)) {
+        c.navigate("/weather/${code}")
+    }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    s.city.draw(mut v, "city", cities(), label: "City") { move ev => .City(ev) }
+}
+
+priv fn cities() -> Vec<web.ui.Combobox.Item> {
+    [
+        web.ui.Combobox.Item { value: "lis", label: "Lisbon", hint: "Portugal" },
+        web.ui.Combobox.Item { value: "nyc", label: "New York", hint: "USA" },
+        web.ui.Combobox.Item { value: "osa", label: "Osaka", hint: "Japan" },
+    ]
+}
+// docs:end combobox

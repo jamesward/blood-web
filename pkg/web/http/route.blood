@@ -1,0 +1,11 @@
+/// Typed `web.Route` extraction from an incoming `http.Request`.
+namespace web.http
+
+/// Parses a typed `web.Route` from `req`'s request path, returning `.None` on invalid UTF-8 or
+/// when no route matches.
+pub fn route<R: web.Route>(req: http.Request) -> Option<R> {
+    let path = std.text.from_utf8_slice(req.path()) catch {
+        std.Malformed { .. } => return .None,
+    }
+    web.Route.parse<R>(path)
+}

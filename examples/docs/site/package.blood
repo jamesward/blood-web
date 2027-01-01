@@ -1,0 +1,18 @@
+/// The blood-web docs: content, diagrams and the builder that writes the static site.
+Package {
+    name: "docs.site"
+    src: "."
+    entry: "docs.site.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "web.build", caps: [.Fs, .Stdio] }
+        Dep { name: "web.docs" }
+        Dep { name: "web.docs.search" }
+        Dep { name: "demo.app" }
+        Dep { name: "demo.slots" }
+        Dep { name: "demo.tasks" }
+        Dep { name: "demo.kit" }
+        Dep { name: "web.ui" }
+    ]
+}

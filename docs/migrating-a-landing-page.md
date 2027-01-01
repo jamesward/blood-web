@@ -1,6 +1,6 @@
 # Migrating a Landing Page to `blood-web`
 
-This guide covers moving a static or mostly-static site onto `pkg/web` + `pkg/web/build` (`v4`, Blood `0.0.28`) with zero Node, npm, or Vite in the build. See `examples/landing/main.blood` for a complete runnable site covering all three tiers.
+This guide covers moving a static or mostly-static site onto `pkg/web` + `pkg/web/build` (`v4`, Blood `0.0.30`) with zero Node, npm, or Vite in the build. See `examples/landing/main.blood` for a complete runnable site covering all three tiers.
 
 ## 1. Which tier does each page need?
 
@@ -9,8 +9,8 @@ When you register a page with `Site.add_page`, `web.render_page` records its run
 | Tier | Triggered by | Shipped to browser | Typical pages |
 | --- | --- | --- | --- |
 | **0 (static)** | Plain HTML/SVG, `<details>`, `<dialog>`, `popover`, View Transitions | **0 B framework JS, 0 B WASM** (no `<script>` tag) | `/privacy`, `/404.html`, docs, changelogs |
-| **1 (tap)** | `v.tap(.Tab / .Copy / .Toggle / .DocAttr)` | `blood-tap.<hash>.js` (~0.5 KiB br), **0 B WASM** | Landing pages with OS tabs, copy buttons, theme toggles |
-| **2 (island)** | `v.mount(app, src: ..., ...)` | `blood-boot.<hash>.js` + content-hashed lazy `blood-motion.<hash>.js` / `blood-net.<hash>.js` + `.wasm` | Interactive demos, calculators, playgrounds, full SPAs |
+| **1 (tap)** | `v.tap(.Tab / .Copy / .Toggle / .DocAttr)` | `blood-tap.<hash>.js` (~0.9 KiB br), **0 B WASM** | Landing pages with OS tabs, copy buttons, theme toggles |
+| **2 (island)** | `v.mount(app, src: ..., ...)` | `blood-boot.<hash>.js` + content-hashed lazy `blood-motion.<hash>.js` / `blood-net.<hash>.js` / `blood-host.<hash>.js` + `.wasm` | Interactive demos, calculators, playgrounds, full SPAs |
 
 If every page in a `Site` is Tier 0, `web.build` emits no framework JS at all. If you pass pre-rendered HTML to `Site.add_html`, you can pass `tier: .Some(.Static | .Tap | .Island)` to record the tier explicitly without scanning attributes.
 
@@ -25,7 +25,7 @@ priv fn run_build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
     site.origin = "https://example.com"
     site.public_dir = "public"            // copied recursively (fonts, icons, og.png, images)
     site.tap_file = "js/blood-tap.min.js"
-    site.runtime_file = "js/blood-boot.min.js"
+    site.runtime_file = "js/blood-boot-prod.min.js" // default; use blood-boot.min.js for HMR/trace
     site.header("/fonts/*", "Cache-Control", "public, max-age=31536000, immutable")
 
     // BLAKE3 content-hashed -> /assets/styles.<12hex>.css
@@ -91,7 +91,7 @@ URLs in `canonical`, `styles`, `preload_fonts`, `icons`, and `social.image` reje
 ### What `site.build()` emits
 
 - `index.html`, `<route>/index.html`, and `404.html` (pages with `head.noindex = true` or `in_sitemap: false` are omitted from `sitemap.xml`)
-- `assets/<name>.<blake3-12>.<ext>` (immutable cache-busted assets, including `blood-tap`, `blood-boot`, and rewritten lazy `blood-motion` / `blood-net` chunks)
+- `assets/<name>.<blake3-12>.<ext>` (immutable cache-busted assets, including `blood-tap`, `blood-boot`, and rewritten lazy `blood-motion` / `blood-net` / `blood-host` chunks)
 - `sitemap.xml` (when `origin` is set) and `robots.txt`
 - `_headers` (default security, immutable `/assets/*`, and `/*.wasm` rules merged with `site.header(...)`; CR/LF and invalid field names are rejected before writing)
 - `build-manifest.json` and `Report` with honest raw + gzip byte counts split into `runtime_js`, `lazy_js`, `user_js` (from `add_asset*`, `add_raw*`, and `public_dir`), and `wasm`

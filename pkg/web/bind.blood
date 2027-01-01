@@ -38,14 +38,19 @@ priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
     true
 }
 
+@derive(Copy, Eq)
+priv enum WriteMode { Live, Snap }
+@derive(Copy, Eq)
+priv enum FadePolicy { Deny, Allow }
+priv fn write_mode(snap: bool) -> WriteMode { if snap { .Snap } else { .Live } }
 /// Evaluates the reduced-motion `Lane` policy for one cell binding.
 /// Matches `motion_ops.blood`: `.Essential` always emits, `.Fade` emits only
-/// for opacity, and `.Geometry` suppresses live motion writes unless `snap` is set.
-priv fn lane_allows(reduced: bool, lane: Lane, allow_fade: bool, snap: bool) -> bool {
-    if !reduced || snap { return true }
+/// for opacity, and `.Geometry` suppresses live motion writes unless `mode` is `.Snap`.
+priv fn lane_allows(reduced: bool, lane: Lane, fade: FadePolicy, mode: WriteMode) -> bool {
+    if !reduced || (mode is .Snap) { return true }
     match lane {
         .Essential => true,
-        .Fade => allow_fade,
+        .Fade => fade is .Allow,
         .Geometry => false,
     }
 }
@@ -355,8 +360,9 @@ priv fn cell_table_rebuild(mut t: CellTable, tree: Tree) -> bool {
     queued
 }
 
-priv fn cell_table_set_num(mut t: CellTable, id: u64, value: f32, snap: bool, reduced: bool) {
+priv fn cell_table_set_num(mut t: CellTable, id: u64, value: f32, mode: WriteMode, reduced: bool) {
     if id == 0u64 { return }
+    let snap = mode is .Snap
     let v = sanitize_f32(value)
     if t.num_idx.lookup(id) is .Some(i) {
         let same_val = t.nums[i].has_val && t.nums[i].val == v
@@ -384,8 +390,9 @@ priv fn cell_table_get_num(t: CellTable, id: u64) -> Option<f32> {
     .Some(t.nums[i].val)
 }
 
-priv fn cell_table_set_text(mut t: CellTable, id: u64, value: str, snap: bool, reduced: bool) {
+priv fn cell_table_set_text(mut t: CellTable, id: u64, value: str, mode: WriteMode, reduced: bool) {
     if id == 0u64 { return }
+    let snap = mode is .Snap
     if t.text_idx.lookup(id) is .Some(i) {
         let same_val = t.texts[i].has_val && t.texts[i].val == value
         let same_snap = !reduced || t.texts[i].snap == snap
@@ -465,7 +472,7 @@ priv fn emit_cell_transform(t: CellTable, dom_id: u32, reduced: bool, mut ops: O
         if b.target is .Prop(p) {
             if t.num_idx.lookup(b.cell_id) is .Some(si) {
                 let slot = t.nums[si]
-                if slot.has_val && lane_allows(reduced, b.lane, false, slot.snap) {
+                if slot.has_val && lane_allows(reduced, b.lane, .Deny, write_mode(slot.snap)) {
                     push_transform_term(mut ops.strs, p, slot.val, mut has_tf)
                 }
             }
@@ -505,7 +512,7 @@ priv fn cell_table_flush(mut t: CellTable, reduced: bool, mut ops: OpBuffer) {
             let b = t.bindings[cur.to_u64()]
             if b.target is .Prop(p) {
                 if is_transform_prop(p) {
-                    if lane_allows(reduced, b.lane, false, snap) {
+                    if lane_allows(reduced, b.lane, .Deny, write_mode(snap)) {
                         let dk = b.dom_id.to_u64()
                         if !t.tf_seen.contains(dk) {
                             let _ = t.tf_seen.put(dk, 1u64)
@@ -513,8 +520,8 @@ priv fn cell_table_flush(mut t: CellTable, reduced: bool, mut ops: OpBuffer) {
                         }
                     }
                 } else {
-                    let allow_fade = p is .Opacity
-                    if lane_allows(reduced, b.lane, allow_fade, snap) {
+                    let fade: FadePolicy = if p is .Opacity { .Allow } else { .Deny }
+                    if lane_allows(reduced, b.lane, fade, write_mode(snap)) {
                         emit_scalar_prop(mut ops, b.dom_id, p, val)
                     }
                 }
@@ -539,7 +546,7 @@ priv fn cell_table_flush(mut t: CellTable, reduced: bool, mut ops: OpBuffer) {
         let cur = hu.to_u32()
         while cur != NO_BIND {
             let b = t.bindings[cur.to_u64()]
-            if b.target is .Path && lane_allows(reduced, b.lane, false, mode == PATH_MODE_RESTORE) {
+            if b.target is .Path && lane_allows(reduced, b.lane, .Deny, write_mode(mode == PATH_MODE_RESTORE)) {
                 emit_set_path(mut ops, b.dom_id, mode, t.paths[si].data.view_of())
             }
             cur = b.next
@@ -556,7 +563,7 @@ priv fn cell_table_flush(mut t: CellTable, reduced: bool, mut ops: OpBuffer) {
         let cur = hu.to_u32()
         while cur != NO_BIND {
             let b = t.bindings[cur.to_u64()]
-            if lane_allows(reduced, b.lane, false, snap) {
+            if lane_allows(reduced, b.lane, .Deny, write_mode(snap)) {
                 match b.target {
                     .Text => ops.set_text(b.dom_id, t.texts[si].val),
                     .Attr(name) => {
@@ -643,9 +650,8 @@ priv fn view_add_text_cell(mut c: ViewCore, cell_id: u64, initial: str, lane: La
         return
     }
     if ViewCore.is_route(c) { return }
-    ViewCore.push_text(mut c, initial)
-    if cell_id == 0u64 || c.tree.nodes.is_empty() { return }
-    let node_idx = (c.tree.nodes.len() - 1u64).to_u32()
+    if cell_id == 0u64 { ViewCore.push_text(mut c, initial); return }
+    let node_idx = ViewCore.push_bound_text(mut c, initial)
     store_cells_push_bind(mut c.store, cell_id, node_idx, .Text, lane)
 }
 
@@ -690,13 +696,13 @@ pub fn Frame.reduced_motion(f: Frame) -> bool { f.reduced }
 /// Writes a live scalar value to `cell`, obeying each binding's `Lane` under reduced motion.
 /// Unchanged values are skipped in `O(1)`.
 pub fn Frame.set(mut f: Frame, cell: Cell, value: f32) {
-    cell_table_set_num(mut f.table, cell.raw, value, false, f.reduced)
+    cell_table_set_num(mut f.table, cell.raw, value, .Live, f.reduced)
 }
 
 /// Writes a settled/final scalar value to `cell`, emitting even for `.Geometry` bindings
 /// when `prefers-reduced-motion` is active.
 pub fn Frame.snap(mut f: Frame, cell: Cell, value: f32) {
-    cell_table_set_num(mut f.table, cell.raw, value, true, f.reduced)
+    cell_table_set_num(mut f.table, cell.raw, value, .Snap, f.reduced)
 }
 
 /// Reads the most recent value written to `cell` (including writes earlier in this frame).
@@ -719,12 +725,12 @@ pub fn Frame.path(mut f: Frame, cell: PathCell, write: (mut PathWriter) -> ()) {
 /// Writes a text or attribute string to `cell`, obeying each binding's `Lane` under reduced motion.
 /// Unchanged strings are skipped in `O(1)`.
 pub fn Frame.set_text(mut f: Frame, cell: TextCell, value: str) {
-    cell_table_set_text(mut f.table, cell.raw, value, false, f.reduced)
+    cell_table_set_text(mut f.table, cell.raw, value, .Live, f.reduced)
 }
 
 /// Writes a settled/final text or attribute string to `cell`, bypassing reduced-motion suppression.
 pub fn Frame.snap_text(mut f: Frame, cell: TextCell, value: str) {
-    cell_table_set_text(mut f.table, cell.raw, value, true, f.reduced)
+    cell_table_set_text(mut f.table, cell.raw, value, .Snap, f.reduced)
 }
 
 /// Requests one full structural `draw()` commit after this frame finishes

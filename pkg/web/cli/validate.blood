@@ -1,0 +1,392 @@
+/// Input validation, naming, path helpers, and worker shim rendering for `web.cli`.
+namespace web.cli
+
+/// User-facing CLI error with a plain message.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+/// Returns `true` when `s` contains no ASCII control bytes (including NUL and DEL).
+priv fn has_no_control_bytes(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Returns `true` when `p` is a non-empty path without control bytes or a leading `-`
+/// (preventing flag injection when passed to child processes).
+pub fn is_safe_path(p: str) -> bool {
+    if p.is_empty() || p.starts_with("-") { return false }
+    has_no_control_bytes(p)
+}
+
+/// Returns `true` when `p` is a safe destination directory for `blood-web new`:
+/// non-empty, no control bytes, no leading `-`, no backslashes, not `.` or `/`,
+/// and no `..` path segments.
+pub fn is_safe_new_dir(p: str) -> bool {
+    if !is_safe_path(p) || p.contains("\\") { return false }
+    let trimmed = trim_trailing_slashes(p)
+    if trimmed.is_empty() || trimmed == "." || trimmed == "/" { return false }
+    let parts = trimmed.split("/")
+    let has_name = false
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg == ".." { return false }
+        if !seg.is_empty() && seg != "." { has_name = true }
+    }
+    has_name
+}
+
+/// Returns `true` when `s` is a safe single-segment artifact stem (`[A-Za-z0-9][A-Za-z0-9._-]*`,
+/// no `..`, at most 128 bytes).
+pub fn is_safe_artifact_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 || s.contains("..") { return false }
+    let b0 = s.byte(0u64)
+    let ok0 = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || (b0 >= '0' && b0 <= '9')
+    if !ok0 { return false }
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates a path argument (such as `--root`, `--out`, `--blood`, or `--db`).
+pub fn validate_path_arg(flag: str, value: str) fails { Error } {
+    if !is_safe_path(value) {
+        fail Error { message: "invalid ${flag} path '${value}'" }
+    }
+}
+
+/// Validates a dotted Blood package name using `web.build.is_valid_ident_path`.
+pub fn validate_pkg_name(name: str) fails { Error } {
+    if !web.build.is_valid_ident_path(name) {
+        fail Error { message: "invalid package name '${name}'" }
+    }
+}
+
+/// Validates a qualified Blood entry function path (must contain at least one `.`).
+pub fn validate_entry_path(entry: str) fails { Error } {
+    if !entry.contains(".") || !web.build.is_valid_ident_path(entry) {
+        fail Error { message: "invalid entry path '${entry}' (expected <package>.<fn>)" }
+    }
+}
+
+/// Converts a package name to a kebab-case artifact stem (e.g. `todo.ui` -> `todo-ui`,
+/// `slots_counter` -> `slots-counter`).
+pub fn artifact_stem(pkg: str) -> str {
+    pkg.replace(".", "-").replace("_", "-")
+}
+
+/// Converts a qualified entry path to an artifact stem by stripping a trailing `.main`,
+/// `.bw_call`, or `.bw_worker_call` segment (e.g. `todo.server.main` -> `todo-server`).
+pub fn entry_stem(entry: str) -> str {
+    let base = if entry.ends_with(".main") && entry.len() > 5u64 {
+        entry[0u64..(entry.len() - 5u64)].clone()
+    } else if entry.ends_with(".bw_call") && entry.len() > 8u64 {
+        entry[0u64..(entry.len() - 8u64)].clone()
+    } else if entry.ends_with(".bw_worker_call") && entry.len() > 15u64 {
+        entry[0u64..(entry.len() - 15u64)].clone()
+    } else {
+        entry.clone()
+    }
+    artifact_stem(base)
+}
+
+/// Returns the generated entry package namespace for `pkg` (e.g. `todo.ui` -> `bw_entry.todo_ui`).
+pub fn generated_entry_ns(pkg: str) -> str fails { Error } {
+    validate_pkg_name(pkg)?
+    let leaf = pkg.replace(".", "_")
+    let ns = "bw_entry.${leaf}"
+    if !web.build.is_valid_ident_path(ns) {
+        fail Error { message: "cannot derive entry namespace for package '${pkg}'" }
+    }
+    ns
+}
+
+/// Returns `true` when `name` collides with Blood stdlib, blood-web, or starter package names.
+priv fn is_reserved_pkg_name(name: str) -> bool {
+    name == "web"
+        || name == "std"
+        || name == "core"
+        || name == "site"
+        || name == "sync"
+        || name == "crdt"
+        || name == "http"
+        || name == "cli"
+        || name == "sql"
+        || name == "bw_entry"
+        || name == "json"
+        || name == "tls"
+        || name == "watch"
+        || name == "walk"
+        || name == "schedule"
+        || name == "bsqlite"
+}
+
+/// Derives a valid single-segment Blood package identifier from a directory path,
+/// prefixing keywords, non-identifiers, and reserved/colliding package names with `app_`.
+pub fn pkg_name_from_dir(dir: str) -> str {
+    let trimmed = trim_trailing_slashes(dir)
+    let leaf = last_segment(trimmed)
+    let buf: Vec<u8> = []
+    for i in 0u64..leaf.len() {
+        let b = leaf.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push(b + 32u8)
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' {
+            buf.push(b)
+        } else if b == '-' || b == '.' {
+            buf.push('_')
+        }
+    }
+    let raw = std.text.from_utf8_lossy(buf.view_of())
+    if raw.is_empty() { return "app" }
+    if !is_reserved_pkg_name(raw) && web.build.is_valid_ident(raw) { return raw }
+    let prefixed = "app_${raw}"
+    if web.build.is_valid_ident(prefixed) { prefixed } else { "app" }
+}
+
+/// Returns `true` when `p` is an absolute POSIX or Windows path.
+pub fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\\\") { return true }
+    if p.len() >= 3u64 {
+        let b0 = p.byte(0u64)
+        let alpha = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+        let b2 = p.byte(2u64)
+        if alpha && p.byte(1u64) == ':' && (b2 == '/' || b2 == '\\') { return true }
+    }
+    false
+}
+
+/// Strips trailing `/` bytes while preserving a single leading `/`.
+pub fn trim_trailing_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    p[0u64..end].clone()
+}
+
+/// Returns the final `/`-separated segment of `p`.
+pub fn last_segment(p: str) -> str {
+    let parts = p.split("/")
+    let i = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !parts[i].is_empty() { return parts[i].clone() }
+    }
+    ""
+}
+
+/// Joins `base` and `child` using the host path flavor.
+pub fn join_path(base: str, child: str) -> str {
+    if base.is_empty() || base == "." { return child.clone() }
+    if child.is_empty() || child == "." { return base.clone() }
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+/// Resolves `p` under `root` unless `p` is already absolute.
+pub fn resolve_under(root: str, p: str) -> str {
+    if p.is_empty() || is_abs_path(p) || root.is_empty() || root == "." {
+        return p.clone()
+    }
+    join_path(root, p)
+}
+
+/// Resolves `--blood` against the caller's `cwd` when it contains a path separator (`/` or `\`),
+/// leaving bare executable names (such as `blood`) untouched for `PATH` lookup.
+pub fn resolve_blood_bin(blood: str, cwd: str) -> str {
+    if !blood.contains("/") && !blood.contains("\\") {
+        return blood.clone()
+    }
+    let flavor = std.path.host_flavor()
+    if is_abs_path(blood) {
+        return std.path.normalize_in(flavor, blood)
+    }
+    std.path.normalize_in(flavor, join_path(cwd, blood))
+}
+
+priv fn clean_norm(flavor: std.path.PathFlavor, p: str) -> str {
+    trim_trailing_slashes(std.path.normalize_in(flavor, p))
+}
+
+/// Resolves `path` for safety comparisons: expands symlinks on the deepest existing ancestor via
+/// `std.sys.Fs.resolve` and lexically folds `.`, `..`, and trailing slashes.
+pub fn resolve_path_for_check(path: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let direct: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(path)? }
+    if direct is .Ok(r) {
+        return clean_norm(flavor, r)
+    }
+    let norm = clean_norm(flavor, path)
+    let norm_res: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(norm)? }
+    if norm_res is .Ok(r) {
+        return clean_norm(flavor, r)
+    }
+    let cur = norm.clone()
+    let tail: Vec<str> = []
+    loop {
+        let name = std.path.file_name_in(flavor, cur) ?? ""
+        let parent = std.path.parent_in(flavor, cur) ?? ""
+        if name.is_empty() || parent.is_empty() || parent == cur { break }
+        tail.push(name)
+        cur = parent
+        let anc: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(cur)? }
+        if anc is .Ok(r) {
+            cur = r
+            break
+        }
+    }
+    let i = tail.len()
+    while i > 0u64 {
+        i -= 1u64
+        cur = std.path.join_in(flavor, cur, tail[i])
+    }
+    clean_norm(flavor, cur)
+}
+
+/// Validates `--out` so build artifacts cannot be written directly into the project root or `.git`.
+pub fn validate_out_dir(abs_root: str, out_dir: str, out_disp: str) -> str
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let flavor = std.path.host_flavor()
+    let root = resolve_path_for_check(abs_root)
+    let target = resolve_path_for_check(out_dir)
+    if target == root {
+        fail Error {
+            message: "refusing --out '${out_disp}': resolves to project root '${target}'",
+        }
+    }
+    let git_dir = resolve_path_for_check(join_path(root, ".git"))
+    if target == git_dir || std.path.is_under_in(flavor, target, git_dir) {
+        fail Error {
+            message: "refusing --out '${out_disp}': resolves inside .git ('${target}')",
+        }
+    }
+    target
+}
+
+/// Validates and resolves `--site-out` (which site builders commonly wipe with `site.clean = true`).
+///
+/// Refuses paths that:
+/// - equal or are an ancestor of `abs_root`, caller `abs_cwd`, or `abs_out`;
+/// - equal or lie inside `<abs_root>/.git`;
+/// - equal, contain, or lie inside any discovered package directory (exempting a root package at
+///   `.` from the "inside" check so `<root>/target/dist` remains allowed);
+/// - already exist as a directory containing `.git`, `workspace.blood`, or `package.blood`.
+pub fn validate_site_out(
+    site_out_disp: str,
+    abs_root: str,
+    abs_cwd: str,
+    abs_out: str,
+    pkg_rel_dirs: [str],
+) -> str
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let flavor = std.path.host_flavor()
+    let root = resolve_path_for_check(abs_root)
+    let cwd = resolve_path_for_check(abs_cwd)
+    let out = resolve_path_for_check(abs_out)
+    let raw = if is_abs_path(site_out_disp) {
+        site_out_disp.clone()
+    } else {
+        join_path(root, site_out_disp)
+    }
+    let target = resolve_path_for_check(raw)
+
+    if target == root || std.path.is_under_in(flavor, root, target) {
+        fail Error {
+            message: "refusing --site-out '${site_out_disp}': resolves to '${target}', which is the project root or an ancestor of it",
+        }
+    }
+    if target == cwd || std.path.is_under_in(flavor, cwd, target) {
+        fail Error {
+            message: "refusing --site-out '${site_out_disp}': resolves to '${target}', which is the current working directory or an ancestor of it",
+        }
+    }
+    if target == out || std.path.is_under_in(flavor, out, target) {
+        fail Error {
+            message: "refusing --site-out '${site_out_disp}': resolves to '${target}', which is the --out directory or an ancestor of it",
+        }
+    }
+
+    let git_dir = resolve_path_for_check(join_path(root, ".git"))
+    if target == git_dir || std.path.is_under_in(flavor, target, git_dir) {
+        fail Error {
+            message: "refusing --site-out '${site_out_disp}': resolves to '${target}', which is inside .git",
+        }
+    }
+
+    for i in 0u64..pkg_rel_dirs.len() {
+        let rel = pkg_rel_dirs[i]
+        let pkg_dir = resolve_path_for_check(resolve_under(root, rel))
+        if target == pkg_dir {
+            fail Error {
+                message: "refusing --site-out '${site_out_disp}': resolves to package directory '${rel}' ('${target}')",
+            }
+        }
+        if std.path.is_under_in(flavor, pkg_dir, target) {
+            fail Error {
+                message: "refusing --site-out '${site_out_disp}': '${target}' contains package directory '${rel}'",
+            }
+        }
+        if pkg_dir != root && std.path.is_under_in(flavor, target, pkg_dir) {
+            fail Error {
+                message: "refusing --site-out '${site_out_disp}': '${target}' is inside package directory '${rel}'",
+            }
+        }
+    }
+
+    if std.sys.Fs.exists(target)? {
+        let st = std.sys.Fs.stat(target)?
+        if st.kind is .Dir {
+            let markers: [str; 3] = [".git", "workspace.blood", "package.blood"]
+            for i in 0u64..3u64 {
+                let m = markers[i]
+                if std.sys.Fs.exists(join_path(target, m))? {
+                    fail Error {
+                        message: "refusing --site-out '${site_out_disp}': '${target}' already contains '${m}'",
+                    }
+                }
+            }
+        }
+    }
+
+    target
+}
+
+/// Formats a byte count with ASCII thousands separators (e.g. `17975` -> `"17,975 B"`).
+pub fn format_bytes(n: u64) -> str {
+    let digits = "${n}"
+    let len = digits.len()
+    if len <= 3u64 { return "${digits} B" }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len + len / 3u64 + 2u64)
+    for i in 0u64..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push(',')
+        }
+        out.push(digits.byte(i))
+    }
+    out.push_str(" B")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Renders the 4-line Cloudflare / Fetch API `worker.js` shim for `<wasm_stem>.wasm`.
+pub fn render_worker_js(wasm_stem: str) -> str fails { Error } {
+    if !is_safe_artifact_name(wasm_stem) {
+        fail Error { message: "invalid worker artifact name '${wasm_stem}'" }
+    }
+    "import { createWorker } from \"./blood-worker.min.js\"\nimport wasm from \"./${wasm_stem}.wasm\"\n\nexport default createWorker(wasm)\n"
+}

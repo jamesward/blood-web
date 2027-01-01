@@ -1,0 +1,519 @@
+/// Run-length-encoded causal graph mapping dense local versions (`LV = u32`)
+/// to globally unique `(agent_name, seq)` pairs and causal parents.
+namespace crdt
+
+/// One run-length-encoded causal graph entry covering `[span_start .. span_start + span_len)`.
+///
+/// Parent storage uses an inline fast path:
+/// - `parents_len == 0`: root (`[]`)
+/// - `parents_len == 1`: single parent stored directly in `parents_idx`
+/// - `parents_len in 2..=254`: slice in `parents_pool[parents_idx .. parents_idx + parents_len]`
+/// - `parents_len == 255`: overflow escape; `parents_pool[parents_idx]` stores the actual count
+@derive(Copy, Eq, Show)
+pub struct CgEntry {
+    pub span_start: u32
+    pub span_len: u32
+    pub agent: u32
+    pub seq: u32
+    pub parents_idx: u32
+    pub parents_len: u8
+}
+
+/// Sorted mapping span from an agent's sequence range `[seq_start .. seq_start + len)`
+/// to local versions `[lv_start .. lv_start + len)`.
+@derive(Copy, Eq, Show)
+pub struct AgentSpan {
+    pub seq_start: u32
+    pub lv_start: u32
+    pub len: u32
+}
+
+/// Run-length-encoded causal DAG and agent registry.
+pub struct CausalGraph {
+    pub agent_names: Vec<str>
+    pub agent_map: Map<str, u32>
+    pub agent_seqs: Vec<u32>
+    pub agent_entries: Vec<Vec<AgentSpan>>
+    pub entries: Vec<CgEntry>
+    pub parents_pool: Vec<u32>
+    pub next_lv: u32
+}
+
+/// Creates an empty `CausalGraph`.
+pub fn CausalGraph.new() -> CausalGraph {
+    CausalGraph {
+        agent_names: Vec.new<str>(),
+        agent_map: Map.new<str, u32>(),
+        agent_seqs: Vec.new<u32>(),
+        agent_entries: Vec.new<Vec<AgentSpan>>(),
+        entries: Vec.new<CgEntry>(),
+        parents_pool: Vec.new<u32>(),
+        next_lv: 0,
+    }
+}
+
+
+/// Returns the number of registered agents.
+@inline
+pub fn CausalGraph.agent_count(cg: CausalGraph) -> u64 {
+    cg.agent_names.len()
+}
+
+/// Returns the name of `agent_id`.
+@inline
+pub fn CausalGraph.agent_name(cg: CausalGraph, agent_id: u32) -> str {
+    cg.agent_names[agent_id.to_u64()].clone()
+}
+
+/// Looks up an existing agent by name without inserting it.
+@inline
+pub fn CausalGraph.find_agent(cg: CausalGraph, name: str) -> Option<u32> {
+    cg.agent_map.lookup(name)
+}
+
+/// Looks up or registers an agent by name, returning its dense local `AgentId`.
+pub fn CausalGraph.get_or_create_agent(mut cg: CausalGraph, name: str) -> u32 {
+    if cg.agent_map.lookup(name) is .Some(id) {
+        return id
+    }
+    let id: u32 = cg.agent_names.len().to_u32()
+    cg.agent_names.push(name.clone())
+    cg.agent_map.insert(name.clone(), id)
+    cg.agent_seqs.push(0)
+    cg.agent_entries.push(Vec.new<AgentSpan>())
+    id
+}
+
+/// Returns the total number of single-character local versions recorded.
+@inline
+pub fn CausalGraph.len(cg: CausalGraph) -> u32 {
+    cg.next_lv
+}
+
+/// Returns the number of coalesced `CgEntry` runs.
+@inline
+pub fn CausalGraph.entry_count(cg: CausalGraph) -> u64 {
+    cg.entries.len()
+}
+
+/// Finds the index into `cg.entries` containing `lv` (`lv < cg.next_lv`).
+@inline
+pub fn CausalGraph.entry_index_of(cg: CausalGraph, lv: u32) -> u64 {
+    let n: u64 = cg.entries.len()
+    let es: [CgEntry] = cg.entries.view_of()
+    let last: CgEntry = es[n - 1]
+    if lv >= last.span_start {
+        return n - 1
+    }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let e: CgEntry = es[mid]
+        if lv < e.span_start {
+            hi = mid
+        } else if lv >= e.span_start + e.span_len {
+            lo = mid + 1
+        } else {
+            return mid
+        }
+    }
+    lo
+}
+
+/// Maps a local version `lv` to its `(agent, seq)` raw version.
+@inline
+pub fn CausalGraph.lv_to_raw(cg: CausalGraph, lv: u32) -> RawVersion {
+    let e: CgEntry = cg.entries[cg.entry_index_of(lv)]
+    RawVersion {
+        agent: e.agent,
+        seq: e.seq + (lv - e.span_start),
+    }
+}
+
+/// Maps `(agent, seq)` to its local version if present.
+pub fn CausalGraph.raw_to_lv(cg: CausalGraph, agent: u32, seq: u32) -> Option<u32> {
+    if agent.to_u64() >= cg.agent_entries.len() {
+        return .None
+    }
+    let spans: [AgentSpan] = cg.agent_entries[agent.to_u64()].view_of()
+    let n: u64 = spans.len()
+    if n == 0 { return .None }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let s: AgentSpan = spans[mid]
+        if seq < s.seq_start {
+            hi = mid
+        } else if seq >= s.seq_start + s.len {
+            lo = mid + 1
+        } else {
+            return .Some(s.lv_start + (seq - s.seq_start))
+        }
+    }
+    .None
+}
+
+/// Returns the first `AgentSpan` for `agent` whose end is `> seq`, or `len`.
+pub fn CausalGraph.agent_span_lower_bound(cg: CausalGraph, agent: u32, seq: u32) -> u64 {
+    let spans: [AgentSpan] = cg.agent_entries[agent.to_u64()].view_of()
+    let lo: u64 = 0
+    let hi: u64 = spans.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let s: AgentSpan = spans[mid]
+        if s.seq_start + s.len <= seq {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Returns the number of explicit parents stored in `entry`.
+@inline
+pub fn entry_parent_count(cg: CausalGraph, e: CgEntry) -> u64 {
+    if e.parents_len < 255 {
+        return e.parents_len.to_u64()
+    }
+    cg.parents_pool[e.parents_idx.to_u64()].to_u64()
+}
+
+/// Returns the `i`-th explicit parent of `entry` (`i < entry_parent_count(cg, e)`).
+@inline
+pub fn entry_parent_at(cg: CausalGraph, e: CgEntry, i: u64) -> u32 {
+    if e.parents_len == 1 {
+        return e.parents_idx
+    }
+    if e.parents_len < 255 {
+        return cg.parents_pool[e.parents_idx.to_u64() + i]
+    }
+    cg.parents_pool[e.parents_idx.to_u64() + 1 + i]
+}
+
+/// Writes the causal parents of `lv` (sorted ascending) into `out` (clearing `out` first).
+pub fn CausalGraph.parents_of_into(cg: CausalGraph, lv: u32, mut out: Vec<u32>) {
+    out.clear()
+    let e: CgEntry = cg.entries[cg.entry_index_of(lv)]
+    if lv > e.span_start {
+        out.push(lv - 1)
+        return
+    }
+    let pc: u64 = entry_parent_count(cg, e)
+    for i: u64 in 0..pc {
+        out.push(entry_parent_at(cg, e, i))
+    }
+}
+
+/// Returns `true` if `lv`'s parents equal the sorted frontier `f`.
+@inline
+pub fn CausalGraph.lv_parents_eq(cg: CausalGraph, lv: u32, f: [u32]) -> bool {
+    let e: CgEntry = cg.entries[cg.entry_index_of(lv)]
+    if lv > e.span_start {
+        return f.len() == 1 && f[0] == lv - 1
+    }
+    let pc: u64 = entry_parent_count(cg, e)
+    if pc != f.len() { return false }
+    for i: u64 in 0..pc {
+        if entry_parent_at(cg, e, i) != f[i] { return false }
+    }
+    true
+}
+
+/// Compares two sorted frontiers for exact equality.
+@inline
+pub fn frontier_eq(a: [u32], b: [u32]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() { return false }
+    for i: u64 in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Checks whether a sorted slice contains `x`.
+@inline
+pub fn sorted_contains_u32(xs: [u32], x: u32) -> bool {
+    let n: u64 = xs.len()
+    if n <= 4 {
+        for i: u64 in 0..n {
+            if xs[i] == x { return true }
+        }
+        return false
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let v: u32 = xs[mid]
+        if v < x {
+            lo = mid + 1
+        } else if v > x {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Advances a sorted frontier `f` by applying a fresh event ending at `lv_end` whose
+/// start parents are `parents` (removing any frontier entries listed in `parents`).
+pub fn advance_frontier(mut f: Vec<u32>, lv_end: u32, parents: [u32]) {
+    let fl: u64 = f.len()
+    let pl: u64 = parents.len()
+    if fl == 1 && pl == 1 && f[0] == parents[0] {
+        f.set(0, lv_end) ?? ()
+        return
+    }
+    if fl == 0 && pl == 0 {
+        f.push(lv_end)
+        return
+    }
+    let kept: Vec<u32> = Vec.with_capacity<u32>(fl + 1)
+    let inserted: bool = false
+    for i: u64 in 0..fl {
+        let v: u32 = f[i]
+        if v == lv_end {
+            if !inserted {
+                kept.push(lv_end)
+                inserted = true
+            }
+        } else if !sorted_contains_u32(parents, v) {
+            if !inserted && lv_end < v {
+                kept.push(lv_end)
+                inserted = true
+            }
+            kept.push(v)
+        }
+    }
+    if !inserted {
+        kept.push(lv_end)
+    }
+    f.clear()
+    for i: u64 in 0..kept.len() {
+        f.push(kept[i])
+    }
+}
+
+/// Inserts an `AgentSpan` into `cg.agent_entries[agent]` keeping it sorted and coalesced.
+priv fn insert_agent_span(mut cg: CausalGraph, agent: u32, seq: u32, lv: u32, len: u32) {
+    let ai: u64 = agent.to_u64()
+    let ae: [Vec<AgentSpan>] = cg.agent_entries.slice_mut(ai, ai + 1)
+    let n: u64 = ae[0].len()
+    if n > 0 {
+        let last: AgentSpan = ae[0][n - 1]
+        if last.seq_start + last.len == seq {
+            if last.lv_start + last.len == lv {
+                ae[0].set(n - 1, AgentSpan {
+                    seq_start: last.seq_start,
+                    lv_start: last.lv_start,
+                    len: last.len + len,
+                }) ?? ()
+                return
+            }
+            ae[0].push(AgentSpan { seq_start: seq, lv_start: lv, len })
+            return
+        }
+        if last.seq_start + last.len < seq {
+            ae[0].push(AgentSpan { seq_start: seq, lv_start: lv, len })
+            return
+        }
+    } else {
+        ae[0].push(AgentSpan { seq_start: seq, lv_start: lv, len })
+        return
+    }
+    // Out-of-order seq insertion: locate sorted position.
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        if ae[0][mid].seq_start < seq {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    ae[0].insert(lo, AgentSpan { seq_start: seq, lv_start: lv, len }) ?? ()
+}
+
+/// Appends a causal span of `len` characters for `agent` starting at `seq` with `parents`.
+/// Validates `agent`, `len > 0`, `MAX_LV` bounds, `p < next_lv`, and non-overlapping `(agent, seq)`.
+/// Fast-path coalesces with the previous `CgEntry` when sequential with the same agent.
+/// Returns `lv_start`.
+pub fn CausalGraph.add_span(mut cg: CausalGraph, agent: u32, seq: u32, len: u32, parents: [u32]) -> Result<u32, Error> {
+    let ai: u64 = agent.to_u64()
+    if ai >= cg.agent_names.len() {
+        return .Err(.InvalidAgent)
+    }
+    if len == 0 {
+        return .Err(.InvalidOp)
+    }
+    let lv_start: u32 = cg.next_lv
+    if lv_start.to_u64() + len.to_u64() > MAX_LV.to_u64() {
+        return .Err(.Overflow)
+    }
+    if seq.to_u64() + len.to_u64() > MAX_LV.to_u64() {
+        return .Err(.Overflow)
+    }
+    let pl: u64 = parents.len()
+    for i: u64 in 0..pl {
+        if parents[i] >= lv_start {
+            return .Err(.InvalidParent)
+        }
+    }
+    if seq < cg.agent_seqs[ai] {
+        let lb: u64 = cg.agent_span_lower_bound(agent, seq)
+        if lb < cg.agent_entries[ai].len() && cg.agent_entries[ai][lb].seq_start < seq + len {
+            return .Err(.ConflictingOp)
+        }
+    }
+    let en: u64 = cg.entries.len()
+    if pl == 1 && en > 0 && parents[0] + 1 == lv_start {
+        let last: CgEntry = cg.entries[en - 1]
+        if last.agent == agent && last.seq + last.span_len == seq {
+            cg.entries.set(en - 1, CgEntry {
+                span_start: last.span_start,
+                span_len: last.span_len + len,
+                agent: last.agent,
+                seq: last.seq,
+                parents_idx: last.parents_idx,
+                parents_len: last.parents_len,
+            }) ?? ()
+            insert_agent_span(mut cg, agent, seq, lv_start, len)
+            let new_seq: u32 = seq + len
+            if new_seq > cg.agent_seqs[agent.to_u64()] {
+                cg.agent_seqs.set(agent.to_u64(), new_seq) ?? ()
+            }
+            cg.next_lv = lv_start + len
+            return .Ok(lv_start)
+        }
+    }
+    let p_idx: u32 = 0
+    let p_len: u8 = 0
+    if pl == 0 {
+        p_idx = 0
+        p_len = 0
+    } else if pl == 1 {
+        p_idx = parents[0]
+        p_len = 1
+    } else if pl < 255 {
+        p_idx = cg.parents_pool.len().to_u32()
+        for i: u64 in 0..pl {
+            cg.parents_pool.push(parents[i])
+        }
+        p_len = pl.to_u8()
+    } else {
+        p_idx = cg.parents_pool.len().to_u32()
+        cg.parents_pool.push(pl.to_u32())
+        for i: u64 in 0..pl {
+            cg.parents_pool.push(parents[i])
+        }
+        p_len = 255
+    }
+    cg.entries.push(CgEntry {
+        span_start: lv_start,
+        span_len: len,
+        agent,
+        seq,
+        parents_idx: p_idx,
+        parents_len: p_len,
+    })
+    insert_agent_span(mut cg, agent, seq, lv_start, len)
+    let new_seq: u32 = seq + len
+    if new_seq > cg.agent_seqs[agent.to_u64()] {
+        cg.agent_seqs.set(agent.to_u64(), new_seq) ?? ()
+    }
+    cg.next_lv = lv_start + len
+    .Ok(lv_start)
+}
+
+/// Fast path for appending a local single-parent sequential span `[lv - 1]` by the same agent.
+/// Returns `true` if coalesced in place, `false` if the caller should invoke `add_span`.
+@inline
+pub fn CausalGraph.try_coalesce_local_seq(mut cg: CausalGraph, agent: u32, len: u32) -> bool {
+    let en: u64 = cg.entries.len()
+    if en == 0 { return false }
+    let lv_start: u32 = cg.next_lv
+    if MAX_LV - lv_start < len { return false }
+    let last: CgEntry = cg.entries[en - 1]
+    if last.agent != agent { return false }
+    let seq: u32 = cg.agent_seqs[agent.to_u64()]
+    if last.seq + last.span_len != seq { return false }
+    if MAX_LV - seq < len { return false }
+    let es: [CgEntry] = cg.entries.slice_mut(en - 1, en)
+    es[0].span_len = last.span_len + len
+    let ai: u64 = agent.to_u64()
+    let ae: [Vec<AgentSpan>] = cg.agent_entries.slice_mut(ai, ai + 1)
+    let an: u64 = ae[0].len()
+    let als: [AgentSpan] = ae[0].slice_mut(an - 1, an)
+    als[0].len = als[0].len + len
+    cg.agent_seqs.set(ai, seq + len) ?? ()
+    cg.next_lv = lv_start + len
+    true
+}
+
+/// Sorts and deduplicates a small parent slice into `out` (and validates every `p < max_lv`).
+pub fn normalize_parents(raw: [u32], max_lv: u32, mut out: Vec<u32>) -> Result<(), Error> {
+    out.clear()
+    let n: u64 = raw.len()
+    if n == 0 { return .Ok(()) }
+    if n == 1 {
+        if raw[0] >= max_lv { return .Err(.InvalidParent) }
+        out.push(raw[0])
+        return .Ok(())
+    }
+    for i: u64 in 0..n {
+        if raw[i] >= max_lv { return .Err(.InvalidParent) }
+        out.push(raw[i])
+    }
+    out.sort_unstable()
+    out.dedup()
+    .Ok(())
+}
+
+/// Removes any redundant ancestor entries from a sorted parent list using `cg`.
+pub fn minimize_frontier(cg: CausalGraph, mut f: Vec<u32>) {
+    let n: u64 = f.len()
+    if n <= 1 { return }
+    let heap: Vec<u64> = Vec.with_capacity<u64>(n + 4)
+    let rem_orig: u64 = 0
+    for i: u64 in 0..n {
+        heap_push(mut heap, pack_heap(f[i], 1))
+        rem_orig = rem_orig + 1
+    }
+    let kept: Vec<u32> = Vec.with_capacity<u32>(n)
+    while heap.len() > 0 && rem_orig > 0 {
+        let first: u64 = heap_pop(mut heap)
+        let lv: u32 = heap_lv(first)
+        let flag: u8 = heap_flag(first)
+        if flag == 1 { rem_orig = rem_orig - 1 }
+        while heap.len() > 0 && heap_lv(heap[0]) == lv {
+            let dup: u64 = heap_pop(mut heap)
+            let df: u8 = heap_flag(dup)
+            if df == 1 { rem_orig = rem_orig - 1 }
+            flag = flag | df
+        }
+        if (flag & 4) == 0 {
+            kept.push(lv)
+        }
+        if rem_orig == 0 { break }
+        let e: CgEntry = cg.entries[cg.entry_index_of(lv)]
+        let run_start: u32 = e.span_start
+        if heap.len() > 0 && heap_lv(heap[0]) >= run_start {
+            heap_push(mut heap, pack_heap(heap_lv(heap[0]), 5))
+        } else {
+            let pc: u64 = entry_parent_count(cg, e)
+            for i: u64 in 0..pc {
+                heap_push(mut heap, pack_heap(entry_parent_at(cg, e, i), 5))
+            }
+        }
+    }
+    kept.reverse()
+    f.clear()
+    for i: u64 in 0..kept.len() {
+        f.push(kept[i])
+    }
+}

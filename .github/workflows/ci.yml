@@ -1,9 +1,8 @@
 name: ci
 
 on:
-  push:
-    branches: [dev]
-  pull_request:
+  schedule:
+    - cron: "43 */2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -14,15 +13,47 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  dedup:
+    name: Check if HEAD was already run
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "schedule" ]; then
+            seen=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=dev&per_page=50" \
+              --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$SHA\")][0].head_sha // empty" || true)
+            if [ "$seen" = "$SHA" ]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "dev is still at ${SHA:0:9}, already handled by a prior run." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
   linux:
+    needs: dedup
+    if: needs.dedup.outputs.run == 'true'
     name: Linux x64 (ubuntu-24.04)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.repository == 'anomalyco/blood-web' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: read
     env:
-      BLOOD_VERSION: "0.0.28"
-      BLOOD_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+      BLOOD_VERSION: "0.0.30"
+      BLOOD_SHA256: "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
       BLOOD_TOOLCHAIN: "local"
       SOURCE_DATE_EPOCH: "1700000000"
     steps:
@@ -85,10 +116,10 @@ jobs:
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/blood-web-dl/blood-0.0.28-linux-x86_64.tar.gz
-          key: blood-0.0.28-linux-x86_64-6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          path: ${{ runner.temp }}/blood-web-dl/blood-0.0.30-linux-x86_64.tar.gz
+          key: blood-0.0.30-linux-x86_64-634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
 
-      - name: Install and verify Blood 0.0.28
+      - name: Install and verify Blood 0.0.30
         shell: bash
         run: |
           set -euo pipefail
@@ -156,8 +187,10 @@ jobs:
           "$BLOOD_BIN" --db "$BLOOD_DB" build landing.main --emit ir --target aarch64-apple-darwin -o "$RUNNER_TEMP/ir-landing-darwin"
 
   windows:
+    needs: dedup
+    if: needs.dedup.outputs.run == 'true'
     name: Windows x64 (windows-2025)
-    runs-on: windows-2025
+    runs-on: ${{ github.repository == 'anomalyco/blood-web' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-windows-2025' || 'windows-2025' }}
     timeout-minutes: 25
     permissions:
       contents: read
@@ -188,8 +221,8 @@ jobs:
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/blood-web-tc/downloads/blood-0.0.28-windows-x86_64.zip
-          key: blood-0.0.28-windows-x86_64-096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+          path: ${{ runner.temp }}/blood-web-tc/downloads/blood-0.0.30-windows-x86_64.zip
+          key: blood-0.0.30-windows-x86_64-cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec
 
       - name: Verify LLVM, Bun, and PowerShell script hygiene
         shell: pwsh
@@ -255,7 +288,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $bloodExe = Join-Path $env:RUNNER_TEMP 'blood-web-tc\blood-0.0.28\bin\blood.exe'
+          $bloodExe = Join-Path $env:RUNNER_TEMP 'blood-web-tc\blood-0.0.30\bin\blood.exe'
           $env:BLOOD_TOOLCHAIN = 'local'
           $env:BLOOD_CC = 'C:\Program Files\LLVM\bin\clang.exe'
           $env:PATH = "C:\Program Files\LLVM\bin;$($env:PATH)"

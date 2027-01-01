@@ -40,24 +40,33 @@ pub fn eq_ci(a: str, b: str) -> bool {
     starts_with_ci(a, b)
 }
 
+priv fn bytes_eq_ci(a: [u8], lower: str) -> bool {
+    let n = a.len()
+    if n != lower.len() { return false }
+    for i in 0..n {
+        if to_lower_ascii(a[i]) != lower.byte(i) { return false }
+    }
+    true
+}
+
+// Bitmask of ASCII bytes `"`, `&`, `'`, `<`, `>` (34, 38, 39, 60, 62).
+priv const HTML_ESC_MASK: u64 = 0x5000_00c4_0000_0000u64
+
 /// Escapes `&`, `<`, `>`, `"`, `'` into `out`, bulk-copying clean runs in one slice.
 pub fn push_escaped(mut out: std.bytes.Bytes, s: str) {
     let n = s.len()
     let start: u64 = 0u64
     for i in 0..n {
         let b = s.byte(i)
-        if b <= '>' {
+        if b <= '>' && ((HTML_ESC_MASK >> b.to_u64()) & 1u64) != 0u64 {
+            if i > start { out.push_str(s[start..i]) }
             let esc = if b == '&' { "&amp;" }
                 else if b == '<' { "&lt;" }
                 else if b == '>' { "&gt;" }
                 else if b == '"' { "&quot;" }
-                else if b == '\'' { "&#39;" }
-                else { "" }
-            if !esc.is_empty() {
-                if i > start { out.push_str(s[start..i]) }
-                out.push_str(esc)
-                start = i + 1u64
-            }
+                else { "&#39;" }
+            out.push_str(esc)
+            start = i + 1u64
         }
     }
     if start == 0u64 {
@@ -89,8 +98,8 @@ pub fn is_safe_url(raw: str) -> bool {
         if b == '/' || b == '?' || b == '#' { return true }
         if b == ':' {
             let sc = std.text.from_utf8_lossy(scheme.view_of())
-            // A `blob:` URL is one this page made (a file it offers to download): it belongs to
-            // the origin that made it, and no other page can make one of ours.
+            // The fork's: a `blob:` URL is one this page made (a file it offers to download): it
+            // belongs to the origin that made it, and no other page can make one of ours.
             return sc == "https" || sc == "http" || sc == "mailto" || sc == "tel" || sc == "blob"
         }
         scheme.push_byte(to_lower_ascii(b))
@@ -146,6 +155,38 @@ pub fn is_safe_attr_name(name: str) -> bool {
     true
 }
 
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+/// Sanitizes an HTML `sandbox` attribute value to the opaque-origin allowlist:
+/// `allow-scripts`, `allow-forms`, `allow-popups`, and `allow-modals` (deduplicated,
+/// lowercase, space-joined). Origin-escaping and unknown tokens are dropped; `""` stays `""`.
+pub fn sanitize_sandbox(value: str) -> str {
+    let n = value.len()
+    let i: u64 = 0u64
+    let seen: u8 = 0u8
+    let out = ""
+    while i < n {
+        while i < n && is_ascii_ws(value.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && !is_ascii_ws(value.byte(i)) { i += 1u64 }
+        if i == start { break }
+        let tok = value[start..i]
+        let (bit, canon) = if eq_ci(tok, "allow-scripts") { (1u8, "allow-scripts") }
+            else if eq_ci(tok, "allow-forms") { (2u8, "allow-forms") }
+            else if eq_ci(tok, "allow-popups") { (4u8, "allow-popups") }
+            else if eq_ci(tok, "allow-modals") { (8u8, "allow-modals") }
+            else { (0u8, "") }
+        if bit != 0u8 && (seen & bit) == 0u8 {
+            seen = seen | bit
+            if !out.is_empty() { out.push(" ") }
+            out.push(canon)
+        }
+    }
+    out
+}
+
 pub fn is_url_attr(name: str) -> bool {
     eq_ci(name, "href") || eq_ci(name, "src") || eq_ci(name, "action")
         || eq_ci(name, "formaction") || eq_ci(name, "poster") || eq_ci(name, "cite")
@@ -153,9 +194,22 @@ pub fn is_url_attr(name: str) -> bool {
 }
 
 pub fn is_void_tag(tag: str) -> bool {
-    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed"
-        || tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta"
-        || tag == "source" || tag == "track" || tag == "wbr"
+    let n = tag.len()
+    if n < 2u64 || n > 6u64 { return false }
+    match tag.byte(0u64) {
+        'a' => n == 4u64 && tag == "area",
+        'b' => (n == 2u64 && tag == "br") || (n == 4u64 && tag == "base"),
+        'c' => n == 3u64 && tag == "col",
+        'e' => n == 5u64 && tag == "embed",
+        'h' => n == 2u64 && tag == "hr",
+        'i' => (n == 3u64 && tag == "img") || (n == 5u64 && tag == "input"),
+        'l' => n == 4u64 && tag == "link",
+        'm' => n == 4u64 && tag == "meta",
+        's' => n == 6u64 && tag == "source",
+        't' => n == 5u64 && tag == "track",
+        'w' => n == 3u64 && tag == "wbr",
+        _ => false,
+    }
 }
 
 priv fn trim_trailing_slash(s: str) -> str {
@@ -190,6 +244,10 @@ priv fn hex_val(b: u8) -> Option<u8> {
 
 priv fn hex_digit(n: u8) -> u8 {
     if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
 }
 
 /// Lowercase hex encoding for compact, attribute-safe binary props.
@@ -244,13 +302,91 @@ pub fn percent_decode(s: str, plus_space: bool) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+/// Appends `s` as an `application/x-www-form-urlencoded` name or value (space becomes `+`).
+priv fn push_form_encoded(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if alnum || b == '*' || b == '-' || b == '.' || b == '_' {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper(b >> 4u8))
+            out.push_byte(hex_digit_upper(b & 15u8))
+        }
+    }
+}
+
+/// Appends `s` percent-encoded per RFC 3986 (unreserved `A-Z a-z 0-9 - _ . ~`; space becomes `%20`).
+priv fn push_percent_encoded(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if alnum || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper(b >> 4u8))
+            out.push_byte(hex_digit_upper(b & 15u8))
+        }
+    }
+}
+
+/// Percent-encodes `s` per RFC 3986 (unreserved `A-Z a-z 0-9 - _ . ~`; uppercase `%XX`, space -> `%20`).
+pub fn percent_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    push_percent_encoded(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Encodes `(key, value)` pairs as `k=v&...` using RFC 3986 `percent_encode` (`""` when empty).
+pub fn build_query(pairs: [(str, str)]) -> str {
+    if pairs.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push_byte('&') }
+        push_percent_encoded(mut out, pairs[i].0)
+        out.push_byte('=')
+        push_percent_encoded(mut out, pairs[i].1)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Strips any `#fragment` from `path` and appends `build_query(pairs)` with `?` or `&` when non-empty.
+pub fn with_query(path: str, pairs: [(str, str)]) -> str {
+    let hash_pos = path.find("#") ?? path.len()
+    let base = path[0u64..hash_pos]
+    if pairs.is_empty() { return base.clone() }
+    let qs = build_query(pairs)
+    let out = std.bytes.Bytes.with_capacity(base.len() + 1u64 + qs.len())
+    out.push_str(base)
+    if !base.contains("?") {
+        out.push_byte('?')
+    } else if !base.ends_with("?") && !base.ends_with("&") {
+        out.push_byte('&')
+    }
+    out.push_str(qs)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Reads the first query parameter named `name` from a URL or raw query string.
+/// Ignores `#fragment` and returns `.None` for bare pathnames (`"/..."`) or URLs (`"...://..."`) without `?`.
 pub fn query(url: str, name: str) -> Option<str> {
-    let qpos = url.find("?") ?? url.len()
-    let start: u64 = if qpos < url.len() { qpos + 1u64 } else { 0u64 }
-    let end: u64 = url.find_from("#", start) ?? url.len()
-    if start >= end { return .None }
-    let raw = url[start..end].clone()
+    let hash_pos = url.find("#") ?? url.len()
+    let before_hash = url[0u64..hash_pos]
+    let qpos = before_hash.find("?") ?? hash_pos
+    let start: u64 = if qpos < hash_pos {
+        qpos + 1u64
+    } else {
+        let eq = before_hash.find("=") ?? before_hash.len()
+        let sch = before_hash.find("://") ?? before_hash.len()
+        if before_hash.starts_with("/") || sch < eq { return .None }
+        0u64
+    }
+    if start >= hash_pos { return .None }
+    let raw = before_hash[start..hash_pos].clone()
     let parts = raw.split("&")
     for i in 0..parts.len() {
         let p = parts[i]

@@ -1,0 +1,10 @@
+/// Live counter island built on `web.App`.
+Package {
+    name: "demo.app"
+    src: "."
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+    ]
+}
