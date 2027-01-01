@@ -1,5 +1,5 @@
 /// Lifecycle recovery, HMR restore/reset, snapshot, and internal pump helpers for `Room`.
-namespace sync;
+namespace sync
 
 
 /// Resumes synchronization after an `AuthPaused` state (e.g. after refreshing an auth token).
@@ -9,7 +9,7 @@ pub fn Room.resume<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Ev
     if !(r.pause is .Auth { .. }) {
         return step
     }
-    r.pause = .None
+    r.pause = .Running
     r.push_failures = 0u32
     r.pull_failures = 0u32
     r.push_backoff = false
@@ -25,7 +25,7 @@ pub fn Room.resume<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Ev
 /// Immediately clears retry backoff and retries pending push/pull work (no-op while paused).
 pub fn Room.retry_now<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Event>) -> Step<Op> {
     let step: Step<Op> = Step.empty()
-    if !(r.pause is .None) {
+    if !(r.pause is .Running) {
         return step
     }
     r.push_backoff = false
@@ -41,6 +41,10 @@ pub fn Room.retry_now<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op,
 /// Requires a **fresh** `new_client_id` and re-numbers remaining unpushed operations starting at
 /// `1` so the server never sees an `op_seq` gap or collides with a possibly-committed head op.
 /// Keeps `base` and `base_seq`, and triggers a `Pull` so any previously accepted ops arrive.
+///
+/// No-op (returns an empty [[Step]]) while [[Room.is_awaiting_reconcile]] is `true`, so
+/// unreconciled restored operations are never renumbered and replayed under a fresh `ClientId`
+/// before the first post-restore `Pull` establishes which ones the server already committed.
 pub fn Room.discard_head<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Event>(
     mut r: Room<S, Op, Event>,
     new_client_id: ClientId,
@@ -49,13 +53,21 @@ pub fn Room.discard_head<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, 
         fail SameClientId {}
     }
     let step: Step<Op> = Step.empty()
+    if r.awaiting_reconcile {
+        return step
+    }
     let discarded: Option<Pending<Op>> = r.overlay.discard_head_and_renumber(r.pushed_through)
     r.client_id = new_client_id
     r.entity_counter = 0u64
     r.in_flight_push = .None
     r.in_flight_pull = .None
+    r.push_acked_during_pull = false
     r.pulled_through = 0u64
     r.pushed_through = 0u64
+    r.pushed_gen = 0u64
+    r.awaiting_reconcile = false
+    r.restored_max_op_id = 0u64
+    r.fresh_client_id = ClientId.new(0u64, 0u64)
     r.push_failures = 0u32
     r.push_backoff = false
     if r.pull_failures == 0u32 {
@@ -85,12 +97,14 @@ pub fn Room.restore<S, Op: std.Clone + std.Storable, Event>(
             r.push_backoff = false
             if r.pulled_through > r.pushed_through {
                 r.pushed_through = r.pulled_through
+                r.pushed_gen = r.gen
             }
         }
     }
     if r.in_flight_pull is .Some(aid) {
         if !contains_attempt(live_attempts, aid) {
             r.in_flight_pull = .None
+            r.push_acked_during_pull = false
             r.pull_backoff = false
             r.pull_dirty = true
         }
@@ -108,7 +122,7 @@ pub fn Room.restore<S, Op: std.Clone + std.Storable, Event>(
             }
         },
     }
-    if r.pause is .None {
+    if r.pause is .Running {
         // Also clear stale backoff timers whose host timer handles may have been dropped on HMR.
         if r.push_backoff && r.in_flight_push.is_none() {
             r.push_backoff = false
@@ -172,15 +186,19 @@ pub fn Room.reset_with_config<S, Op: std.Clone + std.Storable, Event>(
     Room.reset(mut r, new_client_id, move initial)?
 }
 
-/// Constructs a [[Room]] pre-seeded from an SSR snapshot at `base_seq`.
+/// Constructs a [[Room]] pre-seeded from an SSR snapshot at `base_seq` and lineage `gen`
+/// (`0` when unknown; if `base_seq > 0` and `gen == 0`, the first pull carrying a non-zero `gen`
+/// requires a full snapshot before applying deltas).
 pub fn Room.seeded<S, Op, Event>(
     client_id: ClientId,
     move initial: S,
     base_seq: u64,
     config: RoomConfig = RoomConfig {},
+    gen: u64 = 0u64,
 ) -> Room<S, Op, Event> {
     let r: Room<S, Op, Event> = Room.new(client_id, move initial, config)
     r.base_seq = base_seq
+    r.gen = gen
     r
 }
 
@@ -197,6 +215,7 @@ pub struct RoomSnapshot<S, Op> {
     pub pending: Vec<Pending<Op>>,
     pub next_op_id: u64,
     pub needs_refresh: bool,
+    pub gen: u64,
     pub base_seq: u64,
     pub pulled_through: u64,
     pub pushed_through: u64,
@@ -219,6 +238,11 @@ pub struct RoomSnapshot<S, Op> {
     pub pause_kind: u8,
     pub pause_error: Option<Error>,
     pub pause_schema: u32,
+    pub awaiting_reconcile: bool = false,
+    pub restored_max_op_id: u64 = 0u64,
+    pub fresh_client_id: ClientId = ClientId { hi: 0u64, lo: 0u64 },
+    pub push_acked_during_pull: bool = false,
+    pub pushed_gen: u64 = 0u64,
 }
 
 /// Captures a [[RoomSnapshot]] without copying the derived optimistic cache.
@@ -233,7 +257,7 @@ pub fn Room.to_snapshot<S: std.Clone, Op: std.Clone, Event>(r: Room<S, Op, Event
         .Open { attempt } => (2u8, attempt.raw),
     }
     let (pause_kind, pause_error, pause_schema): (u8, Option<Error>, u32) = match r.pause {
-        .None => (0u8, .None, 0u32),
+        .Running => (0u8, .None, 0u32),
         .Auth { err } => (1u8, .Some(err), 0u32),
         .Schema { server_schema } => (2u8, .None, server_schema),
     }
@@ -245,6 +269,7 @@ pub fn Room.to_snapshot<S: std.Clone, Op: std.Clone, Event>(r: Room<S, Op, Event
         pending: r.overlay.pending.clone(),
         next_op_id: r.overlay.next_id,
         needs_refresh: r.overlay.needs_refresh,
+        gen: r.gen,
         base_seq: r.base_seq,
         pulled_through: r.pulled_through,
         pushed_through: r.pushed_through,
@@ -265,6 +290,11 @@ pub fn Room.to_snapshot<S: std.Clone, Op: std.Clone, Event>(r: Room<S, Op, Event
         pause_kind,
         pause_error,
         pause_schema,
+        awaiting_reconcile: r.awaiting_reconcile,
+        restored_max_op_id: r.restored_max_op_id,
+        fresh_client_id: r.fresh_client_id,
+        push_acked_during_pull: r.push_acked_during_pull,
+        pushed_gen: r.pushed_gen,
     }
 }
 
@@ -296,18 +326,21 @@ pub fn Room.from_snapshot<S: std.Clone, Op: Apply<S>, Event>(
     } else if snap.pause_kind == 2u8 {
         .Schema { server_schema: snap.pause_schema }
     } else {
-        .None
+        .Running
     }
     Room {
         client_id: snap.client_id,
         entity_counter: snap.entity_counter,
         config: snap.config,
         overlay: move ov,
+        gen: snap.gen,
         base_seq: snap.base_seq,
         pulled_through: snap.pulled_through,
         pushed_through: snap.pushed_through,
+        pushed_gen: snap.pushed_gen,
         wanted_seq: snap.wanted_seq,
         pull_dirty: snap.pull_dirty,
+        push_acked_during_pull: snap.in_flight_pull.is_some() && snap.push_acked_during_pull,
         need_snapshot: snap.need_snapshot,
         next_attempt: if snap.next_attempt == 0u64 { 1u64 } else { snap.next_attempt },
         in_flight_push: move ifp,
@@ -320,6 +353,24 @@ pub fn Room.from_snapshot<S: std.Clone, Op: Apply<S>, Event>(
         pull_backoff: snap.pull_backoff,
         last_error: snap.last_error,
         pause,
+        awaiting_reconcile: snap.awaiting_reconcile,
+        restored_max_op_id: snap.restored_max_op_id,
+        fresh_client_id: snap.fresh_client_id,
+    }
+}
+
+/// Returns the highest `OpId` belonging to an undrained restored snapshot (`0` when not draining).
+@inline
+pub fn Room.restored_max_op_id<S, Op, Event>(r: Room<S, Op, Event>) -> u64 {
+    r.restored_max_op_id
+}
+
+/// Registers a fresh [[ClientId]] to rotate to once all restored operations (`id <= restored_max_op_id`)
+/// have drained. Ignored when `next` is zero, equals the current `client_id`, or the room is not
+/// reconciling/draining a restored snapshot.
+pub fn Room.set_next_client_id<S, Op, Event>(mut r: Room<S, Op, Event>, next: ClientId) {
+    if !next.is_zero() && next != r.client_id && (r.restored_max_op_id > 0u64 || r.awaiting_reconcile) {
+        r.fresh_client_id = next
     }
 }
 
@@ -369,13 +420,240 @@ priv fn find_flight_op<Op: std.Clone>(ops: Vec<PushOp<Op>>, id: u64) -> Option<O
 }
 
 priv fn has_unpushed_ops<S, Op, Event>(r: Room<S, Op, Event>) -> bool {
+    let max_id: u64 = if r.restored_max_op_id > 0u64 { r.restored_max_op_id } else { std.u64.MAX }
     let pv: [Pending<Op>] = r.overlay.pending_view()
     for i in 0u64..pv.len() {
-        if pv[i].id.raw > r.pushed_through {
+        let raw: u64 = pv[i].id.raw
+        if raw > max_id {
+            return false
+        }
+        if raw > r.pushed_through {
             return true
         }
     }
     false
+}
+
+priv fn has_restored_ops<S, Op, Event>(r: Room<S, Op, Event>) -> bool {
+    if r.restored_max_op_id == 0u64 {
+        return false
+    }
+    let pv: [Pending<Op>] = r.overlay.pending_view()
+    pv.len() > 0u64 && pv[0u64].id.raw <= r.restored_max_op_id
+}
+
+priv fn count_restored_ops<S, Op, Event>(r: Room<S, Op, Event>) -> u64 {
+    if r.restored_max_op_id == 0u64 {
+        return 0u64
+    }
+    let pv: [Pending<Op>] = r.overlay.pending_view()
+    let count: u64 = 0u64
+    while count < pv.len() && pv[count].id.raw <= r.restored_max_op_id {
+        count += 1u64
+    }
+    count
+}
+
+priv fn pull_drop_cap<S, Op, Event>(r: Room<S, Op, Event>, through: u64) -> u64 {
+    if (r.awaiting_reconcile || r.restored_max_op_id > 0u64) && r.restored_max_op_id < through {
+        r.restored_max_op_id
+    } else {
+        through
+    }
+}
+
+priv fn finish_pull_reconcile<S, Op, Event>(mut r: Room<S, Op, Event>, through: u64, drop_cap: u64) {
+    if r.awaiting_reconcile || r.restored_max_op_id > 0u64 {
+        r.awaiting_reconcile = false
+        if r.fresh_client_id.is_zero() && !has_restored_ops(r) && r.in_flight_push.is_none() {
+            // Fallback for direct `sync.Room` callers that did not supply a `fresh_client_id`.
+            let floor: u64 = if through > r.pushed_through { through } else { r.pushed_through }
+            r.overlay.reconcile_after_restore(r.restored_max_op_id, floor)
+            r.restored_max_op_id = 0u64
+            r.pulled_through = through
+        } else if drop_cap > r.pulled_through {
+            // Keep `pulled_through <= restored_max_op_id` while post-restore ops are held so a
+            // late commit from an old page never overtakes their temporary local `OpId`s.
+            r.pulled_through = drop_cap
+        }
+    } else {
+        r.overlay.ensure_next_id_after(through)
+        r.pulled_through = through
+    }
+}
+
+priv fn is_gen_changed<S, Op, Event>(r: Room<S, Op, Event>, resp_gen: u64) -> bool {
+    resp_gen != 0u64 && (
+        (r.gen != 0u64 && resp_gen != r.gen) || (r.gen == 0u64 && r.base_seq > 0u64)
+    )
+}
+
+/// Returns `true` when a `gen`-changed snapshot lags behind an acknowledged push on the same or
+/// newer lineage (`gen <= pushed_gen`, since `gen` is strictly monotonic across bumps/restores), or
+/// — when the push ack carried no `gen` — raced behind a push
+/// acknowledged while this pull was in flight (`push_acked_during_pull`, NOT generic `pull_dirty`,
+/// so SSE pokes and fallback polls cannot defer a genuine backup restore indefinitely).
+priv fn should_defer_gen_snapshot<S, Op, Event>(r: Room<S, Op, Event>, gen: u64, through: u64) -> bool {
+    if !(r.pushed_through > r.pulled_through && through < r.pushed_through) {
+        return false
+    }
+    if r.pushed_gen != 0u64 {
+        gen <= r.pushed_gen
+    } else {
+        // Also defer while a push is in flight so rotation cannot discard an already-dispatched
+        // request and resend the same op under a fresh client_id (duplicate execution).
+        r.push_acked_during_pull || r.in_flight_push.is_some()
+    }
+}
+
+/// Derives a distinct, non-zero 128-bit [[ClientId]] without `Random` when rotating away from a
+/// `client_id` whose `OpId` space may already hold a rejection receipt on a new generation.
+@overflow(wrap)
+priv fn derive_rotated_client_id(cur: ClientId, gen: u64, salt: u64) -> ClientId {
+    let k: u64 = splitmix64(gen ^ splitmix64(salt ^ 0x9e37_79b9_7f4a_7c15u64))
+    let hi: u64 = splitmix64(cur.hi ^ k)
+    let lo: u64 = splitmix64(cur.lo ^ splitmix64(k))
+    let cand: ClientId = ClientId.new(hi, lo)
+    if cand.is_zero() || cand == cur {
+        let alt: ClientId = ClientId.new(hi ^ 1u64, lo ^ 0x9e37_79b9_7f4a_7c15u64)
+        if alt.is_zero() || alt == cur { ClientId.new(hi ^ 2u64, lo ^ 1u64) } else { alt }
+    } else {
+        cand
+    }
+}
+
+/// Returns `(renumbers_down, keep_pushed)` for surviving pending ops after a `gen`-changed snapshot
+/// at `through`. `keep_pushed` counts the leading already-pushed ops that stay at their exact
+/// `OpId` (`through + 1, through + 2, ...`) without shifting onto a previously used/rejected `OpId`.
+priv fn gen_change_renumber_fence<S, Op, Event>(
+    r: Room<S, Op, Event>,
+    through: u64,
+    prev_pushed: u64,
+) -> (bool, u64) {
+    let pv: [Pending<Op>] = r.overlay.pending_view()
+    // Even when pending is empty (e.g. the only pushed op was rejected), resetting next_id to
+    // through + 1 under the same client_id would reuse an OpId in (through, prev_pushed] and
+    // inherit its rejection receipt on the next submit. Rotate to a fresh client_id instead.
+    if pv.is_empty() {
+        return (true, 0u64)
+    }
+    if pv[pv.len() - 1u64].id.raw <= through.saturating_add(pv.len()) {
+        return (false, 0u64)
+    }
+    let keep: u64 = 0u64
+    while keep < pv.len() {
+        let id: u64 = pv[keep].id.raw
+        let want: u64 = through.saturating_add(keep).saturating_add(1u64)
+        if id != want || id > prev_pushed {
+            break
+        }
+        keep += 1u64
+    }
+    (true, keep)
+}
+
+priv fn finish_gen_change_snapshot<S, Op, Event>(
+    mut r: Room<S, Op, Event>,
+    gen: u64,
+    seq: u64,
+    through: u64,
+) {
+    let surviving_restored: u64 = count_restored_ops(r)
+    let had_fresh: bool = !r.fresh_client_id.is_zero()
+    let prev_pushed: u64 = r.pushed_through
+    // When `pushed_gen == 0` (adapter omitted `PushResponse.gen` or restored from BWSY v1), a
+    // snapshot with `through < pushed_through` may be a lagging replica of `gen` where a dropped
+    // (rejected) op already holds an `OpId` in `(through, prev_pushed]`. Never renumber a surviving
+    // op downward onto that `OpId` under the same `client_id`.
+    let unknown_lag: bool = r.pushed_gen == 0u64
+        && prev_pushed > r.pulled_through
+        && through < prev_pushed
+    let (renumbers_down, keep_pushed): (bool, u64) = if unknown_lag {
+        gen_change_renumber_fence(r, through, prev_pushed)
+    } else {
+        (false, 0u64)
+    }
+    if renumbers_down && !had_fresh {
+        r.fresh_client_id = derive_rotated_client_id(r.client_id, gen, r.next_attempt)
+    }
+    r.awaiting_reconcile = false
+    r.gen = gen
+    r.base_seq = seq
+    r.wanted_seq = seq
+    r.in_flight_push = .None
+    r.push_failures = 0u32
+    r.push_backoff = false
+    r.last_error = .None
+    r.pull_dirty = false
+    r.need_snapshot = false
+    let fence_count: u64 = if renumbers_down {
+        if had_fresh && surviving_restored < keep_pushed { surviving_restored } else { keep_pushed }
+    } else {
+        surviving_restored
+    }
+    if !r.fresh_client_id.is_zero() && fence_count == 0u64 {
+        rotate_to_fresh_client(mut r)
+    } else {
+        r.overlay.renumber_from(through.saturating_add(1u64))
+        r.restored_max_op_id = if !r.fresh_client_id.is_zero() {
+            through.saturating_add(fence_count)
+        } else {
+            0u64
+        }
+        r.pulled_through = through
+        r.pushed_through = through
+        r.pushed_gen = gen
+    }
+}
+
+priv fn rotate_to_fresh_client<S, Op, Event>(mut r: Room<S, Op, Event>) {
+    r.client_id = r.fresh_client_id
+    r.fresh_client_id = ClientId.new(0u64, 0u64)
+    r.pulled_through = 0u64
+    r.pushed_through = 0u64
+    r.pushed_gen = 0u64
+    r.restored_max_op_id = 0u64
+    r.awaiting_reconcile = false
+    r.push_failures = 0u32
+    r.push_backoff = false
+    if r.pull_failures == 0u32 {
+        r.last_error = .None
+    }
+    r.overlay.renumber_from(1u64)
+    if r.in_flight_pull.is_some() {
+        // Discard any pull keyed to the old `client_id` so its `through` cannot drop fresh ops.
+        r.in_flight_pull = .None
+        r.push_acked_during_pull = false
+        r.pull_dirty = true
+    }
+}
+
+priv fn maybe_rotate_after_restore<S, Op, Event>(mut r: Room<S, Op, Event>) {
+    if r.awaiting_reconcile || r.in_flight_push.is_some() || has_restored_ops(r) {
+        return
+    }
+    if !r.fresh_client_id.is_zero() {
+        rotate_to_fresh_client(mut r)
+    } else if r.restored_max_op_id > 0u64 {
+        let floor: u64 = if r.pulled_through > r.pushed_through { r.pulled_through } else { r.pushed_through }
+        r.overlay.reconcile_after_restore(r.restored_max_op_id, floor)
+        r.restored_max_op_id = 0u64
+    }
+}
+
+priv fn schedule_stale_pull_retry<S, Op, Event>(
+    mut r: Room<S, Op, Event>,
+    prev_failures: u32,
+    mut step: Step<Op>,
+) {
+    r.pull_failures = prev_failures.saturating_add(1u32)
+    if r.last_error.is_none() {
+        r.last_error = .Some(.Conflict)
+    }
+    r.pull_backoff = true
+    r.pull_dirty = true
+    let delay: u64 = backoff_ms(r.config.backoff, r.pull_failures, jitter_seed(r, 2u64))
+    step.effects.push(.ScheduleRetry { kind: .PullRetry, delay_ms: delay })
 }
 
 priv fn apply_pause_if_fatal<S, Op, Event>(
@@ -409,7 +687,7 @@ priv fn apply_pause_if_fatal<S, Op, Event>(
 }
 
 priv fn open_live_if_closed<S, Op, Event>(mut r: Room<S, Op, Event>, mut step: Step<Op>) {
-    if r.live is .Closed && r.pause is .None {
+    if r.live is .Closed && r.pause is .Running {
         let attempt: AttemptId = alloc_attempt(mut r)
         r.live = .Opening { attempt }
         step.effects.push(.OpenLive { attempt })
@@ -417,13 +695,20 @@ priv fn open_live_if_closed<S, Op, Event>(mut r: Room<S, Op, Event>, mut step: S
 }
 
 priv fn pump<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Event>, mut step: Step<Op>) {
-    if !(r.pause is .None) {
+    if !(r.pause is .Running) {
         return
     }
-    // 1. At most one ordered Push batch in flight at a time.
-    if r.in_flight_push.is_none() && !r.push_backoff {
+    if r.client_id.is_zero() {
+        return
+    }
+    maybe_rotate_after_restore(mut r)
+    // 1. At most one ordered Push batch in flight at a time (held while reconciling a restore).
+    // While draining a restored snapshot, push ONLY restored ops (`id <= restored_max_op_id`)
+    // under the restored `client_id`; post-restore ops wait until rotation to `fresh_client_id`.
+    if r.in_flight_push.is_none() && !r.push_backoff && !r.awaiting_reconcile {
         let cap: u64 = if r.config.max_batch == 0u64 { 1u64 } else { r.config.max_batch }
-        let batch: Vec<PushOp<Op>> = r.overlay.collect_after(r.pushed_through, cap)
+        let max_id: u64 = if r.restored_max_op_id > 0u64 { r.restored_max_op_id } else { std.u64.MAX }
+        let batch: Vec<PushOp<Op>> = r.overlay.collect_range(r.pushed_through, max_id, cap)
         if !batch.is_empty() {
             let attempt: AttemptId = alloc_attempt(mut r)
             let saved: Vec<PushOp<Op>> = batch.clone()
@@ -441,6 +726,7 @@ priv fn pump<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Event>, 
     // 2. At most one Pull in flight at a time.
     if r.in_flight_pull.is_none() && !r.pull_backoff && r.pull_dirty {
         r.pull_dirty = false
+        r.push_acked_during_pull = false
         let attempt: AttemptId = alloc_attempt(mut r)
         let force: bool = r.need_snapshot
         let since: u64 = if force { 0u64 } else { r.base_seq }
@@ -452,6 +738,7 @@ priv fn pump<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Event>, 
                 schema: r.config.schema,
                 since,
                 force_snapshot: force,
+                gen: r.gen,
             },
         })
     }

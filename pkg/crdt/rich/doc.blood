@@ -1,0 +1,577 @@
+/// `RichDoc`: collaborative Peritext-style rich-text document layered over `crdt.Doc`.
+///
+/// Structurally `std.Storable` (no bare function pointers, zero `unsafe`, zero FFI) so it
+/// lives safely inside `std.hot` HMR state and compiles to freestanding `wasm32-unknown-unknown`.
+namespace crdt.rich
+
+/// Collaborative rich-text document wrapping a `crdt.Doc`, an RLE `crdt.IdMap`,
+/// Peritext-style `Mark`s, and `\n`-anchored `BlockOp`s.
+pub struct RichDoc {
+    priv doc: crdt.Doc
+    priv ids: crdt.IdMap
+    priv marks: Vec<Mark>
+    priv blocks: Vec<BlockOp>
+    priv clock: u64
+    priv agent_op_seqs: Vec<u32>
+}
+
+/// Creates an empty `RichDoc`.
+pub fn RichDoc.new() -> RichDoc {
+    RichDoc {
+        doc: crdt.Doc.new(),
+        ids: crdt.IdMap.new(),
+        marks: Vec.new<Mark>(),
+        blocks: Vec.new<BlockOp>(),
+        clock: 0,
+        agent_op_seqs: Vec.new<u32>(),
+    }
+}
+
+/// Wraps an existing `crdt.Doc`, reconstructing its canonical `IdMap`.
+pub fn RichDoc.from_doc(move doc: crdt.Doc) -> Result<RichDoc, crdt.Error> {
+    let ids: crdt.IdMap = crdt.IdMap.from_doc(doc)?
+    let n: u64 = doc.agent_count()
+    .Ok(RichDoc {
+        doc: move doc,
+        ids: move ids,
+        marks: Vec.new<Mark>(),
+        blocks: Vec.new<BlockOp>(),
+        clock: 0,
+        agent_op_seqs: Vec.filled<u32>(n, 0),
+    })
+}
+
+/// Returns an independent deep copy of `d`.
+pub fn RichDoc.fork(d: RichDoc) -> RichDoc {
+    RichDoc {
+        doc: d.doc.fork(),
+        ids: d.ids.clone(),
+        marks: d.marks.clone(),
+        blocks: d.blocks.clone(),
+        clock: d.clock,
+        agent_op_seqs: d.agent_op_seqs.clone(),
+    }
+}
+
+priv fn ensure_agent_seqs(mut d: RichDoc) {
+    let need: u64 = d.doc.agent_count()
+    if d.agent_op_seqs.len() < need {
+        d.agent_op_seqs.reserve(need - d.agent_op_seqs.len())
+        while d.agent_op_seqs.len() < need {
+            d.agent_op_seqs.push(0)
+        }
+    }
+}
+
+priv fn next_op_id(mut d: RichDoc, agent: u32) -> Result<OpId, crdt.Error> {
+    let ai: u64 = agent.to_u64()
+    if ai >= d.doc.agent_count() { return .Err(.InvalidAgent) }
+    ensure_agent_seqs(mut d)
+    let seq: u32 = d.agent_op_seqs[ai]
+    if seq > crdt.MAX_LV || d.clock == std.u64.MAX { return .Err(.Overflow) }
+    let lamport: u64 = d.clock
+    d.clock = lamport + 1
+    d.agent_op_seqs.set(ai, seq + 1) ?? ()
+    .Ok(OpId { lamport, agent, seq })
+}
+
+/// Looks up or registers an agent by name, returning its local agent ID.
+pub fn RichDoc.get_or_create_agent(mut d: RichDoc, name: str) -> u32 {
+    let id: u32 = d.doc.get_or_create_agent(name)
+    ensure_agent_seqs(mut d)
+    id
+}
+
+/// Looks up an existing agent by name without registering it.
+@inline
+pub fn RichDoc.find_agent(d: RichDoc, name: str) -> Option<u32> {
+    d.doc.find_agent(name)
+}
+
+/// Returns the name of `agent`.
+@inline
+pub fn RichDoc.agent_name(d: RichDoc, agent: u32) -> str {
+    d.doc.agent_name(agent)
+}
+
+/// Returns total Unicode scalar count of the document text.
+@inline
+pub fn RichDoc.len_chars(d: RichDoc) -> u32 {
+    d.doc.len_chars()
+}
+
+/// Returns total UTF-8 byte count of the document text.
+@inline
+pub fn RichDoc.len_bytes(d: RichDoc) -> u32 {
+    d.doc.len_bytes()
+}
+
+/// Returns total UTF-16 code units of the document text.
+@inline
+pub fn RichDoc.utf16_len(d: RichDoc) -> u64 {
+    d.doc.utf16_len()
+}
+
+/// Converts a UTF-16 code-unit offset to a Unicode scalar offset (clamping mid-surrogate/end).
+@inline
+pub fn RichDoc.utf16_to_char(d: RichDoc, u16_off: u64) -> u64 {
+    d.doc.utf16_to_char(u16_off)
+}
+
+/// Converts a Unicode scalar offset to a UTF-16 code-unit offset (clamping past end).
+@inline
+pub fn RichDoc.char_to_utf16(d: RichDoc, char_off: u64) -> u64 {
+    d.doc.char_to_utf16(char_off)
+}
+
+/// Materializes the plain UTF-8 text of `d`.
+@inline
+pub fn RichDoc.to_string(d: RichDoc) -> str {
+    d.doc.to_string()
+}
+
+/// Returns the number of stored `Mark` operations.
+@inline
+pub fn RichDoc.mark_count(d: RichDoc) -> u64 {
+    d.marks.len()
+}
+
+/// Returns the number of stored `BlockOp` operations.
+@inline
+pub fn RichDoc.block_op_count(d: RichDoc) -> u64 {
+    d.blocks.len()
+}
+
+/// Returns the number of RLE spans in `d`'s `IdMap`.
+@inline
+pub fn RichDoc.id_span_count(d: RichDoc) -> u64 {
+    d.ids.span_count()
+}
+
+/// Inserts `text` at Unicode scalar offset `pos` on behalf of `agent`.
+pub fn RichDoc.insert(mut d: RichDoc, agent: u32, pos: u32, text: str) -> Result<(), crdt.Error> {
+    d.doc.insert_tracked(mut d.ids, agent, pos, text)
+}
+
+/// Deletes `len` Unicode scalars starting at `pos` on behalf of `agent`.
+pub fn RichDoc.delete(mut d: RichDoc, agent: u32, pos: u32, len: u32) -> Result<(), crdt.Error> {
+    d.doc.delete_tracked(mut d.ids, agent, pos, len)
+}
+
+/// Deletes `del_len` scalars and inserts `text` at `pos` on behalf of `agent`.
+pub fn RichDoc.splice(mut d: RichDoc, agent: u32, pos: u32, del_len: u32, text: str) -> Result<(), crdt.Error> {
+    d.doc.splice_tracked(mut d.ids, agent, pos, del_len, text)
+}
+
+/// Converts a visible scalar offset `pos` into a stable `crdt.Anchor`.
+@inline
+pub fn RichDoc.pos_to_anchor(d: RichDoc, pos: u32, bias: crdt.AnchorBias) -> crdt.Anchor {
+    d.ids.pos_to_anchor(d.doc, pos, bias)
+}
+
+/// Resolves a stable `crdt.Anchor` to its current visible scalar offset.
+@inline
+pub fn RichDoc.anchor_to_pos(d: RichDoc, a: crdt.Anchor) -> Option<u32> {
+    d.ids.anchor_to_pos(d.doc, a)
+}
+
+priv fn range_to_anchors(d: RichDoc, start: u32, end: u32, expand: Expand) -> (crdt.Anchor, crdt.Anchor) {
+    let s_bias: crdt.AnchorBias = match expand {
+        .Before | .Both => .After,
+        .Neither | .After => .Before,
+    }
+    let e_bias: crdt.AnchorBias = match expand {
+        .After | .Both => .Before,
+        .Neither | .Before => .After,
+    }
+    (d.ids.pos_to_anchor(d.doc, start, s_bias), d.ids.pos_to_anchor(d.doc, end, e_bias))
+}
+
+/// Applies a keyed Peritext mark over `[start, end)` (`start < end <= len_chars`).
+/// Use `key == ""` for exclusive LWW marks and a distinct `key` (e.g. comment ID) for
+/// overlapping `MarkKind.Comment` annotations.
+pub fn RichDoc.mark_keyed(
+    mut d: RichDoc,
+    agent: u32,
+    start: u32,
+    end: u32,
+    kind: MarkKind,
+    key: str,
+    move value: MarkValue,
+    expand: Expand,
+) -> Result<OpId, crdt.Error> {
+    if start >= end || end > d.doc.len_chars() { return .Err(.InvalidPosition) }
+    let id: OpId = next_op_id(mut d, agent)?
+    let (sa, ea): (crdt.Anchor, crdt.Anchor) = range_to_anchors(d, start, end, expand)
+    d.marks.push(Mark {
+        id,
+        start: sa,
+        end: ea,
+        kind,
+        key: key.clone(),
+        value: move value,
+    })
+    .Ok(id)
+}
+
+/// Applies an exclusive (empty-key) Peritext mark over `[start, end)` with explicit `expand`.
+pub fn RichDoc.mark(
+    mut d: RichDoc,
+    agent: u32,
+    start: u32,
+    end: u32,
+    kind: MarkKind,
+    move value: MarkValue,
+    expand: Expand,
+) -> Result<OpId, crdt.Error> {
+    d.mark_keyed(agent, start, end, kind, "", move value, expand)
+}
+
+/// Applies an exclusive Peritext mark over `[start, end)` using `kind.default_expand()`.
+pub fn RichDoc.format(
+    mut d: RichDoc,
+    agent: u32,
+    start: u32,
+    end: u32,
+    kind: MarkKind,
+    move value: MarkValue,
+) -> Result<OpId, crdt.Error> {
+    d.mark_keyed(agent, start, end, kind, "", move value, kind.default_expand())
+}
+
+/// Clears an exclusive mark `kind` over `[start, end)` using a higher-precedence `Clear` op.
+pub fn RichDoc.unmark(
+    mut d: RichDoc,
+    agent: u32,
+    start: u32,
+    end: u32,
+    kind: MarkKind,
+    expand: Expand,
+) -> Result<OpId, crdt.Error> {
+    d.mark_keyed(agent, start, end, kind, "", .Clear, expand)
+}
+
+/// Clears a keyed mark `(kind, key)` over `[start, end)`.
+pub fn RichDoc.unmark_keyed(
+    mut d: RichDoc,
+    agent: u32,
+    start: u32,
+    end: u32,
+    kind: MarkKind,
+    key: str,
+    expand: Expand,
+) -> Result<OpId, crdt.Error> {
+    d.mark_keyed(agent, start, end, kind, key, .Clear, expand)
+}
+
+priv fn newline_anchor(d: RichDoc, nl_char: u32) -> crdt.Anchor {
+    if d.ids.lv_at_pos(nl_char) is .Some(lv) {
+        return crdt.Anchor.after(d.doc.lv_to_raw(lv))
+    }
+    crdt.Anchor.start()
+}
+
+/// Sets the `BlockKind` of the block containing Unicode scalar offset `pos`.
+pub fn RichDoc.set_block(mut d: RichDoc, agent: u32, pos: u32, kind: BlockKind) -> Result<OpId, crdt.Error> {
+    if pos > d.doc.len_chars() { return .Err(.InvalidPosition) }
+    if !kind.is_valid() { return .Err(.InvalidOp) }
+    let bytes: Vec<u8> = d.doc.to_bytes()
+    let bs: [u8] = bytes.view_of()
+    let cur_c: u32 = 0
+    let last_nl: Option<u32> = .None
+    let i: u64 = 0
+    let n: u64 = bs.len()
+    while i < n && cur_c < pos {
+        let b: u8 = bs[i]
+        if b == 0x0a {
+            last_nl = .Some(cur_c)
+            i += 1
+        } else if b < 0x80 {
+            i += 1
+        } else if b < 0xe0 {
+            i += 2
+        } else if b < 0xf0 {
+            i += 3
+        } else {
+            i += 4
+        }
+        cur_c += 1
+    }
+    let anchor: crdt.Anchor = match last_nl {
+        .Some(nl) => newline_anchor(d, nl),
+        .None => crdt.Anchor.start(),
+    }
+    let id: OpId = next_op_id(mut d, agent)?
+    d.blocks.push(BlockOp { id, anchor, kind })
+    .Ok(id)
+}
+
+/// Sets the `BlockKind` of the `block_idx`-th block (0-based).
+pub fn RichDoc.set_block_by_index(mut d: RichDoc, agent: u32, block_idx: u64, kind: BlockKind) -> Result<OpId, crdt.Error> {
+    if !kind.is_valid() { return .Err(.InvalidOp) }
+    if block_idx == 0 {
+        let id: OpId = next_op_id(mut d, agent)?
+        d.blocks.push(BlockOp { id, anchor: crdt.Anchor.start(), kind })
+        return .Ok(id)
+    }
+    let bytes: Vec<u8> = d.doc.to_bytes()
+    let bs: [u8] = bytes.view_of()
+    let cur_c: u32 = 0
+    let seen_nl: u64 = 0
+    let i: u64 = 0
+    let n: u64 = bs.len()
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 0x0a {
+            seen_nl += 1
+            if seen_nl == block_idx {
+                let anchor: crdt.Anchor = newline_anchor(d, cur_c)
+                let id: OpId = next_op_id(mut d, agent)?
+                d.blocks.push(BlockOp { id, anchor, kind })
+                return .Ok(id)
+            }
+            i += 1
+        } else if b < 0x80 {
+            i += 1
+        } else if b < 0xe0 {
+            i += 2
+        } else if b < 0xf0 {
+            i += 3
+        } else {
+            i += 4
+        }
+        cur_c += 1
+    }
+    .Err(.InvalidPosition)
+}
+
+/// Materializes the entire document as merged, contiguous `StyledSpan`s.
+pub fn RichDoc.spans(d: RichDoc) -> Vec<StyledSpan> {
+    render_spans(d.doc, d.ids, d.marks.view_of())
+}
+
+/// Materializes the document as `\n`-delimited `Block`s, each containing merged `StyledSpan`s.
+/// An empty document yields a single empty block anchored at `Anchor.start()`.
+pub fn RichDoc.blocks(d: RichDoc) -> Vec<Block> {
+    render_blocks(d.doc, d.ids, d.marks.view_of(), d.blocks.view_of())
+}
+
+/// Returns `d`'s portable sync cursor (text version vector + contiguous mark/block version vector).
+pub fn RichDoc.version(d: RichDoc) -> RichVersion {
+    let text: crdt.RawFrontier = d.doc.raw_version_vector()
+    let n: u64 = d.doc.agent_count()
+    let entries: Vec<crdt.NamedVersion> = Vec.new<crdt.NamedVersion>()
+    let seqs: Vec<u32> = Vec.new<u32>()
+    for ai: u64 in 0..n {
+        let aid: u32 = ai.to_u32()
+        seqs.clear()
+        for i: u64 in 0..d.marks.len() {
+            if d.marks[i].id.agent == aid { seqs.push(d.marks[i].id.seq) }
+        }
+        for i: u64 in 0..d.blocks.len() {
+            if d.blocks[i].id.agent == aid { seqs.push(d.blocks[i].id.seq) }
+        }
+        if seqs.is_empty() { continue }
+        seqs.sort()
+        let contig: u32 = 0
+        for i: u64 in 0..seqs.len() {
+            let s: u32 = seqs[i]
+            if s == contig {
+                contig += 1
+            } else if s > contig {
+                break
+            }
+        }
+        if contig > 0 {
+            entries.push(crdt.NamedVersion { agent: d.doc.agent_name(aid), seq: contig - 1 })
+        }
+    }
+    entries.sort()
+    RichVersion {
+        text: move text,
+        marks: crdt.RawFrontier { entries: move entries },
+    }
+}
+
+priv fn remote_has_op(remote_marks: crdt.RawFrontier, agent_name: str, seq: u32) -> bool {
+    for i: u64 in 0..remote_marks.entries.len() {
+        if remote_marks.entries[i].agent == agent_name {
+            return seq <= remote_marks.entries[i].seq
+        }
+    }
+    false
+}
+
+/// Encodes the full `RichDoc` as a `BCRR` v1 binary snapshot (wrapping `BCRD` v1).
+pub fn RichDoc.encode(d: RichDoc) -> Vec<u8> {
+    let bcrd: Vec<u8> = d.doc.encode()
+    let mi: Vec<u64> = Vec.with_capacity<u64>(d.marks.len())
+    for i: u64 in 0..d.marks.len() { mi.push(i) }
+    let bi: Vec<u64> = Vec.with_capacity<u64>(d.blocks.len())
+    for i: u64 in 0..d.blocks.len() { bi.push(i) }
+    encode_bcrr(d.doc, bcrd.view_of(), d.marks.view_of(), mi.view_of(), d.blocks.view_of(), bi.view_of())
+}
+
+/// Encodes all text and metadata operations not yet covered by `remote` as a `BCRR` v1 delta.
+pub fn RichDoc.encode_since(d: RichDoc, remote: RichVersion) -> Result<Vec<u8>, crdt.Error> {
+    let lvs: Vec<u32> = d.doc.resolve_raw_frontier(remote.text)
+    let bcrd: Vec<u8> = if d.doc.frontier_dominates(lvs.view_of(), d.doc.frontier_view()) {
+        Vec.new<u8>()
+    } else {
+        d.doc.encode_since(lvs.view_of())?
+    }
+    let mi: Vec<u64> = Vec.new<u64>()
+    for i: u64 in 0..d.marks.len() {
+        let id: OpId = d.marks[i].id
+        if !remote_has_op(remote.marks, d.doc.agent_name(id.agent), id.seq) {
+            mi.push(i)
+        }
+    }
+    let bi: Vec<u64> = Vec.new<u64>()
+    for i: u64 in 0..d.blocks.len() {
+        let id: OpId = d.blocks[i].id
+        if !remote_has_op(remote.marks, d.doc.agent_name(id.agent), id.seq) {
+            bi.push(i)
+        }
+    }
+    .Ok(encode_bcrr(d.doc, bcrd.view_of(), d.marks.view_of(), mi.view_of(), d.blocks.view_of(), bi.view_of()))
+}
+
+priv fn wire_anchor_eq_local(d: RichDoc, wire_agents: [str], wa: crdt.Anchor, la: crdt.Anchor) -> bool {
+    if wa.bias != la.bias { return false }
+    match (wa.id, la.id) {
+        (.None, .None) => true,
+        (.Some(wr), .Some(lr)) => wr.seq == lr.seq && wire_agents[wr.agent.to_u64()] == d.doc.agent_name(lr.agent),
+        _ => false,
+    }
+}
+
+priv fn remap_anchor(a: crdt.Anchor, local_ids: [u32]) -> crdt.Anchor {
+    let .Some(rv) = a.id else { return a }
+    crdt.Anchor {
+        id: .Some(crdt.RawVersion { agent: local_ids[rv.agent.to_u64()], seq: rv.seq }),
+        bias: a.bias,
+    }
+}
+
+/// Checks decoded `marks` and `blocks` against `d` for conflicting `(agent, seq)` ops before
+/// any mutation occurs, ensuring atomic rollback on invalid payloads.
+priv fn check_no_metadata_conflicts(d: RichDoc, dec: DecodedBcrr) -> Result<(), crdt.Error> {
+    let wa: [str] = dec.agents.view_of()
+    for i: u64 in 0..dec.marks.len() {
+        let wm: Mark = dec.marks[i].clone()
+        let .Some(la) = d.doc.find_agent(wa[wm.id.agent.to_u64()]) else { continue }
+        for j: u64 in 0..d.marks.len() {
+            if d.marks[j].id.agent == la && d.marks[j].id.seq == wm.id.seq {
+                let same: bool = d.marks[j].id.lamport == wm.id.lamport
+                    && d.marks[j].kind == wm.kind
+                    && d.marks[j].key == wm.key
+                    && d.marks[j].value == wm.value
+                    && wire_anchor_eq_local(d, wa, wm.start, d.marks[j].start)
+                    && wire_anchor_eq_local(d, wa, wm.end, d.marks[j].end)
+                if !same { return .Err(.ConflictingOp) }
+            }
+        }
+        for j: u64 in 0..d.blocks.len() {
+            if d.blocks[j].id.agent == la && d.blocks[j].id.seq == wm.id.seq {
+                return .Err(.ConflictingOp)
+            }
+        }
+    }
+    for i: u64 in 0..dec.blocks.len() {
+        let wb: BlockOp = dec.blocks[i]
+        let .Some(la) = d.doc.find_agent(wa[wb.id.agent.to_u64()]) else { continue }
+        for j: u64 in 0..d.blocks.len() {
+            if d.blocks[j].id.agent == la && d.blocks[j].id.seq == wb.id.seq {
+                let same: bool = d.blocks[j].id.lamport == wb.id.lamport
+                    && d.blocks[j].kind == wb.kind
+                    && wire_anchor_eq_local(d, wa, wb.anchor, d.blocks[j].anchor)
+                if !same { return .Err(.ConflictingOp) }
+            }
+        }
+        for j: u64 in 0..d.marks.len() {
+            if d.marks[j].id.agent == la && d.marks[j].id.seq == wb.id.seq {
+                return .Err(.ConflictingOp)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Decodes and atomically merges a `BCRR` v1 snapshot or delta into `d`, returning the
+/// visible text `MergePatch`es applied. On any error, `d` is left completely unchanged.
+pub fn RichDoc.merge_bytes_with_patches(mut d: RichDoc, bytes: [u8]) -> Result<Vec<crdt.MergePatch>, crdt.Error> {
+    let dec: DecodedBcrr = decode_bcrr(bytes)?
+    check_no_metadata_conflicts(d, dec)?
+
+    let patches: Vec<crdt.MergePatch> = if dec.bcrd_end > dec.bcrd_start {
+        d.doc.merge_bytes_tracked(mut d.ids, bytes[dec.bcrd_start..dec.bcrd_end])?
+    } else {
+        Vec.new<crdt.MergePatch>()
+    }
+
+    let local_ids: Vec<u32> = Vec.with_capacity<u32>(dec.agents.len())
+    for i: u64 in 0..dec.agents.len() {
+        local_ids.push(d.doc.get_or_create_agent(dec.agents[i]))
+    }
+    ensure_agent_seqs(mut d)
+    let lv: [u32] = local_ids.view_of()
+
+    for i: u64 in 0..dec.marks.len() {
+        let wm: Mark = dec.marks[i].clone()
+        let la: u32 = lv[wm.id.agent.to_u64()]
+        let exists: bool = for j: u64 in 0..d.marks.len() {
+            if d.marks[j].id.agent == la && d.marks[j].id.seq == wm.id.seq {
+                break true
+            }
+        } else { false }
+        if !exists {
+            if wm.id.lamport >= d.clock { d.clock = wm.id.lamport + 1 }
+            let ai: u64 = la.to_u64()
+            if wm.id.seq >= d.agent_op_seqs[ai] { d.agent_op_seqs.set(ai, wm.id.seq + 1) ?? () }
+            d.marks.push(Mark {
+                id: OpId { lamport: wm.id.lamport, agent: la, seq: wm.id.seq },
+                start: remap_anchor(wm.start, lv),
+                end: remap_anchor(wm.end, lv),
+                kind: wm.kind,
+                key: move wm.key,
+                value: move wm.value,
+            })
+        }
+    }
+
+    for i: u64 in 0..dec.blocks.len() {
+        let wb: BlockOp = dec.blocks[i]
+        let la: u32 = lv[wb.id.agent.to_u64()]
+        let exists: bool = for j: u64 in 0..d.blocks.len() {
+            if d.blocks[j].id.agent == la && d.blocks[j].id.seq == wb.id.seq {
+                break true
+            }
+        } else { false }
+        if !exists {
+            if wb.id.lamport >= d.clock { d.clock = wb.id.lamport + 1 }
+            let ai: u64 = la.to_u64()
+            if wb.id.seq >= d.agent_op_seqs[ai] { d.agent_op_seqs.set(ai, wb.id.seq + 1) ?? () }
+            d.blocks.push(BlockOp {
+                id: OpId { lamport: wb.id.lamport, agent: la, seq: wb.id.seq },
+                anchor: remap_anchor(wb.anchor, lv),
+                kind: wb.kind,
+            })
+        }
+    }
+
+    .Ok(move patches)
+}
+
+/// Decodes and atomically merges a `BCRR` v1 snapshot or delta into `d`.
+pub fn RichDoc.merge_bytes(mut d: RichDoc, bytes: [u8]) -> Result<(), crdt.Error> {
+    let _ = d.merge_bytes_with_patches(bytes)?
+    .Ok(())
+}
+
+/// Decodes a `BCRR` v1 snapshot into a fresh `RichDoc`.
+pub fn RichDoc.decode(bytes: [u8]) -> Result<RichDoc, crdt.Error> {
+    let d: RichDoc = RichDoc.new()
+    d.merge_bytes(bytes)?
+    .Ok(move d)
+}

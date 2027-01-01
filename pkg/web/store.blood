@@ -9,6 +9,7 @@ priv struct LocalSlot {
     pub seen: bool
 }
 
+@derive(Copy)
 priv struct SpringSlot {
     pub id: u64
     pub val: motion.Value
@@ -66,6 +67,13 @@ priv struct ShortcutDecl {
     pub flags: u8
 }
 
+@derive(Eq, Show)
+priv struct HostSubDecl {
+    pub kind: u8
+    pub key: str
+    pub spec: Vec<u8>
+}
+
 priv struct HostCmd {
     pub kind: u8 // 1=fetch, 2=abort, 3=focus, 4=navigate
     pub key: str
@@ -90,15 +98,24 @@ priv struct Store {
     pub active_sse: Vec<SseDecl>
     pub active_timers: Vec<TimerDecl>
     pub active_shortcuts: Vec<ShortcutDecl>
+    pub active_host_subs: Vec<HostSubDecl>
     pub active_route: bool
     pub active_visible: bool
     pub active_online: bool
-    pub browser: BrowserDecls
     pub presences: Vec<PresenceList>
     pub cells_box: u64
     pub hydrated: bool
     pub reduced_motion: bool
     pub reset_notes: Vec<str>
+    pub faults: Vec<Fault>
+}
+
+priv const MAX_STORE_FAULTS: u64 = 64u64
+
+pub fn Store.push_fault(mut s: Store, what: str, part: str) {
+    if s.faults.len() < MAX_STORE_FAULTS {
+        s.faults.push(Fault { what: what.clone(), path: "", part: part.clone() })
+    }
 }
 
 pub fn Store.new() -> Store {
@@ -112,15 +129,16 @@ pub fn Store.new() -> Store {
         active_sse: [],
         active_timers: [],
         active_shortcuts: [],
+        active_host_subs: [],
         active_route: false,
         active_visible: false,
         active_online: false,
-        browser: BrowserDecls {},
         presences: [],
         cells_box: 0u64,
         hydrated: false,
         reduced_motion: false,
         reset_notes: [],
+        faults: [],
     }
 }
 
@@ -229,6 +247,14 @@ pub fn Store.finish_fetch(mut s: Store, id: u64) {
     s.in_flight.retain({ x => x != id })
 }
 
+/// Optional flags and initial delay for `Store.touch_spring`.
+@derive(Copy, Eq, Show)
+pub struct SpringTouchOptions {
+    pub is_follow: bool = false
+    pub delay_s: f32 = 0.0
+    pub is_presence: bool = false
+}
+
 pub fn Store.touch_spring(
     mut s: Store,
     id: u64,
@@ -236,10 +262,11 @@ pub fn Store.touch_spring(
     sp: motion.Spring,
     lane: Lane,
     from: Option<f32>,
-    is_follow: bool,
-    delay_s: f32 = 0.0,
-    is_presence: bool = false,
+    o: SpringTouchOptions = SpringTouchOptions {},
 ) {
+    let is_follow = o.is_follow
+    let delay_s = o.delay_s
+    let is_presence = o.is_presence
     let snap = s.reduced_motion && (lane is .Geometry)
     if s.spring_idx.lookup(id) is .Some(i) {
         s.springs[i].seen = true

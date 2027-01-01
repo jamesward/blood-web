@@ -1,0 +1,111 @@
+/// Runs benchmark commands in turn on a machine that other people use too (Linux only).
+namespace bench_server
+
+/// Processor time the whole machine has spent busy, the part of it that was ours, and the total,
+/// in clock ticks since boot.
+@derive(Copy)
+priv struct Ticks { pub busy: u64, pub ours: u64, pub all: u64 }
+
+priv fn ticks() -> Ticks needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let line = std.sys.Fs.read_text("/proc/stat")?.split("\n")[0u64].clone()
+    let cells = line.split(" ")
+    let nums: Vec<u64> = []
+    for i in 1..cells.len() { if !cells[i].is_empty() { nums.push(std.num.parse_u64(cells[i]) ?? 0u64) } }
+    let all: u64 = 0u64
+    for i in 0..std.num.min(nums.len(), 8u64) { all += nums[i] }
+    let mine = std.sys.Fs.read_text("/proc/self/stat")?.split(") ")[1u64].split(" ")
+    let ours: u64 = 0u64
+    for i in 11..15u64 { ours += std.num.parse_u64(mine[i]) ?? 0u64 }
+    Ticks { busy: all - nums[3u64] - nums[4u64], ours, all }
+}
+
+/// The share of the machine that others used between two readings, from 0 to 1. `helpers` is our
+/// time that the system doesn't count as ours.
+priv fn others(a: Ticks, b: Ticks, helpers: u64) -> f64 {
+    let busy = b.busy - a.busy
+    let ours = b.ours - a.ours + helpers
+    if b.all <= a.all || busy <= ours { return 0.0 }
+    (busy - ours).to_f64() / (b.all - a.all).to_f64()
+}
+
+/// Others may use a third of the processors. Commands take turns, so all of them see the same
+/// neighbors.
+priv const QUIET: f64 = 0.34
+
+priv fn wait_for_quiet() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    for _ in 0..3600u64 {
+        let a = ticks()?
+        std.sys.Clock.sleep(std.time.seconds(1))
+        if others(a, ticks()?, 0u64) <= QUIET { return }
+    }
+}
+
+/// Runs `prepare`, then times `command` and prints it as one line of JSON. `what` is the framework
+/// and the kind of work.
+pub fn clock(what: (str, str), prepare: str, command: str) -> u64
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let ready = std.sys.Process.run_status(std.sys.shell_command(prepare))?
+    let start = std.sys.Clock.now()
+    let r = std.sys.Process.run_status(std.sys.shell_command(command))?
+    let ns = std.sys.Clock.now() - start
+    if !(ready.status is .Code { code: 0 }) || !(r.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln("${command}: ${ready.stderr}${r.stderr}")
+        return 1u64
+    }
+    std.sys.Stdio.write_out("{\"name\":\"${what.0}\",\"op\":\"${what.1}\",\"bytes\":0,\"samples\":[${ns}]}\n")?
+    0u64
+}
+
+/// A command's output without its last line, if that line is `ticks N`: processor time of processes
+/// it started and didn't wait for.
+priv fn split_ticks(out: str) -> (str, u64) {
+    let lines = out.trim().split("\n")
+    let end = lines.len() - 1u64
+    if !lines[end].starts_with("ticks ") { return (out.trim(), 0u64) }
+    (std.text.join(lines[0u64..end].to_vec(), "\n"), std.num.parse_u64(lines[end].replace("ticks ", "")) ?? 0u64)
+}
+
+/// Runs every command once per round, in order, and appends what they print to `out`. A run
+/// during which others used too much of the machine is thrown away and repeated.
+pub fn race(out: str, rounds: u64, commands: [str]) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    let kept: Vec<str> = []
+    let dropped: u64 = 0u64
+    for round in 0..rounds {
+        for i in 0..commands.len() {
+            let tries: u64 = 0u64
+            while tries < 200u64 {
+                tries += 1u64
+                wait_for_quiet()?
+                let a = ticks()?
+                let r = std.sys.Process.run_status(std.sys.shell_command(commands[i]))?
+                let after = ticks()?
+                if !(r.status is .Code { code: 0 }) { std.sys.Stdio.eprintln("${commands[i]}: ${r.stderr}"); return 1u64 }
+                let (text, helpers) = split_ticks(r.stdout)
+                let busy = others(a, after, helpers)
+                if busy > QUIET { dropped += 1u64; continue }
+                kept.push(move text)
+                std.sys.Stdio.eprintln("round ${round + 1u64}: ${commands[i]} (others ${(busy * 1000.0).to_u64()}/1000)")
+                break
+            }
+        }
+        std.sys.Fs.write(out, std.bytes.of_str("${std.text.join(kept, "\n")}\n"))?
+    }
+    std.sys.Stdio.eprintln("kept ${kept.len()} runs, repeated ${dropped}")
+    0u64
+}
+
+test "others' share leaves out our own time" {
+    let a = Ticks { busy: 100u64, ours: 10u64, all: 1000u64 }
+    let b = Ticks { busy: 260u64, ours: 110u64, all: 1600u64 }
+    assert others(a, b, 0u64) == 0.1
+    assert others(a, b, 60u64) == 0.0
+    assert others(a, a, 0u64) == 0.0
+}
+
+test "a trailing count of helper ticks is taken off the output" {
+    assert split_ticks("{\"a\":1}\n{\"b\":2}\nticks 624\n") == ("{\"a\":1}\n{\"b\":2}", 624u64)
+    assert split_ticks("{\"a\":1}\n") == ("{\"a\":1}", 0u64)
+}

@@ -1,0 +1,26 @@
+// docs:start file
+namespace tasks5
+
+@derive(std.Json, sql.Row)
+pub struct Task {
+    pub id: i64
+    pub title: str
+    pub done: bool
+}
+
+@derive(std.Json)
+pub enum Change {
+    Add(str)
+    SetDone(i64, bool)
+    Remove(i64)
+}
+
+pub fn list_tasks() -> web.Endpoint<(), Vec<Task>> {
+    web.Endpoint.get("/api/tasks")
+}
+
+/// Answers with the number of tasks it changed.
+pub fn change_tasks() -> web.Endpoint<Change, i64> {
+    web.Endpoint.post("/api/tasks")
+}
+// docs:end file

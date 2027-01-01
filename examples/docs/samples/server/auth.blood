@@ -1,0 +1,228 @@
+/// Everything the auth page shows. The tests at the end sign in over real requests.
+namespace samples.server.auth
+
+// docs:start tables
+pub fn create_tables() needs { sql.Db } fails { sql.Error } {
+    web.auth.sql.migrate()?
+    let _ = sql"CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL
+    )".exec()?
+}
+// docs:end tables
+
+// docs:start sign-up
+pub fn add_user(email: str, password: str)
+    needs { sql.Db, crypto.Crypto, std.sys.Random }
+    fails { web.auth.Error }
+{
+    let hash = web.auth.hash_password(password, random(16)?)?
+    let id = new_id()?
+    let _ = sql"INSERT INTO users (id, email, password)
+        VALUES (${id}, ${email}, ${hash})".exec() catch { e => fail broken("${e}") }
+}
+// docs:end sign-up
+
+// docs:start sign-in
+@derive(std.Json)
+pub struct SignIn { pub email: str, pub password: str }
+
+priv const WEEK_MS: i64 = 604_800_000
+
+pub fn sign_in(req: http.Request) -> http.Response
+    needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random }
+    fails { web.auth.Error }
+{
+    let form = match web.http.decode_json_req<SignIn>(req) {
+        .Ok(form) => form,
+        .Err(refused) => return refused,
+    }
+    let user = check_password(form)?
+    start_session(user.id)?
+}
+
+pub fn start_session(user_id: str) -> http.Response
+    needs { web.auth.Store, std.sys.Clock, std.sys.Random }
+    fails { web.auth.Error }
+{
+    let token = web.auth.mint_token(random(32)?)?
+    let (id, now) = (new_id()?, now_ms())
+    web.auth.Store.put_session(.{
+        id,
+        user_id: user_id.clone(),
+        token_hash: token.hash_hex.clone(),
+        scopes: ["notes:write"],
+        created_at_ms: now,
+        expires_at_ms: now + WEEK_MS,
+    })?
+
+    let cookie = web.http.session_cookie_header(token.raw) ?? ""
+    http.Response.status(204).with_header("Set-Cookie", cookie)
+}
+// docs:end sign-in
+
+// docs:start check
+@derive(sql.Row)
+priv struct User { pub id: str, pub password: str }
+
+priv fn check_password(form: SignIn) -> User
+    needs { sql.Db, crypto.Crypto, std.sys.Random }
+    fails { web.auth.Error }
+{
+    let found = sql"SELECT id, password FROM users WHERE email = ${form.email}"
+        .query_opt<User>() catch { e => fail broken("${e}") }
+    let .Some(user) = found else {
+        // Hash anyway. A faster reply would tell strangers which emails exist.
+        let _ = web.auth.hash_password("no such user", random(16)?)?
+        fail .InvalidPassword
+    }
+    if !web.auth.verify_password(form.password, user.password)? {
+        fail .InvalidPassword
+    }
+    user.clone()
+}
+// docs:end check
+
+// docs:start guard
+priv fn clear_notes(req: http.Request) -> http.Response
+    needs { sql.Db, web.auth.Store, std.sys.Clock }
+    fails { web.auth.Error }
+{
+    let user = web.http.require(req, "notes:write")? //!hl
+    let _ = sql"DELETE FROM notes WHERE owner = ${user.user_id}".exec() catch {
+        e => fail broken("${e}"),
+    }
+    http.Response.status(204)
+}
+// docs:end guard
+
+// docs:start sign-out
+priv fn sign_out(req: http.Request) -> http.Response
+    needs { web.auth.Store, std.sys.Clock }
+    fails { web.auth.Error }
+{
+    let user = web.http.require(req)?
+    let _ = web.auth.Store.delete_session(user.session_id)?
+    let gone = web.http.clear_session_cookie_header() ?? ""
+    http.Response.status(204).with_header("Set-Cookie", gone)
+}
+// docs:end sign-out
+
+// docs:start token
+priv fn new_token(req: http.Request) -> http.Response
+    needs { web.auth.Store, std.sys.Clock, std.sys.Random }
+    fails { web.auth.Error }
+{
+    let user = web.http.require(req)?
+    web.auth.require_cookie(user)?
+    let token = web.auth.mint_token(random(32)?, prefix: "notes_")?
+    let id = new_id()?
+    web.auth.Store.put_token(.{
+        id,
+        user_id: user.user_id.clone(),
+        name: "Nightly export",
+        preview: token.preview.clone(),
+        token_hash: token.hash_hex.clone(),
+        scopes: ["notes:read"],
+        created_at_ms: now_ms(),
+    })?
+    http.Response.text(201, token.raw)
+}
+// docs:end token
+
+// docs:start routes
+priv const SIGN_IN: u32 = 1
+priv const SIGN_OUT: u32 = 2
+priv const CLEAR: u32 = 3
+priv const NEW_TOKEN: u32 = 4
+
+pub layer AuthApi: http.App
+    needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/sign-in", SIGN_IN)?
+        b.add(.Post, "/sign-out", SIGN_OUT)?
+        b.add(.Delete, "/api/notes", CLEAR)?
+        b.add(.Post, "/api/tokens", NEW_TOKEN)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        try {
+            match req.route_id() {
+                SIGN_IN => sign_in(req)?,
+                SIGN_OUT => sign_out(req)?,
+                NEW_TOKEN => new_token(req)?,
+                _ => clear_notes(req)?,
+            }
+        } catch { e => web.http.auth_error_response(e) }
+    }
+}
+// docs:end routes
+
+// docs:start helpers
+pub fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { web.auth.Error } {
+    std.sys.Random.bytes(n) catch { e => fail broken("${e}") }
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { web.auth.Error } {
+    web.auth.base64url_encode(random(16)?)
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Something is wrong with the database, not with the visitor. The reply is a 500.
+pub fn broken(why: str) -> web.auth.Error { .StoreFailed(why.clone()) }
+// docs:end helpers
+
+test "sign in, clear the notes and sign out" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, web.auth.sql.Store,
+        crypto.Unaudited, AuthApi, http.Call.Loopback,
+    } {
+        create_tables()?
+        let _ = sql"CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT NOT NULL)".exec()?
+        add_user("ada@app.test", "correct horse")?
+
+        assert sign_in_as("ada@app.test", "wrong horse")?.status == 401
+        assert sign_in_as("eve@app.test", "correct horse")?.status == 401
+        let reply = sign_in_as("ada@app.test", "correct horse")?
+        assert reply.status == 204
+        let set = reply.header("Set-Cookie") ?? ""
+        assert set.starts_with("__Host-bw_session=sess_")
+        for want in ["; HttpOnly", "; Secure", "; SameSite=Lax", "; Path=/"] { assert set.contains(want) }
+        let cookie = set[0..(set.find(";") ?? 0)].clone()
+
+        // The cookie works from our own page, and only from there.
+        assert ask(.Delete, "/api/notes", "Cookie", cookie, "http://app.test")?.status == 204
+        assert ask(.Delete, "/api/notes", "Cookie", cookie, "http://evil.test")?.status == 403
+
+        // A token needs no Origin, and can only do what its scopes say.
+        let made = ask(.Post, "/api/tokens", "Cookie", cookie, "http://app.test")?
+        assert made.status == 201
+        let bearer = "Bearer ${made.text()?}"
+        assert bearer.starts_with("Bearer notes_")
+        assert ask(.Delete, "/api/notes", "Authorization", bearer, "")?.status == 403
+        assert ask(.Post, "/api/tokens", "Authorization", bearer, "")?.status == 403
+        assert ask(.Delete, "/api/notes", "Authorization", "Bearer nope", "")?.status == 401
+
+        assert ask(.Post, "/sign-out", "Cookie", cookie, "http://app.test")?.status == 204
+        assert ask(.Delete, "/api/notes", "Cookie", cookie, "http://app.test")?.status == 401
+    }
+}
+
+priv fn sign_in_as(email: str, password: str) -> http.ClientResponse
+    needs { http.Call }
+    fails { http.ClientError, http.InvalidHeader }
+{
+    http.Call.execute(http.ClientRequest.post("http://app.test/sign-in")
+        .with_header("Origin", "http://app.test")?
+        .with_json(SignIn { email: email.clone(), password: password.clone() }))?
+}
+
+priv fn ask(
+    method: http.Method, path: str, name: str, value: str, origin: str,
+) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.new(method, "http://app.test${path}").with_header(name, value)?
+    if !origin.is_empty() { req = req.with_header("Origin", origin)? }
+    http.Call.execute(req)?
+}

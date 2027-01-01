@@ -579,7 +579,7 @@ test "apply_layout_measures preserves forward and reverse springs across left-ri
     }
     let st = Store.new()
     let sid: u64 = 77u64
-    Store.touch_spring(mut st, sid, 0.0, tok.enter, .Geometry, .None, true)
+    Store.touch_spring(mut st, sid, 0.0, tok.enter, .Geometry, .None, is_follow: true)
     Store.set_follow_token(mut st, sid, tok)
     let tree = Tree.new()
 

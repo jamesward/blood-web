@@ -9,9 +9,62 @@ priv fn emit_dev(event: str, data: str) needs { http.SseHub } {
     })
 }
 
+priv fn is_path_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn is_drive_abs(path: str) -> bool {
+    if path.len() < 3u64 { return false }
+    let b0 = path.byte(0u64)
+    let is_alpha = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    is_alpha && path.byte(1u64) == ':' && is_path_sep(path.byte(2u64))
+}
+
+priv fn is_abs_path(path: str) -> bool {
+    path.starts_with("/") || path.starts_with("\\\\") || is_drive_abs(path)
+}
+
+/// Resolves a `Config` path relative to `root` for filesystem access from the supervisor's cwd.
+/// Commands spawned with `std.sys.in_dir(cmd, cfg.root_dir)` receive the unprefixed path so
+/// relative `root_dir` values are never doubled.
+priv fn resolve_under(root: str, path: str) -> str {
+    if path.is_empty() || is_abs_path(path) || root.is_empty() || root == "." {
+        return path.clone()
+    }
+    let min_end: u64 = if is_drive_abs(root) {
+        3u64
+    } else if root.starts_with("\\\\") || root.starts_with("//") {
+        2u64
+    } else {
+        1u64
+    }
+    let end = root.len()
+    while end > min_end && is_path_sep(root.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    let base = root[0u64..end]
+    if path == "." { return base.clone() }
+    if is_path_sep(base.byte(base.len() - 1u64)) {
+        return "${base}${path}"
+    }
+    let sep = if base.contains("\\") && !base.contains("/") { "\\" } else { "/" }
+    "${base}${sep}${path}"
+}
+
+priv fn effective_watch_dirs(cfg: Config) -> Vec<str> {
+    if cfg.watch_dirs.is_empty() {
+        return [resolve_under(cfg.root_dir, ".")]
+    }
+    let out: Vec<str> = []
+    for i in 0..cfg.watch_dirs.len() {
+        out.push(resolve_under(cfg.root_dir, cfg.watch_dirs[i]))
+    }
+    out
+}
+
 priv fn compute_contract_hash(root_dir: str) -> str needs { std.sys.Fs } {
-    let a = std.sys.Fs.read_text("${root_dir}/examples/fullstack-todo/contract/todos.blood") ?? ""
-    let b = std.sys.Fs.read_text("${root_dir}/examples/fullstack-todo/contract/api.blood") ?? ""
+    let a = std.sys.Fs.read_text(resolve_under(root_dir, "examples/fullstack-todo/contract/todos.blood")) ?? ""
+    let b = std.sys.Fs.read_text(resolve_under(root_dir, "examples/fullstack-todo/contract/api.blood")) ?? ""
     let h = web.wire_hash(web.wire_hash(web.FNV_OFFSET, a), b)
     let out = web.WireOut.new()
     out.u64(h)
@@ -19,7 +72,14 @@ priv fn compute_contract_hash(root_dir: str) -> str needs { std.sys.Fs } {
     if hex.len() >= 12u64 { hex[0u64..12u64].clone() } else { hex }
 }
 
-priv fn make_build_env(cfg: Config, x64: bool) -> Vec<str> needs { std.sys.Env } {
+priv fn resolve_obj_cache(cfg: Config) -> str needs { std.sys.Fs } {
+    if cfg.obj_cache.is_empty() { return "" }
+    let raw = resolve_under(cfg.root_dir, cfg.obj_cache)
+    // Blood 0.0.29 requires BLOOD_OBJ_CACHE to be absolute with no dot segments.
+    std.sys.Fs.resolve(raw) ?? raw
+}
+
+priv fn make_build_env(cfg: Config, x64: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = []
     let keep: [str; 13] = [
         "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP",
@@ -34,7 +94,9 @@ priv fn make_build_env(cfg: Config, x64: bool) -> Vec<str> needs { std.sys.Env }
     }
     out.push("BLOOD_TOOLCHAIN=local")
     if !cfg.obj_cache.is_empty() {
-        out.push("BLOOD_OBJ_CACHE=${cfg.obj_cache}")
+        out.push("BLOOD_OBJ_CACHE=${resolve_obj_cache(cfg)}")
+    } else if std.sys.Env.var("BLOOD_OBJ_CACHE") is .Some(v) {
+        out.push("BLOOD_OBJ_CACHE=${v}")
     }
     if x64 {
         out.push("BLOOD_DEV_BACKEND=x64")
@@ -72,7 +134,7 @@ priv fn build_wasm(cfg: Config) -> Result<u64, str> needs { std.sys.Process, std
         let msg = if !out.stderr.trim().is_empty() { out.stderr.clone() } else { out.stdout.clone() }
         return .Err(msg)
     }
-    std.sys.Fs.rename(tmp, cfg.wasm_out) catch {
+    std.sys.Fs.rename(resolve_under(cfg.root_dir, tmp), resolve_under(cfg.root_dir, cfg.wasm_out)) catch {
         _ => return .Err("failed to install rebuilt wasm"),
     }
     .Ok(ms)
@@ -108,17 +170,24 @@ priv fn build_server(cfg: Config, seq: u64) -> Result<(str, u64), str> needs { s
         return .Err(msg)
     }
     // Copy stage -> versioned bin preserving executable mode (Replace + Preserve).
-    let _ = std.sys.Fs.copy_file(stage, bin) catch {
+    let _ = std.sys.Fs.copy_file(resolve_under(cfg.root_dir, stage), resolve_under(cfg.root_dir, bin)) catch {
         _ => return .Err("failed to stage server binary"),
     }
     .Ok((bin, ms))
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    let _removed = try { std.sys.Fs.remove(path)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
 }
 
 priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChild, u16, u64), str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client }
 {
     let pf = "${cfg.server_out_dir}/port.${seq}"
-    let _ = try { std.sys.Fs.remove(pf)? }
+    let pf_host = resolve_under(cfg.root_dir, pf)
+    remove_if_exists(pf_host)
     let cmd = std.sys.command(bin)
     std.sys.in_dir(mut cmd, cfg.root_dir)
     std.sys.arg(mut cmd, "--port")
@@ -126,7 +195,8 @@ priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChi
     std.sys.arg(mut cmd, "--port-file")
     std.sys.arg(mut cmd, pf)
     std.sys.arg(mut cmd, "--root")
-    std.sys.arg(mut cmd, cfg.root_dir)
+    let child_root = if is_abs_path(cfg.root_dir) { cfg.root_dir.clone() } else { "." }
+    std.sys.arg(mut cmd, child_root)
     std.sys.arg(mut cmd, "--db")
     std.sys.arg(mut cmd, cfg.db_path)
     std.sys.arg(mut cmd, "--wasm")
@@ -153,7 +223,7 @@ priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChi
     let port: u16 = 0u16
     for _i in 0..600u64 {
         if port == 0u16 {
-            let txt = std.sys.Fs.read_text(pf) ?? ""
+            let txt = std.sys.Fs.read_text(pf_host) ?? ""
             let p = std.num.parse_u64(txt.trim()) ?? 0u64
             if p > 0u64 && p < 65536u64 {
                 port = p.to_u16()
@@ -164,7 +234,7 @@ priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChi
                 http.Client.get("http://127.0.0.1:${port}/__health")?
             }
             if r is .Ok(resp) && resp.status == 200u16 {
-                let _ = try { std.sys.Fs.remove(pf)? }
+                remove_if_exists(pf_host)
                 let swap_ms = (std.perf.now_ns() - t0) / 1_000_000u64
                 return .Ok((move child, port, swap_ms))
             }
@@ -193,11 +263,13 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
         std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.os.Libc
     }
 {
-    let _ = try { std.sys.Fs.make_dir_all(cfg.server_out_dir)? }
+    let _created = try { std.sys.Fs.make_dir_all(resolve_under(cfg.root_dir, cfg.server_out_dir))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
 
     // Initial builds
     let ch = compute_contract_hash(cfg.root_dir)
-    if !cfg.skip_initial_build || !(std.sys.Fs.exists(cfg.wasm_out) ?? false) {
+    if !cfg.skip_initial_build || !(std.sys.Fs.exists(resolve_under(cfg.root_dir, cfg.wasm_out)) ?? false) {
         std.sys.Stdio.eprintln("[web.dev] building initial client wasm32 --dev…")
         match build_wasm(cfg) {
             .Ok(ms) => {
@@ -250,10 +322,11 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
         match move active_child { .Some(c) => c.abort(), .None => () }
         return
     }
-    for i in 0..cfg.watch_dirs.len() {
-        let _ = watcher.attach(cfg.watch_dirs[i])
+    let watch_dirs = effective_watch_dirs(cfg)
+    for i in 0..watch_dirs.len() {
+        let _ = watcher.attach(watch_dirs[i])
     }
-    std.sys.Stdio.eprintln("[web.dev] watching ${cfg.watch_dirs.len()} directories")
+    std.sys.Stdio.eprintln("[web.dev] watching ${watch_dirs.len()} directories")
 
     let events: Vec<watch.Event> = []
     loop {
@@ -310,7 +383,7 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
                             let old_bin = std.mem.replace(mut active_bin, bin)
                             std.sys.Clock.sleep(std.time.millis(120i64))
                             match move old { .Some(oc) => oc.abort(), .None => () }
-                            if !old_bin.is_empty() { let _ = try { std.sys.Fs.remove(old_bin)? } }
+                            if !old_bin.is_empty() { remove_if_exists(resolve_under(cfg.root_dir, old_bin)) }
                             emit_dev("swap", std.json.encode(SwapEv {
                                 url: "/__bw_dev/todo.wasm?v=${seq}",
                                 build_id: seq,
@@ -381,7 +454,7 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
                             let old_bin = std.mem.replace(mut active_bin, bin)
                             std.sys.Clock.sleep(std.time.millis(120i64))
                             match move old { .Some(oc) => oc.abort(), .None => () }
-                            if !old_bin.is_empty() { let _ = try { std.sys.Fs.remove(old_bin)? } }
+                            if !old_bin.is_empty() { remove_if_exists(resolve_under(cfg.root_dir, old_bin)) }
                             emit_dev("server", std.json.encode(ServerEv {
                                 build_id: seq,
                                 elapsed_ms: sms,
@@ -448,7 +521,7 @@ pub fn run(config: Config)
         std.sys.Stdio.eprintln("[web.dev] supervisor listening on http://127.0.0.1:${port} (demo_edits=${cfg_sup.demo_edits_enabled})")
         scope {
             let t_srv = fork {
-                let _: Option<()> = try {
+                let _ran = try {
                     let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
                         addr: http.LOOPBACK,
                         port,
@@ -463,6 +536,16 @@ pub fn run(config: Config)
                     } {
                         srv.run()?
                     }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("[web.dev] supervisor HTTP server stopped with I/O error")
+                        false
+                    },
+                    _ => {
+                        std.sys.Stdio.eprintln("[web.dev] supervisor HTTP server failed")
+                        false
+                    },
                 }
                 Context.request_stop()
             }

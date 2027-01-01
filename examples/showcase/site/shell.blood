@@ -1,0 +1,103 @@
+/// The frame and small parts every page shares.
+namespace showcase.site
+
+pub const REPO: str = "https://github.com/anomalyco/blood-web"
+
+/// Text with `code` in backticks.
+pub fn rich(s: str, mut v: web.View<()>) {
+    let parts = s.split("`")
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { continue }
+        if i % 2u64 == 1u64 { v.tag("code") { v => v.text(parts[i]) } } else { v.text(parts[i]) }
+    }
+}
+
+/// Buttons that set an attribute on `<html>`. The stylesheet marks the chosen one by reading that
+/// attribute, so the group works without any state of its own.
+priv fn theme_switch(mut v: web.View<()>) {
+    v.div(class: "seg", role: "group", label: "Theme") { v =>
+        let options: [(str, str); 2] = [("dark", "Dark"), ("light", "Light")]
+        for i in 0..2u64 {
+            v.tap_button(.DocAttr { name: "data-theme", value: options[i].0.clone(), remember: true }, class: "seg__btn") { v =>
+                v.attr("data-opt", options[i].0)
+                v.text(options[i].1)
+            }
+        }
+    }
+}
+
+/// `items` are `(id, label)`, and `start` is the one selected at first. The stylesheet needs their
+/// number to size the marker that slides between them.
+pub fn tabs(group: str, label: str, items: [(str, str)], start: u64, mut v: web.View<()>) {
+    v.div(class: "seg", role: "tablist", label: label) { v =>
+        v.attr("style", "--n:${items.len()}")
+        for i in 0..items.len() {
+            v.tap_button(.Tab { group: group.clone(), panel: items[i].0.clone(), selected: i == start }, class: "seg__btn") { v =>
+                v.text(items[i].1)
+            }
+        }
+    }
+}
+
+/// The panel a tab shows. Panels in one `.panels` box share a grid cell, so switching tabs never
+/// changes the page's height.
+pub fn panel(group: str, id: str, shown: bool, mut v: web.View<()>, body: (mut web.View<()>) -> ()) {
+    v.div(class: "panel", role: "tabpanel", hidden: !shown) { v =>
+        v.attr("data-bw-panel-group", group)
+        v.attr("data-bw-panel-id", id)
+        body(mut v)
+    }
+}
+
+pub fn section_head(title: str, text: str, mut v: web.View<()>) {
+    v.cls("header", "head") { v =>
+        v.tag("h2") { v => v.text(title) }
+        v.tag("p") { v => rich(text, mut v) }
+    }
+}
+
+/// `Bare` leaves out the theme switch, so its page needs no script.
+@derive(Copy, Eq)
+pub enum Header { Home, Inner, Bare }
+
+pub fn site_header(kind: Header, mut v: web.View<()>) {
+    v.cls("header", "top") { v =>
+        v.link("/", class: "top__name") { v =>
+            v.span(class: "mark", decorative: true) { _v => }
+            v.text("blood-web")
+        }
+        v.nav(class: "top__nav", label: "Site") { v =>
+            let at = if kind == .Home { "" } else { "/" }
+            v.link("${at}#how") { v => v.text("How it works") }
+            v.link("${at}#speed") { v => v.text("Benchmarks") }
+            v.link("${at}#demos") { v => v.text("Demos") }
+            v.link(REPO) { v => v.text("GitHub") }
+        }
+        if kind != .Bare { theme_switch(mut v) }
+    }
+}
+
+/// Every page ends with what it cost to load.
+pub fn site_footer(w: Weight, mut v: web.View<()>) {
+    v.cls("footer", "foot") { v =>
+        v.cls("dl", "meter") { v =>
+            let rows: [(str, u64); 5] = [
+                ("HTML", w.html.br), ("CSS", w.css.br), ("JavaScript", w.js().br), ("WebAssembly", w.wasm.br), ("This page", w.total().br),
+            ]
+            for i in 0..5u64 {
+                v.tag("div") { v =>
+                    v.tag("dt") { v => v.text(rows[i].0) }
+                    v.tag("dd") { v => v.text(kb(rows[i].1)) }
+                }
+            }
+        }
+        v.nav(class: "foot__nav", label: "More") { v =>
+            v.link("/start/") { v => v.text("Start") }
+            v.link("/slots/") { v => v.text("The smallest widget") }
+            v.link("/method/") { v => v.text("How it was measured") }
+            v.link(REPO) { v => v.text("GitHub") }
+            v.link("https://github.com/anomalyco/blood") { v => v.text("Blood") }
+        }
+        v.cls_text("p", "foot__note", "MIT licensed. © 2026 Anomaly.")
+    }
+}

@@ -1,6 +1,6 @@
 /// Declarative, non-DOM subscriptions (`Subs<M>`) driven by `App.listen`.
 /// Never stored in `std.hot`; rebuilt transiently to collect descriptors after commit
-/// and to route `IN_FETCH`, `IN_SSE`, `IN_TIMER`, `IN_ROUTE`, `IN_SHORTCUT`, and `IN_WORKER`
+/// and to route `IN_FETCH`, `IN_SSE`, `IN_TIMER`, `IN_ROUTE`, and `IN_SHORTCUT`
 /// without re-running `draw`.
 namespace web
 
@@ -18,7 +18,7 @@ pub enum StreamEvent {
 }
 
 priv enum SubTarget {
-    None
+    Collect
     Fetch { id: RequestId }
     Sse { key: str }
     Timer { key: str }
@@ -26,8 +26,7 @@ priv enum SubTarget {
     Route
     Visible { on: bool }
     Online { on: bool }
-    Worker { id: RequestId }
-    Browser { kind: u8, key: str }
+    Host { kind: u8, key: str }
 }
 
 priv struct SubCore {
@@ -39,30 +38,32 @@ priv struct SubCore {
     pub sse_decls: Vec<SseDecl>
     pub timer_decls: Vec<TimerDecl>
     pub shortcut_decls: Vec<ShortcutDecl>
+    pub host_decls: Vec<HostSubDecl>
     pub wants_route: bool
     pub wants_visible: bool
     pub wants_online: bool
     pub wants_net: bool
+    pub wants_host: bool
     pub fetch_claimed: bool
-    pub browser: BrowserDecls
 }
 
 priv fn sub_core_collect(is_ssr: bool) -> SubCore {
     SubCore {
         is_route: false,
         is_ssr,
-        target: .None,
+        target: .Collect,
         payload: [],
         prefix: "",
         sse_decls: [],
         timer_decls: [],
         shortcut_decls: [],
+        host_decls: [],
         wants_route: false,
         wants_visible: false,
         wants_online: false,
         wants_net: false,
+        wants_host: false,
         fetch_claimed: false,
-        browser: BrowserDecls {},
     }
 }
 
@@ -76,12 +77,13 @@ priv fn sub_core_route(move target: SubTarget, move payload: Vec<u8>) -> SubCore
         sse_decls: [],
         timer_decls: [],
         shortcut_decls: [],
+        host_decls: [],
         wants_route: false,
         wants_visible: false,
         wants_online: false,
         wants_net: false,
+        wants_host: false,
         fetch_claimed: false,
-        browser: BrowserDecls {},
     }
 }
 
@@ -90,6 +92,11 @@ pub struct Subs<M> {
     priv core: SubCore
     priv routed: Vec<M>
     priv fallback: Vec<M>
+}
+
+/// Creates an empty subscription collector (useful in pure `App.listen` unit tests).
+pub fn Subs.new<M>() -> Subs<M> {
+    subs_collect<M>(false)
 }
 
 priv fn subs_collect<M>(is_ssr: bool) -> Subs<M> {
@@ -112,7 +119,7 @@ priv fn subs_finish_route<M>(move sub: Subs<M>) -> Vec<M> {
 priv const MAX_RESP_HEADERS: u64 = 64u64
 priv const MAX_RESP_HEADER_BYTES: u64 = 16384u64
 
-priv fn decode_fetch_headers(mut r: WireIn) -> Vec<(str, str)> {
+priv fn decode_fetch_headers(move r: WireIn) -> Vec<(str, str)> {
     if r.remaining() < 2u64 { return [] }
     let raw_n = (r.u16() ?? 0u16).to_u64()
     let n = if raw_n > MAX_RESP_HEADERS { MAX_RESP_HEADERS } else { raw_n }
@@ -130,13 +137,15 @@ priv fn decode_fetch_headers(mut r: WireIn) -> Vec<(str, str)> {
 }
 
 priv fn decode_fetch_payload(payload: [u8]) -> Result<Response, NetError> {
-    let r = WireIn.new(payload)
+    // Reads in place: `payload` holds the whole body, so only the body itself is copied out.
+    let r = std.bytes.Reader.new(payload)
     let ok = r.u8() ?? 0u8
-    let status = r.u16() ?? 0u16
-    let body = r.bytes() ?? []
+    let status = r.u16_le() ?? 0u16
+    let n = r.u32_le() ?? 0u32
+    let body = (r.take(n.to_u64()) ?? []).to_vec()
     if ok == 1u8 {
         if status >= 200u16 && status < 300u16 {
-            let headers = decode_fetch_headers(mut r)
+            let headers = decode_fetch_headers(WireIn.new(payload[r.pos()..]))
             .Ok(Response { status, headers: move headers, body })
         } else {
             .Err(.Status(status, std.text.from_utf8_lossy(body)))
@@ -298,6 +307,23 @@ pub fn Subs.after<M>(mut sub: Subs<M>, key: str, wait: std.time.Duration, move m
 /// Re-armed after each tick completes so slow frames never overlap.
 pub fn Subs.every<M>(mut sub: Subs<M>, key: str, wait: std.time.Duration, move msg: M) {
     sub_timer(mut sub, key, wait, true, move msg)
+}
+
+/// Returns the declared delay/interval in milliseconds for timer `key` (`Subs.after` or
+/// `Subs.every`) in the current scope, or `.None` if not declared (useful in unit tests).
+pub fn Subs.timer_ms<M>(sub: Subs<M>, key: str) -> Option<u32> {
+    let full_key = scoped_key(sub.core.prefix, key)
+    let found: Option<u32> = .None
+    for i in 0..sub.core.timer_decls.len() {
+        let d = sub.core.timer_decls[i]
+        if d.key == full_key { found = .Some(d.ms) }
+    }
+    found
+}
+
+/// Returns `true` when timer `key` (`Subs.after` or `Subs.every`) is declared in the current scope.
+pub fn Subs.has_timer<M>(sub: Subs<M>, key: str) -> bool {
+    sub.timer_ms(key) is .Some(_)
 }
 
 /// Subscribes to a global `window` keyboard shortcut while declared.

@@ -1,0 +1,325 @@
+/// Sync demo: two people, one server, and the real `sync` package, all inside this tab.
+namespace showcase.ui
+
+@derive(Copy)
+pub enum LabMsg {
+    /// Does the next step of the story.
+    Next
+    Tap { client: u64, seat: u8 }
+    Online { client: u64, on: bool }
+    Reset
+}
+
+pub struct Lab {
+    pub sim: Sim
+    /// False until the reader does something.
+    pub begun: bool
+}
+
+/// The clients by position. Ana's screen is on the left. Ben is the one who loses the connection.
+priv const LEFT: u64 = 0u64
+priv const RIGHT: u64 = 1u64
+
+/// The steps of the story, in order. `Watch` waits for packets, and `Over` is the end.
+@derive(Copy, Eq, Show)
+pub enum Beat { Cut, First, Second, Mend, Watch, Over }
+
+pub fn lab_init(move _p: ()) -> Lab { Lab { sim: Sim.new(), begun: false } }
+
+/// The step that comes next, and the seat it's about. It follows from what's on the screens, so
+/// clicking seats and switches by hand never loses the thread.
+pub fn Lab.beat(s: Lab) -> (Beat, u8) {
+    let ben = s.sim.clients[RIGHT]
+    if ben.refused is .Some(no) { return (.Over, no.op.seat) }
+    if ben.online { return (if ben.back { .Watch } else { .Cut }, 0u8) }
+    let .Some(seat) = s.sim.wanted(RIGHT) else {
+        let .Some(free) = s.sim.open_seat() else { return (.Over, 0u8) }
+        return (.First, free)
+    }
+    if s.sim.clients[LEFT].room.get().holder(seat) != FREE { (.Mend, seat) } else { (.Second, seat) }
+}
+
+pub fn lab_on(mut s: Lab, move msg: LabMsg, mut _c: web.Cmds<LabMsg>) {
+    let (beat, seat) = s.beat()
+    if msg is .Reset || (msg is .Next && beat is .Over) { s = lab_init(()); return }
+    s.begun = true
+    for c in 0..2u64 { s.sim.clients[c].refused = .None }
+    match msg {
+        .Tap { client, seat } => s.sim.tap(client, seat),
+        .Online { client, on } => s.sim.set_online(client, on),
+        .Next => match beat {
+            .Cut => s.sim.set_online(RIGHT, false),
+            .First => s.sim.tap(RIGHT, seat),
+            .Second => s.sim.tap(LEFT, seat),
+            .Mend => s.sim.set_online(RIGHT, true),
+            .Watch | .Over => (),
+        },
+        .Reset => (),
+    }
+}
+
+/// What the screens show, as a headline and one sentence.
+pub fn Lab.story(s: Lab) -> (str, str) {
+    for c in 0..2u64 {
+        let .Some(no) = s.sim.clients[c].refused else { continue }
+        let winner = person(s.sim.server.state().holder(no.op.seat))
+        let end = if s.sim.settled() { " Both screens agree again." } else { "" }
+        return (
+            "Seat ${no.op.seat + 1u8} went to ${winner}.",
+            "${winner} reached the server first, so ${person(s.sim.clients[c].who)}’s booking gave way.${end}",
+        )
+    }
+    if !s.sim.clients[LEFT].online && !s.sim.clients[RIGHT].online {
+        return ("Both are offline.", "Each screen keeps working on its own until a connection is back.")
+    }
+    for c in 0..2u64 {
+        if s.sim.clients[c].online { continue }
+        let name = person(s.sim.clients[c].who)
+        let .Some(seat) = s.sim.wanted(c) else {
+            return ("${name} is offline.", "The app keeps working, because it runs in the browser.")
+        }
+        let rival = s.sim.clients[1u64 - c].who
+        let n = seat + 1u8
+        if s.sim.server.state().holder(seat) == rival {
+            return ("Now the screens disagree.", "The server saved seat ${n} for ${person(rival)}. ${name} is offline and can’t know yet.")
+        }
+        if s.sim.clients[1u64 - c].room.get().holder(seat) == rival {
+            return ("${person(rival)} books seat ${n} too.", "${person(rival)} is online, so this booking goes straight to the server.")
+        }
+        return ("${name} books seat ${n} anyway.", "It shows at once, and waits in the browser until the connection is back.")
+    }
+    for c in 0..2u64 {
+        if !s.sim.clients[c].back { continue }
+        let what = if s.sim.clients[c].waiting.len() == 1u64 { "booking goes" } else { "edits go" }
+        return ("${person(s.sim.clients[c].who)} is back online.", "The waiting ${what} out, and the server decides.")
+    }
+    for c in 0..2u64 {
+        let n = s.sim.clients[c].waiting.len()
+        if n == 0u64 { continue }
+        let op = s.sim.clients[c].waiting[n - 1u64].op
+        let what = if op.to == FREE { "gives back" } else { "books" }
+        return ("${person(op.by())} ${what} seat ${op.seat + 1u8}.", "It shows at once, and the server hears about it in the background.")
+    }
+    if !s.sim.settled() { return ("The server saved it.", "Now it tells the other browser.") }
+    if s.begun { return ("Both screens agree.", "Everyone is online, and the server has every booking.") }
+    ("Ana and Ben share one seat map.", "Both are online, so both screens agree.")
+}
+
+/// Ana sits left of the server and Ben right of it, so the two wires mirror each other.
+priv fn moves_right(p: Packet) -> bool { (p.client == LEFT) == (p.way == .Up) }
+
+priv fn packet_cell(id: u64) -> web.Cell { web.Cell.named("packet").index(id) }
+priv fn fade_cell(id: u64) -> web.Cell { web.Cell.named("fade").index(id) }
+
+/// Packets hurry at both ends and take their time in the middle, where people read them.
+priv fn glide(t: f32) -> f32 {
+    let u = 2.0 * t - 1.0
+    0.5 + u * (0.225 + 0.275 * u * u)
+}
+
+/// Advances the network by one frame and moves every packet without calling `lab_draw`.
+pub fn lab_tick(mut s: Lab, dt: f32, mut f: web.Frame) -> bool {
+    if !s.sim.busy() { return false }
+    let redraw = s.sim.advance(dt.to_f64() * 1000.0)
+    for i in 0..s.sim.packets.len() {
+        let p = s.sim.packets[i]
+        if p.tag.note is .Quiet { continue }
+        // Someone who asked for less motion sees each packet halfway instead of on the move.
+        let t = if f.reduced_motion() { 50.0 } else { glide(p.progress(s.sim.now)) * 100.0 }
+        f.set(packet_cell(p.id), if moves_right(p) { t } else { -t })
+        if p.lost() { f.set(fade_cell(p.id), p.opacity(s.sim.now)) }
+    }
+    if redraw { f.request_draw() }
+    s.sim.busy()
+}
+
+/// The caption, how far along the story is, and the one button that moves it on.
+priv fn draw_story(s: Lab, mut v: web.View<LabMsg>) {
+    let (beat, seat) = s.beat()
+    let (title, text) = s.story()
+    let (done, next) = match beat {
+        .Cut => (0u64, "1. Disconnect Ben →"),
+        .First => (1u64, "2. Book seat ${seat + 1u8} as Ben →"),
+        .Second => (2u64, "3. Book seat ${seat + 1u8} as Ana →"),
+        .Mend => (3u64, "4. Reconnect Ben →"),
+        .Watch => (4u64, "Syncing…"),
+        .Over => (4u64, "Start over"),
+    }
+    v.cls("div", "story") { v =>
+        v.div(class: "story__say", role: "status") { v =>
+            v.tag("h4") { v => v.text(title) }
+            v.tag("p") { v => v.text(text) }
+        }
+        v.cls("div", "story__go") { v =>
+            let class = if beat is .Over { "btn btn--light story__next" } else { "btn btn--main story__next" }
+            v.button_with("next", .Next, class: class) { v =>
+                if beat is .Watch { v.aria(.Other("disabled", "true")) }
+                v.text(next)
+            }
+            v.button("reset", "Reset", .Reset, class: "btn btn--quiet", disabled: !s.begun)
+        }
+        let label = "${done} of 4 steps done"
+        v.div(class: "story__track", role: "img", label: label) { v =>
+            for i in 0..4u64 { v.cls("i", if i < done { "is-done" } else if i == done { "is-now" } else { "" }) { _v => } }
+        }
+    }
+}
+
+priv fn draw_seat(mut v: web.View<LabMsg>, s: Lab, c: u64, seat: u8) {
+    let who = s.sim.clients[c].who
+    let holder = s.sim.clients[c].room.get().holder(seat)
+    let waiting = s.sim.is_waiting(c, seat)
+    let class = match holder { 1u8 => "seat is-ana", 2u8 => "seat is-ben", _ => "seat" }
+    if waiting { class.push(" is-waiting") }
+    if s.sim.clients[c].refused is .Some(no) { if no.op.seat == seat { class.push(" is-lost") } }
+    let state = if holder == FREE { "free" } else { "booked by ${person(holder)}" }
+    let label = "Seat ${seat + 1u8}, ${state}${if waiting { ", not on the server yet" } else { "" }}"
+    let key = "s${seat}"
+    v.button_with(key, .Tap { client: c, seat }, class: class, label: label, disabled: holder != FREE && holder != who) { v =>
+        v.cls_text("span", "seat__n", "${seat + 1u8}")
+        v.cls_text("span", "seat__who", if holder == FREE { "" } else { person(holder) })
+    }
+}
+
+/// The seats client `c` is waiting to hear about, each once: `Seat 5` or `Seats 2, 5`.
+priv fn waiting_seats(s: Lab, c: u64) -> str {
+    let list = ""
+    let n: u64 = 0u64
+    for i in 0..SEAT_COUNT {
+        if !s.sim.is_waiting(c, i.to_u8()) { continue }
+        list.push("${if n > 0u64 { ", " } else { "" }}${i + 1u64}")
+        n += 1u64
+    }
+    "${if n == 1u64 { "Seat" } else { "Seats" }} ${list}"
+}
+
+/// The line under a browser's seats: what its user would see in a real app.
+priv fn draw_tray(s: Lab, c: u64, mut v: web.View<LabMsg>) {
+    let n = s.sim.clients[c].waiting.len()
+    let online = s.sim.clients[c].online
+    let (class, text) = if s.sim.clients[c].refused is .Some(no) {
+        ("tray is-no", no.reason.clone())
+    } else if n == 0u64 {
+        (if online { "tray is-ok" } else { "tray" }, if online { "Up to date" } else { "Still works offline" })
+    } else if online {
+        ("tray", "Sending: ${waiting_seats(s, c)}")
+    } else {
+        ("tray is-full", "${n} waiting to send: ${waiting_seats(s, c)}")
+    }
+    v.cls("p", class) { v => v.cls_text("span", "tray__text", text) }
+}
+
+priv fn draw_client(s: Lab, c: u64, mut v: web.View<LabMsg>) {
+    let name = person(s.sim.clients[c].who)
+    let online = s.sim.clients[c].online
+    let key = "client-${c}"
+    let label = "${name}’s browser"
+    let switch = "${name} is connected"
+    v.section(key: key, class: if c == LEFT { "node node--a is-ana" } else { "node node--b is-ben" }, label: label) { v =>
+        if !online { v.class("is-offline") }
+        v.cls("header", "node__head") { v =>
+            v.span(class: "face", decorative: true) { v => v.text(name[0u64..1u64]) }
+            v.tag("h4") { v => v.text(name); v.cls_text("span", "wide", "’s browser") }
+            v.el("button", key: "net", class: "switch", role: "switch", label: switch) { v =>
+                v.attr("type", "button")
+                v.aria(.Checked(online))
+                v.on_click(.Online { client: c, on: !online })
+                v.text(if online { "Online" } else { "Offline" })
+            }
+        }
+        v.cls("div", "seats") { v => for i in 0..SEAT_COUNT { draw_seat(mut v, s, c, i.to_u8()) } }
+        draw_tray(s, c, mut v)
+    }
+}
+
+/// The server keeps one list of edits, in the order they arrived. The seats follow from it.
+priv fn draw_server(s: Lab, mut v: web.View<LabMsg>) {
+    let truth = s.sim.server.state()
+    let held = ""
+    for i in 0..SEAT_COUNT { if truth.seats[i] != FREE { held.push("Seat ${i + 1u64}: ${person(truth.seats[i])}. ") } }
+    v.section(key: "server", class: "node node--server", label: "Server") { v =>
+        v.cls("header", "node__head") { v =>
+            v.el("svg", class: "node__icon", decorative: true) { v =>
+                v.attr("viewBox", "0 0 20 20")
+                v.el("path") { v => v.attr("d", "M3 3.5h14v5.5H3zM3 11h14v5.5H3zM6 6.25h.01M6 13.75h.01") }
+            }
+            v.tag("h4") { v => v.text("Server") }
+            v.cls_text("span", "node__role", "source of truth")
+        }
+        v.div(class: "truth", role: "img", label: held) { v =>
+            for i in 0..SEAT_COUNT {
+                v.cls_text("span", match truth.seats[i] { 1u8 => "is-ana", 2u8 => "is-ben", _ => "" }, "${i + 1u64}")
+            }
+        }
+        v.cls("ol", "log") { v =>
+            let n = s.sim.log.len()
+            for i in 0..n {
+                let e = s.sim.log[n - 1u64 - i]
+                let key = "l${e.id}"
+                let who = person(e.op.by())
+                v.el("li", key: key, class: if e.seq is .None { "is-no" } else if e.op.by() == ANA { "is-ana" } else { "is-ben" }) { v =>
+                    v.attr("style", "--i:${i}")
+                    v.cls_text("span", "log__n", if e.seq is .Some(seq) { "${seq}" } else { "✕" })
+                    v.text(if e.seq is .None {
+                        "Rejected ${who}’s seat ${e.op.seat + 1u8}"
+                    } else if e.op.to == FREE {
+                        "${who} gave back seat ${e.op.seat + 1u8}"
+                    } else {
+                        "${who} booked seat ${e.op.seat + 1u8}"
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// One cable between a browser and the server, and what's crossing it.
+priv fn draw_wire(s: Lab, c: u64, mut v: web.View<LabMsg>) {
+    let key = "wire-${c}"
+    v.div(key: key, class: if c == LEFT { "wire wire--a" } else { "wire wire--b" }, decorative: true) { v =>
+        if !s.sim.clients[c].online { v.class("is-cut") }
+        v.cls("div", "wire__in") { v =>
+            v.cls("span", "wire__cable") { _v => }
+            v.cls("div", "wire__lane") { v =>
+                for i in 0..s.sim.packets.len() {
+                    let p = s.sim.packets[i]
+                    if p.client != c || p.tag.note is .Quiet { continue }
+                    let id = "p${p.id}"
+                    v.div(key: id, class: if moves_right(p) { "packet" } else { "packet packet--left" }) { v =>
+                        if p.lost() { v.bind_cell(.Opacity, fade_cell(p.id), .Essential) }
+                        // The lane moves the packet by its own width and the box by the box's, so a
+                        // packet starts and ends fully outside the lane.
+                        v.bind_cell(.X(.Pct), packet_cell(p.id), .Essential)
+                        v.cls("span", "packet__box") { v =>
+                            v.bind_cell(.X(.Pct), packet_cell(p.id), .Essential)
+                            v.cls_text("span", match p.tag.note {
+                                .Saved => "pill is-yes",
+                                .Refused => "pill is-no",
+                                _ => if p.tag.who == ANA { "pill is-ana" } else { "pill is-ben" },
+                            }, p.tag.text)
+                        }
+                    }
+                }
+            }
+            v.cls_text("span", "wire__off", "Offline")
+        }
+    }
+}
+
+pub fn lab_draw(s: Lab, mut v: web.View<LabMsg>) {
+    // Nothing animates until the reader starts something.
+    v.cls("div", if s.begun { "lab is-begun" } else { "lab" }) { v =>
+        draw_story(s, mut v)
+        v.cls("div", "lab__map") { v =>
+            draw_client(s, LEFT, mut v)
+            draw_wire(s, LEFT, mut v)
+            draw_server(s, mut v)
+            draw_wire(s, RIGHT, mut v)
+            draw_client(s, RIGHT, mut v)
+        }
+    }
+}
+
+pub fn lab_app() -> web.App<Lab, LabMsg, ()> {
+    web.App.from("sync-lab", lab_init, lab_draw, lab_on).tick(lab_tick)
+}

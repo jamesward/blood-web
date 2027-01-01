@@ -1,0 +1,39 @@
+// docs:start file
+namespace tasks3
+
+@derive(Default)
+pub struct State {
+    pub count: i64
+}
+
+pub enum Msg {
+    Add(i64)
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _c: web.Cmds<Msg>) {
+    match msg {
+        .Add(n) => s.count += n,
+    }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.button("minus", "-", .Add(-1))
+    v.span { v => v.text("${s.count}") }
+    v.button("plus", "+", .Add(1))
+}
+
+pub fn app() -> web.App<State, Msg> { web.App.new("tasks", draw, on) }
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_bare(app(), op, h, arg, input, mut out)
+}
+// docs:end file
+
+test "plus and minus" {
+    let t = web.TestApp.new(app(), ())?
+    assert t.click("plus")
+    assert t.click("plus")
+    assert t.click("minus")
+    assert t.state().count == 1
+}

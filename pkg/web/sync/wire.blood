@@ -100,7 +100,7 @@ priv fn take_req_pair(mut src: web.WireIn) -> Option<(sync.AttemptId, web.Reques
 
 impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Storable + sync.Apply<S>, Event: std.Storable> web.Wire for Room<S, Op, Event> {
     fn schema() -> u64 {
-        let h = web.wire_hash(web.FNV_OFFSET, "web.sync.Room.v1")
+        let h = web.wire_hash(web.FNV_OFFSET, "web.sync.Room.v6")
         web.wire_mix(web.wire_mix(h, web.Wire.schema<S>()), web.Wire.schema<Op>())
     }
 
@@ -108,6 +108,11 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         out.str(r.base_url)
         out.u32(r.timeout_ms)
         put_config(r.config, mut out)
+        out.u32(r.headers.len().to_u32())
+        for i in 0..r.headers.len() {
+            out.str(r.headers[i].0)
+            out.str(r.headers[i].1)
+        }
         put_req_pair(r.push_req, mut out)
         put_req_pair(r.pull_req, mut out)
         match r.live_attempt {
@@ -117,6 +122,15 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         web.Wire.put<Vec<TimerSlot>>(r.timers, mut out)
         out.u64(r.timer_seq)
         out.bool(r.started)
+        out.u64(r.persist_rev)
+        out.u64(r.saved_rev)
+        out.bool(r.has_server_state)
+        out.bool(r.has_local_edits)
+        out.bool(r.restored)
+        out.bool(r.persist_blocked)
+        out.u64(r.entity_seed.hi)
+        out.u64(r.entity_seed.lo)
+        out.u64(r.entity_counter)
 
         let s = r.inner.to_snapshot()
         out.u64(s.client_id.hi)
@@ -132,6 +146,7 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         }
         out.u64(s.next_op_id)
         out.bool(s.needs_refresh)
+        out.u64(s.gen)
         out.u64(s.base_seq)
         out.u64(s.pulled_through)
         out.u64(s.pushed_through)
@@ -166,12 +181,25 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         out.u8(s.pause_kind)
         put_opt_err(s.pause_error, mut out)
         out.u32(s.pause_schema)
+        out.bool(s.awaiting_reconcile)
+        out.u64(s.restored_max_op_id)
+        out.u64(s.fresh_client_id.hi)
+        out.u64(s.fresh_client_id.lo)
+        out.bool(s.push_acked_during_pull)
+        out.u64(s.pushed_gen)
     }
 
     fn take(mut src: web.WireIn) -> Self fails { web.WireError } {
         let base_url = src.str()?
         let timeout_ms = src.u32()?
         let config = take_config(mut src)?
+        let nh = src.u32()?.to_u64()
+        let headers: Vec<(str, str)> = Vec.with_capacity(if nh > 4096u64 { 4096u64 } else { nh })
+        for _i in 0..nh {
+            let k = src.str()?
+            let v = src.str()?
+            headers.push((move k, move v))
+        }
         let push_req = take_req_pair(mut src)?
         let pull_req = take_req_pair(mut src)?
         let live_attempt: Option<sync.AttemptId> = match src.u8()? {
@@ -182,6 +210,14 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         let timers = web.Wire.take<Vec<TimerSlot>>(mut src)?
         let timer_seq = src.u64()?
         let started = src.bool()?
+        let persist_rev = src.u64()?
+        let saved_rev = src.u64()?
+        let has_server_state = src.bool()?
+        let has_local_edits = src.bool()?
+        let restored = src.bool()?
+        let persist_blocked = src.bool()?
+        let entity_seed = sync.ClientId.new(src.u64()?, src.u64()?)
+        let room_entity_counter = src.u64()?
 
         let cid = sync.ClientId.new(src.u64()?, src.u64()?)
         let entity_counter = src.u64()?
@@ -197,6 +233,7 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         }
         let next_op_id = src.u64()?
         let needs_refresh = src.bool()?
+        let gen = src.u64()?
         let base_seq = src.u64()?
         let pulled_through = src.u64()?
         let pushed_through = src.u64()?
@@ -235,6 +272,11 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         let pause_kind = src.u8()?
         let pause_error = take_opt_err(mut src)?
         let pause_schema = src.u32()?
+        let awaiting_reconcile = src.bool()?
+        let restored_max_op_id = src.u64()?
+        let fresh_client_id = sync.ClientId.new(src.u64()?, src.u64()?)
+        let push_acked_during_pull = src.bool()?
+        let pushed_gen = src.u64()?
         let snap = sync.RoomSnapshot<S, Op> {
             client_id: cid,
             entity_counter,
@@ -243,6 +285,7 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
             pending: move pending,
             next_op_id,
             needs_refresh,
+            gen,
             base_seq,
             pulled_through,
             pushed_through,
@@ -263,12 +306,18 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
             pause_kind,
             pause_error,
             pause_schema,
+            awaiting_reconcile,
+            restored_max_op_id,
+            fresh_client_id,
+            push_acked_during_pull,
+            pushed_gen,
         }
         let inner = sync.Room.from_snapshot<S, Op, Event>(move snap)
         Room {
             base_url: move base_url,
             timeout_ms,
             config,
+            headers: move headers,
             inner: move inner,
             push_req,
             pull_req,
@@ -276,6 +325,14 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
             timers: move timers,
             timer_seq: if timer_seq == 0u64 { 1u64 } else { timer_seq },
             started,
+            persist_rev,
+            saved_rev,
+            has_server_state,
+            has_local_edits,
+            restored,
+            persist_blocked,
+            entity_seed,
+            entity_counter: room_entity_counter,
         }
     }
 }

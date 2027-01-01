@@ -1,0 +1,17 @@
+/// Rebuilds and reloads the app while you edit it.
+Package {
+    name: "samples.dev"
+    src: "."
+    entry: "samples.dev.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "samples" }
+        Dep { name: "web" }
+        Dep {
+            name: "web.dev"
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+}

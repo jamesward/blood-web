@@ -1,0 +1,129 @@
+/// RPC: one definition, compiled into both sides, says what may cross between them.
+namespace docs.site
+
+priv const DEAL_REWIND: i64 = 900
+priv const COMPILE: web.docs.diagram.Send = crosses(1_500)
+priv const SAVE: i64 = 3_300
+priv const SAVE_AGAIN: i64 = 6_500
+
+priv fn crosses(at: i64) -> web.docs.diagram.Send { web.docs.diagram.Send { at, flight: 560 } }
+priv fn saved_as_7() -> web.docs.diagram.Send { crosses(crosses(SAVE).lands() + 120) }
+priv fn title_taken() -> web.docs.diagram.Send { crosses(crosses(SAVE_AGAIN).lands() + 120) }
+
+pub struct Deal {
+    contract: web.docs.diagram.Box, browser: web.docs.diagram.Box, server: web.docs.diagram.Box
+    to_browser: Vec<web.docs.diagram.Spot>, to_server: Vec<web.docs.diagram.Spot>
+    ask: Vec<web.docs.diagram.Spot>, yes: Vec<web.docs.diagram.Spot>, no: Vec<web.docs.diagram.Spot>
+}
+
+priv fn contract(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("contract", 12_200)
+    web.docs.diagram.stage(mut f, 226, 360, mut v) { wide, f, v =>
+        if wide { contract_wide(mut f, mut v) } else { contract_narrow(mut f, mut v) }
+    }
+    f
+}
+
+priv fn contract_wide(mut f: web.docs.diagram.Film, mut v: web.View<()>) {
+    let level: fn(i64, i64, i64) -> Vec<web.docs.diagram.Spot> = { a, b, y => [web.docs.diagram.Spot { x: a, y }, web.docs.diagram.Spot { x: b, y }] }
+    let d = Deal {
+        contract: web.docs.diagram.Box { x: 192, y: 0, w: 310, h: 58 },
+        browser: web.docs.diagram.Box { x: 0, y: 88, w: 192, h: 138 },
+        server: web.docs.diagram.Box { x: 502, y: 88, w: 192, h: 138 },
+        to_browser: [web.docs.diagram.Spot { x: 192, y: 29 }, web.docs.diagram.Spot { x: 96, y: 29 }, web.docs.diagram.Spot { x: 96, y: 88 }],
+        to_server: [web.docs.diagram.Spot { x: 502, y: 29 }, web.docs.diagram.Spot { x: 598, y: 29 }, web.docs.diagram.Spot { x: 598, y: 88 }],
+        ask: level(192, 502, 124),
+        yes: level(502, 192, 164),
+        no: level(502, 192, 204),
+    }
+    web.docs.diagram.mid("dim", 347, 78, "compiled into both sides", mut v)
+    web.docs.diagram.mid("mono small", 345, 116, "NewNote { title: \"Milk\" }", mut v)
+    web.docs.diagram.mid("mono small", 349, 156, "Note { id: 7, title: \"Milk\" }", mut v)
+    web.docs.diagram.mid("mono small bad", 349, 196, "TitleTaken", mut v)
+    deal_parts(mut f, d, mut v)
+    let shelf = web.docs.diagram.Spot { x: d.server.x + 14, y: d.server.y + 48 }
+    notes(mut f, shelf, 0, 22, mut v)
+    web.docs.diagram.say("small quiet", shelf.x, d.server.bottom() - 15, "No two titles alike", mut v)
+}
+
+priv fn contract_narrow(mut f: web.docs.diagram.Film, mut v: web.View<()>) {
+    let plumb: fn(i64, i64, i64) -> Vec<web.docs.diagram.Spot> = { x, a, b => [web.docs.diagram.Spot { x, y: a }, web.docs.diagram.Spot { x, y: b }] }
+    let d = Deal {
+        contract: web.docs.diagram.Box { x: 0, y: 0, w: 324, h: 58 },
+        browser: web.docs.diagram.Box { x: 0, y: 90, w: 288, h: 114 },
+        server: web.docs.diagram.Box { x: 0, y: 292, w: 288, h: 68 },
+        to_browser: plumb(24, 58, 90),
+        to_server: [web.docs.diagram.Spot { x: 310, y: 58 }, web.docs.diagram.Spot { x: 310, y: 326 }, web.docs.diagram.Spot { x: 288, y: 326 }],
+        ask: plumb(24, 204, 292),
+        yes: plumb(112, 292, 204),
+        no: plumb(176, 292, 204),
+    }
+    web.docs.diagram.say("small quiet", 36, 78, "compiled into both sides", mut v)
+    web.docs.diagram.say("mono small", 33, 251, "NewNote", mut v)
+    web.docs.diagram.say("mono small", 121, 251, "Note", mut v)
+    web.docs.diagram.say("mono small bad", 185, 251, "TitleTaken", mut v)
+    deal_parts(mut f, d, mut v)
+    notes(mut f, web.docs.diagram.Spot { x: d.server.x + 14, y: d.server.y + 48 }, 82, 0, mut v)
+}
+
+priv fn deal_parts(mut f: web.docs.diagram.Film, d: Deal, mut v: web.View<()>) {
+    let (c, b, s) = (d.contract, d.browser, d.server)
+    web.docs.diagram.wire(d.to_browser, mut v)
+    web.docs.diagram.wire(d.to_server, mut v)
+    web.docs.diagram.wire(d.ask, mut v)
+    web.docs.diagram.wire(d.yes, mut v)
+    web.docs.diagram.wire(d.no, mut v)
+    web.docs.diagram.card(mut f, "window", c, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.say("mono strong", c.x + 14, c.y + 23, "create_note()", mut v)
+    web.docs.diagram.end("small quiet", c.right() - 14, c.y + 23, "contract.blood", mut v)
+    web.docs.diagram.say("mono", c.x + 14, c.y + 43, "Endpoint<NewNote, Note, NoteError>", mut v)
+
+    let field = web.docs.diagram.Box { x: b.x + 14, y: b.y + 36, w: b.w - 88, h: 26 }
+    let save = web.docs.diagram.Box { x: b.right() - 64, y: field.y, w: 50, h: 26 }
+    let answer = web.docs.diagram.Spot { x: field.x, y: field.bottom() + 23 }
+    web.docs.diagram.card(mut f, "window", b, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.say("small head", b.x + 14, b.y + 24, "Browser", mut v)
+    web.docs.diagram.frame("control", field, web.docs.diagram.CONTROL, mut v)
+    web.docs.diagram.say("small", field.x + 9, field.y + 17, "Milk", mut v)
+    web.docs.diagram.button(save, "Save", mut v)
+    v.tag("g") { v =>
+        v.attr("opacity", "0")
+        f.play([web.docs.diagram.flips(false, [saved_as_7().lands(), SAVE_AGAIN])], mut v)
+        web.docs.diagram.say("small", answer.x, answer.y, "Saved as note 7.", mut v)
+    }
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.returns(DEAL_REWIND, title_taken().lands())], mut v)
+        web.docs.diagram.say("small bad", answer.x, answer.y, "You already have a note", mut v)
+        web.docs.diagram.say("small bad", answer.x, answer.y + 15, "with that title.", mut v)
+    }
+
+    web.docs.diagram.card(mut f, "card", s, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.say("small head", s.x + 14, s.y + 24, "Server", mut v)
+
+    web.docs.diagram.lit(mut f, save, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: save.cx(), y: save.cy() }, [SAVE, SAVE_AGAIN], mut v)
+
+    web.docs.diagram.signal(mut f, [COMPILE], d.to_browser, mut v)
+    web.docs.diagram.signal(mut f, [COMPILE], d.to_server, mut v)
+    web.docs.diagram.signal(mut f, [crosses(SAVE)], d.ask, mut v)
+    web.docs.diagram.signal(mut f, [saved_as_7()], d.yes, mut v)
+    web.docs.diagram.signal(mut f, [crosses(SAVE_AGAIN)], d.ask, mut v, .No)
+    web.docs.diagram.signal(mut f, [title_taken()], d.no, mut v, .No)
+    let rest = web.docs.diagram.press_on(save)
+    web.docs.diagram.pointer(mut f, rest, [
+        web.docs.diagram.Hop { at: DEAL_REWIND, over: 420, to: web.docs.diagram.Spot { x: rest.x - 20, y: rest.y + 34 } },
+        web.docs.diagram.Hop { at: SAVE - 640, over: 520, to: rest },
+    ], [SAVE, SAVE_AGAIN], mut v)
+}
+
+/// The notes on the server, across or down. The last one is the note that gets saved.
+priv fn notes(mut f: web.docs.diagram.Film, corner: web.docs.diagram.Spot, across: i64, down: i64, mut v: web.View<()>) {
+    for (i, name) in [(0i64, "Bread"), (1, "Eggs"), (2, "Milk")] {
+        let (x, y) = (corner.x + i * across, corner.y + i * down)
+        let shown: Vec<web.docs.diagram.Track> = if i == 2 { [web.docs.diagram.returns(DEAL_REWIND, crosses(SAVE).lands())] } else { [] }
+        v.tag("g") { v =>
+            f.play(shown, mut v)
+            web.docs.diagram.say("small quiet number", x, y, "${i + 5}", mut v)
+            web.docs.diagram.say("small", x + 16, y, name, mut v)
+        }
+    }
+}

@@ -1,0 +1,251 @@
+/// Strict WebAuthn `authenticatorData` and CBOR `attestationObject` parsers
+/// (WebAuthn Level 3 sections 6.1 and 6.5).
+namespace web.auth
+
+/// Policy for handling `attestationObject.fmt` during registration.
+///
+/// Neither variant performs cryptographic attestation-statement or MDS trust-chain
+/// verification; callers must not treat `AcceptUntrusted` as proof of authenticator model.
+@derive(Copy, Eq, Show)
+pub enum AttestationPolicy {
+    /// Accept only `fmt == "none"` with an empty `attStmt` CBOR map.
+    NoneOnly
+    /// Accept `fmt == "none"` (requiring an empty `attStmt` map) and also accept
+    /// `authData` from other standard WebAuthn attestation formats (`packed`, `apple`,
+    /// `fido-u2f`, `tpm`, `android-key`, `android-safetynet`, `compound`) when `attStmt`
+    /// is a well-formed CBOR map, without verifying or claiming attestation trust.
+    AcceptUntrusted
+}
+
+/// Attested credential data parsed from `authenticatorData` when `AT == 1`.
+@derive(Eq, Show)
+pub struct AttestedCredential {
+    pub aaguid: [u8; 16]
+    pub credential_id: Vec<u8>
+    pub public_key: CoseKey
+}
+
+/// Parsed WebAuthn `authenticatorData` (WebAuthn L3 section 6.1).
+@derive(Eq, Show)
+pub struct AuthenticatorData {
+    pub rp_id_hash: [u8; 32]
+    pub flags: u8
+    pub user_present: bool
+    pub user_verified: bool
+    pub backup_eligible: bool
+    pub backup_state: bool
+    pub has_extensions: bool
+    pub sign_count: u32
+    pub attested: Option<AttestedCredential>
+}
+
+/// Parsed WebAuthn `attestationObject` CBOR envelope (WebAuthn L3 section 6.5).
+@derive(Eq, Show)
+pub struct AttestationObject {
+    pub fmt: str
+    pub auth_data_raw: Vec<u8>
+    pub auth_data: AuthenticatorData
+}
+
+priv fn is_known_attestation_fmt(fmt: str) -> bool {
+    match fmt {
+        "packed" | "apple" | "fido-u2f" | "tpm" | "android-key" | "android-safetynet" | "compound" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_extensions_cbor(data: [u8]) fails { WebAuthnError } {
+    if data.is_empty() {
+        fail .InvalidAuthData
+    }
+    let opts = cbor.Options {
+        max_bytes: MAX_AUTH_DATA_BYTES,
+        max_depth: 16u64,
+        max_items: 1024u64,
+        max_string_bytes: MAX_AUTH_DATA_BYTES,
+        allow_indefinite: false,
+        require_canonical: false,
+        require_sorted_keys: false,
+        reject_duplicate_keys: true,
+        allow_trailing: false,
+    }
+    let doc = cbor.Doc.parse_with(data, opts) catch {
+        cbor.Error { .. } => fail .InvalidAuthData,
+    }
+    if doc.kind(doc.root()) != .Map {
+        fail .InvalidAuthData
+    }
+}
+
+/// Strictly parses raw `authenticatorData` bytes.
+///
+/// Enforces `37..=MAX_AUTH_DATA_BYTES`, rejects `BE == 0 && BS == 1` (WebAuthn L3 section
+/// 6.1), requires `AT == 1` iff `expect_attested`, enforces `credentialId` length
+/// `1..=1023`, parses the `COSE_Key` (allowing trailing bytes only when `ED == 1`),
+/// validates the trailing extensions CBOR map when `ED == 1`, and rejects any trailing
+/// bytes when `ED == 0` (so unextended assertion `authData` must be strictly 37 bytes).
+pub fn parse_auth_data(raw: [u8], expect_attested: bool) -> AuthenticatorData fails { WebAuthnError } {
+    if raw.len() > MAX_AUTH_DATA_BYTES {
+        fail .InputTooLarge
+    }
+    if raw.len() < AUTH_DATA_HEADER_BYTES {
+        fail .InvalidAuthData
+    }
+    let rp_id_hash = copy_32(raw[0u64..32u64])
+    let flags = raw[32u64]
+    let user_present = (flags & FLAG_UP) != 0u8
+    let user_verified = (flags & FLAG_UV) != 0u8
+    let backup_eligible = (flags & FLAG_BE) != 0u8
+    let backup_state = (flags & FLAG_BS) != 0u8
+    let at = (flags & FLAG_AT) != 0u8
+    let ed = (flags & FLAG_ED) != 0u8
+
+    if !backup_eligible && backup_state {
+        fail .InvalidBackupFlags
+    }
+    if expect_attested && !at {
+        fail .MissingAttestedCredentialData
+    }
+    if !expect_attested && at {
+        fail .UnexpectedAttestedCredentialData
+    }
+
+    let sign_count = (raw[33u64].to_u32() << 24u32)
+        | (raw[34u64].to_u32() << 16u32)
+        | (raw[35u64].to_u32() << 8u32)
+        | raw[36u64].to_u32()
+
+    let pos: u64 = AUTH_DATA_HEADER_BYTES
+    let attested: Option<AttestedCredential> = .None
+    if at {
+        if pos + AAGUID_BYTES + 2u64 > raw.len() {
+            fail .InvalidAuthData
+        }
+        let aaguid = copy_16(raw[pos..pos + AAGUID_BYTES])
+        pos += AAGUID_BYTES
+        let cred_id_len = (raw[pos].to_u64() << 8u64) | raw[pos + 1u64].to_u64()
+        pos += 2u64
+        if cred_id_len == 0u64 || cred_id_len > MAX_CREDENTIAL_ID_BYTES {
+            fail .InvalidAuthData
+        }
+        if pos + cred_id_len >= raw.len() {
+            fail .InvalidAuthData
+        }
+        let credential_id = raw[pos..pos + cred_id_len].to_vec()
+        pos += cred_id_len
+        let (public_key, consumed) = parse_cose_key_prefix(raw[pos..raw.len()], true)?
+        pos += consumed
+        attested = .Some(AttestedCredential {
+            aaguid,
+            credential_id: move credential_id,
+            public_key,
+        })
+    }
+
+    if ed {
+        if pos >= raw.len() {
+            fail .InvalidAuthData
+        }
+        validate_extensions_cbor(raw[pos..raw.len()])?
+    } else if pos != raw.len() {
+        fail .InvalidAuthData
+    }
+
+    AuthenticatorData {
+        rp_id_hash,
+        flags,
+        user_present,
+        user_verified,
+        backup_eligible,
+        backup_state,
+        has_extensions: ed,
+        sign_count,
+        attested: move attested,
+    }
+}
+
+/// Strictly parses a CBOR `attestationObject` (`{ fmt, attStmt, authData }`) and its
+/// embedded attested `authenticatorData`. Rejects unknown or duplicate keys,
+/// indefinite-length CBOR, trailing bytes, non-empty `attStmt` when `fmt == "none"`, and
+/// unsupported attestation formats according to `policy`.
+pub fn parse_attestation_object(
+    raw: [u8],
+    policy: AttestationPolicy = .AcceptUntrusted,
+) -> AttestationObject fails { WebAuthnError } {
+    if raw.len() > MAX_ATTESTATION_OBJECT_BYTES {
+        fail .InputTooLarge
+    }
+    if raw.is_empty() {
+        fail .InvalidAttestationObject
+    }
+    let opts = cbor.Options {
+        max_bytes: MAX_ATTESTATION_OBJECT_BYTES,
+        max_depth: 16u64,
+        max_items: 4096u64,
+        max_string_bytes: MAX_ATTESTATION_OBJECT_BYTES,
+        allow_indefinite: false,
+        require_canonical: false,
+        require_sorted_keys: false,
+        reject_duplicate_keys: true,
+        allow_trailing: false,
+    }
+    let doc = cbor.Doc.parse_with(raw, opts) catch {
+        cbor.Error { .. } => fail .InvalidAttestationObject,
+    }
+    let root = doc.root()
+    if doc.kind(root) != .Map {
+        fail .InvalidAttestationObject
+    }
+
+    let fmt: Option<str> = .None
+    let att_stmt_len: Option<u64> = .None
+    let auth_data_raw: Option<Vec<u8>> = .None
+
+    let it = doc.map_iter(root)
+    loop {
+        let .Some((k_id, v_id)) = it.next(doc) else { break }
+        let .Some(key) = doc.as_str(k_id, raw) else {
+            fail .InvalidAttestationObject
+        }
+        match key {
+            "fmt" => {
+                if fmt.is_some() { fail .InvalidAttestationObject }
+                let .Some(v) = doc.as_str(v_id, raw) else { fail .InvalidAttestationObject }
+                fmt = .Some(v)
+            },
+            "attStmt" => {
+                if att_stmt_len.is_some() { fail .InvalidAttestationObject }
+                if doc.kind(v_id) != .Map { fail .InvalidAttestationStatement }
+                att_stmt_len = .Some(doc.len(v_id))
+            },
+            "authData" => {
+                if auth_data_raw.is_some() { fail .InvalidAttestationObject }
+                let .Some(bs) = doc.as_bytes(v_id, raw) else { fail .InvalidAttestationObject }
+                if bs.len() > MAX_AUTH_DATA_BYTES { fail .InputTooLarge }
+                auth_data_raw = .Some(bs.to_vec())
+            },
+            _ => fail .InvalidAttestationObject,
+        }
+    }
+
+    let .Some(fmt_v) = fmt else { fail .InvalidAttestationObject }
+    let .Some(stmt_len) = att_stmt_len else { fail .InvalidAttestationObject }
+    let .Some(ad_raw) = auth_data_raw else { fail .InvalidAttestationObject }
+
+    if fmt_v == "none" {
+        if stmt_len != 0u64 {
+            fail .InvalidAttestationStatement
+        }
+    } else if policy == .AcceptUntrusted && is_known_attestation_fmt(fmt_v) {
+        // Accepted without verifying or claiming attestation trust.
+    } else {
+        fail .UnsupportedAttestationFormat
+    }
+
+    let auth_data = parse_auth_data(ad_raw, true)?
+    AttestationObject {
+        fmt: fmt_v,
+        auth_data_raw: move ad_raw,
+        auth_data,
+    }
+}

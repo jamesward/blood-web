@@ -1,0 +1,206 @@
+/// How it works: the four moments of a page, and which of them reach the server.
+namespace docs.site
+
+/// The storyboard. Each step sets off the next thing on its row, so only the starts are by hand.
+pub struct Life { rewind: i64, html: web.docs.diagram.Send, code: web.docs.diagram.Send, click: i64, save: i64, request: web.docs.diagram.Send, reply: web.docs.diagram.Send }
+
+priv fn life() -> Life {
+    let save: i64 = 8_300
+    let request = web.docs.diagram.Send { at: save + 40, flight: 560 }
+    Life {
+        rewind: 900,
+        html: web.docs.diagram.Send { at: 1_600, flight: 560 },
+        code: web.docs.diagram.Send { at: 3_700, flight: 560 },
+        click: 6_200,
+        save,
+        request,
+        reply: web.docs.diagram.Send { at: request.lands() + 260, flight: 560 },
+    }
+}
+
+priv const LIFE: [(str, str); 4] = [
+    ("First load", "Readable HTML"),
+    ("Wake up", "Wasm attaches"),
+    ("Click", "Stays in the tab"),
+    ("Save", "One round trip"),
+]
+
+/// What goes over the network for a step: its name, when it goes, and whether it goes to the server.
+priv fn traffic(t: Life, i: i64) -> Vec<(str, web.docs.diagram.Send, bool)> {
+    match i {
+        0 => [("HTML", t.html, false)],
+        1 => [("counter.wasm", t.code, false)],
+        2 => [],
+        _ => [("save 1", t.request, true), ("saved", t.reply, false)],
+    }
+}
+
+priv fn page_life(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("page-life", 13_000)
+    let t = life()
+    web.docs.diagram.stage(mut f, 260, 496, mut v) { wide, f, v =>
+        if wide { life_wide(mut f, t, mut v) } else { life_narrow(mut f, t, mut v) }
+    }
+    f
+}
+
+/// Time runs to the right, and the network runs up and down.
+priv fn life_wide(mut f: web.docs.diagram.Film, t: Life, mut v: web.View<()>) {
+    let (low, line, rail): (i64, i64, i64) = (142, 184, 224)
+    web.docs.diagram.card(mut f, "card", web.docs.diagram.Box { x: 0, y: rail, w: 694, h: 36 }, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.light(true, web.docs.diagram.Spot { x: 17, y: rail + 18 }, mut v)
+    web.docs.diagram.say("eyebrow strong", 29, rail + 22, "Your server", mut v)
+    web.docs.diagram.end("mono small soft", 680, rail + 22, "HTML · Wasm · API", mut v)
+    // Nothing crosses the line below the third step, so its name fits there.
+    web.docs.diagram.boundary(web.docs.diagram.Spot { x: 0, y: line }, web.docs.diagram.Spot { x: 346, y: line }, mut v)
+    web.docs.diagram.say("eyebrow", 356, line + 4, "Network", mut v)
+    web.docs.diagram.boundary(web.docs.diagram.Spot { x: 422, y: line }, web.docs.diagram.Spot { x: 693, y: line }, mut v)
+
+    let ways: Vec<(web.docs.diagram.Send, [web.docs.diagram.Spot; 2])> = []
+    for i in 0i64..4 {
+        let x = i * 178
+        v.tag("g") { v =>
+            f.play([step_light(t, i)], mut v)
+            step_name(i, web.docs.diagram.Spot { x, y: 11 }, mut v)
+            web.docs.diagram.say("dim", x, 28, LIFE[i.to_u64()].1, mut v)
+            life_window(mut f, t, i, web.docs.diagram.Box { x, y: 40, w: 160, h: 102 }, mut v)
+            if i == 2 { no_requests(mut f, t, web.docs.diagram.Spot { x, y: 151 }, mut v) }
+            let at = x + 24
+            for (name, send, asks) in traffic(t, i) {
+                let (from, to) = if asks { (low, rail) } else { (rail, low) }
+                let way = [web.docs.diagram.Spot { x: at, y: from }, web.docs.diagram.Spot { x: at, y: to }]
+                web.docs.diagram.wire(way, mut v)
+                web.docs.diagram.plug(mut f, way, mut v)
+                web.docs.diagram.crossing(mut f, send, way, web.docs.diagram.Spot { x: at, y: line }, mut v)
+                web.docs.diagram.say("mono small soft", at + 12, line - 15, name, mut v)
+                ways.push((send, way))
+                at += 72
+            }
+        }
+    }
+    for (send, way) in ways { web.docs.diagram.signal(mut f, [send], way, mut v) }
+}
+
+/// Time runs down, and the network runs from side to side.
+priv fn life_narrow(mut f: web.docs.diagram.Film, t: Life, mut v: web.View<()>) {
+    let (side, line, rail): (i64, i64, i64) = (144, 262, 294)
+    web.docs.diagram.card(mut f, "card", web.docs.diagram.Box { x: rail, y: 0, w: 30, h: 496 }, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.light(true, web.docs.diagram.Spot { x: rail + 15, y: 16 }, mut v)
+    web.docs.diagram.upright("eyebrow strong", web.docs.diagram.Spot { x: rail + 11, y: 28 }, "Your server", mut v)
+    web.docs.diagram.boundary(web.docs.diagram.Spot { x: line, y: 0 }, web.docs.diagram.Spot { x: line, y: 290 }, mut v)
+    web.docs.diagram.upright("eyebrow", web.docs.diagram.Spot { x: line - 3, y: 300 }, "Network", mut v)
+    web.docs.diagram.boundary(web.docs.diagram.Spot { x: line, y: 366 }, web.docs.diagram.Spot { x: line, y: 495 }, mut v)
+
+    let ways: Vec<(web.docs.diagram.Send, [web.docs.diagram.Spot; 2])> = []
+    for i in 0i64..4 {
+        let y = i * 130
+        v.tag("g") { v =>
+            f.play([step_light(t, i)], mut v)
+            step_name(i, web.docs.diagram.Spot { x: 0, y: y + 11 }, mut v)
+            web.docs.diagram.end("dim", line - 12, y + 11, LIFE[i.to_u64()].1, mut v)
+            life_window(mut f, t, i, web.docs.diagram.Box { x: 0, y: y + 22, w: side, h: 84 }, mut v)
+            if i == 2 { no_requests(mut f, t, web.docs.diagram.Spot { x: 154, y: y + 53 }, mut v) }
+            let moves = traffic(t, i)
+            let at = if moves.len() == 1 { y + 70 } else { y + 52 }
+            for (name, send, asks) in moves {
+                let (from, to) = if asks { (side, rail) } else { (rail, side) }
+                let way = [web.docs.diagram.Spot { x: from, y: at }, web.docs.diagram.Spot { x: to, y: at }]
+                web.docs.diagram.wire(way, mut v)
+                web.docs.diagram.plug(mut f, way, mut v)
+                web.docs.diagram.crossing(mut f, send, way, web.docs.diagram.Spot { x: line, y: at }, mut v)
+                web.docs.diagram.mid("mono small soft", (side + line) / 2, at - 9, name, mut v)
+                ways.push((send, way))
+                at += 36
+            }
+        }
+    }
+    for (send, way) in ways { web.docs.diagram.signal(mut f, [send], way, mut v) }
+}
+
+/// Every step dims at the rewind and lights up again when its moment comes.
+priv fn step_light(t: Life, i: i64) -> web.docs.diagram.Track {
+    let on = match i { 0 => t.html.at, 1 => t.code.at, 2 => t.click - 800, _ => t.save - 800 }
+    web.docs.diagram.track("opacity", "1", [web.docs.diagram.go(t.rewind, 320, "0.3", .Exit), web.docs.diagram.go(on, 260, "1", .Enter)])
+}
+
+priv fn step_name(i: i64, corner: web.docs.diagram.Spot, mut v: web.View<()>) {
+    web.docs.diagram.say("eyebrow number", corner.x, corner.y, "0${i + 1}", mut v)
+    web.docs.diagram.say("head", corner.x + 24, corner.y, LIFE[i.to_u64()].0, mut v)
+}
+
+/// What there is to say about the network after a click.
+priv fn no_requests(mut f: web.docs.diagram.Film, t: Life, corner: web.docs.diagram.Spot, mut v: web.View<()>) {
+    let b = web.docs.diagram.Box { x: corner.x, y: corner.y, w: 98, h: 22 }
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.returns(t.rewind, t.click + 320)], mut v)
+        web.docs.diagram.frame("badge good", b, web.docs.diagram.CONTROL, mut v)
+        web.docs.diagram.verdict(true, web.docs.diagram.Spot { x: b.x + 13, y: b.cy() }, mut v)
+        web.docs.diagram.mid("small number good", b.cx() + 7, b.cy() + 4, "0 requests", mut v)
+    }
+}
+
+/// The same small page four times, each one a moment further.
+priv fn life_window(mut f: web.docs.diagram.Film, t: Life, i: i64, b: web.docs.diagram.Box, mut v: web.View<()>) {
+    let roomy = b.w > 150
+    let (top, h): (i64, i64) = if roomy { (b.y + 30, 26) } else { (b.y + 28, 24) }
+    let step = web.docs.diagram.Box { x: b.x + 12, y: top, w: if roomy { 78 } else { 66 }, h }
+    let save = web.docs.diagram.Box { x: b.right() - 59, y: top, w: 47, h }
+    let number = web.docs.diagram.Spot { x: step.cx(), y: step.cy() + 4 }
+    let label = web.docs.diagram.Spot { x: save.cx(), y: save.cy() + 4 }
+    web.docs.diagram.tab(mut f, b, "Counter", mut v)
+
+    let shown: Vec<web.docs.diagram.Track> = if i == 0 { [web.docs.diagram.returns(t.rewind, t.html.lands())] } else { [] }
+    v.tag("g") { v =>
+        f.play(shown, mut v)
+        web.docs.diagram.plus_minus("control", "small soft", step, mut v)
+        web.docs.diagram.frame("control", save, web.docs.diagram.CONTROL, mut v)
+        if i == 0 {
+            web.docs.diagram.mid("small number soft", number.x, number.y, "0", mut v)
+            web.docs.diagram.mid("small soft", label.x, label.y, "Save", mut v)
+        }
+        for (down, short) in [(18i64, 24i64), (29, 64)] {
+            let y = top + h + down - 4
+            if y + 10 < b.bottom() { web.docs.diagram.fill("line", web.docs.diagram.Box { x: b.x + 12, y, w: b.w - short, h: 3 }, 1, mut v) }
+        }
+    }
+    if i == 0 { return }
+    let awake: Vec<web.docs.diagram.Track> = if i == 1 { [web.docs.diagram.returns(t.rewind, t.code.lands())] } else { [] }
+    v.tag("g") { v =>
+        f.play(awake, mut v)
+        web.docs.diagram.light(true, web.docs.diagram.light_of(b), mut v)
+        web.docs.diagram.plus_minus("awake", "small", step, mut v)
+        web.docs.diagram.frame("awake", save, web.docs.diagram.CONTROL, mut v)
+    }
+    let brightens: Vec<web.docs.diagram.Track> = if i == 1 {
+        [web.docs.diagram.track("opacity", "1", [web.docs.diagram.go(t.rewind, 320, "0.6", .Exit), web.docs.diagram.go(t.code.lands(), 160, "1", .Enter)])]
+    } else { [] }
+    v.tag("g") { v =>
+        f.play(brightens, mut v)
+        if i != 2 { web.docs.diagram.mid("small number", number.x, number.y, if i == 3 { "1" } else { "0" }, mut v) }
+        if i != 3 { web.docs.diagram.mid("small", label.x, label.y, "Save", mut v) }
+    }
+
+    let plus = web.docs.diagram.Spot { x: step.right() - step.w / 6, y: step.cy() }
+    if i == 1 {
+        for control in [step, save] {
+            web.docs.diagram.lit(mut f, control, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: control.cx(), y: control.cy() }, [t.code.lands()], mut v)
+        }
+    } else if i == 2 {
+        web.docs.diagram.reads(mut f, "middle", "small number", number, "1", [(t.rewind + 200, "0"), (t.click, "1")], mut v)
+        web.docs.diagram.lit(mut f, step, web.docs.diagram.CONTROL, plus, [t.click], mut v)
+        press(mut f, t, web.docs.diagram.Spot { x: plus.x + 4, y: plus.y + 6 }, t.click, mut v)
+    } else {
+        web.docs.diagram.reads(mut f, "middle", "small", label, "Saved", [(t.rewind + 200, "Save"), (t.reply.lands(), "Saved")], mut v)
+        web.docs.diagram.lit(mut f, save, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: save.cx(), y: save.cy() }, [t.save, t.reply.lands()], mut v)
+        press(mut f, t, web.docs.diagram.Spot { x: save.right() - 13, y: save.bottom() - 5 }, t.save, mut v)
+    }
+}
+
+/// The pointer backs off at the rewind and returns just in time.
+priv fn press(mut f: web.docs.diagram.Film, t: Life, rest: web.docs.diagram.Spot, on: i64, mut v: web.View<()>) {
+    let away = web.docs.diagram.Spot { x: rest.x - 16, y: rest.y + 26 }
+    web.docs.diagram.pointer(mut f, rest, [
+        web.docs.diagram.Hop { at: t.rewind, over: 420, to: away },
+        web.docs.diagram.Hop { at: on - 640, over: 500, to: rest },
+    ], [on], mut v)
+}

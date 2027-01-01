@@ -5,6 +5,9 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "web" }
+        Dep { name: "sync" }
+        Dep { name: "web.runtime" }
+        Dep { name: "web.auth" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "brotli", source: .Blood }
     ]

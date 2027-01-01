@@ -1,0 +1,216 @@
+/// Patch demo: a thousand elements, and the exact patch each change to them makes.
+/// The patch comes from a second reconciler running the same `draw_rows`, so its bytes aren't mixed
+/// with the panel's own updates.
+namespace showcase.ui
+
+pub const ROWS: u64 = 1000u64
+priv const COLUMNS: u64 = 40u64
+
+@derive(Copy)
+pub enum RowsMsg {
+    One
+    Tenth
+    Swap
+    Clear
+    Down
+    Drag(web.PointerEvent)
+    Click(web.PointerEvent)
+}
+
+/// The rows in page order, and which of them are done (by id).
+@derive(Eq, Show)
+pub struct Rows { pub order: Vec<u32>, pub done: Vec<bool> }
+
+pub struct RowsLab {
+    pub rows: Rows
+    priv shadow: web.internal.DiffHarness
+    pub bytes: Vec<u8>
+    pub patch: Patch
+    /// Counts presses of the first two buttons, so each press changes other rows.
+    priv turn: u64
+    /// The row a drag changed last, or `ROWS` before it has changed one.
+    priv dragged: u64
+}
+
+/// Compares the rows with the last ones and keeps the patch.
+priv fn record(mut s: RowsLab) {
+    let shadow = std.mem.replace(mut s.shadow, web.internal.DiffHarness.new())
+    s.bytes = shadow.commit<RowsMsg> { v => draw_rows(s.rows, mut v) }
+    s.shadow = move shadow
+    s.patch = Patch.decode(s.bytes)
+}
+
+/// Starts after one real change, so the server's HTML already shows a small patch.
+pub fn rows_init(move _p: ()) -> RowsLab {
+    let order = Vec.with_capacity<u32>(ROWS)
+    for i in 0..ROWS { order.push(i.to_u32()) }
+    let s = RowsLab {
+        rows: Rows { order: move order, done: Vec.filled<bool>(ROWS, false) },
+        shadow: web.internal.DiffHarness.new(), bytes: [], patch: Patch.empty(), turn: 0u64, dragged: ROWS,
+    }
+    record(mut s)
+    s.change(.One)
+    record(mut s)
+    s
+}
+
+pub fn RowsLab.flip(mut s: RowsLab, at: u64) {
+    let id = s.rows.order[at].to_u64()
+    s.rows.done[id] = !s.rows.done[id]
+}
+
+/// The row under the pointer.
+priv fn row_at(e: web.PointerEvent) -> u64 {
+    if e.width <= 0.0 || e.height <= 0.0 { return ROWS }
+    let lines = ROWS / COLUMNS
+    let x = std.f32.clamp(e.local_x / e.width * COLUMNS.to_f32(), 0.0, COLUMNS.to_f32() - 1.0).to_u64()
+    let y = std.f32.clamp(e.local_y / e.height * lines.to_f32(), 0.0, lines.to_f32() - 1.0).to_u64()
+    y * COLUMNS + x
+}
+
+priv fn first_where(r: Rows, from: u64, done: bool) -> Option<u64> {
+    for i in 0..ROWS {
+        let at = (from + i) % ROWS
+        if r.done[r.order[at].to_u64()] == done { return .Some(at) }
+    }
+    .None
+}
+
+/// Changes every row from the last one a drag reached to `to`, so a fast stroke has no gaps.
+priv fn RowsLab.stroke(mut s: RowsLab, to: u64) {
+    if to >= ROWS { return }
+    let from = std.mem.replace(mut s.dragged, to)
+    if from >= ROWS { s.flip(to); return }
+    let (x, y) = ((from % COLUMNS).to_f32(), (from / COLUMNS).to_f32())
+    let (dx, dy) = ((to % COLUMNS).to_f32() - x, (to / COLUMNS).to_f32() - y)
+    let steps = std.f32.max(std.f32.abs(dx), std.f32.abs(dy))
+    for i in 1..(steps.to_u64() + 1u64) {
+        let t = i.to_f32() / steps
+        s.flip((y + dy * t + 0.5).to_u64() * COLUMNS + (x + dx * t + 0.5).to_u64())
+    }
+}
+
+priv fn RowsLab.change(mut s: RowsLab, msg: RowsMsg) {
+    match msg {
+        .One => {
+            s.turn += 1u64
+            if first_where(s.rows, (s.turn * 617u64 + 3u64) % ROWS, false) is .Some(at) { s.flip(at) }
+        },
+        .Tenth => {
+            for i in 0..(ROWS / 10u64) { s.flip(i * 10u64 + s.turn % 10u64) }
+            s.turn += 1u64
+        },
+        .Swap => {
+            let a = first_where(s.rows, 0u64, true) ?? 0u64
+            let b = first_where(s.rows, (a + 540u64) % ROWS, false) ?? (ROWS - 1u64)
+            s.rows.order.swap(a, b)
+        },
+        .Clear => s.rows.done = Vec.filled<bool>(ROWS, false),
+        .Click(e) => if row_at(e) < ROWS { s.flip(row_at(e)) },
+        .Drag(e) => s.stroke(row_at(e)),
+        .Down => (),
+    }
+}
+
+pub fn rows_on(mut s: RowsLab, move msg: RowsMsg, mut c: web.Cmds<RowsMsg>) {
+    let still = match msg {
+        .Down => { s.dragged = ROWS; true },
+        // The browser reports a click after a drag as well.
+        .Click(_) => s.dragged != ROWS,
+        .Drag(e) => row_at(e) == s.dragged,
+        _ => false,
+    }
+    if still { c.skip_draw(); return }
+    s.change(msg)
+    record(mut s)
+}
+
+/// The visible panel and the patch recorder both call this function.
+pub fn draw_rows(r: Rows, mut v: web.View<RowsMsg>) {
+    v.div(class: "rows", decorative: true) { v =>
+        v.on(web.POINTER_DOWN) { _e => .Some(.Down) }
+        v.on(web.POINTER_MOVE) { e => if e.buttons == 1u16 { .Some(.Drag(e)) } else { .None } }
+        v.on(web.CLICK) { e => .Some(.Click(e)) }
+        for i in 0..r.order.len() {
+            let id = r.order[i]
+            let key = "${id}"
+            v.el("i", key: key, class: if r.done[id.to_u64()] { "is-done" } else { "" }) { _v => }
+        }
+    }
+}
+
+/// `2282` as `2,282`.
+priv fn grouped(n: u64) -> str {
+    if n < 1000u64 { return "${n}" }
+    let rest = n % 1000u64
+    "${n / 1000u64},${if rest < 100u64 { "0" } else { "" }}${if rest < 10u64 { "0" } else { "" }}${rest}"
+}
+
+pub fn count(n: u64, one: str) -> str { if n == 1u64 { "1 ${one}" } else { "${n} ${one}s" } }
+
+priv fn draw_ops(p: Patch, mut v: web.View<RowsMsg>) {
+    v.cls("ol", "ops") { v =>
+        for i in 0..std.num.min(p.ops.len(), 4u64) {
+            v.cls("li", "ops__row") { v =>
+                v.cls_text("span", "ops__name", op_name(p.ops[i].code))
+                v.cls_text("span", "ops__args", p.ops[i].text)
+            }
+        }
+        if p.ops.len() > 4u64 { v.cls_text("li", "ops__more", "and ${p.ops.len() - 4u64} more like these") }
+    }
+}
+
+priv fn hex(b: [u8], from: u64, to: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity((to - from) * 3u64)
+    for i in from..to {
+        if i > from { out.push_byte(' ') }
+        out.push_byte(digits.byte((b[i] >> 4u8).to_u64()))
+        out.push_byte(digits.byte((b[i] & 15u8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv const DUMP: u64 = 96u64
+
+/// The start of the patch, one span per field.
+priv fn draw_bytes(s: RowsLab, mut v: web.View<RowsMsg>) {
+    v.tag("details") { v =>
+        v.tag("summary") { v => v.text("Show the bytes") }
+        v.cls("p", "dump") { v =>
+            for i in 0..s.patch.fields.len() {
+                let f = s.patch.fields[i]
+                if f.at >= DUMP { break }
+                v.cls_text("span", f.part.class(), hex(s.bytes.view_of(), f.at, std.num.min(f.at + f.len, DUMP)))
+                v.text(" ")
+            }
+            if s.bytes.len() > DUMP { v.cls_text("span", "b-h", "and ${grouped(s.bytes.len() - DUMP)} more") }
+        }
+    }
+}
+
+pub fn rows_draw(s: RowsLab, mut v: web.View<RowsMsg>) {
+    let edits = s.patch.count.to_u64()
+    v.cls("div", "patch") { v =>
+        v.cls("div", "patch__board") { v =>
+            draw_rows(s.rows, mut v)
+            v.cls("div", "row") { v =>
+                v.button("one", "Change one", .One, class: "btn btn--main")
+                v.button("tenth", "Change every tenth", .Tenth, class: "btn")
+                v.button("swap", "Swap two", .Swap, class: "btn")
+                v.button("clear", "Clear", .Clear, class: "btn btn--quiet")
+            }
+        }
+        v.cls("div", "patch__read") { v =>
+            v.cls("p", "patch__n") { v =>
+                v.tag("strong") { v => v.text(grouped(s.patch.total)) }
+                v.text(" bytes from Wasm to the page")
+            }
+            v.cls_text("p", "patch__say", "${count(edits, "DOM edit")}. ${count(ROWS - std.num.min(edits, ROWS), "element")} untouched. 0 network requests.")
+            draw_ops(s.patch, mut v)
+            draw_bytes(s, mut v)
+        }
+    }
+}
+
+pub fn rows_app() -> web.App<RowsLab, RowsMsg, ()> { web.App.from("patch-lab", rows_init, rows_draw, rows_on) }

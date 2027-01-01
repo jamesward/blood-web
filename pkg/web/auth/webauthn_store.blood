@@ -1,0 +1,413 @@
+/// WebAuthn challenge records, persisted `Passkey` metadata, the `PasskeyStore` service,
+/// and its pure in-memory implementation (`MemoryPasskeyStore` / `PasskeyStore.Memory`).
+namespace web.auth
+
+/// Purpose of a single-use WebAuthn challenge.
+@derive(Copy, Eq, Show)
+pub enum ChallengeKind {
+    Register
+    Authenticate
+}
+
+/// Computes the lowercase 64-character hex SHA-256 digest of raw challenge bytes.
+/// Store only this digest in `PasskeyStore`, never the raw challenge bytes.
+pub fn hash_challenge_bytes(raw: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(raw)
+    std.enc.hex_str(digest)
+}
+
+/// Newly minted single-use WebAuthn challenge.
+///
+/// Send `encoded` (unpadded base64url) to the client once and persist only
+/// `challenge.to_stored()` (which retains `hash_hex` and drops `raw` and `encoded`).
+/// `std.Show` redacts both `raw` and `encoded`.
+@derive(Eq)
+pub struct Challenge {
+    pub raw: Vec<u8>
+    pub encoded: str
+    pub hash_hex: str
+    pub kind: ChallengeKind
+    pub user_id: Option<str>
+    pub require_uv: bool = false
+    pub allow_credentials: Vec<str> = []
+    pub algorithms: Vec<i32> = []
+    pub created_at_ms: i64
+    pub expires_at_ms: i64
+}
+
+impl std.Show for Challenge {
+    fn show(x: Self, mut s: str) {
+        s.push("Challenge { raw: \"<redacted>\", encoded: \"<redacted>\", hash_hex: ")
+        std.Show.show(x.hash_hex, mut s)
+        s.push(", kind: ")
+        std.Show.show(x.kind, mut s)
+        s.push(", user_id: ")
+        std.Show.show(x.user_id, mut s)
+        s.push(", require_uv: ")
+        std.Show.show(x.require_uv, mut s)
+        s.push(", allow_credentials: ")
+        std.Show.show(x.allow_credentials, mut s)
+        s.push(", algorithms: ")
+        std.Show.show(x.algorithms, mut s)
+        s.push(", created_at_ms: ")
+        std.Show.show(x.created_at_ms, mut s)
+        s.push(", expires_at_ms: ")
+        std.Show.show(x.expires_at_ms, mut s)
+        s.push(" }")
+    }
+}
+
+/// Mints a `Challenge` from caller-supplied CSPRNG `entropy` (`32..=64` bytes).
+pub fn Challenge.new(
+    entropy: [u8],
+    kind: ChallengeKind,
+    user_id: Option<str>,
+    now_ms: i64,
+    ttl_ms: i64 = 300_000i64,
+) -> Challenge fails { WebAuthnError } {
+    if entropy.len() < MIN_CHALLENGE_BYTES || entropy.len() > MAX_CHALLENGE_BYTES {
+        fail .InvalidChallenge
+    }
+    if ttl_ms <= 0i64 {
+        fail .InvalidOptions
+    }
+    let raw = entropy.to_vec()
+    let encoded = base64url_encode(raw)
+    let hash_hex = hash_challenge_bytes(raw)
+    let expires_at_ms = sat_add_i64(now_ms, ttl_ms)
+    Challenge {
+        raw: move raw,
+        encoded,
+        hash_hex,
+        kind,
+        user_id: user_id.clone(),
+        created_at_ms: now_ms,
+        expires_at_ms,
+    }
+}
+
+/// Returns true when `c` is expired at `now_ms`.
+pub fn Challenge.is_expired(c: Challenge, now_ms: i64) -> bool {
+    now_ms >= c.expires_at_ms
+}
+
+/// Returns true when `candidate` equals `c.raw` in constant time.
+pub fn Challenge.matches_bytes(c: Challenge, candidate: [u8]) -> bool {
+    ct_eq(candidate, c.raw)
+}
+
+/// Projects `c` into a `StoredChallenge` containing only its SHA-256 `hash_hex` and
+/// begin-time ceremony bindings.
+pub fn Challenge.to_stored(c: Challenge) -> StoredChallenge {
+    StoredChallenge {
+        hash_hex: c.hash_hex.clone(),
+        kind: c.kind,
+        user_id: c.user_id.clone(),
+        require_uv: c.require_uv,
+        allow_credentials: c.allow_credentials.clone(),
+        algorithms: c.algorithms.clone(),
+        created_at_ms: c.created_at_ms,
+        expires_at_ms: c.expires_at_ms,
+    }
+}
+
+/// Persisted single-use WebAuthn challenge (stores `hash_hex`, never the raw challenge).
+@derive(Eq, Show)
+pub struct StoredChallenge {
+    pub hash_hex: str
+    pub kind: ChallengeKind
+    pub user_id: Option<str>
+    pub require_uv: bool = false
+    pub allow_credentials: Vec<str> = []
+    pub algorithms: Vec<i32> = []
+    pub created_at_ms: i64
+    pub expires_at_ms: i64
+}
+
+/// Returns true when `c` is expired at `now_ms`.
+pub fn StoredChallenge.is_expired(c: StoredChallenge, now_ms: i64) -> bool {
+    now_ms >= c.expires_at_ms
+}
+
+/// Persisted WebAuthn passkey credential.
+///
+/// `id` is the unpadded base64url credential ID (globally unique across all users).
+/// `public_key` holds the canonical CBOR-encoded `COSE_Key` bytes (`CoseKey.encode_cbor`).
+@derive(Eq, Show)
+pub struct Passkey {
+    pub id: str
+    pub user_id: str
+    pub label: str
+    pub public_key: Vec<u8>
+    pub alg: CoseAlg
+    pub sign_count: u32
+    pub backup_eligible: bool
+    pub backup_state: bool
+    pub transports: Vec<str> = []
+    pub aaguid_hex: str
+    pub created_at_ms: i64
+    pub last_used_at_ms: Option<i64> = .None
+}
+
+/// Converts `p` into a `CredentialDescriptor` suitable for `excludeCredentials` or
+/// `allowCredentials`.
+pub fn Passkey.to_descriptor(p: Passkey) -> CredentialDescriptor {
+    CredentialDescriptor {
+        cred_type: "public-key",
+        id: p.id.clone(),
+        transports: p.transports.clone(),
+    }
+}
+
+/// Persistence boundary for single-use hashed WebAuthn challenges and passkeys.
+pub service PasskeyStore {
+    /// Stores a hashed single-use challenge.
+    fn put_challenge(challenge: StoredChallenge) fails { WebAuthnError }
+    /// Atomically removes and returns the challenge matching `hash_hex` if it exists and
+    /// has `expires_at_ms > now_ms`. Expired or missing entries return `.None` (and expired
+    /// matches may be pruned). Concurrent callers must never both receive `.Some`.
+    fn consume_challenge(hash_hex: str, now_ms: i64) -> Option<StoredChallenge> fails { WebAuthnError }
+    /// Inserts a new passkey. Fails with `.DuplicateCredential` if `passkey.id` already
+    /// exists for any user (never overwrites an existing credential).
+    fn put_passkey(passkey: Passkey) fails { WebAuthnError }
+    /// Fetches a passkey by its base64url credential ID.
+    fn get_passkey(id: str) -> Option<Passkey> fails { WebAuthnError }
+    /// Lists all passkeys owned by `user_id`.
+    fn list_user_passkeys(user_id: str) -> Vec<Passkey> fails { WebAuthnError }
+    /// Renames `id` only when owned by `user_id`, returning true if updated.
+    fn rename_passkey(user_id: str, id: str, label: str) -> bool fails { WebAuthnError }
+    /// Deletes `id` only when owned by `user_id`, returning true if removed.
+    fn delete_passkey(user_id: str, id: str) -> bool fails { WebAuthnError }
+    /// Compare-and-swap update on `sign_count` (must currently equal `prev_sign_count`),
+    /// recording `new_sign_count`, `backup_state`, and `last_used_at_ms = now_ms`.
+    /// Rejects sign-count regression when either count is non-zero. Returns true if updated.
+    fn record_passkey_use(
+        id: str,
+        prev_sign_count: u32,
+        new_sign_count: u32,
+        backup_state: bool,
+        now_ms: i64,
+    ) -> bool fails { WebAuthnError }
+}
+
+/// Returns true when a `sign_count` transition from `prev` to `next` is valid per
+/// WebAuthn L3 section 7.2 step 21 (`0 -> 0` is allowed for synced/counterless passkeys;
+/// otherwise `next` must strictly exceed `prev`).
+pub fn is_valid_sign_count_advance(prev: u32, next: u32) -> bool {
+    if prev == 0u32 && next == 0u32 {
+        true
+    } else {
+        next > prev
+    }
+}
+
+/// Pure in-memory `PasskeyStore` backing struct for tests, `wasm32`, and local dev.
+/// Uses `std.BTreeMap` for passkeys (no unseeded hash map, no `Random` dependency) and
+/// constant-time linear scan for challenge hashes.
+@derive(Eq, Show)
+pub struct MemoryPasskeyStore {
+    priv challenges: Vec<StoredChallenge>
+    priv passkeys: std.BTreeMap<str, Passkey>
+}
+
+/// Creates an empty `MemoryPasskeyStore`.
+pub fn MemoryPasskeyStore.new() -> MemoryPasskeyStore {
+    MemoryPasskeyStore {
+        challenges: [],
+        passkeys: std.BTreeMap.new(),
+    }
+}
+
+/// Stores a hashed challenge, replacing any prior entry with the same `hash_hex`.
+pub fn MemoryPasskeyStore.put_challenge(mut store: MemoryPasskeyStore, challenge: StoredChallenge) {
+    for i in 0u64..store.challenges.len() {
+        if ct_eq_str(challenge.hash_hex, store.challenges[i].hash_hex) {
+            store.challenges[i] = challenge.clone()
+            return
+        }
+    }
+    store.challenges.push(challenge.clone())
+}
+
+/// Atomically consumes a challenge matching `hash_hex` (constant-time scan) if unexpired
+/// at `now_ms`. Removes the matched entry and prunes all entries expired at `now_ms`
+/// (`expires_at_ms <= now_ms`).
+pub fn MemoryPasskeyStore.consume_challenge(
+    mut store: MemoryPasskeyStore,
+    hash_hex: str,
+    now_ms: i64,
+) -> Option<StoredChallenge> {
+    let next: Vec<StoredChallenge> = Vec.with_capacity(store.challenges.len())
+    let found: Option<StoredChallenge> = .None
+    for i in 0u64..store.challenges.len() {
+        let matched = ct_eq_str(hash_hex, store.challenges[i].hash_hex)
+        let expired = store.challenges[i].is_expired(now_ms)
+        if matched {
+            if !expired {
+                found = .Some(store.challenges[i].clone())
+            }
+        } else if !expired {
+            next.push(store.challenges[i].clone())
+        }
+    }
+    store.challenges = move next
+    found
+}
+
+/// Deletes all stored challenges expired at `now_ms` (`expires_at_ms <= now_ms`), returning
+/// the number removed.
+pub fn MemoryPasskeyStore.delete_expired_challenges(
+    mut store: MemoryPasskeyStore,
+    now_ms: i64,
+) -> u64 {
+    let next: Vec<StoredChallenge> = Vec.with_capacity(store.challenges.len())
+    let removed: u64 = 0u64
+    for i in 0u64..store.challenges.len() {
+        if store.challenges[i].is_expired(now_ms) {
+            removed += 1u64
+        } else {
+            next.push(store.challenges[i].clone())
+        }
+    }
+    store.challenges = move next
+    removed
+}
+
+/// Inserts `passkey`, failing with `.DuplicateCredential` if `passkey.id` already exists
+/// for any user.
+pub fn MemoryPasskeyStore.put_passkey(
+    mut store: MemoryPasskeyStore,
+    passkey: Passkey,
+) fails { WebAuthnError } {
+    if store.passkeys.contains(passkey.id) {
+        fail .DuplicateCredential
+    }
+    store.passkeys.insert(passkey.id.clone(), passkey.clone())
+}
+
+/// Returns the passkey with credential ID `id`, if present.
+pub fn MemoryPasskeyStore.get_passkey(store: MemoryPasskeyStore, id: str) -> Option<Passkey> {
+    store.passkeys.get_cloned(id)
+}
+
+/// Lists all passkeys belonging to `user_id`, ordered by `(created_at_ms, id)`.
+pub fn MemoryPasskeyStore.list_user_passkeys(store: MemoryPasskeyStore, user_id: str) -> Vec<Passkey> {
+    let out: Vec<Passkey> = []
+    let entries = store.passkeys.entries_cloned()
+    for i in 0u64..entries.len() {
+        let (_, pk) = entries[i]
+        if pk.user_id == user_id {
+            out.push(pk.clone())
+        }
+    }
+    out.sort_by { a, b =>
+        if a.created_at_ms < b.created_at_ms {
+            .Less
+        } else if a.created_at_ms > b.created_at_ms {
+            .Greater
+        } else if a.id < b.id {
+            .Less
+        } else if a.id > b.id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+/// Renames `id` if and only if it belongs to `user_id`.
+pub fn MemoryPasskeyStore.rename_passkey(
+    mut store: MemoryPasskeyStore,
+    user_id: str,
+    id: str,
+    label: str,
+) -> bool {
+    let .Some(pk) = store.passkeys.get_cloned(id) else { return false }
+    if pk.user_id != user_id { return false }
+    pk.label = label.clone()
+    store.passkeys.insert(id.clone(), move pk)
+    true
+}
+
+/// Deletes `id` if and only if it belongs to `user_id`.
+pub fn MemoryPasskeyStore.delete_passkey(
+    mut store: MemoryPasskeyStore,
+    user_id: str,
+    id: str,
+) -> bool {
+    let .Some(pk) = store.passkeys.get_cloned(id) else { return false }
+    if pk.user_id != user_id { return false }
+    let _ = store.passkeys.remove(id)
+    true
+}
+
+/// Compare-and-swap update of `sign_count`, `backup_state`, and `last_used_at_ms`.
+pub fn MemoryPasskeyStore.record_passkey_use(
+    mut store: MemoryPasskeyStore,
+    id: str,
+    prev_sign_count: u32,
+    new_sign_count: u32,
+    backup_state: bool,
+    now_ms: i64,
+) -> bool {
+    if !is_valid_sign_count_advance(prev_sign_count, new_sign_count) {
+        return false
+    }
+    let .Some(pk) = store.passkeys.get_cloned(id) else { return false }
+    if pk.sign_count != prev_sign_count { return false }
+    if !pk.backup_eligible && backup_state { return false }
+    pk.sign_count = new_sign_count
+    pk.backup_state = backup_state
+    pk.last_used_at_ms = .Some(now_ms)
+    store.passkeys.insert(id.clone(), move pk)
+    true
+}
+
+/// In-memory `PasskeyStore` layer backed by a mutex-guarded `MemoryPasskeyStore`.
+pub layer PasskeyStore.Memory: PasskeyStore {
+    let state: std.sync.Mutex<MemoryPasskeyStore> = std.sync.Mutex.new(MemoryPasskeyStore.new())
+
+    fn put_challenge(challenge: StoredChallenge) fails { WebAuthnError } {
+        state.with { mut s => s.put_challenge(challenge) }
+    }
+
+    fn consume_challenge(hash_hex: str, now_ms: i64) -> Option<StoredChallenge> fails { WebAuthnError } {
+        state.with { mut s => s.consume_challenge(hash_hex, now_ms) }
+    }
+
+    fn put_passkey(passkey: Passkey) fails { WebAuthnError } {
+        let res: Result<(), WebAuthnError> = state.with { mut s =>
+            try s.put_passkey(passkey)
+        }
+        res?
+    }
+
+    fn get_passkey(id: str) -> Option<Passkey> fails { WebAuthnError } {
+        state.with { mut s => s.get_passkey(id) }
+    }
+
+    fn list_user_passkeys(user_id: str) -> Vec<Passkey> fails { WebAuthnError } {
+        state.with { mut s => s.list_user_passkeys(user_id) }
+    }
+
+    fn rename_passkey(user_id: str, id: str, label: str) -> bool fails { WebAuthnError } {
+        state.with { mut s => s.rename_passkey(user_id, id, label) }
+    }
+
+    fn delete_passkey(user_id: str, id: str) -> bool fails { WebAuthnError } {
+        state.with { mut s => s.delete_passkey(user_id, id) }
+    }
+
+    fn record_passkey_use(
+        id: str,
+        prev_sign_count: u32,
+        new_sign_count: u32,
+        backup_state: bool,
+        now_ms: i64,
+    ) -> bool fails { WebAuthnError } {
+        state.with { mut s =>
+            s.record_passkey_use(id, prev_sign_count, new_sign_count, backup_state, now_ms)
+        }
+    }
+}

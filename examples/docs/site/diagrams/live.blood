@@ -1,0 +1,86 @@
+/// Streams and WebSockets: who gets to speak once the connection is open.
+namespace docs.site
+
+priv const LIVE_REWIND: i64 = 900
+priv const OPENS: web.docs.diagram.Send = web.docs.diagram.Send { at: 1_600, flight: 440 }
+
+priv fn news_at(i: i64) -> web.docs.diagram.Send { web.docs.diagram.Send { at: 2_600 + i * 950, flight: 440 } }
+priv fn chat_at(i: i64) -> web.docs.diagram.Send { web.docs.diagram.Send { at: 6_200 + i * 1_050, flight: 440 } }
+
+/// A page on the left, the server on the right and one way in each direction.
+pub struct Line { page: web.docs.diagram.Box, server: web.docs.diagram.Box, out: Vec<web.docs.diagram.Spot>, back: Vec<web.docs.diagram.Spot> }
+
+priv fn live(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("live", 12_600)
+    web.docs.diagram.stage(mut f, 160, 346, mut v) { wide, f, v =>
+        if wide {
+            live_stream(mut f, web.docs.diagram.Box { x: 0, y: 0, w: 332, h: 160 }, mut v)
+            socket(mut f, web.docs.diagram.Box { x: 362, y: 0, w: 332, h: 160 }, mut v)
+        } else {
+            live_stream(mut f, web.docs.diagram.Box { x: 0, y: 0, w: 324, h: 160 }, mut v)
+            socket(mut f, web.docs.diagram.Box { x: 0, y: 186, w: 324, h: 160 }, mut v)
+        }
+    }
+    f
+}
+
+priv fn line_in(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, title: str, note: str, mut v: web.View<()>) -> Line {
+    let page = web.docs.diagram.Box { x: b.x, y: b.y + 22, w: 152, h: b.h - 22 }
+    let server = web.docs.diagram.Box { x: b.right() - 82, y: b.y + 22, w: 82, h: b.h - 22 }
+    let (top, low) = (b.y + 68, b.y + 118)
+    web.docs.diagram.say("head", b.x, b.y + 11, title, mut v)
+    web.docs.diagram.end("dim", b.right(), b.y + 11, note, mut v)
+    web.docs.diagram.card(mut f, "window", page, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.card(mut f, "card", server, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.mid("small head", server.cx(), server.y + 24, "Server", mut v)
+    Line {
+        page, server,
+        out: [web.docs.diagram.Spot { x: page.right(), y: top }, web.docs.diagram.Spot { x: server.x, y: top }],
+        back: [web.docs.diagram.Spot { x: server.x, y: low }, web.docs.diagram.Spot { x: page.right(), y: low }],
+    }
+}
+
+priv fn live_stream(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, mut v: web.View<()>) {
+    let l = line_in(mut f, b, "Live stream", "the server talks", mut v)
+    let middle = (l.page.right() + l.server.x) / 2
+    let open = [web.docs.diagram.track("opacity", "1", [web.docs.diagram.go(LIVE_REWIND, 320, "0.25", .Exit), web.docs.diagram.go(OPENS.lands(), 260, "1", .Enter)])]
+    web.docs.diagram.wire(l.out, mut v)
+    web.docs.diagram.mid("small quiet", middle - 2, l.out[0].y - 8, "connects", mut v)
+    v.tag("g") { v =>
+        f.play(open, mut v)
+        web.docs.diagram.wire(l.back, mut v)
+        web.docs.diagram.plug(mut f, l.back, mut v)
+        web.docs.diagram.mid("small quiet", middle + 2, l.back[0].y - 8, "news", mut v)
+    }
+    let (x, y) = (l.page.x + 14, l.page.y)
+    web.docs.diagram.say("small head", x, y + 24, "Queue", mut v)
+    web.docs.diagram.reads(mut f, "start", "huge", web.docs.diagram.Spot { x, y: y + 76 }, "12", [
+        (LIVE_REWIND + 200, "–"), (news_at(0).lands(), "14"), (news_at(1).lands(), "13"), (news_at(2).lands(), "12"),
+    ], mut v)
+    web.docs.diagram.say("small quiet", x, y + 98, "people waiting", mut v)
+    web.docs.diagram.signal(mut f, [OPENS], l.out, mut v)
+    // The wire is still warm when the next one comes, so each has a glow of its own.
+    for i in 0i64..3 { web.docs.diagram.signal(mut f, [news_at(i)], l.back, mut v) }
+}
+
+priv fn socket(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, mut v: web.View<()>) {
+    let l = line_in(mut f, b, "WebSocket", "both talk", mut v)
+    let middle = (l.page.right() + l.server.x) / 2
+    web.docs.diagram.wire(l.out, mut v)
+    web.docs.diagram.wire(l.back, mut v)
+    web.docs.diagram.mid("small quiet", middle - 2, l.out[0].y - 8, "message", mut v)
+    web.docs.diagram.mid("small quiet", middle + 2, l.back[0].y - 8, "message", mut v)
+    let (left, right, y) = (l.page.x + 12, l.page.right() - 12, l.page.y)
+    web.docs.diagram.say("small head", left + 2, y + 24, "Chat", mut v)
+    for (i, text, w) in [(0i64, "Ready?", 54i64), (1, "Yes!", 40), (2, "Go!", 36)] {
+        let mine = i == 1
+        let b = web.docs.diagram.Box { x: if mine { right - w } else { left }, y: y + 38 + i * 30, w, h: 23 }
+        let shown = if mine { chat_at(i).leaves() } else { chat_at(i).lands() }
+        v.tag("g") { v =>
+            f.play([web.docs.diagram.returns(LIVE_REWIND, shown)], mut v)
+            web.docs.diagram.frame(if mine { "awake" } else { "control" }, b, web.docs.diagram.CARD, mut v)
+            web.docs.diagram.mid("small", b.cx(), b.cy() + 4, text, mut v)
+        }
+    }
+    for i in 0i64..3 { web.docs.diagram.signal(mut f, [chat_at(i)], if i == 1 { l.out } else { l.back }, mut v) }
+}

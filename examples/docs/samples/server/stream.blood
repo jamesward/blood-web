@@ -1,0 +1,32 @@
+/// Sending the top of a page before the slow part is ready.
+namespace samples.server.stream
+
+// docs:start parts
+pub fn start_page() -> web.PageStream {
+    let page = web.PageStream.new(web.Head { title: "Report" })
+    page.chunk { v => v.h1 { v => v.text("Report") } }
+    page.open_tag("main")
+    page
+}
+
+pub fn finish_page(mut page: web.PageStream, rows: [str]) {
+    page.chunk { v =>
+        v.ul { v =>
+            for row in rows { v.li { v => v.text(row) } }
+        }
+    }
+    page.finish()
+}
+// docs:end parts
+
+test "the heading leaves before the rows exist" {
+    let page = start_page()
+    let sent = std.bytes.Bytes.new()
+    assert web.http.pull_page(mut page, mut sent) is .Wait
+    assert std.text.from_utf8_lossy(sent.view_of()).ends_with("<h1>Report</h1><main>")
+
+    finish_page(mut page, ["42"])
+    sent.clear()
+    assert web.http.pull_page(mut page, mut sent) is .Done
+    assert std.text.from_utf8_lossy(sent.view_of()) == "<ul><li>42</li></ul></main></body></html>"
+}

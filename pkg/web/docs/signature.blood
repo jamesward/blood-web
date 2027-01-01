@@ -1,0 +1,144 @@
+/// Pulls real signatures out of source files, so API listings cannot drift from the code.
+namespace web.docs
+
+/// The declaration of `name` with its first doc sentence and without its body.
+pub fn signature(source: str, name: str) -> Option<str> {
+    let lines = source.lines()
+    for i in 0..lines.len() {
+        let kind = declares(lines[i], name)
+        if kind == 0 { continue }
+        let out = first_sentence(lines, i)
+        if kind == 1 { push_fn(lines, i, mut out) } else { push_type(lines, i, mut out) }
+        return .Some(out)
+    }
+    .None
+}
+
+/// 1 for a header-only declaration (fn, layer), 2 for a block declaration
+/// (struct, enum, trait, service), 0 when `line` declares something else.
+priv fn declares(line: str, name: str) -> u64 {
+    if starts_decl(line, "pub fn ${name}") || starts_decl(line, "pub layer ${name}") { return 1 }
+    if starts_decl(line, "pub struct ${name}")
+        || starts_decl(line, "pub enum ${name}")
+        || starts_decl(line, "pub trait ${name}")
+        || starts_decl(line, "pub service ${name}")
+        || starts_decl(line, "pub shareable service ${name}") {
+        return 2
+    }
+    0
+}
+
+priv fn starts_decl(line: str, head: str) -> bool {
+    line.starts_with(head) && line.len() > head.len() && !is_word(line.byte(head.len())) && line.byte(head.len()) != '.'
+}
+
+/// Walks up over attributes to the doc comment and keeps its first sentence.
+priv fn first_sentence(lines: [str], decl: u64) -> str {
+    let top = decl
+    while top > 0 && (lines[top - 1].starts_with("///") || lines[top - 1].starts_with("@")) { top -= 1 }
+    let text = ""
+    for i in top..decl {
+        if !lines[i].starts_with("///") { continue }
+        let t = lines[i][3..].trim()
+        if t.is_empty() { break }
+        if !text.is_empty() { text.push(" ") }
+        text.push(t)
+    }
+    if text.is_empty() { return "" }
+    wrap_comment(text[..sentence_end(text)])
+}
+
+/// Just past the first full stop that a space follows, outside backticks and brackets.
+priv fn sentence_end(text: str) -> u64 {
+    let quoted = false
+    let depth: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '`' { quoted = !quoted }
+        if quoted { continue }
+        if b == '(' { depth += 1 }
+        if b == ')' && depth > 0 { depth -= 1 }
+        if b == ' ' && i > 0 && text.byte(i - 1) == '.' && depth == 0 { return i }
+    }
+    text.len()
+}
+
+priv fn wrap_comment(text: str) -> str {
+    let out = "///"
+    let col: u64 = 3
+    for w in text.split(" ") {
+        if col + w.len() + 1 > 84 { out.push("\n///"); col = 3 }
+        out.push(" ")
+        out.push(w)
+        col += w.len() + 1
+    }
+    out.push("\n")
+    out
+}
+
+priv fn push_fn(lines: [str], decl: u64, mut out: str) {
+    let depth: u64 = 0
+    for i in decl..lines.len() {
+        let line = lines[i]
+        for at in 0..line.len() {
+            let b = line.byte(at)
+            if b == '(' || b == '[' { depth += 1 }
+            if (b == ')' || b == ']') && depth > 0 { depth -= 1 }
+            if b == '{' && depth == 0 && !is_row(line[..at]) {
+                out.push(line[..at].trim_end())
+                out.push("\n")
+                return
+            }
+        }
+        out.push(line)
+        out.push("\n")
+    }
+}
+
+/// `needs { .. }`, `fails { .. }` and `from { .. }` belong to the signature.
+priv fn is_row(before: str) -> bool {
+    let t = before.trim_end()
+    t.ends_with("needs") || t.ends_with("fails") || t.ends_with("from")
+}
+
+priv fn push_type(lines: [str], decl: u64, mut out: str) {
+    for i in decl..lines.len() {
+        let line = lines[i]
+        let t = line.trim()
+        if !t.starts_with("///") && !t.starts_with("priv ") && !t.starts_with("@") {
+            out.push(line)
+            out.push("\n")
+        }
+        if line.starts_with("}") || (i == decl && t.ends_with("}")) { return }
+    }
+}
+
+test "signature keeps rows and defaults, drops bodies" {
+    let src = "/// Reads one thing. More words.\npub fn Db.read(path: str, o: Opts = Opts {}) -> str needs { std.sys.Fs } fails { Bad } {\n    1\n}\n"
+    assert signature(src, "Db.read") == .Some("/// Reads one thing.\npub fn Db.read(path: str, o: Opts = Opts {}) -> str needs { std.sys.Fs } fails { Bad }\n")
+    assert signature(src, "Db.rea") is .None
+}
+
+test "signature keeps code with dots in it whole" {
+    let src = "/// Options: `v.div(..) { v => ... }`. More.\npub fn a() {\n}\n"
+    assert signature(src, "a") == .Some("/// Options: `v.div(..) { v => ... }`.\npub fn a()\n")
+}
+
+test "signature doesn't stop at an abbreviation in brackets" {
+    let src = "/// Clicks `path` (e.g. `a/b`), then waits. More.\npub fn a() {\n}\n"
+    assert signature(src, "a") == .Some("/// Clicks `path` (e.g. `a/b`), then waits.\npub fn a()\n")
+}
+
+test "signature shows public fields only" {
+    let src = "pub struct Opts {\n    /// Why.\n    pub a: u64 = 1\n    priv b: u64\n}\n"
+    assert signature(src, "Opts") == .Some("pub struct Opts {\n    pub a: u64 = 1\n}\n")
+}
+
+test "signature extracts traits, services, and layer headers" {
+    let src = "/// Picks a palette. More.\npub service Theme {\n    /// Current colors.\n    fn current() -> Palette\n}\n\npub shareable service Bus {\n    fn send(x: u32)\n}\n\npub trait Choice {\n    fn label(c: Self) -> str\n}\n\n/// Live desktop host. Details.\npub layer Theme.Desktop(scale: f64): Theme needs { std.sys.Fs } {\n    fn current() -> Palette { dark() }\n}\n"
+    assert signature(src, "Theme") == .Some("/// Picks a palette.\npub service Theme {\n    fn current() -> Palette\n}\n")
+    assert signature(src, "Bus") == .Some("pub shareable service Bus {\n    fn send(x: u32)\n}\n")
+    assert signature(src, "Choice") == .Some("pub trait Choice {\n    fn label(c: Self) -> str\n}\n")
+    assert signature(src, "Theme.Desktop") == .Some("/// Live desktop host.\npub layer Theme.Desktop(scale: f64): Theme needs { std.sys.Fs }\n")
+    assert signature(src, "Theme.Desk") is .None
+}

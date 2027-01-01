@@ -125,7 +125,8 @@ pub fn MemoStore.remove(mut m: MemoStore, key: u64, expected_did: u32) {
 /// Note: keep `v.spring`/`v.follow`/`v.local` and top-level subscriptions outside `View.memo`
 /// when they must run every render; `View.memo` is designed for pure data-driven rows/cards.
 pub fn View.memo<M>(mut v: View<M>, key: u64, rev: u64, body: (mut View<M>) -> ()) {
-    if ViewCore.is_ssr(v.core) {
+    if ViewCore.is_ssr(v.core) || !v.core.memo_cache {
+        if v.route_done() { return }
         let scope = Id.from_bits(wire_mix(ViewCore.scope_id(v.core).raw(), key))
         v.core.scope_stack.push(ScopeFrame { id: scope, ordinal: 0u64 })
         body(mut v)
@@ -169,4 +170,153 @@ pub fn View.memo<M>(mut v: View<M>, key: u64, rev: u64, body: (mut View<M>) -> (
     v.core.tree.has_memo = true
     let node = Node.new(.Memo, StrSpan.empty(), key, sub_idx, 0u32)
     let _ = Tree.push_node(mut v.core.tree, parent, node)
+}
+
+// ── Reconciler hooks (kept out of `dispatch_bare` via `DiffContext.hooks`) ───
+
+/// Stack-local opt-in hooks for `OP_CLONE_SEQ` template cloning and `View.memo`
+/// subtree caching. Never stored inside `Reconciler`, keeping it `std.Storable`.
+priv struct DiffHooks {
+    pub try_tpl: fn(mut TplCache, mut Tree, u64, mut u32, mut OpBuffer) -> Option<u32>
+    pub memo_create: fn(mut Tree, u64, bool, mut DiffContext, mut OpBuffer) -> u32
+    pub memo_patch: fn(Tree, u64, mut Tree, u64, u32, mut DiffContext, mut OpBuffer) -> ()
+    pub memo_adopt: fn(mut Tree, u64, u32, u32, HtmlPlace, mut DiffContext, mut OpBuffer) -> ()
+    pub memo_free_sub: fn(Tree, u64, mut MemoStore) -> ()
+    pub memo_free_sibs: fn(Tree, u32, mut MemoStore) -> ()
+}
+
+priv fn try_tpl_clone(mut tpls: TplCache, mut tree: Tree, idx: u64, mut next_id: u32, mut ops: OpBuffer) -> Option<u32> {
+    if tpl_lookup_or_define(mut tpls, tree, idx, mut ops) is .Some(hit) {
+        let base = next_id
+        next_id += hit.node_count
+        ops.clone_seq(hit.id, base, tree.nodes[idx].key_id)
+        let cur = base
+        tpl_bind_dfs(mut tree, idx, mut cur, mut ops)
+        return .Some(base)
+    }
+    .None
+}
+
+priv fn memo_free_subtree(t: Tree, ni: u64, mut memos: MemoStore) {
+    if MemoStore.is_empty(memos) { return }
+    let n = t.nodes[ni]
+    if n.kind is .Memo {
+        MemoStore.remove(mut memos, n.key_id, n.dom_id)
+        return
+    }
+    let ch = n.first_child
+    while ch != NO_NODE {
+        let ci = ch.to_u64()
+        memo_free_subtree(t, ci, mut memos)
+        ch = t.nodes[ci].next_sib
+    }
+}
+
+priv fn memo_free_siblings(t: Tree, first: u32, mut memos: MemoStore) {
+    if MemoStore.is_empty(memos) { return }
+    let ch = first
+    while ch != NO_NODE {
+        let ci = ch.to_u64()
+        memo_free_subtree(t, ci, mut memos)
+        ch = t.nodes[ci].next_sib
+    }
+}
+
+priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffContext, mut ops: OpBuffer) -> u32 {
+    let n = tree.nodes[idx]
+    let sub_i = n.attr_off
+    if sub_i != MEMO_RETAINED && sub_i.to_u64() < ctx.subs.len() {
+        if std.mem.replace(mut ctx.subs[sub_i.to_u64()], .None) is .Some(sub) {
+            let MemoSub { key, rev, tree: st } = sub
+            let root_i = st.first_root.to_u64()
+            let did = emit_create_detached(mut st, root_i, use_tpl, mut ctx, mut ops)
+            MemoStore.put(mut ctx.memos, key, rev, move st, did)
+            tree.nodes[idx].dom_id = did
+            return did
+        }
+    }
+    // Retained memo moved to a brand-new parent: rebuild from cached tree if present.
+    if ctx.memos.by_key.lookup(n.key_id) is .Some(si) {
+        if std.mem.replace(mut ctx.memos.entries[si], .None) is .Some(old) {
+            let MemoEntry { key, rev, tree: st, .. } = old
+            let root_i = st.first_root.to_u64()
+            let did = emit_create_detached(mut st, root_i, use_tpl, mut ctx, mut ops)
+            ctx.memos.entries[si] = .Some(MemoEntry { key, rev, tree: move st, root_did: did })
+            tree.nodes[idx].dom_id = did
+            return did
+        }
+    }
+    let h = alloc_id(mut ctx)
+    ops.create_el(h, "span", 0u64)
+    tree.nodes[idx].dom_id = h
+    h
+}
+
+priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffContext, mut ops: OpBuffer) {
+    let prev_did = old_t.nodes[oi].dom_id
+    let nn = new_t.nodes[ni]
+    if nn.attr_off == MEMO_RETAINED {
+        new_t.nodes[ni].dom_id = prev_did
+        return
+    }
+    let sub_i = nn.attr_off.to_u64()
+    if sub_i >= ctx.subs.len() {
+        new_t.nodes[ni].dom_id = prev_did
+        return
+    }
+    let .Some(sub) = std.mem.replace(mut ctx.subs[sub_i], .None) else {
+        new_t.nodes[ni].dom_id = prev_did
+        return
+    }
+    let MemoSub { key, rev, tree: next_st } = sub
+    let nroot = next_st.first_root.to_u64()
+    if ctx.memos.by_key.lookup(key) is .Some(si) {
+        if std.mem.replace(mut ctx.memos.entries[si], .None) is .Some(old_e) {
+            let oroot = old_e.tree.first_root.to_u64()
+            let did = if same_shape(old_e.tree, oroot, next_st, nroot) {
+                diff_node(old_e.tree, oroot, mut next_st, nroot, parent_dom, mut ctx, mut ops)
+                old_e.root_did
+            } else {
+                let nd = emit_create_detached(mut next_st, nroot, false, mut ctx, mut ops)
+                ops.insert_before(parent_dom, nd, old_e.root_did)
+                ops.remove(old_e.root_did)
+                nd
+            }
+            // Restore old entry briefly so MemoStore.put unindexes old handlers cleanly.
+            ctx.memos.entries[si] = .Some(move old_e)
+            MemoStore.put(mut ctx.memos, key, rev, move next_st, did)
+            new_t.nodes[ni].dom_id = did
+            return
+        }
+    }
+    let did = emit_create_detached(mut next_st, nroot, false, mut ctx, mut ops)
+    ops.insert_before(parent_dom, did, prev_did)
+    ops.remove(prev_did)
+    MemoStore.put(mut ctx.memos, key, rev, move next_st, did)
+    new_t.nodes[ni].dom_id = did
+}
+
+priv fn memo_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, place: HtmlPlace, mut ctx: DiffContext, mut ops: OpBuffer) {
+    let sub_i = tree.nodes[idx].attr_off.to_u64()
+    if sub_i < ctx.subs.len() {
+        if std.mem.replace(mut ctx.subs[sub_i], .None) is .Some(sub) {
+            let MemoSub { key, rev, tree: st } = sub
+            let ri = st.first_root.to_u64()
+            emit_adopt(mut st, ri, parent_dom, child_idx, place, mut ctx, mut ops)
+            let did = st.nodes[ri].dom_id
+            MemoStore.put(mut ctx.memos, key, rev, move st, did)
+            tree.nodes[idx].dom_id = did
+        }
+    }
+}
+
+priv fn full_diff_hooks() -> DiffHooks {
+    DiffHooks {
+        try_tpl: try_tpl_clone,
+        memo_create: memo_create_detached,
+        memo_patch,
+        memo_adopt,
+        memo_free_sub: memo_free_subtree,
+        memo_free_sibs: memo_free_siblings,
+    }
 }

@@ -195,6 +195,14 @@ test "web.host.dispatch_all_prod and Mounts.mount_prod support multiple non-Wire
     assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_CLOSE, h, 2u32, empty, mut out) == 0u64
 }
 
+test "View.mount renders islands whose state is not Wire" {
+    let html = render_view<()> { v =>
+        v.mount(App.from("alpha", nw_alpha_init, nw_draw, nw_on), src: "/assets/alpha.wasm")
+    }
+    assert html.contains("data-bw-island=\"alpha\"")
+    assert html.contains("v=10")
+}
+
 test "View.field forwards role and extra ARIA attrs" {
     let v = view_from_core<()>(ViewCore.new_ssr(256u64))
     v.field(
@@ -282,4 +290,48 @@ test "PointerEvent encodes and decodes PointerKind and defaults short payloads t
     }
     assert v.routed.len() == 1u64
     assert v.routed[0u64] == PointerEvent { button: 0u8, x: 10.0, y: 20.0, kind: .Pen }
+}
+
+priv fn bare_memo_draw(s: ProdState, mut v: View<ProdMsg>) {
+    v.div { v =>
+        v.memo(20u64, s.n.to_u64()) { v =>
+            v.button("b", "n=${s.n}", .Inc)
+        }
+    }
+}
+
+test "web.host.dispatch_bare renders View.memo inline and routes scoped clicks" {
+    let app = App.from("bm", prod_init, bare_memo_draw, prod_on)
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(512u64, 0u8)
+    let h = web.host.dispatch_bare(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    assert h != 0u64
+
+    let wo = WireOut.new()
+    wo.str("bm"); wo.u8(0u8); wo.bytes(empty)
+    assert web.host.dispatch_bare(app, web.internal.HOST_OPEN, h, 1u32, wo.into_vec(), mut out) == 1u64
+
+    let cn = web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut out)
+    assert cn > web.internal.BWOP_HEADER_LEN
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..cn]).contains("n=5")
+
+    // Handler ID must match the deterministic View.memo scope used by SSR and full dispatch.
+    let scope20 = Id.from_bits(wire_mix(Id.root().raw(), 20u64))
+    let hid20 = wire_mix(wire_mix(scope20.child("b").raw(), 0u64), EV_CLICK.to_u64())
+    let ev = WireOut.new()
+    ev.u8(web.internal.IN_DOM); ev.u32(2u32); ev.u8(EV_CLICK); ev.u64(hid20); ev.bytes(empty)
+    let en = web.host.dispatch_bare(app, web.internal.HOST_EVENT, h, 1u32, ev.into_vec(), mut out)
+    assert en > web.internal.BWOP_HEADER_LEN
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..en]).contains("n=6")
+
+    assert web.host.dispatch_bare(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut out) == 0u64
+
+    // A closed handle is reusable: the next island renders in full from fresh state.
+    assert web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut out) == 0u64
+    let wo2 = WireOut.new()
+    wo2.str("bm"); wo2.u8(0u8); wo2.bytes(empty)
+    assert web.host.dispatch_bare(app, web.internal.HOST_OPEN, h, 2u32, wo2.into_vec(), mut out) == 1u64
+    assert web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 2u32, empty, mut out) == cn
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..cn]).contains("n=5")
+    assert web.host.dispatch_bare(app, web.internal.HOST_CLOSE, h, 2u32, empty, mut out) == 0u64
 }

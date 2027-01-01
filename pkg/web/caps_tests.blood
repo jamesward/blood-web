@@ -117,21 +117,3 @@ test "web.worker.Response.encode keeps head and header fields on single lines" {
     }.encode()
     assert f == "FETCH 1 10 GET/x https://example.test/pH:x:1\n\n"
 }
-
-test "BWGL: depth, stencil, clearing all, typed attributes and vec3 arrays encode" {
-    let b = GpuBuffer.new()
-    b.depth(.TestWrite)
-    b.stencil(true, GPU_ALWAYS, 1u32, GPU_KEEP, GPU_KEEP, GPU_ZERO, GPU_REPLACE)
-    b.clear_all(GPU_CLEAR_COLOR | GPU_CLEAR_DEPTH | GPU_CLEAR_STENCIL, 0.0, 0.0, 0.0, 0.0)
-    b.bind_attrib_typed(3u32, 2u32, 1u32, GPU_UNSIGNED_BYTE, 0u32, 0u32, 0u32)
-    b.uniform_3fv("colors", [1.0, 0.5, 0.25])
-    assert b.count == 5u32
-    let bytes = b.to_vec()
-    // After the 16-byte header: each op and its operands.
-    assert bytes[16] == GPU_OP_DEPTH && bytes[17] == 1u8 && bytes[18] == 1u8
-    assert bytes[19] == GPU_OP_STENCIL && bytes[20] == 1u8 && bytes[21] == GPU_ALWAYS && bytes[22] == 1u8 && bytes[25] == GPU_ZERO && bytes[26] == GPU_REPLACE
-    assert bytes[27] == GPU_OP_CLEAR_ALL && bytes[28] == 7u8
-    assert bytes[45] == GPU_OP_BIND_ATTRIB_TYPED && bytes[46] == 3u8 && bytes[47] == 2u8 && bytes[48] == 1u8 && bytes[49] == GPU_UNSIGNED_BYTE
-    assert bytes[53] == GPU_OP_UNIFORM_3FV
-    assert bytes.len() == b.encoded_len()
-}

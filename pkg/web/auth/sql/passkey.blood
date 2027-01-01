@@ -1,0 +1,329 @@
+/// Portable `sql.Db`-backed persistence for `web.auth` WebAuthn passkeys and single-use
+/// hashed challenges.
+///
+/// Follows `pkg/web/auth/sql/lib.blood` conventions: `auth_*` table names, `mk_q`
+/// dialect-portable placeholders (`?` on SQLite, `$1, ...` on PostgreSQL), and standard
+/// `TEXT`/`BIGINT`/`INTEGER` columns (`public_key_b64` avoids `BLOB` vs `BYTEA` DDL
+/// divergence). Stores only SHA-256 `hash_hex` challenge digests, never raw challenges.
+namespace web.auth.sql
+
+@derive(sql.Row)
+priv struct ChallengeRow {
+    pub hash_hex: str
+    pub kind: str
+    pub user_id: Option<str>
+    pub require_uv: i64
+    pub allow_credentials_json: str
+    pub algorithms_json: str
+    pub created_at_ms: i64
+    pub expires_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct PasskeyRow {
+    pub id: str
+    pub user_id: str
+    pub label: str
+    pub public_key_b64: str
+    pub alg: i64
+    pub sign_count: i64
+    pub backup_eligible: i64
+    pub backup_state: i64
+    pub transports_json: str
+    pub aaguid_hex: str
+    pub created_at_ms: i64
+    pub last_used_at_ms: Option<i64>
+}
+
+priv fn challenge_kind_to_str(kind: web.auth.ChallengeKind) -> str {
+    match kind {
+        .Register => "register",
+        .Authenticate => "authenticate",
+    }
+}
+
+priv fn challenge_kind_from_str(raw: str) -> web.auth.ChallengeKind fails { sql.Error } {
+    match raw {
+        "register" => .Register,
+        "authenticate" => .Authenticate,
+        _ => fail .Decode,
+    }
+}
+
+priv fn opt_text_val(v: Option<str>) -> sql.Val {
+    match v {
+        .Some(s) => sql.text(s),
+        .None => sql.null(),
+    }
+}
+
+priv fn opt_int_val(v: Option<i64>) -> sql.Val {
+    match v {
+        .Some(n) => sql.int(n),
+        .None => sql.null(),
+    }
+}
+
+priv fn decode_i32_list(raw: str) -> Vec<i32> fails { sql.Error } {
+    std.json.decode<Vec<i32>>(raw) catch {
+        std.json.Bad { .. } => fail .Decode,
+    }
+}
+
+priv fn passkey_from_row(row: PasskeyRow) -> web.auth.Passkey fails { sql.Error } {
+    let .Some(alg) = web.auth.CoseAlg.from_i64(row.alg) else {
+        fail .Decode
+    }
+    if row.sign_count < 0i64 || row.sign_count > std.u32.MAX.to_i64() {
+        fail .Decode
+    }
+    let public_key = web.auth.base64url_decode_strict(row.public_key_b64, web.auth.MAX_COSE_KEY_BYTES) catch {
+        _ => fail .Decode,
+    }
+    let transports = decode_str_list(row.transports_json)?
+    web.auth.Passkey {
+        id: row.id.clone(),
+        user_id: row.user_id.clone(),
+        label: row.label.clone(),
+        public_key: move public_key,
+        alg,
+        sign_count: row.sign_count.to_u32(),
+        backup_eligible: row.backup_eligible != 0i64,
+        backup_state: row.backup_state != 0i64,
+        transports: move transports,
+        aaguid_hex: row.aaguid_hex.clone(),
+        created_at_ms: row.created_at_ms,
+        last_used_at_ms: row.last_used_at_ms,
+    }
+}
+
+priv fn webauthn_store_err(e: sql.Error) -> web.auth.WebAuthnError {
+    match e {
+        .UniqueViolation => .DuplicateCredential,
+        _ => .StoreFailed(std.text.show(e)),
+    }
+}
+
+/// Creates the `auth_passkeys` and `auth_passkey_challenges` tables and their indexes if
+/// absent. Called automatically by `web.auth.sql.migrate`.
+pub fn migrate_passkeys() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "CREATE TABLE IF NOT EXISTS auth_passkeys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, label TEXT NOT NULL, public_key_b64 TEXT NOT NULL, alg INTEGER NOT NULL, sign_count BIGINT NOT NULL, backup_eligible INTEGER NOT NULL, backup_state INTEGER NOT NULL, transports_json TEXT NOT NULL, aaguid_hex TEXT NOT NULL, created_at_ms BIGINT NOT NULL, last_used_at_ms BIGINT)",
+        [],
+    )?
+    let _ = sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_auth_passkeys_user_id ON auth_passkeys (user_id)",
+        [],
+    )?
+    let _ = sql.exec(
+        "CREATE TABLE IF NOT EXISTS auth_passkey_challenges (hash_hex TEXT PRIMARY KEY, kind TEXT NOT NULL, user_id TEXT, require_uv INTEGER NOT NULL DEFAULT 0, allow_credentials_json TEXT NOT NULL DEFAULT '[]', algorithms_json TEXT NOT NULL DEFAULT '[]', created_at_ms BIGINT NOT NULL, expires_at_ms BIGINT NOT NULL)",
+        [],
+    )?
+    let _ = sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_auth_passkey_challenges_expires_at ON auth_passkey_challenges (expires_at_ms)",
+        [],
+    )?
+}
+
+/// Inserts or replaces a hashed single-use WebAuthn challenge by `hash_hex`.
+pub fn put_challenge(challenge: web.auth.StoredChallenge) needs { sql.Db } fails { sql.Error } {
+    let req_uv: i64 = if challenge.require_uv { 1i64 } else { 0i64 }
+    let _ = mk_q(
+        "INSERT INTO auth_passkey_challenges (hash_hex, kind, user_id, require_uv, allow_credentials_json, algorithms_json, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (hash_hex) DO UPDATE SET kind = excluded.kind, user_id = excluded.user_id, require_uv = excluded.require_uv, allow_credentials_json = excluded.allow_credentials_json, algorithms_json = excluded.algorithms_json, created_at_ms = excluded.created_at_ms, expires_at_ms = excluded.expires_at_ms",
+        [
+            sql.text(challenge.hash_hex),
+            sql.text(challenge_kind_to_str(challenge.kind)),
+            opt_text_val(challenge.user_id),
+            sql.int(req_uv),
+            sql.text(std.json.encode(challenge.allow_credentials)),
+            sql.text(std.json.encode(challenge.algorithms)),
+            sql.int(challenge.created_at_ms),
+            sql.int(challenge.expires_at_ms),
+        ],
+    ).exec()?
+}
+
+/// Atomically deletes and returns the challenge matching `hash_hex` when unexpired at
+/// `now_ms`. Runs `SELECT` + `DELETE` inside `sql.tx_write` and requires `deleted == 1`,
+/// preventing concurrent replay on both SQLite (`BEGIN IMMEDIATE`) and PostgreSQL
+/// (`READ COMMITTED` row-locked `DELETE`). Expired matches are deleted and return `.None`.
+pub fn consume_challenge(
+    hash_hex: str,
+    now_ms: i64,
+) -> Option<web.auth.StoredChallenge> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        let found = tx.query_opt<ChallengeRow>(mk_q(
+            "SELECT hash_hex, kind, user_id, require_uv, allow_credentials_json, algorithms_json, created_at_ms, expires_at_ms FROM auth_passkey_challenges WHERE hash_hex = ?",
+            [sql.text(hash_hex)],
+        ))?
+        let .Some(row) = found else { return .None }
+        let deleted = tx.exec(mk_q(
+            "DELETE FROM auth_passkey_challenges WHERE hash_hex = ?",
+            [sql.text(hash_hex)],
+        ))?
+        if deleted != 1i64 { return .None }
+        if !web.auth.ct_eq_str(row.hash_hex, hash_hex) { return .None }
+        if row.expires_at_ms <= now_ms { return .None }
+        let kind = challenge_kind_from_str(row.kind)?
+        let allow_credentials = decode_str_list(row.allow_credentials_json)?
+        let algorithms = decode_i32_list(row.algorithms_json)?
+        .Some(web.auth.StoredChallenge {
+            hash_hex: row.hash_hex,
+            kind,
+            user_id: row.user_id,
+            require_uv: row.require_uv != 0i64,
+            allow_credentials: move allow_credentials,
+            algorithms: move algorithms,
+            created_at_ms: row.created_at_ms,
+            expires_at_ms: row.expires_at_ms,
+        })
+    }?
+}
+
+/// Deletes all passkey challenges expired at `now_ms`, returning the number removed.
+pub fn delete_expired_challenges(now_ms: i64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let n = mk_q(
+        "DELETE FROM auth_passkey_challenges WHERE expires_at_ms <= ?",
+        [sql.int(now_ms)],
+    ).exec()?
+    affected_u64(n)
+}
+
+/// Inserts a new passkey without overwriting any existing row. Fails with
+/// `sql.Error.UniqueViolation` if `passkey.id` already exists for any user.
+pub fn put_passkey(passkey: web.auth.Passkey) needs { sql.Db } fails { sql.Error } {
+    let be: i64 = if passkey.backup_eligible { 1i64 } else { 0i64 }
+    let bs: i64 = if passkey.backup_state { 1i64 } else { 0i64 }
+    let n = mk_q(
+        "INSERT INTO auth_passkeys (id, user_id, label, public_key_b64, alg, sign_count, backup_eligible, backup_state, transports_json, aaguid_hex, created_at_ms, last_used_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+        [
+            sql.text(passkey.id),
+            sql.text(passkey.user_id),
+            sql.text(passkey.label),
+            sql.text(web.auth.base64url_encode(passkey.public_key)),
+            sql.int(passkey.alg.to_i64()),
+            sql.int(passkey.sign_count.to_i64()),
+            sql.int(be),
+            sql.int(bs),
+            sql.text(std.json.encode(passkey.transports)),
+            sql.text(passkey.aaguid_hex),
+            sql.int(passkey.created_at_ms),
+            opt_int_val(passkey.last_used_at_ms),
+        ],
+    ).exec()?
+    if n != 1i64 {
+        fail .UniqueViolation
+    }
+}
+
+/// Fetches a passkey by its base64url credential ID.
+pub fn get_passkey(id: str) -> Option<web.auth.Passkey> needs { sql.Db } fails { sql.Error } {
+    let found = mk_q(
+        "SELECT id, user_id, label, public_key_b64, alg, sign_count, backup_eligible, backup_state, transports_json, aaguid_hex, created_at_ms, last_used_at_ms FROM auth_passkeys WHERE id = ?",
+        [sql.text(id)],
+    ).query_opt<PasskeyRow>()?
+    let .Some(row) = found else { return .None }
+    .Some(passkey_from_row(row)?)
+}
+
+/// Lists all passkeys owned by `user_id`, ordered by `(created_at_ms, id)`.
+pub fn list_user_passkeys(user_id: str) -> Vec<web.auth.Passkey> needs { sql.Db } fails { sql.Error } {
+    let rows = mk_q(
+        "SELECT id, user_id, label, public_key_b64, alg, sign_count, backup_eligible, backup_state, transports_json, aaguid_hex, created_at_ms, last_used_at_ms FROM auth_passkeys WHERE user_id = ? ORDER BY created_at_ms ASC, id ASC",
+        [sql.text(user_id)],
+    ).query_as<PasskeyRow>()?
+    let out: Vec<web.auth.Passkey> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        out.push(passkey_from_row(rows[i])?)
+    }
+    out
+}
+
+/// Renames passkey `id` only when owned by `user_id`, returning true if updated.
+pub fn rename_passkey(user_id: str, id: str, label: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = mk_q(
+        "UPDATE auth_passkeys SET label = ? WHERE id = ? AND user_id = ?",
+        [sql.text(label), sql.text(id), sql.text(user_id)],
+    ).exec()?
+    n == 1i64
+}
+
+/// Deletes passkey `id` only when owned by `user_id`, returning true if removed.
+pub fn delete_passkey(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = mk_q(
+        "DELETE FROM auth_passkeys WHERE id = ? AND user_id = ?",
+        [sql.text(id), sql.text(user_id)],
+    ).exec()?
+    n == 1i64
+}
+
+/// Atomically compare-and-swaps `sign_count` (requiring current value `== prev_sign_count`),
+/// updating `backup_state` and `last_used_at_ms`. Rejects sign-count regression when either
+/// count is non-zero and rejects `backup_state = true` when `backup_eligible = 0`.
+pub fn record_passkey_use(
+    id: str,
+    prev_sign_count: u32,
+    new_sign_count: u32,
+    backup_state: bool,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if !web.auth.is_valid_sign_count_advance(prev_sign_count, new_sign_count) {
+        return false
+    }
+    let bs: i64 = if backup_state { 1i64 } else { 0i64 }
+    let n = mk_q(
+        "UPDATE auth_passkeys SET sign_count = ?, backup_state = ?, last_used_at_ms = ? WHERE id = ? AND sign_count = ? AND (backup_eligible = 1 OR ? = 0)",
+        [
+            sql.int(new_sign_count.to_i64()),
+            sql.int(bs),
+            sql.int(now_ms),
+            sql.text(id),
+            sql.int(prev_sign_count.to_i64()),
+            sql.int(bs),
+        ],
+    ).exec()?
+    n == 1i64
+}
+
+/// `web.auth.PasskeyStore` layer backed by the active `sql.Db`.
+pub layer PasskeyStore: web.auth.PasskeyStore needs { sql.Db } {
+    fn put_challenge(challenge: web.auth.StoredChallenge) fails { web.auth.WebAuthnError } {
+        web.auth.sql.put_challenge(challenge) catch { e => fail webauthn_store_err(e) }
+    }
+
+    fn consume_challenge(hash_hex: str, now_ms: i64) -> Option<web.auth.StoredChallenge> fails { web.auth.WebAuthnError } {
+        web.auth.sql.consume_challenge(hash_hex, now_ms) catch { e => fail webauthn_store_err(e) }
+    }
+
+    fn put_passkey(passkey: web.auth.Passkey) fails { web.auth.WebAuthnError } {
+        web.auth.sql.put_passkey(passkey) catch { e => fail webauthn_store_err(e) }
+    }
+
+    fn get_passkey(id: str) -> Option<web.auth.Passkey> fails { web.auth.WebAuthnError } {
+        web.auth.sql.get_passkey(id) catch { e => fail webauthn_store_err(e) }
+    }
+
+    fn list_user_passkeys(user_id: str) -> Vec<web.auth.Passkey> fails { web.auth.WebAuthnError } {
+        web.auth.sql.list_user_passkeys(user_id) catch { e => fail webauthn_store_err(e) }
+    }
+
+    fn rename_passkey(user_id: str, id: str, label: str) -> bool fails { web.auth.WebAuthnError } {
+        web.auth.sql.rename_passkey(user_id, id, label) catch { e => fail webauthn_store_err(e) }
+    }
+
+    fn delete_passkey(user_id: str, id: str) -> bool fails { web.auth.WebAuthnError } {
+        web.auth.sql.delete_passkey(user_id, id) catch { e => fail webauthn_store_err(e) }
+    }
+
+    fn record_passkey_use(
+        id: str,
+        prev_sign_count: u32,
+        new_sign_count: u32,
+        backup_state: bool,
+        now_ms: i64,
+    ) -> bool fails { web.auth.WebAuthnError } {
+        web.auth.sql.record_passkey_use(id, prev_sign_count, new_sign_count, backup_state, now_ms) catch {
+            e => fail webauthn_store_err(e),
+        }
+    }
+}

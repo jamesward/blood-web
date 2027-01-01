@@ -3,13 +3,17 @@
 // 2. Built landing site (target/landing-dist): Tier 0/1/2 script invariants, hashed asset links, lazy-chunk siblings, sitemap/robots/manifest
 // 3. serve.mjs path safety + 127.0.0.1 HTTP smoke
 // 4. blood-canvas2d.js ops 51-54
-// 5. blood-worker.js bounded bodies (413), alloc failure (503), and cached FETCH
-import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
+// 5. blood-gpu.js vertex attributes after buffer delete/replace
+// 6. blood-worker.js bounded bodies (413), alloc failure (503), and cached FETCH
+import { createHash } from "node:crypto";
+import { readFileSync, existsSync, readdirSync, statSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
 import { createRuntime } from "./blood-core.js";
 import { createWorker } from "./blood-worker.js";
 import { applyCanvas2d } from "./blood-canvas2d.js";
+import { applyGpu } from "./blood-gpu.js";
 import { resolveSafePath, startServer } from "./serve.mjs";
 
 function assert(cond, msg) {
@@ -98,12 +102,15 @@ if (existsSync(dist)) {
   assert(manifest.boot_runtime && demo.includes(manifest.boot_runtime), "/demo must load hashed blood-boot runtime");
   const motionUrl = manifest.assets["blood-motion.js"];
   const netUrl = manifest.assets["blood-net.js"];
+  const hostUrl = manifest.assets["blood-host.js"];
   assert(motionUrl && /^\/assets\/blood-motion\.[0-9a-f]{12}\.js$/.test(motionUrl), `hashed blood-motion asset missing: ${motionUrl}`);
   assert(netUrl && /^\/assets\/blood-net\.[0-9a-f]{12}\.js$/.test(netUrl), `hashed blood-net asset missing: ${netUrl}`);
+  assert(hostUrl && /^\/assets\/blood-host\.[0-9a-f]{12}\.js$/.test(hostUrl), `hashed blood-host asset missing: ${hostUrl}`);
   const bootCode = readFileSync(join(dist, manifest.boot_runtime.replace(/^\/+/, "")), "utf8");
   assert(bootCode.includes(`./${motionUrl.split("/").pop()}`), "blood-boot must import hashed blood-motion chunk");
   assert(bootCode.includes(`./${netUrl.split("/").pop()}`), "blood-boot must import hashed blood-net chunk");
-  assert(!bootCode.includes("./blood-motion.min.js") && !bootCode.includes("./blood-net.min.js"), "blood-boot must not keep unhashed lazy imports");
+  assert(bootCode.includes(`./${hostUrl.split("/").pop()}`), "blood-boot must import hashed blood-host chunk");
+  assert(!bootCode.includes("./blood-motion.min.js") && !bootCode.includes("./blood-net.min.js") && !bootCode.includes("./blood-host.min.js"), "blood-boot must not keep unhashed lazy imports");
   assert(!home.includes(".wasm"), "/ must ship 0 KB WASM");
   assert(home.includes("application/ld+json"), "/ must include JSON-LD");
   assert(demo.includes("data-bw-island=\"counter\"") && demo.includes("data-bw-island=\"todo-mini\""), "/demo must have both islands");
@@ -272,6 +279,44 @@ if (existsSync(dist)) {
       server.stop(true);
     }
   }
+  {
+    const tmp = mkdtempSync(join(tmpdir(), "bw-serve-cc-"));
+    try {
+      mkdirSync(join(tmp, "fonts"), { recursive: true });
+      mkdirSync(join(tmp, "assets"), { recursive: true });
+      writeFileSync(join(tmp, "index.html"), "<!doctype html><p>hi</p>");
+      writeFileSync(join(tmp, "fonts", "mono.woff2"), "font");
+      writeFileSync(join(tmp, "fonts", "fonts.css"), "body{}");
+      writeFileSync(join(tmp, "assets", "app.0123456789ab.js"), "");
+      writeFileSync(join(tmp, "assets", "app.0123456789ab.min.js"), "");
+      writeFileSync(join(tmp, "assets", "report.20270101.draft.json"), "{}");
+      writeFileSync(join(tmp, "assets", "plain.css"), "");
+      const srv = startServer(tmp, 0);
+      try {
+        const cc = async (u) => (await fetch(`http://127.0.0.1:${srv.port}${u}`)).headers.get("cache-control");
+        const imm = "public, max-age=31536000, immutable";
+        assert((await cc("/")) === "no-cache", "HTML should be no-cache");
+        assert((await cc("/fonts/mono.woff2?v=1")) === imm, "woff2 should be immutable");
+        assert((await cc("/fonts/fonts.css")) === null, "unhashed /fonts/fonts.css must not be immutable");
+        assert((await cc("/assets/app.0123456789ab.js")) === imm, "hashed asset should be immutable");
+        assert((await cc("/assets/app.0123456789ab.min.js")) === imm, "hashed .min.js should be immutable");
+        assert((await cc("/assets/report.20270101.draft.json")) === null, "multi-dot unhashed asset must not be immutable");
+        assert((await cc("/assets/plain.css")) === null, "unhashed asset must not be immutable");
+        assert((await cc("/missing.woff2")) === null, "404 must not set Cache-Control");
+      } finally {
+        srv.stop(true);
+      }
+      const devSrv = startServer(tmp, 0, { dev: true });
+      try {
+        const r = await fetch(`http://127.0.0.1:${devSrv.port}/fonts/mono.woff2`);
+        assert(r.headers.get("cache-control") !== "public, max-age=31536000, immutable", "dev mode must not be immutable");
+      } finally {
+        devSrv.stop(true);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
   console.log("PASS serve.mjs path safety + 127.0.0.1 HTTP smoke");
 }
 
@@ -322,7 +367,99 @@ if (existsSync(dist)) {
   console.log("PASS blood-canvas2d.js ops 51-54");
 }
 
-// 9. blood-worker.js bounded bodies (413), alloc failure (503), and cached FETCH
+// 9. blood-gpu.js: deleting a buffer disables its attributes; replacing one keeps them attached to the new data
+{
+  // Like WebGL, the fake rejects a draw while any enabled attribute has no buffer.
+  // A successful draw records the data each enabled attribute reads.
+  const makeCanvas = () => {
+    const enabled = new Set(), bound = new Map(), draws = [];
+    let arrayBuffer = null;
+    const gl = {
+      ARRAY_BUFFER: 1,
+      isContextLost: () => false,
+      createVertexArray: () => ({}),
+      bindVertexArray() {},
+      createBuffer: () => ({ data: null }),
+      bindBuffer(_target, buf) { arrayBuffer = buf; },
+      bufferData(_target, data) { arrayBuffer.data = [...data]; },
+      deleteBuffer(buf) { for (const [loc, b] of bound) if (b === buf) bound.delete(loc); },
+      enableVertexAttribArray(loc) { enabled.add(loc); },
+      disableVertexAttribArray(loc) { enabled.delete(loc); },
+      vertexAttribPointer(loc) { bound.set(loc, arrayBuffer); },
+      vertexAttribDivisor() {},
+      drawArrays() {
+        const ok = [...enabled].every((loc) => bound.has(loc));
+        draws.push(ok ? [...enabled].map((loc) => `${loc}:${bound.get(loc).data}`).join(" ") : "rejected");
+      },
+      drawArraysInstanced() { gl.drawArrays(); },
+      createShader: () => ({}),
+      shaderSource() {},
+      compileShader() {},
+      getShaderParameter: () => true,
+      deleteShader() {},
+      createProgram: () => ({}),
+      attachShader() {},
+      linkProgram() {},
+      getProgramParameter: () => true,
+      useProgram() {},
+    };
+    const canvas = { getContext: () => gl, addEventListener() {} };
+    return { canvas, enabled, draws };
+  };
+  // Every operand here is below 128, so each varint is one byte.
+  const frame = (...ops) => {
+    const code = [], data = [];
+    for (const { op, bytes, tail = [] } of ops) {
+      code.push(...op);
+      if (bytes) { code.push(data.length, bytes.length); data.push(...bytes); }
+      code.push(...tail);
+    }
+    const out = new Uint8Array(16 + code.length + data.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x4c475742, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, code.length, true);
+    dv.setUint32(12, data.length, true);
+    out.set(code, 16);
+    out.set(data, 16 + code.length);
+    return out;
+  };
+  const create = (id, byte) => ({ op: [5, id], bytes: [byte], tail: [0] });
+  const del = (id) => ({ op: [25, id] });
+  const bind = (id, loc) => ({ op: [21, id, loc, 2, 8, 0] });
+  const bindInstanced = (id, loc) => ({ op: [29, id, loc, 2, 8, 0, 1] });
+  const program = [{ op: [3, 1], bytes: [] }, { op: [4, 1] }]; // draws are skipped without one
+  const draw = { op: [22, 0, 0, 3] };
+  const drawInstanced = { op: [30, 0, 0, 3, 1] };
+
+  for (const [kind, bindOp, drawOp] of [["plain", bind, draw], ["instanced", bindInstanced, drawInstanced]]) {
+    const setup = frame(...program, create(1, 10), create(2, 20), bind(1, 0), bindOp(2, 1), bindOp(2, 2), drawOp);
+
+    const deleted = makeCanvas();
+    applyGpu(deleted.canvas, setup);
+    applyGpu(deleted.canvas, frame(del(2), drawOp));
+    assert(deleted.draws.join("|") === "0:10 1:20 2:20|0:10", `gpu delete ${kind}: ${deleted.draws.join("|")}`);
+
+    // Replaced buffers are drawn with their new data, without binding again; deleting one still disables it.
+    const replaced = makeCanvas();
+    applyGpu(replaced.canvas, setup);
+    applyGpu(replaced.canvas, frame(create(2, 21), drawOp, create(1, 11), drawOp));
+    assert([...replaced.enabled].join() === "0,1,2", `gpu replace ${kind}: attributes stay enabled`);
+    applyGpu(replaced.canvas, frame(del(2), drawOp));
+    assert(
+      replaced.draws.join("|") === "0:10 1:20 2:20|0:10 1:21 2:21|0:11 1:21 2:21|0:11",
+      `gpu replace ${kind}: ${replaced.draws.join("|")}`,
+    );
+  }
+
+  // An attribute that has moved to another buffer stays enabled when its old buffer goes.
+  const moved = makeCanvas();
+  applyGpu(moved.canvas, frame(...program, create(1, 10), create(2, 20), bind(2, 0), bind(1, 0), del(2), draw));
+  assert(moved.draws.join("|") === "0:10", `gpu moved attribute: ${moved.draws.join("|")}`);
+  console.log("PASS blood-gpu.js vertex attributes after buffer delete/replace");
+}
+
+// 10. blood-worker.js bounded bodies (413), alloc failure (503), and cached FETCH
 {
   const emptyMod = await WebAssembly.compile(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
   const origInst = WebAssembly.instantiate;
@@ -379,7 +516,7 @@ if (existsSync(dist)) {
     return b.byteLength;
   };
 
-  // 9a. 413 with Content-Length and without Content-Length (stream)
+  // 10a. 413 with Content-Length and without Content-Length (stream)
   {
     const { run } = makeMockWorker((st) => ({
       bw_http_handle: (_ip, _il, op, oc) => writeStr(st.mem, op, oc, "REPLY 200\n\nok"),
@@ -444,7 +581,7 @@ if (existsSync(dist)) {
     assert(ra2.status === 200 && seenAssetBody === "payload", `ASSET POST body mismatch: ${seenAssetBody}`);
   }
 
-  // 9b. blood_alloc returning 0: initial inBuf (1), callOut initial (2), callOut resize (3)
+  // 10b. blood_alloc returning 0: initial inBuf (1), callOut initial (2), callOut resize (3)
   for (const failAt of [1, 2, 3]) {
     const { state, run } = makeMockWorker((st) => ({
       bw_http_handle: (_ip, _il, op, oc) => (oc < 16384 ? 16384 : writeStr(st.mem, op, oc, "REPLY 200\n\nok")),
@@ -457,7 +594,7 @@ if (existsSync(dist)) {
     assert(state.live.size === 0, `callOut failAt=${failAt} leaked ${state.live.size} allocs`);
   }
 
-  // 9c. blood_alloc returning 0 in callResume: body (2), out ptr (3), out resize (4)
+  // 10c. blood_alloc returning 0 in callResume: body (2), out ptr (3), out resize (4)
   for (const failAt of [2, 3, 4]) {
     let closed = 0;
     const { state, run } = makeMockWorker((st) => ({
@@ -478,7 +615,7 @@ if (existsSync(dist)) {
     if (failAt === 4) assert(state.inBufFreedBeforeResume, "inBuf must be freed before settle/resume");
   }
 
-  // 9d. Cached FETCH: 200 fresh, bearer, include-meta, inflight dedup, 304 ETag, 203 stale-on-error + backoff, SWR, 502 too large
+  // 10d. Cached FETCH: 200 fresh, bearer, include-meta, inflight dedup, 304 ETag, 203 stale-on-error + backoff, SWR, 502 too large
   try {
     let now = 1700000000000;
     Date.now = () => now;
@@ -720,4 +857,78 @@ if (existsSync(dist)) {
     else globalThis.caches = origCaches;
   }
   console.log("PASS blood-worker.js 413, 503 alloc checks, and cached FETCH");
+}
+
+// 6. Drift check: pkg/web/runtime/assets.blood matches js/blood-*.min.js and rewritten boot hashes
+{
+  const root = resolve(import.meta.dir, "..");
+  const src = readFileSync(join(root, "pkg/web/runtime/assets.blood"), "utf8");
+  const sha12 = (buf) => createHash("sha256").update(buf).digest("hex").slice(0, 12);
+  const strConst = (name) => {
+    const m = new RegExp(`^pub const ${name}: str = "([^"\\n]*)"$`, "m").exec(src);
+    assert(m, `assets.blood missing str const ${name}`);
+    return m[1];
+  };
+  const u64Const = (name) => {
+    const m = new RegExp(`^pub const ${name}: u64 = (\\d+)u64$`, "m").exec(src);
+    assert(m, `assets.blood missing u64 const ${name}`);
+    return Number(m[1]);
+  };
+  const rawConst = (name) => {
+    const m = new RegExp(`^pub const ${name}: str = r(#+)"([\\s\\S]*?)"\\1$`, "m").exec(src);
+    assert(m, `assets.blood missing raw str const ${name}`);
+    return m[2];
+  };
+
+  const leaves = [
+    ["TAP", "tap"],
+    ["MOTION", "motion"],
+    ["NET", "net"],
+    ["HOST", "host"],
+    ["BOOT_SLOTS_PURE", "boot-slots-pure"],
+  ];
+  const leafHashed = new Map();
+  for (const [id, slug] of leaves) {
+    const file = `blood-${slug}.min.js`;
+    const disk = readFileSync(join(root, "js", file));
+    const embedded = rawConst(`${id}_JS`);
+    assert(!embedded.includes("\r"), `assets.blood ${id}_JS contains CR`);
+    assert(Buffer.from(embedded, "utf8").equals(disk), `assets.blood ${id}_JS drifted from js/${file}`);
+    const hash = sha12(disk);
+    const hashedName = `blood-${slug}.${hash}.js`;
+    assert(strConst(`${id}_NAME`) === file, `assets.blood ${id}_NAME mismatch`);
+    assert(strConst(`${id}_HASH`) === hash, `assets.blood ${id}_HASH mismatch`);
+    assert(strConst(`${id}_HASHED_NAME`) === hashedName, `assets.blood ${id}_HASHED_NAME mismatch`);
+    assert(u64Const(`${id}_LEN`) === disk.byteLength, `assets.blood ${id}_LEN mismatch`);
+    leafHashed.set(slug, hashedName);
+  }
+
+  for (const [id, slug] of [["BOOT", "boot"], ["BOOT_PROD", "boot-prod"]]) {
+    const file = `blood-${slug}.min.js`;
+    const disk = readFileSync(join(root, "js", file));
+    const rawEmbedded = rawConst(`${id}_JS`);
+    assert(!rawEmbedded.includes("\r"), `assets.blood ${id}_JS contains CR`);
+    assert(Buffer.from(rawEmbedded, "utf8").equals(disk), `assets.blood ${id}_JS drifted from js/${file}`);
+    const rawHash = sha12(disk);
+    assert(strConst(`${id}_NAME`) === file, `assets.blood ${id}_NAME mismatch`);
+    assert(strConst(`${id}_RAW_HASH`) === rawHash, `assets.blood ${id}_RAW_HASH mismatch`);
+    assert(u64Const(`${id}_RAW_LEN`) === disk.byteLength, `assets.blood ${id}_RAW_LEN mismatch`);
+
+    let rewritten = disk.toString("utf8");
+    for (const dep of ["motion", "net", "host"]) {
+      const from = `./blood-${dep}.min.js`;
+      const to = `./${leafHashed.get(dep)}`;
+      assert(rewritten.includes(from), `js/${file} missing lazy import ${from}`);
+      rewritten = rewritten.replaceAll(from, to);
+      assert(!rewritten.includes(from), `js/${file} still contains ${from} after rewrite`);
+    }
+    const rewrittenBuf = Buffer.from(rewritten, "utf8");
+    const hashedEmbedded = rawConst(`${id}_HASHED_JS`);
+    assert(Buffer.from(hashedEmbedded, "utf8").equals(rewrittenBuf), `assets.blood ${id}_HASHED_JS drifted from rewritten js/${file}`);
+    const hash = sha12(rewrittenBuf);
+    assert(strConst(`${id}_HASH`) === hash, `assets.blood ${id}_HASH mismatch`);
+    assert(u64Const(`${id}_HASHED_LEN`) === rewrittenBuf.byteLength, `assets.blood ${id}_HASHED_LEN mismatch`);
+    assert(strConst(`${id}_HASHED_NAME`) === `blood-${slug}.${hash}.js`, `assets.blood ${id}_HASHED_NAME mismatch`);
+  }
+  console.log("PASS pkg/web/runtime/assets.blood matches js/blood-*.min.js and rewritten hashes");
 }

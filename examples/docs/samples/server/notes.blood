@@ -1,0 +1,92 @@
+/// The server half of the RPC page. The contract and the browser half are `samples/ui/notes.blood`.
+namespace samples.server.notes
+
+// docs:start routes
+priv const LIST: u32 = 1
+priv const CREATE: u32 = 2
+
+pub layer NotesApi: http.App needs { sql.Db, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, samples.notes.list_notes().path, LIST)?
+        b.add(.Post, samples.notes.create_note().path, CREATE)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        match req.route_id() {
+            CREATE => create(req),
+            _ => list(req),
+        }
+    }
+}
+// docs:end routes
+
+pub fn create_table() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"CREATE TABLE IF NOT EXISTS notes (
+        id INTEGER PRIMARY KEY, title TEXT NOT NULL UNIQUE
+    )".exec()?
+}
+
+// docs:start create
+priv fn create(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio } {
+    web.http.serve(samples.notes.create_note(), req) { move note => //!hl
+        if note.title.len() > 80 { return .err(422, .TitleTooLong { max: 80 }) }
+
+        let id = sql"INSERT INTO notes (title) VALUES (${note.title}) RETURNING id"
+            .scalar<i64>() catch {
+                sql.Error.UniqueViolation => return .err(409, .TitleTaken),
+                e => fail e,
+            }
+        .created(samples.notes.Note { id, title: note.title })
+    } catch { e => failed("${e}") }
+}
+
+priv fn failed(why: str) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("notes: ${why}")
+    web.http.rpc_error_response(500, "something went wrong")
+}
+// docs:end create
+
+// docs:start list
+@derive(sql.Row)
+priv struct NoteRow { pub id: i64, pub title: str }
+
+priv fn list(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio } {
+    web.http.serve_empty(samples.notes.list_notes(), req) { //!hl
+        let rows = sql"SELECT id, title FROM notes ORDER BY id".query_as<NoteRow>()?
+        .Ok(rows.map({ r =>
+            samples.notes.Note { id: r.id, title: r.title.clone() }
+        }))
+    } catch { e => failed("${e}") }
+}
+// docs:end list
+
+// docs:start test
+test "a title can only be used once" {
+    provide {
+        std.sys.Host, sql.sqlite.Memory, NotesApi, http.Call.Loopback,
+    } {
+        create_table()?
+        assert post("Groceries")? == 201
+        assert post("Groceries")? == 409
+        assert post("x".repeat(81))? == 422
+
+        let all = http.Call.execute(
+            http.ClientRequest.get("http://app.test/api/notes"),
+        )?
+        assert all.json<Vec<samples.notes.Note>>()?.len() == 1
+    }
+}
+// docs:end test
+
+// docs:start post
+priv fn post(title: str) -> u16
+    needs { http.Call }
+    fails { http.ClientError, http.InvalidHeader }
+{
+    let req = http.ClientRequest.post("http://app.test/api/notes")
+        .with_header("Origin", "http://app.test")?
+        .with_json(samples.notes.NewNote { title: title.clone() })
+    http.Call.execute(req)?.status
+}
+// docs:end post

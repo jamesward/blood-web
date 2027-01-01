@@ -1,5 +1,5 @@
 /// Conformance `verify.Sut` wrapping the real `Room`, `Overlay`, and `ServerCore`.
-namespace sync;
+namespace sync
 
 // ============================================================================
 // 3. Conformance SUT: REAL `Room` + `Overlay` + `ServerCore`

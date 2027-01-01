@@ -1,4 +1,4 @@
-/// Server tests: `/api/meta` contract parity, `TodoId`/`TodoOp`/`TodoEvent`/`TodoState` JSON,
+/// Server tests: `/api/meta` contract parity, `Id`/`Op`/`Event`/`State` JSON,
 /// atomic SQLite `sql.tx_write` sync adapter (push, pull, dedup, rejection receipts, gap,
 /// schema mismatch, user isolation, tail truncation -> snapshot, 0-JS form ops), and highlighting.
 namespace todo.server
@@ -11,21 +11,21 @@ test "contract/api.blood matches @derive(http.Api) Todos.Http.contract()" {
     assert c.openapi().contains("/api/meta")
 }
 
-test "TodoId hex/JSON, TodoEvent, TodoState round-trip and overflow-safe fmt_bytes" {
-    let id = todo.TodoId.new(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
+test "Id hex/JSON, Event, State round-trip and overflow-safe fmt_bytes" {
+    let id = todo.Id.new(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
     let hex = id.to_hex()
     assert hex.len() == 32u64
-    assert todo.TodoId.from_hex(hex) == .Some(id)
-    assert todo.TodoId.from_hex("short") is .None
-    assert std.json.decode<todo.TodoId>(std.json.encode(id))? == id
+    assert todo.Id.from_hex(hex) == .Some(id)
+    assert todo.Id.from_hex("short") is .None
+    assert std.json.decode<todo.Id>(std.json.encode(id))? == id
 
     let item = todo.Todo { id, title: "Hi", done: false, created_at: 42i64 }
-    let ev: todo.TodoEvent = .Created(item.clone())
-    assert std.json.decode<todo.TodoEvent>(std.json.encode(ev))? == .Created(item.clone())
-    assert std.json.decode<todo.TodoEvent>(std.json.encode(todo.TodoEvent.ClearedDone))? == .ClearedDone
+    let ev: todo.Event = .Created(item.clone())
+    assert std.json.decode<todo.Event>(std.json.encode(ev))? == .Created(item.clone())
+    assert std.json.decode<todo.Event>(std.json.encode(todo.Event.ClearedDone))? == .ClearedDone
 
-    let st = todo.TodoState.from_vec([item])
-    let st2 = std.json.decode<todo.TodoState>(std.json.encode(st))?
+    let st = todo.State.from_vec([item])
+    let st2 = std.json.decode<todo.State>(std.json.encode(st))?
     assert st2 == st
 
     assert fmt_bytes(512u64) == "512 B"
@@ -36,18 +36,19 @@ test "TodoId hex/JSON, TodoEvent, TodoState round-trip and overflow-safe fmt_byt
 test "sqlite sync_push/sync_pull: ordering, dedup, rejection receipts, gap, schema, isolation" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         init_db(true)?
-        let (seq0, seeded) = db_snapshot()
+        let (gen0, seq0, seeded) = db_snapshot()
+        assert gen0 == 1u64
         assert seq0 == 0u64
         assert seeded.len() == 4u64
         init_db(true)?
-        assert db_snapshot().1.len() == 4u64
+        assert db_snapshot().2.len() == 4u64
 
         let c1 = sync.ClientId.new(1u64, 2u64)
-        let id1 = todo.TodoId.from_entity(sync.EntityId.derive(c1, 1u64))
-        let id_bad = todo.TodoId.from_entity(sync.EntityId.derive(c1, 2u64))
+        let id1 = todo.Id.from_entity(sync.EntityId.derive(c1, 1u64))
+        let id_bad = todo.Id.from_entity(sync.EntityId.derive(c1, 2u64))
 
         // Batch: Create + immediate SetDone + invalid empty-title Create.
-        let req1 = sync.PushRequest<todo.TodoOp> {
+        let req1 = sync.PushRequest<todo.Op> {
             client: c1,
             schema: todo.SYNC_SCHEMA,
             ops: [
@@ -91,12 +92,12 @@ test "sqlite sync_push/sync_pull: ordering, dedup, rejection receipts, gap, sche
             e => fail e,
         }
         assert got_gap
-        assert db_snapshot().0 == 2u64
+        assert db_snapshot().1 == 2u64
 
         // Schema mismatch fails cleanly on pull.
         let got_schema = false
-        let empty_evs: Vec<sync.StampedEvent<todo.TodoEvent>> = []
-        let _: sync.PullResponse<todo.TodoState, todo.TodoEvent> = sync_pull(DEFAULT_USER, .{ client: c1, schema: 99u32, since: 0u64, force_snapshot: false }) catch {
+        let empty_evs: Vec<sync.StampedEvent<todo.Event>> = []
+        let _: sync.PullResponse<todo.State, todo.Event> = sync_pull(DEFAULT_USER, .{ client: c1, schema: 99u32, since: 0u64, force_snapshot: false }) catch {
             sync.ServerError.SchemaMismatch { .. } => { got_schema = true; sync.PullResponse { seq: 0u64, through: 0u64, body: sync.PullBody.Changes { from_seq: 0u64, events: move empty_evs } } },
             e => fail e,
         }
@@ -113,9 +114,9 @@ test "sqlite tail truncation returns Snapshot with through and 0-JS form ops emi
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         init_db(false)?
         let c1 = sync.ClientId.new(7u64, 8u64)
-        let id1 = todo.TodoId.new(0u64, 101u64)
-        let id2 = todo.TodoId.new(0u64, 102u64)
-        let id3 = todo.TodoId.new(0u64, 103u64)
+        let id1 = todo.Id.new(0u64, 101u64)
+        let id2 = todo.Id.new(0u64, 102u64)
+        let id3 = todo.Id.new(0u64, 103u64)
 
         let out = sync_push(DEFAULT_USER, .{
             client: c1,
@@ -144,7 +145,7 @@ test "sqlite tail truncation returns Snapshot with through and 0-JS form ops emi
         assert sync_apply_form_op(.SetDone { id: id1, done: true })? == .Some(sync.Poke { seq: 4u64 })
         assert sync_apply_form_op(.ClearDone)? == .Some(sync.Poke { seq: 5u64 })
         assert sync_apply_form_op(.Delete { id: id2 })? == .Some(sync.Poke { seq: 6u64 })
-        let (seq_end, items) = db_snapshot()
+        let (_gen_end, seq_end, items) = db_snapshot()
         assert seq_end == 6u64
         assert items.len() == 1u64
         assert items[0u64].id == id3

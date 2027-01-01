@@ -1,0 +1,15 @@
+/// Builds the showcase site: weighs every file it writes, then prints those weights on the pages.
+Package {
+    name: "showcase.gen"
+    src: "."
+    entry: "showcase.gen.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    test_caps: []
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "web.build", caps: [.Fs, .Stdio] }
+        Dep { name: "showcase.site" }
+        Dep { name: "showcase.bench" }
+        Dep { name: "bench_table" }
+    ]
+}

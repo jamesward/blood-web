@@ -1,0 +1,14 @@
+/// Freestanding, zero-import `wasm32-unknown-unknown` todo island built on `web.slots`.
+/// Same markup and behavior as `examples/todo`, without a view tree.
+Package {
+    name: "slots_todo"
+    src: "."
+    entry: "slots_todo.bw_call"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" },
+        Dep { name: "web.slots" },
+    ]
+}

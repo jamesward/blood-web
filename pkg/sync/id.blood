@@ -1,5 +1,5 @@
 /// Identifiers and pure, deterministic backoff math (`caps: []`).
-namespace sync;
+namespace sync
 
 /// Monotonic per-client operation sequence number (starts at `1`).
 ///

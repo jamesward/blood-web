@@ -1,0 +1,150 @@
+/// Islands: three parts of one page, each loading its code at its own moment.
+namespace docs.site
+
+/// Loading is a light that runs once around the part and closes the circle as the part wakes.
+priv const SEARCH: web.docs.diagram.Send = web.docs.diagram.Send { at: 1_900, gather: 0, flight: 1_000 }
+priv const CHART: web.docs.diagram.Send = web.docs.diagram.Send { at: 4_300, gather: 0, flight: 1_000 }
+priv const BUY: web.docs.diagram.Send = web.docs.diagram.Send { at: 6_700, gather: 0, flight: 1_000 }
+
+priv const ISLANDS_REWIND: i64 = 900
+priv const SCROLL_AT: i64 = 3_800
+/// How far the page scrolls, so that the chart comes into view.
+priv const SCROLL: i64 = 88
+
+priv fn islands(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("islands", 11_400)
+    web.docs.diagram.stage(mut f, 236, 438, mut v) { wide, f, v =>
+        if wide {
+            product_page(mut f, web.docs.diagram.Box { x: 0, y: 0, w: 404, h: 236 }, 116, mut v)
+            boot_list(mut f, web.docs.diagram.Spot { x: 432, y: 0 }, 694, 61, mut v)
+        } else {
+            product_page(mut f, web.docs.diagram.Box { x: 0, y: 0, w: 324, h: 236 }, 104, mut v)
+            boot_list(mut f, web.docs.diagram.Spot { x: 0, y: 254 }, 324, 48, mut v)
+        }
+    }
+    f
+}
+
+priv fn product_page(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, picture: i64, mut v: web.View<()>) {
+    let search = web.docs.diagram.Box { x: b.right() - 158, y: b.y + 8, w: 146, h: 25 }
+    let view = web.docs.diagram.Box { x: b.x + 1, y: b.y + 41, w: b.w - 2, h: b.h - 42 }
+    let photo = web.docs.diagram.Box { x: b.x + 16, y: b.y + 57, w: picture, h: 108 }
+    let buy = web.docs.diagram.Box { x: photo.right() + 16, y: photo.bottom() - 28, w: 72, h: 28 }
+    let chart = web.docs.diagram.Box { x: b.x + 16, y: b.y + 237, w: b.w - 32, h: 76 }
+
+    web.docs.diagram.frame("window", b, web.docs.diagram.CARD, mut v)
+    web.docs.diagram.say("small head", b.x + 16, b.y + 25, "Lamps", mut v)
+    web.docs.diagram.fill("rule", web.docs.diagram.Box { x: b.x + 1, y: b.y + 40, w: b.w - 2, h: 1 }, 0, mut v)
+    sleeper(mut f, search, SEARCH, mut v)
+    web.docs.diagram.say("small quiet", search.x + 10, search.y + 16, "Search", mut v)
+
+    // What's below the header scrolls, and is cut off at the window's edge.
+    let id = f.id()
+    v.el("clipPath") { v =>
+        v.attr("id", id)
+        web.docs.diagram.fill("", view, web.docs.diagram.CONTROL, mut v)
+    }
+    v.el("g") { v =>
+        v.attr("clip-path", "url(#${id})")
+        v.el("g") { v =>
+            v.attr("transform", "translate(0 -${SCROLL})")
+            f.play([web.docs.diagram.track("translate", "0px 0px", [
+                web.docs.diagram.go(ISLANDS_REWIND, 620, "0px ${SCROLL}px", .Glide), web.docs.diagram.go(SCROLL_AT, 820, "0px 0px", .Glide),
+            ])], mut v)
+            web.docs.diagram.frame("card", photo, web.docs.diagram.CONTROL, mut v)
+            lamp(web.docs.diagram.Spot { x: photo.cx(), y: photo.cy() }, mut v)
+            web.docs.diagram.say("big", buy.x, photo.y + 24, "Desk lamp", mut v)
+            web.docs.diagram.say("quiet number", buy.x, photo.y + 45, "$49", mut v)
+            sleeper(mut f, buy, BUY, mut v)
+            web.docs.diagram.mid("small", buy.cx(), buy.cy() + 4, "Buy", mut v)
+            for i in 0i64..3 {
+                web.docs.diagram.fill("line", web.docs.diagram.Box { x: photo.x, y: photo.bottom() + 17 + i * 14, w: chart.w - 24 - i * i * 34, h: 4 }, 2, mut v)
+            }
+            sleeper(mut f, chart, CHART, mut v)
+            web.docs.diagram.say("small", chart.x + 12, chart.y + 21, "Price history", mut v)
+            v.cls("path", "plot") { v =>
+                let (x, y, step) = (chart.x + 12, chart.y + 38, (chart.w - 24) / 6)
+                v.attr("d", "M${x} ${y}h${step}v8h${step}v-12h${step}v18h${step * 2}v-6h${step}")
+            }
+        }
+    }
+    v.el("g") { v =>
+        f.play([web.docs.diagram.track("translate", "0px 0px", [
+            web.docs.diagram.go(ISLANDS_REWIND, 620, "0px -56px", .Glide), web.docs.diagram.go(SCROLL_AT, 820, "0px 0px", .Glide),
+        ])], mut v)
+        web.docs.diagram.fill("thumb", web.docs.diagram.Box { x: b.right() - 8, y: view.y + 62, w: 4, h: 126 }, 2, mut v)
+    }
+
+    let at_buy = web.docs.diagram.press_on(web.docs.diagram.Box { x: buy.x, y: buy.y - SCROLL, w: buy.w, h: buy.h })
+    web.docs.diagram.pointer(mut f, at_buy, [
+        web.docs.diagram.Hop { at: ISLANDS_REWIND, over: 620, to: web.docs.diagram.Spot { x: b.right() - 40, y: b.bottom() - 40 } },
+        web.docs.diagram.Hop { at: BUY.at - 620, over: 560, to: at_buy },
+    ], [], mut v)
+}
+
+/// A part of the page that is plain HTML until its code has loaded.
+priv fn sleeper(mut f: web.docs.diagram.Film, b: web.docs.diagram.Box, load: web.docs.diagram.Send, mut v: web.View<()>) {
+    web.docs.diagram.card(mut f, "control", b, web.docs.diagram.CONTROL, mut v)
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.returns(ISLANDS_REWIND, load.lands())], mut v)
+        web.docs.diagram.frame("awake", b, web.docs.diagram.CONTROL, mut v)
+    }
+    // The light draws the outline of a part that is awake, and the real one takes over from it.
+    let line = web.docs.diagram.outline_of(b, web.docs.diagram.CONTROL)
+    v.cls("path", "held drawn") { v =>
+        v.attr("d", line)
+        v.attr("pathLength", "100")
+        f.play([web.docs.diagram.track("stroke-dashoffset", "100", [
+            web.docs.diagram.go(0, load.flight, "0", .Glide), web.docs.diagram.cut(load.flight + 220, "100"),
+        ])], mut v, load.at)
+    }
+    web.docs.diagram.on_edges(mut f, .Yes, mut v) { f, v =>
+        v.class("near")
+        f.style("offset-path:path(\"${line}\")", mut v)
+        f.play([
+            web.docs.diagram.track("offset-distance", "0%", [web.docs.diagram.go(0, load.flight, "100%", .Glide), web.docs.diagram.cut(load.flight + 500, "0%")]),
+            web.docs.diagram.track("fill-opacity", "0", [web.docs.diagram.go(0, 120, "1", web.docs.diagram.SMOOTH), web.docs.diagram.go(load.flight, 500, "0", web.docs.diagram.SOFT_OUT)]),
+        ], mut v, load.at)
+    }
+    web.docs.diagram.lit(mut f, b, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: b.x, y: b.y }, [load.lands()], mut v)
+}
+
+/// The same three parts by name, with the rule each one follows.
+priv fn boot_list(mut f: web.docs.diagram.Film, corner: web.docs.diagram.Spot, right: i64, row: i64, mut v: web.View<()>) {
+    let rules = [
+        ("Search", ".Idle", "once the browser is free", SEARCH),
+        ("Price history", ".Visible", "when it scrolls into view", CHART),
+        ("Buy", ".Interact", "when someone points at it", BUY),
+    ]
+    for i in 0i64..4 {
+        let y = corner.y + i * row
+        if i > 0 { web.docs.diagram.fill("rule", web.docs.diagram.Box { x: corner.x, y, w: right - corner.x, h: 1 }, 0, mut v) }
+        let (first, second) = (y + row / 2 - 5, y + row / 2 + 13)
+        if i == 3 {
+            web.docs.diagram.say("head", corner.x + 16, first, "Everything else", mut v)
+            web.docs.diagram.say("small quiet", corner.x + 16, second, "never loads any code", mut v)
+            web.docs.diagram.end("small quiet", right, second, "HTML", mut v)
+            continue
+        }
+        let (name, boot, when, load) = rules[i.to_u64()]
+        let middle = web.docs.diagram.Spot { x: corner.x + 5, y: first - 4 }
+        web.docs.diagram.light(false, middle, mut v)
+        v.tag("g") { v =>
+            f.play([web.docs.diagram.returns(ISLANDS_REWIND, load.lands())], mut v)
+            web.docs.diagram.light(true, middle, mut v)
+        }
+        web.docs.diagram.say("head", corner.x + 16, first, name, mut v)
+        web.docs.diagram.end("mono strong", right, first, boot, mut v)
+        web.docs.diagram.say("small quiet", corner.x + 16, second, when, mut v)
+        web.docs.diagram.reads(mut f, "end", "small quiet", web.docs.diagram.Spot { x: right, y: second }, "Running", [
+            (ISLANDS_REWIND + 200, "HTML"), (load.at, "Loading"), (load.lands(), "Running"),
+        ], mut v)
+    }
+}
+
+priv fn lamp(center: web.docs.diagram.Spot, mut v: web.View<()>) {
+    v.cls("path", "lamp") { v =>
+        v.attr("transform", "translate(${center.x} ${center.y})")
+        v.attr("d", "M-26 34H8M-9 34L-23 2 1 -20M4.5 -23.5L22.8 -16.4 4.6 1.8 -2.5 -16.5Z")
+    }
+}

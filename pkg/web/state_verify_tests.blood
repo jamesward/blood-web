@@ -7,7 +7,7 @@ namespace web
 
 @derive(Copy, Eq, Show)
 priv enum QMutant {
-    None
+    Baseline
     AbortAlwaysStops
     NoClearOnChange
     HeaderInIdentity
@@ -139,7 +139,7 @@ priv fn q_step(mutant: QMutant, s: QState, a: QAct) -> QState {
             n.last_hdr = 0u8
         },
         .Refresh => {
-            if !s.active && s.last_id != 0u8 {
+            if s.last_id != 0u8 {
                 n.active = true
                 n.waiting = true
             }
@@ -375,7 +375,16 @@ impl verify.Sut<QState, QAct> for QSut {
             },
             .Refresh => {
                 sut.q.refresh(mut c)
-                if sut.q.active_request() != prev_active {
+                if prev_active is .Some(old) {
+                    assert sut.q.active_request() != prev_active
+                    assert c.host.len() == 2u64
+                    assert c.host[0u64].kind == 2u8 && c.host[0u64].id == old.raw
+                    assert c.host[1u64].kind == 1u8
+                    let want_tok = if sut.last_hdr == 0u8 { "t0" } else { "t1" }
+                    assert c.host[1u64].headers == [("Authorization", want_tok)]
+                    sut.stale_id = old
+                    sut.active_id_tag = sut.last_id
+                } else if sut.q.active_request() != prev_active {
                     sut.active_id_tag = sut.last_id
                 }
             },
@@ -466,7 +475,7 @@ impl verify.Sut<QState, QAct> for QSut {
 }
 
 test "verify: Query exhaustive safety, liveness, conformance, and 6 mutation gates" {
-    let sp = verify.spec<QModel, QState, QAct>(QModel { mutant: .None })
+    let sp = verify.spec<QModel, QState, QAct>(QModel { mutant: .Baseline })
     let found = sp.try_explore(verify.ExploreOptions { name: "query-safety" })
     found.verdict.assert_proved()
     if found.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {

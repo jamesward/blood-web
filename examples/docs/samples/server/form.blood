@@ -1,0 +1,45 @@
+/// The server half of the form on the Views page. The browser half is `samples/ui/views.blood`.
+namespace samples.server.form
+
+priv const BOOK: u32 = 1
+
+pub layer Bookings: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/bookings", BOOK)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        book(req)
+    }
+}
+
+// docs:start post
+priv fn book(req: http.Request) -> http.Response {
+    if !web.http.check_csrf(req) { return http.Response.status(403) }
+    let form = web.Form.from_urlencoded(std.text.from_utf8_lossy(req.body_bytes()))
+    let booking = web.FromForm.from_form<samples.views.Booking>(form) //!hl
+    if booking.name.is_empty() { return http.Response.text(422, "Enter your name.") }
+    // Save the booking here.
+    web.http.see_other("/thanks")
+}
+// docs:end post
+
+test "the browser can post the form by itself" {
+    provide { std.sys.Host, Bookings, http.Call.Loopback } {
+        assert post("name=Ada&email=ada%40app.test&guests=4", "http://app.test")? == 303
+        assert post("name=&guests=4", "http://app.test")? == 422
+        assert post("name=Ada", "http://evil.test")? == 403
+    }
+}
+
+priv fn post(body: str, origin: str) -> u16
+    needs { http.Call }
+    fails { http.ClientError, http.InvalidHeader }
+{
+    let req = http.ClientRequest.post("http://app.test/bookings")
+        .with_header("Origin", origin)?
+        .with_header("Content-Type", "application/x-www-form-urlencoded")?
+        .with_bytes_body(std.bytes.of_str(body))
+    http.Call.execute(req)?.status
+}

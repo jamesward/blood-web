@@ -1,0 +1,159 @@
+/// The shared contract and the browser half of the RPC page. The server half is
+/// `samples/server/notes.blood`.
+namespace samples.notes
+
+// docs:start contract
+@derive(std.Json)
+pub struct NewNote { pub title: str }
+
+@derive(std.Json)
+pub struct Note { pub id: i64, pub title: str }
+
+@derive(std.Json)
+pub enum NoteError {
+    TitleTaken
+    TitleTooLong { max: i64 }
+}
+
+pub fn list_notes() -> web.Endpoint<(), Vec<Note>> {
+    web.Endpoint.get("/api/notes")
+}
+
+pub fn create_note() -> web.Endpoint<NewNote, Note, NoteError> {
+    web.Endpoint.post("/api/notes")
+}
+// docs:end contract
+
+// docs:start find
+pub fn find_notes() -> web.Endpoint<(), Vec<Note>> {
+    web.Endpoint.get("/api/notes/find")
+}
+// docs:end find
+
+// docs:start state
+pub struct State {
+    pub notes: web.Query<Vec<Note>> //!hl
+    pub save: web.Mutation<Note, web.RpcError<NoteError>> //!hl
+    pub title: str
+}
+
+pub enum Msg {
+    Type(str)
+    Save(str)
+    Search(str)
+    Listed(web.Query.Reply) //!hl
+    Saved(web.Mutation.Reply) //!hl
+}
+// docs:end state
+
+@derive(Default)
+pub struct Props { pub notes: Option<Vec<Note>> }
+
+pub fn init(move p: Props) -> State {
+    let notes: web.Query<Vec<Note>> = match move p.notes {
+        // docs:start seeded
+        .Some(notes) => web.Query.seeded(move notes, list_notes().request_empty()),
+        // docs:end seeded
+        .None => web.Query.idle(),
+    }
+    State { notes: move notes, save: web.Mutation.idle(), title: "" }
+}
+
+// docs:start listen
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    s.notes.listen(mut sub) { move reply => .Listed(reply) }
+    s.save.listen(mut sub) { move reply => .Saved(reply) }
+}
+// docs:end listen
+
+// docs:start load
+pub fn on_mount(mut s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
+    s.notes.load(list_notes().request_empty(), mut c)
+}
+// docs:end load
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Type(text) => s.title = move text,
+        // docs:start save
+        .Save(title) => {
+            let note = NewNote { title: move title }
+            let _ = s.save.run(mut c, create_note().request_json(note))
+        },
+        // docs:end save
+        // docs:start listed
+        .Listed(reply) => { let _ = s.notes.receive(reply) },
+        // docs:end listed
+        // docs:start search
+        .Search(text) => {
+            let find = find_notes().request_query([("q", text)])
+            s.notes.load(find, mut c, keep_previous: true)
+        },
+        // docs:end search
+        // docs:start saved
+        .Saved(reply) => {
+            if s.save.receive(create_note(), move reply) { //!hl
+                s.title = ""
+                s.notes.refresh(mut c)
+            }
+        },
+        // docs:end saved
+    }
+}
+
+// docs:start draw
+priv fn draw_notes(s: State, mut v: web.View<Msg>) {
+    match s.notes.state() {
+        .Initial { .. } => v.p { v => v.text("Loading...") },
+        .Failed { .. } => v.p { v => v.text("Could not load your notes.") },
+        .Ready { value, waiting } => {
+            if waiting { v.p { v => v.text("Refreshing...") } }
+            v.ul { v =>
+                v.each(value[..], { n => "${n.id}" }) { n, v =>
+                    v.li { v => v.text(n.title) }
+                }
+            }
+        },
+    }
+}
+// docs:end draw
+
+// docs:start form
+priv fn draw_form(s: State, mut v: web.View<Msg>) {
+    v.form("new", "", { move form => .Save(form.get("title") ?? "") }) { v =>
+        v.field("title", "Title", s.title) { move t => .Type(t) }
+        v.submit(if s.save.is_running() { "Saving" } else { "Save" })
+    }
+    if s.save.error() is .Some(why) {
+        v.p { v => v.text(explain(why)) }
+    }
+}
+
+priv fn explain(why: web.RpcError<NoteError>) -> str {
+    match why {
+        .Domain(_, .TitleTaken) => "You already have a note with that title.",
+        .Domain(_, .TitleTooLong { max }) => "Use ${max} characters or fewer.",
+        .Unauthorized(_) => "Please sign in again.",
+        _ => "That didn't save. Try again.",
+    }
+}
+// docs:end form
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    draw_form(s, mut v)
+    draw_notes(s, mut v)
+}
+
+pub fn app() -> web.App<State, Msg, Props> {
+    web.App.from("notes", init, draw, on).on_mount(on_mount).listen(listen)
+}
+
+// docs:start test
+test "a taken title shows why" {
+    let t = web.TestApp.new(app(), Props { notes: .Some([]) })?
+    t.send(.Save("Groceries"))
+    let id = t.pending_fetches()[0].0
+    t.reply_json(id, 409, NoteError.TitleTaken)
+    assert t.render_html().contains("You already have a note with that title.")
+}
+// docs:end test

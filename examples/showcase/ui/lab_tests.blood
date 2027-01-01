@@ -1,0 +1,125 @@
+namespace showcase.ui
+
+priv fn watch(mut t: web.TestApp<Lab, LabMsg>) -> u32 {
+    let n: u32 = 0u32
+    while t.frame(16.0) && n < 4000u32 { n += 1u32 }
+    n
+}
+
+test "the server's HTML is complete, and nothing moves until someone acts" {
+    let t = web.TestApp.new(lab_app(), ())?
+    let html = t.render_html()
+    assert html.contains("Ana and Ben share one seat map.") && html.contains("1. Disconnect Ben →")
+    assert html.contains("Ana booked seat 1") && !html.contains("<!--")
+    assert !t.frame(16.0)
+}
+
+test "one button tells the whole story" {
+    let t = web.TestApp.new(lab_app(), ())?
+    t.click("next")
+    assert t.render_html().contains("Ben is offline.") && t.render_html().contains("2. Book seat 5 as Ben →")
+
+    t.click("next")
+    assert t.render_html().contains("Ben books seat 5 anyway.") && t.render_html().contains("1 waiting to send: Seat 5")
+    assert t.render_html().contains("Seat 5, booked by Ben, not on the server yet")
+    assert t.render_html().contains("3. Book seat 5 as Ana →")
+
+    t.click("next")
+    assert t.render_html().contains("Ana books seat 5 too.")
+    let _ = watch(mut t)
+    assert t.render_html().contains("Now the screens disagree.") && t.render_html().contains("4. Reconnect Ben →")
+
+    t.click("next")
+    assert t.state().beat().0 is .Watch && t.render_html().contains("Ben is back online.")
+    // Pressing the button early does nothing.
+    t.click("next")
+    assert t.state().beat().0 is .Watch
+    let _ = watch(mut t)
+    let html = t.render_html()
+    assert html.contains("Seat 5 went to Ana.") && html.contains("Ben’s booking gave way. Both screens agree again.")
+    assert html.contains("Ana already has seat 5") && html.contains("Rejected Ben’s seat 5") && html.contains("is-lost")
+
+    assert t.render_html().contains("Start over")
+    t.click("next")
+    assert t.state().beat().0 is .Cut && !t.state().begun
+}
+
+test "without step 3 the server says yes" {
+    let t = web.TestApp.new(lab_app(), ())?
+    t.send(.Online { client: RIGHT, on: false })
+    t.send(.Tap { client: RIGHT, seat: 4 })
+    t.send(.Online { client: RIGHT, on: true })
+    assert t.state().beat().0 is .Watch
+    let _ = watch(mut t)
+    assert t.state().sim.server.state().holder(4) == BEN
+    assert t.state().beat().0 is .Cut && t.render_html().contains("Both screens agree.")
+}
+
+test "the story follows clicks on the seats and switches" {
+    let t = web.TestApp.new(lab_app(), ())?
+    // Ben picks another seat, and the button names that one.
+    t.send(.Online { client: RIGHT, on: false })
+    t.send(.Tap { client: RIGHT, seat: 1 })
+    assert t.state().beat() == (.Second, 1u8)
+    // Giving it back returns to the step before.
+    t.send(.Tap { client: RIGHT, seat: 1 })
+    assert t.state().beat() == (.First, 4u8)
+    t.send(.Online { client: LEFT, on: false })
+    assert t.render_html().contains("Both are offline.")
+}
+
+test "rebooking Ben's own seat offline skips to reconnect when Ana still sees him holding it" {
+    let t = web.TestApp.new(lab_app(), ())?
+    t.send(.Online { client: RIGHT, on: false })
+    // Seat 3 (index 2) starts booked by Ben; releasing and rebooking it offline leaves Ana seeing Ben.
+    t.send(.Tap { client: RIGHT, seat: 2 })
+    t.send(.Tap { client: RIGHT, seat: 2 })
+    assert t.state().sim.clients[LEFT].room.get().holder(2) == BEN
+    assert t.state().beat() == (.Mend, 2u8)
+    assert t.render_html().contains("4. Reconnect Ben →")
+    t.click("next")
+    assert t.state().beat().0 is .Watch
+    let _ = watch(mut t)
+    assert t.state().sim.settled() && t.state().sim.server.state().holder(2) == BEN
+    assert t.state().beat().0 is .Cut
+}
+
+test "with several edits waiting, the caption is about the newest, or the one in dispute" {
+    let t = web.TestApp.new(lab_app(), ())?
+    t.send(.Online { client: LEFT, on: false })
+    t.send(.Tap { client: LEFT, seat: 1 })
+    t.send(.Tap { client: LEFT, seat: 5 })
+    assert t.render_html().contains("Ana books seat 6 anyway.") && t.render_html().contains("2 waiting to send: Seats 2, 6")
+    t.send(.Tap { client: RIGHT, seat: 1 })
+    assert t.render_html().contains("Ben books seat 2 too.")
+    let _ = watch(mut t)
+    assert t.render_html().contains("Now the screens disagree.")
+    t.send(.Online { client: LEFT, on: true })
+    assert t.render_html().contains("Ana is back online.") && t.render_html().contains("The waiting edits go out")
+    let _ = watch(mut t)
+    assert t.render_html().contains("Seat 2 went to Ben.") && t.state().sim.server.state().holder(5) == ANA
+}
+
+test "a booking online never holds up the button" {
+    let t = web.TestApp.new(lab_app(), ())?
+    t.send(.Tap { client: RIGHT, seat: 4 })
+    assert t.state().beat().0 is .Cut && t.render_html().contains("Ben books seat 5.")
+    let _ = watch(mut t)
+    assert t.state().sim.settled() && t.render_html().contains("Both screens agree.")
+}
+
+test "packets cross without a redraw, and each one starts and ends out of sight" {
+    let t = web.TestApp.new(lab_app(), ())?
+    t.send(.Tap { client: LEFT, seat: 4 })
+    let cell = packet_cell(t.state().sim.packets[0].id)
+    let _ = t.frame(16.0)
+    let first = t.cell_value(cell) ?? 50.0
+    assert first > 0.0 && first < 8.0
+    for _i in 0..27u32 { let _ = t.frame(16.0) }
+    let half = t.cell_value(cell) ?? 0.0
+    assert half > 45.0 && half < 55.0
+    // The answer comes back the other way.
+    for _i in 0..32u32 { let _ = t.frame(16.0) }
+    let back = t.cell_value(packet_cell(t.state().sim.packets[0].id)) ?? 0.0
+    assert back < 0.0
+}

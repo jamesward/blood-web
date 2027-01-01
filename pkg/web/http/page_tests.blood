@@ -1,0 +1,407 @@
+/// Unit tests for `web.http.auto_page` and `web.http.serve_assets`.
+namespace web.http
+
+priv fn parse_page_req(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 4096u64) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}
+
+priv fn resp_text(resp: http.Response) -> str {
+    std.text.from_utf8_lossy(resp.body.as_bytes())
+}
+
+priv fn count_substr(hay: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < hay.len() {
+        let at = hay.find_from(needle, pos) ?? hay.len()
+        if at >= hay.len() { break }
+        count += 1u64
+        pos = at + needle.len()
+    }
+    count
+}
+
+test "auto_page Tier 0 emits zero scripts and no wasm-unsafe-eval" {
+    let resp = auto_page(web.Head { title: "About" }) { v =>
+        v.h1 { v => v.text("About") }
+        // Decoy text mentioning runtime attributes must not promote the tier.
+        v.p { v => v.text("data-bw-tap data-bw-island=\"fake\"") }
+    }
+    assert resp.status == 200u16
+    assert resp.content_type == "text/html; charset=utf-8"
+    assert resp.header("X-Content-Type-Options") == .Some("nosniff")
+    assert resp.header("X-Frame-Options") == .Some("DENY")
+    assert resp.header("Referrer-Policy") == .Some("same-origin")
+    let csp = resp.header("Content-Security-Policy") ?? ""
+    assert csp == csp_for(.Static)
+    assert !csp.contains("script-src")
+    assert !csp.contains("wasm-unsafe-eval")
+    let html = resp_text(resp)
+    assert !html.contains("<script")
+    assert html.contains("<h1>About</h1>")
+}
+
+test "auto_page Tier 1 attaches blood-tap only and omits wasm-unsafe-eval" {
+    let resp = auto_page(web.Head { title: "Copy" }) { v =>
+        v.tap_button(.Copy { text: "hello" }) { v => v.text("Copy") }
+    }
+    assert resp.status == 200u16
+    let csp = resp.header("Content-Security-Policy") ?? ""
+    assert csp == csp_for(.Tap)
+    assert csp.contains("script-src 'self'")
+    assert !csp.contains("wasm-unsafe-eval")
+    let html = resp_text(resp)
+    let tap = web.runtime.tap_url()
+    assert html.contains("<script type=\"module\" src=\"${tap}\"></script></head>")
+    assert !html.contains("blood-boot")
+    assert count_substr(html, "<script") == 1u64
+}
+
+test "auto_page Tier 2 attaches blood-boot-prod (or blood-boot in dev) and wasm-unsafe-eval" {
+    let prod = auto_page(web.Head { title: "App" }) { v =>
+        v.div { v =>
+            v.attr("data-bw-island", "counter")
+            v.attr("data-bw-src", "/assets/counter.wasm")
+        }
+    }
+    let csp = prod.header("Content-Security-Policy") ?? ""
+    assert csp == csp_for(.Island)
+    assert csp.contains("'wasm-unsafe-eval'")
+    let prod_html = resp_text(prod)
+    let boot_prod = web.runtime.boot_url("/assets", true)
+    assert prod_html.contains("<script type=\"module\" src=\"${boot_prod}\"></script></head>")
+    assert !prod_html.contains(web.runtime.tap_url())
+
+    let dev = auto_page(web.Head { title: "App" }, dev: true, assets_prefix: "/static") { v =>
+        v.div { v =>
+            v.attr("data-bw-island", "counter")
+            v.attr("data-bw-src", "/static/counter.wasm")
+        }
+        v.tap_button(.Copy { text: "hi" }) { v => v.text("Copy") }
+    }
+    let dev_html = resp_text(dev)
+    let tap_static = web.runtime.tap_url("/static")
+    let boot_dev = web.runtime.boot_url("/static", false)
+    assert dev_html.contains("<script type=\"module\" src=\"${tap_static}\"></script>")
+    assert dev_html.contains("<script type=\"module\" src=\"${boot_dev}\"></script>")
+    assert !dev_html.contains(web.runtime.BOOT_PROD_HASHED_NAME)
+}
+
+test "auto_page avoids duplicate script tags, skips decoy </head>, and respects status/tier/gzip" {
+    let tap = web.runtime.tap_url()
+    let head = web.Head {
+        title: "Not </head> here",
+        more: [web.Head.Tag.script(tap)],
+    }
+    let resp = auto_page(head, status: 404u16) { v =>
+        v.tap_button(.Copy { text: "x" }) { v => v.text("Copy") }
+    }
+    assert resp.status == 404u16
+    assert count_substr(resp_text(resp), tap) == 1u64
+
+    // Explicit tier override + invalid status normalization.
+    let forced = auto_page(web.Head { title: "Forced" }, status: 999u16, tier: .Some(.Static)) { v =>
+        v.div { v => v.attr("data-bw-island", "counter") }
+    }
+    assert forced.status == 500u16
+    assert forced.header("Content-Security-Policy") == .Some(csp_for(.Static))
+    assert !resp_text(forced).contains("<script")
+
+    // Gzip kicks in above 1 KiB.
+    let big = auto_page(web.Head { title: "Big" }, gzip: true) { v =>
+        for _i in 0..80u64 {
+            v.p { v => v.text("compressible paragraph content repeated") }
+        }
+    }
+    assert big.header("Content-Encoding") == .Some("gzip")
+}
+
+test "auto_page resolves missing data-bw-src by islands map and islands_prefix" {
+    let opts = PageOptions {
+        islands: [
+            ("counter", "/assets/counter.a1b2c3d4e5f6.wasm"),
+            ("bad", "javascript:alert(1)"),
+        ],
+        islands_prefix: "/wasm",
+    }
+    let resp = auto_page(web.Head { title: "Islands" }, opts) { v =>
+        v.div { v => v.attr("data-bw-island", "counter") }
+        v.div { v =>
+            v.attr("data-bw-island", "counter")
+            v.attr("data-bw-src", "/custom/counter.wasm")
+        }
+        v.div { v => v.attr("data-bw-island", "todo") }
+        v.div { v => v.attr("data-bw-island", "bad") }
+        v.div { v => v.attr("data-bw-island", "../escape") }
+        v.html(web.Html.trusted("<!-- <div data-bw-island=\"counter\"> --><textarea><div data-bw-island=\"counter\"></textarea>"))
+    }
+    let html = resp_text(resp)
+    assert html.contains("<div data-bw-island=\"counter\" data-bw-src=\"/assets/counter.a1b2c3d4e5f6.wasm\"></div>")
+    assert html.contains("<div data-bw-island=\"counter\" data-bw-src=\"/custom/counter.wasm\"></div>")
+    assert html.contains("<div data-bw-island=\"todo\" data-bw-src=\"/wasm/todo.wasm\"></div>")
+    assert !html.contains("javascript:")
+    assert !html.contains("/wasm/../escape.wasm")
+    assert html.contains("<!-- <div data-bw-island=\"counter\"> -->")
+    assert html.contains("<textarea><div data-bw-island=\"counter\"></textarea>")
+}
+
+test "auto_page deduplicates unhashed and query-suffixed runtime scripts in head.more" {
+    let head = web.Head {
+        title: "Dedup",
+        more: [
+            web.Head.Tag.script("/assets/blood-tap.min.js"),
+            web.Head.Tag.script("/assets/blood-boot-prod.min.js?v=1"),
+        ],
+    }
+    let resp = auto_page(head) { v =>
+        v.tap_button(.Copy { text: "hi" }) { v => v.text("Copy") }
+        v.div { v =>
+            v.attr("data-bw-island", "counter")
+            v.attr("data-bw-src", "/assets/counter.wasm")
+        }
+    }
+    let html = resp_text(resp)
+    assert count_substr(html, "<script") == 2u64
+    assert html.contains("/assets/blood-tap.min.js")
+    assert html.contains("/assets/blood-boot-prod.min.js?v=1")
+    assert !html.contains(web.runtime.tap_url())
+    assert !html.contains(web.runtime.boot_url())
+
+    // Also matches unminified, slots-pure, and differently hashed runtime basenames with fragments.
+    let head2 = web.Head {
+        title: "Dedup2",
+        more: [
+            web.Head.Tag.script("/cdn/blood-tap.0123456789ab.js#x"),
+            web.Head.Tag.script("/cdn/blood-boot-slots-pure.min.js?v=2#y"),
+        ],
+    }
+    let resp2 = auto_page(head2, dev: true) { v =>
+        v.tap_button(.Copy { text: "hi" }) { v => v.text("Copy") }
+        v.div { v => v.attr("data-bw-island", "counter") }
+    }
+    assert count_substr(resp_text(resp2), "<script") == 2u64
+
+    // Unrelated scripts do not suppress injection.
+    let head3 = web.Head {
+        title: "Other",
+        more: [web.Head.Tag.script("/assets/blood-tap-extra.js")],
+    }
+    let resp3 = auto_page(head3) { v =>
+        v.tap_button(.Copy { text: "hi" }) { v => v.text("Copy") }
+    }
+    assert resp_text(resp3).contains(web.runtime.tap_url())
+}
+
+test "auto_page decodes HTML entities in data-bw-island and rejects unsafe islands_prefix names" {
+    let mapped = PageOptions {
+        islands: [
+            ("a&b", "/assets/ab.wasm"),
+            ("q\"'<>", "/assets/ent.wasm"),
+        ],
+        islands_prefix: "/wasm",
+    }
+    let resp = auto_page(web.Head { title: "Entities" }, mapped) { v =>
+        v.div { v => v.attr("data-bw-island", "a&b") }
+        v.div { v => v.attr("data-bw-island", "a&amp;b") }
+        v.div { v => v.attr("data-bw-island", "q\"'<>") }
+        v.div { v => v.attr("data-bw-island", "ok_1-2.v3") }
+    }
+    let html = resp_text(resp)
+    assert html.contains("<div data-bw-island=\"a&amp;b\" data-bw-src=\"/assets/ab.wasm\"></div>")
+    // Single-pass decode: literal `a&amp;b` stays `a&amp;b`, does not match `a&b`, and is rejected by prefix.
+    assert html.contains("<div data-bw-island=\"a&amp;amp;b\"></div>")
+    assert html.contains("data-bw-src=\"/assets/ent.wasm\"")
+    assert html.contains("<div data-bw-island=\"ok_1-2.v3\" data-bw-src=\"/wasm/ok_1-2.v3.wasm\"></div>")
+
+    // Without an explicit islands entry, `a&b` and trailing-dot names are rejected by islands_prefix.
+    let prefix_only = auto_page(web.Head { title: "Prefix" }, islands_prefix: "/wasm") { v =>
+        v.div { v => v.attr("data-bw-island", "a&b") }
+        v.div { v => v.attr("data-bw-island", "bad.") }
+    }
+    let phtml = resp_text(prefix_only)
+    assert !phtml.contains("data-bw-src=")
+    assert decode_html_attr("x&apos;y&#39;z") == "x'y'z"
+}
+
+test "serve_assets serves embedded runtime bundles with prod and dev Cache-Control" {
+    provide { std.sys.MemFs } {
+        let nm = web.runtime.BOOT_PROD_HASHED_NAME
+        let .Some(req) = parse_page_req("GET /assets/${nm} HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(prod) = serve_assets(req) else { assert false; return }
+        assert prod.status == 200u16
+        assert prod.content_type == "text/javascript; charset=utf-8"
+        assert prod.header("X-Content-Type-Options") == .Some("nosniff")
+        assert prod.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        assert std.bytes.eq(prod.body.as_bytes(), web.runtime.BOOT_PROD_HASHED_JS)
+
+        let .Some(dev) = serve_assets(req, dev: true) else { assert false; return }
+        assert dev.status == 200u16
+        assert dev.header("Cache-Control") == .Some("no-cache")
+
+        // Unmatched path or unknown runtime bundle returns .None.
+        let .Some(home) = parse_page_req("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        assert serve_assets(home) is .None
+        let .Some(miss) = parse_page_req("GET /assets/missing.js HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        assert serve_assets(miss) is .None
+    }
+}
+
+test "serve_assets serves disk assets with MIME, Cache-Control, HEAD, 405, and precompressed siblings" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist/fonts")?
+        std.sys.write_text("dist/app.a1b2c3d4e5f6.css", "body{color:red}")?
+        std.sys.write_text("dist/app.a1b2c3d4e5f6.css.br", "BR")?
+        std.sys.write_text("dist/plain.css", "body{}")?
+        std.sys.write_text("dist/counter.0123456789ab.wasm", "wasm")?
+        std.sys.write_text("dist/fonts/inter.woff2", "font")?
+        std.sys.write_text("dist/fonts/mono.ttf", "ttf")?
+        std.sys.write_text("dist/hero.webp", "webp")?
+        std.sys.write_text("dist/site.webmanifest", "{}")?
+
+        let opts = AssetsOptions { dir: "dist" }
+
+        // Hashed CSS -> immutable, and .br sibling served when accepted.
+        let .Some(css_req) = parse_page_req("GET /assets/app.a1b2c3d4e5f6.css HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: br\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(css_br) = serve_assets(css_req, opts) else { assert false; return }
+        assert css_br.status == 200u16
+        assert css_br.content_type == "text/css; charset=utf-8"
+        assert css_br.header("Content-Encoding") == .Some("br")
+        assert css_br.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        assert css_br.header("X-Content-Type-Options") == .Some("nosniff")
+        assert css_br.header("Vary") == .Some("Accept-Encoding")
+        assert resp_text(css_br) == "BR"
+
+        // Dev mode skips .br sibling and sends no-cache.
+        let .Some(css_dev) = serve_assets(css_req, dir: "dist", dev: true) else { assert false; return }
+        assert css_dev.header("Content-Encoding") is .None
+        assert css_dev.header("Cache-Control") == .Some("no-cache")
+        assert resp_text(css_dev) == "body{color:red}"
+
+        // Unhashed non-font -> must-revalidate.
+        let .Some(plain_req) = parse_page_req("GET /assets/plain.css HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(plain) = serve_assets(plain_req, opts) else { assert false; return }
+        assert plain.header("Cache-Control") == .Some("public, max-age=0, must-revalidate")
+
+        // Hashed WASM + HEAD.
+        let .Some(wasm_head) = parse_page_req("HEAD /assets/counter.0123456789ab.wasm HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(wh) = serve_assets(wasm_head, opts) else { assert false; return }
+        assert wh.status == 200u16
+        assert wh.content_type == "application/wasm"
+        assert wh.body.as_bytes().is_empty()
+        assert wh.body.len() == 4u64
+        assert wh.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+
+        // Fonts -> immutable even without content hash.
+        let .Some(f1_req) = parse_page_req("GET /assets/fonts/inter.woff2 HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(f1) = serve_assets(f1_req, opts) else { assert false; return }
+        assert f1.content_type == "font/woff2"
+        assert f1.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+
+        let .Some(f2_req) = parse_page_req("GET /assets/fonts/mono.ttf HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(f2) = serve_assets(f2_req, opts) else { assert false; return }
+        assert f2.content_type == "font/ttf"
+        assert f2.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+
+        // Extra MIME types.
+        let .Some(img_req) = parse_page_req("GET /assets/hero.webp HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(img) = serve_assets(img_req, opts) else { assert false; return }
+        assert img.content_type == "image/webp"
+
+        let .Some(man_req) = parse_page_req("GET /assets/site.webmanifest HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(man) = serve_assets(man_req, opts) else { assert false; return }
+        assert man.content_type == "application/manifest+json"
+
+        // POST on existing asset -> 405; POST on missing asset -> .None.
+        let .Some(post_hit) = parse_page_req("POST /assets/plain.css HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(ph) = serve_assets(post_hit, opts) else { assert false; return }
+        assert ph.status == 405u16
+
+        let .Some(post_miss) = parse_page_req("POST /assets/nope.css HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        assert serve_assets(post_miss, opts) is .None
+
+        // Custom prefix without trailing slash.
+        let .Some(custom_req) = parse_page_req("GET /static/plain.css HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        assert serve_assets(custom_req, prefix: "/static", dir: "dist") is .Some
+    }
+}
+
+test "serve_assets rejects traversal, encoded escapes, hidden files, and DOS device names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist/sub")?
+        std.sys.write_text("secret.txt", "top-secret")?
+        std.sys.write_text("dist/.env", "KEY=1")?
+        std.sys.write_text("dist/CON.txt", "dev")?
+        std.sys.write_text("dist/nul", "dev")?
+        std.sys.write_text("dist/COM1.js", "dev")?
+        std.sys.write_text("dist/sub/lpt9.css", "dev")?
+        std.sys.write_text("dist/ok.txt", "ok")?
+
+        let bad: [str; 14] = [
+            "/assets/",
+            "/assets/../secret.txt",
+            "/assets/sub/../../secret.txt",
+            "/assets/%2e%2e/secret.txt",
+            "/assets/%2E%2E%2Fsecret.txt",
+            "/assets/..%5csecret.txt",
+            "/assets/ok%00.txt",
+            "/assets//ok.txt",
+            "/assets/sub//ok.txt",
+            "/assets/.env",
+            "/assets/CON.txt",
+            "/assets/nul",
+            "/assets/COM1.js",
+            "/assets/sub/lpt9.css",
+        ]
+        for i in 0..bad.len() {
+            let p = bad[i]
+            if parse_page_req("GET ${p} HTTP/1.1\r\nHost: example.com\r\n\r\n") is .Some(req) {
+                assert serve_assets(req, dir: "dist") is .None
+            }
+        }
+
+        // Direct guard checks for inputs HTTP wire parsers may reject before routing.
+        assert !is_safe_asset_rel_path("..\\secret.txt")
+        assert !is_safe_asset_rel_path("a:b")
+        assert !is_safe_asset_rel_path("ok.txt.")
+        assert !is_safe_asset_rel_path("CON .txt")
+        assert !is_safe_asset_rel_path("PRN")
+        assert !is_safe_asset_rel_path("AUX.css")
+        assert !is_safe_asset_rel_path("COM\u{00b9}.txt")
+        assert !is_safe_asset_rel_path("LPT\u{00b2}")
+        assert is_safe_asset_rel_path("console.js")
+        assert is_safe_asset_rel_path("sub/ok.txt")
+    }
+}

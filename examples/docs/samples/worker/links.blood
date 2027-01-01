@@ -1,0 +1,56 @@
+/// Short links: look the path up in D1 and send the visitor on.
+namespace samples.worker
+
+// docs:start file
+@derive(std.Json)
+priv struct Link { pub url: str }
+
+/// Nothing to remember between the question and the answer.
+pub struct Wait {}
+
+pub fn on_fetch(move req: web.worker.FetchEvent) -> (Wait, web.worker.Step) {
+    let find = web.worker.D1Stmt {
+        sql: "SELECT url FROM links WHERE path = ?",
+        params: [.Text(req.path)],
+        mode: .First,
+    }
+    (Wait {}, .call(.D1Exec { binding: "DB", stmt: find }))
+}
+
+pub fn on_resume(mut _s: Wait, move answer: web.worker.Outcome) -> web.worker.Step {
+    let .D1(row) = answer else { return .reply(.text(500, "No answer from D1")) }
+    let link: Option<Link> = try std.json.decode<Link>(row.rows_json)
+    match link {
+        .Some(link) => .reply(.redirect(302, link.url)),
+        .None => .reply(.text(404, "No such link")),
+    }
+}
+
+@export("bw_worker_call")
+pub fn bw_worker_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    let worker = web.worker.Handler.new(on_fetch, on_resume)
+    web.worker.dispatch(worker, op, h, arg, input, mut out)
+}
+// docs:end file
+
+test "a known link redirects and an unknown one does not" {
+    let (_, step) = on_fetch(ask("/docs"))
+    assert step.kind is .Call(.D1Exec { .. })
+
+    let hit = on_resume(mut Wait {}, .D1(row("{\"url\":\"https://example.com/docs\"}")))
+    assert hit == .reply(.redirect(302, "https://example.com/docs"))
+    let miss = on_resume(mut Wait {}, .D1(row("null")))
+    assert miss == .reply(.text(404, "No such link"))
+}
+
+priv fn row(json: str) -> web.worker.D1Result {
+    web.worker.D1Result { ok: true, changes: 0, last_row_id: 0, rows_json: json.clone(), error: "" }
+}
+
+priv fn ask(path: str) -> web.worker.FetchEvent {
+    web.worker.FetchEvent {
+        method: "GET", url: "https://go.example${path}", host: "go.example", path: path.clone(),
+        query: "", headers: [], has_body: false, content_length: .None, now_ms: 0, seed: (1, 2),
+        cf_json: "", env: [],
+    }
+}

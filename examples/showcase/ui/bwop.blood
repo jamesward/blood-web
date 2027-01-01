@@ -1,0 +1,281 @@
+/// Reads an encoded `BWOP` v4 frame back into fields and opcodes for display.
+/// Byte layouts mirror `pkg/web/op.blood`; an opcode this file doesn't know stops the walk
+/// and leaves `whole` false, so the page never labels bytes it can't account for.
+namespace showcase.ui
+
+/// What a run of bytes means. Drives the color of the hex dump.
+@derive(Copy, Eq, Show)
+pub enum Part { Head, Code, Node, Ref, Num, Text }
+
+pub fn Part.class(p: Part) -> str {
+    match p {
+        .Head => "b-h",
+        .Code => "b-c",
+        .Node => "b-n",
+        .Ref => "b-r",
+        .Num => "b-u",
+        .Text => "b-t",
+    }
+}
+
+/// No opcode owns this field (header bytes and unread tail).
+pub const NO_OP: u32 = 0xffff_ffffu32
+
+@derive(Copy, Eq, Show)
+pub struct Field {
+    pub at: u64
+    pub len: u64
+    pub part: Part
+    pub op: u32
+}
+
+@derive(Eq, Show)
+pub struct OpLine {
+    pub at: u64
+    pub len: u64
+    pub code: u8
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct Patch {
+    pub total: u64
+    pub epoch: u32
+    pub count: u32
+    pub ops_len: u64
+    pub str_len: u64
+    pub ops: Vec<OpLine>
+    pub fields: Vec<Field>
+    /// True when every byte of the frame was decoded.
+    pub whole: bool
+}
+
+pub fn op_name(code: u8) -> str {
+    match code {
+        1u8 => "CREATE_EL",
+        2u8 => "CREATE_TEXT",
+        3u8 => "CREATE_HTML",
+        4u8 => "APPEND",
+        5u8 => "INSERT_BEFORE",
+        6u8 => "REMOVE",
+        7u8 => "SET_TEXT",
+        8u8 => "SET_ATTR",
+        9u8 => "DEL_ATTR",
+        10u8 => "SET_PROP_STR",
+        11u8 => "SET_PROP_BOOL",
+        12u8 => "SET_HANDLERS",
+        13u8 => "ADOPT_EL",
+        14u8 => "ADOPT_TEXT",
+        15u8 => "SET_STYLE",
+        17u8 => "NEED_FRAME",
+        27u8 => "CLEAR_ROOT",
+        30u8 => "NEED_COMMIT",
+        32u8 => "CLEAR_CHILDREN",
+        33u8 => "DEF_TEMPLATE",
+        34u8 => "CLONE_SEQ",
+        _ => "UNKNOWN",
+    }
+}
+
+priv fn event_name(code: u8) -> str {
+    match code { 1u8 => "click", 12u8 => "input", 13u8 => "change", _ => "event ${code}" }
+}
+
+/// Bounds-checked cursor over one frame. `bad` latches on the first short read.
+priv struct Walk {
+    priv at: u64
+    priv end: u64
+    priv op: u32
+    priv bad: bool
+    priv fields: Vec<Field>
+}
+
+priv fn take_le(b: [u8], mut w: Walk, n: u64, part: Part) -> u64 {
+    if w.bad || w.at + n > w.end { w.bad = true; return 0u64 }
+    let v: u64 = 0u64
+    for i in 0..n { v = v | (b[w.at + i].to_u64() << (i * 8u64)) }
+    w.fields.push(Field { at: w.at, len: n, part, op: w.op })
+    w.at += n
+    v
+}
+
+priv fn take_var(b: [u8], mut w: Walk) -> u64 {
+    let v: u64 = 0u64
+    let shift: u64 = 0u64
+    while !w.bad {
+        if w.at >= w.end || shift > 28u64 { w.bad = true; break }
+        let x = b[w.at].to_u64()
+        w.at += 1u64
+        v = v | ((x & 127u64) << shift)
+        if x < 128u64 { break }
+        shift += 7u64
+    }
+    v
+}
+
+/// Resolves a string reference (UTF-16 offset and length) against the UTF-8 arena.
+priv fn arena_text(arena: [u8], off: u64, len: u64) -> str {
+    let units: u64 = 0u64
+    let from: u64 = arena.len()
+    let to: u64 = arena.len()
+    for i in 0..arena.len() {
+        let c = arena[i]
+        if (c & 0xc0u8) == 0x80u8 { continue }
+        if units == off && from == arena.len() { from = i }
+        if units == off + len { to = i; break }
+        units += if c >= 0xf0u8 { 2u64 } else { 1u64 }
+    }
+    if from >= to { return "" }
+    std.text.from_utf8_lossy(arena[from..to])
+}
+
+priv fn take_ref(b: [u8], arena: [u8], mut w: Walk) -> str {
+    let start = w.at
+    let off = take_var(b, mut w)
+    let len = take_var(b, mut w)
+    if w.bad { return "" }
+    w.fields.push(Field { at: start, len: w.at - start, part: .Ref, op: w.op })
+    arena_text(arena, off, len)
+}
+
+priv fn node(b: [u8], mut w: Walk) -> str { "#${take_le(b, mut w, 4u64, .Node)}" }
+
+priv fn quoted(s: str) -> str {
+    if s.len() <= 56u64 { return "\"${s}\"" }
+    let cut: u64 = 53u64
+    while cut > 0u64 && !s.is_char_boundary(cut) { cut -= 1u64 }
+    let head: view str = s[0u64..cut]
+    "\"${head}…\""
+}
+
+priv fn take_handlers(b: [u8], mut w: Walk) -> str {
+    let n = take_le(b, mut w, 2u64, .Num)
+    let out = ""
+    for i in 0..n {
+        let ev = take_le(b, mut w, 1u64, .Num).to_u8()
+        let _flags = take_le(b, mut w, 1u64, .Num)
+        let _id = take_le(b, mut w, 8u64, .Num)
+        if w.bad { break }
+        if i > 0u64 { out.push(", ") }
+        out.push(event_name(ev))
+    }
+    out
+}
+
+/// Decodes the operands of one opcode into a readable line, or `None` for an unknown opcode.
+priv fn operands(code: u8, b: [u8], a: [u8], mut w: Walk) -> Option<str> {
+    .Some(match code {
+        1u8 => {
+            let h = node(b, mut w)
+            let tag = take_ref(b, a, mut w)
+            let _key = take_le(b, mut w, 8u64, .Num)
+            "${h} <${tag}>"
+        },
+        2u8 | 3u8 | 7u8 => {
+            let h = node(b, mut w)
+            let s = take_ref(b, a, mut w)
+            "${h} ${quoted(s)}"
+        },
+        4u8 => {
+            let p = node(b, mut w)
+            let c = node(b, mut w)
+            "${c} into ${p}"
+        },
+        5u8 => {
+            let p = node(b, mut w)
+            let c = node(b, mut w)
+            let before = node(b, mut w)
+            "${c} before ${before} in ${p}"
+        },
+        6u8 | 32u8 => node(b, mut w),
+        8u8 | 10u8 | 15u8 => {
+            let h = node(b, mut w)
+            let k = take_ref(b, a, mut w)
+            let val = take_ref(b, a, mut w)
+            "${h} ${k}=${quoted(val)}"
+        },
+        9u8 => {
+            let h = node(b, mut w)
+            let k = take_ref(b, a, mut w)
+            "${h} ${k}"
+        },
+        11u8 => {
+            let h = node(b, mut w)
+            let k = take_ref(b, a, mut w)
+            let on = take_le(b, mut w, 1u64, .Num) == 1u64
+            "${h} ${k}=${on}"
+        },
+        12u8 => {
+            let h = node(b, mut w)
+            let evs = take_handlers(b, mut w)
+            "${h} ${evs}"
+        },
+        13u8 => {
+            let h = node(b, mut w)
+            let p = node(b, mut w)
+            let at = take_le(b, mut w, 4u64, .Num)
+            let tag = take_ref(b, a, mut w)
+            let _key = take_le(b, mut w, 8u64, .Num)
+            "${h} = child ${at} of ${p}, expect <${tag}>"
+        },
+        14u8 => {
+            let h = node(b, mut w)
+            let p = node(b, mut w)
+            let at = take_le(b, mut w, 4u64, .Num)
+            let s = take_ref(b, a, mut w)
+            "${h} = child ${at} of ${p}, expect ${quoted(s)}"
+        },
+        17u8 => if take_le(b, mut w, 1u64, .Num) == 1u64 { "on" } else { "off" },
+        27u8 | 30u8 => "",
+        33u8 => {
+            let id = take_le(b, mut w, 4u64, .Num)
+            let html = take_ref(b, a, mut w)
+            "template ${id} ${quoted(html)}"
+        },
+        34u8 => {
+            let id = take_le(b, mut w, 4u64, .Num)
+            let base = node(b, mut w)
+            let _key = take_le(b, mut w, 8u64, .Num)
+            "template ${id} as ${base}…"
+        },
+        _ => return .None,
+    })
+}
+
+pub fn Patch.empty() -> Patch {
+    Patch { total: 0u64, epoch: 0u32, count: 0u32, ops_len: 0u64, str_len: 0u64, ops: [], fields: [], whole: false }
+}
+
+pub fn Patch.decode(b: [u8]) -> Patch {
+    let f = Patch.empty()
+    f.total = b.len()
+    let w = Walk { at: 0u64, end: b.len(), op: NO_OP, bad: false, fields: [] }
+    let magic = take_le(b, mut w, 4u64, .Head)
+    let version = take_le(b, mut w, 2u64, .Head)
+    let _flags = take_le(b, mut w, 2u64, .Head)
+    f.epoch = take_le(b, mut w, 4u64, .Head).to_u32()
+    f.count = take_le(b, mut w, 4u64, .Head).to_u32()
+    f.ops_len = take_le(b, mut w, 4u64, .Head)
+    f.str_len = take_le(b, mut w, 4u64, .Head)
+    let ops_end = w.at + f.ops_len
+    let str_end = ops_end + f.str_len
+    if w.bad || magic != 0x504f_5742u64 || version != 4u64 || str_end > b.len() {
+        f.fields = move w.fields
+        return f
+    }
+    let arena = b[ops_end..str_end]
+    w.end = ops_end
+    while w.at < ops_end && !w.bad {
+        let start = w.at
+        w.op = f.ops.len().to_u32()
+        let code = take_le(b, mut w, 1u64, .Code).to_u8()
+        let .Some(text) = operands(code, b, arena, mut w) else { w.bad = true; break }
+        if !w.bad { f.ops.push(OpLine { at: start, len: w.at - start, code, text }) }
+    }
+    if !w.bad && f.str_len > 0u64 {
+        w.fields.push(Field { at: ops_end, len: f.str_len, part: .Text, op: NO_OP })
+    }
+    f.whole = !w.bad && str_end == b.len() && f.ops.len() == f.count.to_u64()
+    f.fields = move w.fields
+    f
+}

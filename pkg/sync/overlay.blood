@@ -1,5 +1,5 @@
 /// Pure optimistic state overlay (`Overlay<S, Op>`) and the single-method [[Apply]] trait.
-namespace sync;
+namespace sync
 
 /// Total, pure state transition for an operation (optimistic prediction) or server event
 /// (authoritative fold).
@@ -8,7 +8,7 @@ namespace sync;
 /// operations should be insert-only (never overwrite an existing row). When `Event == Op`, a
 /// caller writes only one `impl sync.Apply<S> for MyOp`.
 pub trait Apply<S> {
-    fn apply(item: Self, mut state: S);
+    fn apply(item: Self, mut state: S)
 }
 
 /// One uncommitted operation stored in an [[Overlay]].
@@ -351,17 +351,29 @@ pub fn Overlay.settle_changes<S: std.Clone, Op: Apply<S> + std.Storable, E: Appl
     count
 }
 
-/// Drops the head pending op (if any) and re-numbers all remaining pending ops starting from `1`
-/// (used by [[Room.discard_head]] alongside a fresh [[ClientId]] so no sequence gap is sent).
 /// Clones up to `cap` pending operations with `id.raw > after_id` into an owned push batch.
 pub fn Overlay.collect_after<S, Op: std.Clone + std.Storable>(
     o: Overlay<S, Op>,
     after_id: u64,
     cap: u64,
 ) -> Vec<PushOp<Op>> from {} {
+    Overlay.collect_range(o, after_id, std.u64.MAX, cap)
+}
+
+/// Clones up to `cap` pending operations with `after_id < id.raw <= max_id` into an owned push batch.
+pub fn Overlay.collect_range<S, Op: std.Clone + std.Storable>(
+    o: Overlay<S, Op>,
+    after_id: u64,
+    max_id: u64,
+    cap: u64,
+) -> Vec<PushOp<Op>> from {} {
     let out: Vec<PushOp<Op>> = []
     for i in 0u64..o.pending.len() {
-        if o.pending[i].id.raw > after_id {
+        let raw: u64 = o.pending[i].id.raw
+        if raw > max_id {
+            break
+        }
+        if raw > after_id {
             if o.pending.get_cloned(i) is .Some(p) {
                 let Pending { id, op, .. } = move p
                 out.push(PushOp { id: id.raw, op: move op })
@@ -374,6 +386,8 @@ pub fn Overlay.collect_after<S, Op: std.Clone + std.Storable>(
     out
 }
 
+/// Drops the head pending op (if any) and re-numbers all remaining pending ops starting from `1`
+/// (used by [[Room.discard_head]] alongside a fresh [[ClientId]] so no sequence gap is sent).
 pub fn Overlay.discard_head_and_renumber<S: std.Clone, Op: Apply<S> + std.Storable>(
     mut o: Overlay<S, Op>,
     drop_after_through: u64,
@@ -404,4 +418,55 @@ pub fn Overlay.discard_head_and_renumber<S: std.Clone, Op: Apply<S> + std.Storab
     o.next_id = next
     refold(mut o)
     discarded
+}
+
+/// Renumbers all remaining pending operations sequentially starting at `start_id` (clearing
+/// `acked`) and sets `next_id` to `start_id + pending.len()` (or `start_id` when empty).
+///
+/// Used by [[Room]] after adopting a snapshot from a new server lineage (`gen` change) so
+/// surviving pending operations and subsequent submissions stay contiguous after `through`.
+pub fn Overlay.renumber_from<S, Op>(mut o: Overlay<S, Op>, start_id: u64) {
+    let next: u64 = start_id
+    for i in 0u64..o.pending.len() {
+        o.pending[i].id = OpId { raw: next }
+        o.pending[i].acked = false
+        next += 1u64
+    }
+    o.next_id = next
+}
+
+/// Ensures `next_id` stays strictly greater than `through` (saturating at `u64` max).
+pub fn Overlay.ensure_next_id_after<S, Op>(mut o: Overlay<S, Op>, through: u64) {
+    let floor: u64 = through.saturating_add(1u64)
+    if o.next_id < floor {
+        o.next_id = floor
+    }
+}
+
+/// Reconciles pending `OpId`s after restoring a persisted snapshot once the first `Pull` returns
+/// the server's `through` watermark (caller passes `floor = max(through, pushed_through)` and has
+/// already dropped restored ops with `id <= min(through, restored_max_op_id)`).
+///
+/// Surviving restored ops (`id <= restored_max_op_id`) keep their original `OpId`s for idempotent
+/// deduplication; post-restore ops (`id > restored_max_op_id`) are renumbered contiguously starting
+/// at `max(floor, max_surviving_restored_id) + 1`, and `next_id` is set to the next free ID.
+pub fn Overlay.reconcile_after_restore<S, Op>(
+    mut o: Overlay<S, Op>,
+    restored_max_op_id: u64,
+    floor: u64,
+) {
+    let cursor: u64 = floor
+    for i in 0u64..o.pending.len() {
+        let raw: u64 = o.pending[i].id.raw
+        if raw <= restored_max_op_id {
+            if raw > cursor {
+                cursor = raw
+            }
+        } else {
+            cursor = cursor.saturating_add(1u64)
+            o.pending[i].id = OpId { raw: cursor }
+            o.pending[i].acked = false
+        }
+    }
+    o.next_id = cursor.saturating_add(1u64)
 }

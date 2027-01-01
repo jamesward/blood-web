@@ -40,14 +40,23 @@ priv struct TplHit {
     pub node_count: u32
 }
 
+@derive(Copy)
 priv struct TplScan {
-    hash: u64
-    count: u32
+    priv hash: u64
+    priv count: u32
 }
 
+@derive(Copy)
 priv struct TplCursor {
-    node_i: u64
-    attr_i: u64
+    priv node_i: u64
+    priv attr_i: u64
+}
+
+@derive(Copy)
+priv struct TplNest {
+    priv is_root: bool
+    priv in_a: bool
+    priv in_btn: bool
 }
 
 pub fn TplCache.new(enabled: bool) -> TplCache {
@@ -96,7 +105,7 @@ priv fn tpl_is_void_span(t: Tree, sp: StrSpan) -> bool {
     is_void_tag(s) || s == "param"
 }
 
-priv fn tpl_scan_node(t: Tree, ni: u64, is_root: bool, in_a: bool, in_btn: bool, mut scan: TplScan) -> bool {
+priv fn tpl_scan_node(t: Tree, ni: u64, nest: TplNest, mut scan: TplScan) -> bool {
     if scan.count >= TPL_MAX_NODES { return false }
     let n = t.nodes[ni]
     match n.kind {
@@ -107,11 +116,11 @@ priv fn tpl_scan_node(t: Tree, ni: u64, is_root: bool, in_a: bool, in_btn: bool,
         },
         .Elem => {
             if n.extra_idx != NO_NODE { return false }
-            if !is_root && n.key_id != 0u64 { return false }
+            if !nest.is_root && n.key_id != 0u64 { return false }
             if tpl_is_tricky_span(t, n.text) { return false }
             let is_a = Tree.span_eq_str(t, n.text, "a")
             let is_btn = Tree.span_eq_str(t, n.text, "button")
-            if (is_a && in_a) || (is_btn && in_btn) { return false }
+            if (is_a && nest.in_a) || (is_btn && nest.in_btn) { return false }
             if n.child_count > 0u32 && tpl_is_void_span(t, n.text) { return false }
             scan.count += 1u32
             let h = tpl_fnv_byte(scan.hash, 1u8)
@@ -134,7 +143,8 @@ priv fn tpl_scan_node(t: Tree, ni: u64, is_root: bool, in_a: bool, in_btn: bool,
                 let ct = t.nodes[ci].kind is .Text
                 if ct && prev_text { return false }
                 prev_text = ct
-                if !tpl_scan_node(t, ci, false, in_a || is_a, in_btn || is_btn, mut scan) {
+                let child_nest = TplNest { is_root: false, in_a: nest.in_a || is_a, in_btn: nest.in_btn || is_btn }
+                if !tpl_scan_node(t, ci, child_nest, mut scan) {
                     return false
                 }
                 ch = t.nodes[ci].next_sib
@@ -224,7 +234,7 @@ priv fn tpl_lookup_or_define(mut cache: TplCache, t: Tree, ni: u64, mut ops: OpB
     if !cache.enabled { return .None }
     if !(t.nodes[ni].kind is .Elem) { return .None }
     let scan = TplScan { hash: 0xcbf2_9ce4_8422_2325u64, count: 0u32 }
-    if !tpl_scan_node(t, ni, true, false, false, mut scan) { return .None }
+    if !tpl_scan_node(t, ni, TplNest { is_root: true, in_a: false, in_btn: false }, mut scan) { return .None }
     if scan.count < TPL_MIN_NODES { return .None }
 
     let elen = cache.entries.len()

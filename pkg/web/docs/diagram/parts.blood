@@ -1,0 +1,89 @@
+/// Parts that several diagrams are made of: a browser tab, a status light, a fact and its verdict,
+/// and a line that something has to cross.
+namespace web.docs.diagram
+
+/// Height of a `tab` or `top_bar` header strip in diagram units.
+pub const TOP_BAR: i64 = 18
+
+/// A browser tab in which no code runs yet. Put a light that's on at `light_of` once some does.
+pub fn tab(mut f: Film, b: Box, name: str, mut v: web.View<()>) {
+    card(mut f, "window", b, CARD, mut v)
+    top_bar(b, 21, name, mut v)
+    light(false, light_of(b), mut v)
+}
+
+/// Where the light of a tab sits.
+pub fn light_of(b: Box) -> Spot { Spot { x: b.x + 11, y: b.y + TOP_BAR / 2 } }
+
+/// A strip along the top of a card, with a name that starts `left` pixels in.
+pub fn top_bar(b: Box, left: i64, name: str, mut v: web.View<()>) {
+    v.cls("path", "bar") { v =>
+        v.attr("d", "M${b.x + 1} ${b.y + TOP_BAR}V${b.y + CARD}a2 2 0 0 1 2 -2H${b.right() - CARD}a2 2 0 0 1 2 2V${b.y + TOP_BAR}Z")
+    }
+    fill("rule", Box { x: b.x + 1, y: b.y + TOP_BAR, w: b.w - 2, h: 1 }, 0, mut v)
+    say("small strong", b.x + left, b.y + 13, name, mut v)
+}
+
+/// A status light. One that's on covers one that's off.
+pub fn light(on: bool, middle: Spot, mut v: web.View<()>) {
+    circle(if on { "led on" } else { "led" }, middle, mut v)
+}
+
+/// How big it is comes from the style sheet.
+priv fn circle(class: str, middle: Spot, mut v: web.View<()>) {
+    v.cls("circle", class) { v =>
+        at("cx", middle.x, mut v)
+        at("cy", middle.y, mut v)
+    }
+}
+
+/// A card that stands out from the rest. Light catches on its top edge.
+pub fn hero(mut f: Film, b: Box, round: i64, mut v: web.View<()>) {
+    card(mut f, "hero", b, round, mut v)
+    f.rims = true
+    v.el("rect") { v =>
+        v.attr("fill", "url(#${f.sheet}-rim)")
+        measures(Box { x: b.x + round, y: b.y, w: b.w - 2 * round, h: 1 }, 0, mut v)
+    }
+}
+
+/// Good or bad, in a shape as well as a color.
+pub fn verdict(good: bool, middle: Spot, mut v: web.View<()>) {
+    v.cls("path", if good { "mark good" } else { "mark bad" }) { v =>
+        v.attr("d", if good { "M${middle.x - 4} ${middle.y}l3 3 5 -6" }
+            else { "M${middle.x - 3} ${middle.y - 3}l6 6m0 -6l-6 6" })
+    }
+}
+
+/// A line that costs something to cross: the edge of WebAssembly, or the network.
+pub fn boundary(from: Spot, to: Spot, mut v: web.View<()>) {
+    v.cls("path", "boundary") { v => v.attr("d", "M${from.x}.5 ${from.y}.5L${to.x}.5 ${to.y}.5") }
+}
+
+/// The mark that a level or upright way leaves where it meets a boundary. It lights up when `s`
+/// gets there.
+pub fn crossing(mut f: Film, s: Send, way: [Spot], middle: Spot, mut v: web.View<()>) {
+    let (w, h): (i64, i64) = if way[0].y == middle.y { (3, 11) } else { (11, 3) }
+    let b = Box { x: middle.x - w / 2, y: middle.y - h / 2, w, h }
+    fill("gate", b, 1, mut v)
+    v.cls("rect", "gate hot") { v =>
+        v.attr("opacity", "0")
+        f.play([flash("1", [0], 900)], mut v, passes(s, way, middle))
+        measures(b, 1, mut v)
+    }
+}
+
+/// When a signal on a straight `way` gets to `spot`.
+pub fn passes(s: Send, way: [Spot], spot: Spot) -> i64 {
+    let share = apart(way[0], spot).to_f64() / apart(way[0], last(way)).to_f64()
+    let at = glide_at(share, glide_share)
+    s.leaves() + (glide_time(at, at, at) * s.flight.to_f64()).round().to_i64()
+}
+
+test "a signal is at the middle of its way after half the flight, and at the end when it lands" {
+    let s = Send { at: 1_000, gather: 300, flight: 500 }
+    let way = [Spot { x: 200, y: 8 }, Spot { x: 100, y: 8 }]
+    assert passes(s, way, Spot { x: 150, y: 8 }) == 1_550
+    assert passes(s, way, way[1]) == s.lands()
+    assert passes(s, way, Spot { x: 180, y: 8 }) < 1_500
+}

@@ -1,0 +1,157 @@
+/// Data model shared by the parser, the renderer, the search index and `llms.txt`.
+namespace web.docs
+
+/// One documentation site: its name, its links and the sidebar order.
+pub struct Site {
+    pub name: str
+    pub description: str = ""
+    pub repo: str = ""
+    pub origin: str = ""
+    /// Folder the docs sit in on their domain, such as `/docs/web`. Empty at the root.
+    pub base: str = ""
+    /// Optional identifier appended to the active sidebar indicator class (`side-bar-<id>`),
+    /// sanitized to ASCII `[a-z0-9-]`. Defaults to the last non-empty segment of `base`.
+    pub section_id: str = ""
+    /// Optional target for the top-bar brand link. Defaults to `site.url("/")` when empty.
+    pub brand_href: str = ""
+    /// Name of the site around the docs. Adds a link back to `/`.
+    pub parent: str = ""
+    /// Optional sibling docs sites as `(label, href)` pairs for a quiet top-bar switcher
+    /// (for example `[("Blood", "/docs/"), ("Web", "/docs/web/")]`). The entry whose path
+    /// matches `base` (ignoring trailing slashes) gets `aria-current="true"`.
+    pub sections: Vec<(str, str)> = []
+    pub groups: Vec<Group> = []
+    /// Hashed URLs, looked up by name with `Site.asset`.
+    pub assets: Vec<(str, str)> = []
+    /// Draws `![alt](diagram:name)` and `![alt](demo:name)`.
+    pub figure: fn(Site, Figure, mut web.View<()>) -> ()
+}
+
+/// A titled run of pages in the sidebar.
+pub struct Group {
+    pub title: str
+    pub slugs: Vec<str>
+}
+
+/// A diagram or live demo drawn by the site instead of the kit.
+pub struct Figure {
+    pub name: str
+    pub alt: str
+}
+
+pub struct Page {
+    /// URL segment; `"index"` is the home page.
+    pub slug: str
+    pub title: str
+    /// Shorter sidebar label. Falls back to `title`.
+    pub nav: str
+    pub description: str
+    pub blocks: Vec<Block> = []
+    /// Source Markdown with every sample filled in, published next to the page.
+    pub markdown: str = ""
+}
+
+@derive(Copy)
+pub enum Tone { Note, Tip, Warning }
+
+@derive(Copy)
+pub enum Align { Start, Center, End }
+
+pub enum Block {
+    Heading { level: u8, id: str, text: Vec<Inline> }
+    Para(Vec<Inline>)
+    List { start: Option<u64>, items: Vec<Vec<Block>> }
+    Code(Vec<Listing>)
+    Callout { tone: Tone, body: Vec<Block> }
+    Table { align: Vec<Align>, head: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>> }
+    Figure { name: str, alt: str }
+    Rule
+}
+
+pub enum Inline {
+    Text(str)
+    Code(str)
+    Break
+    Strong(Vec<Inline>)
+    Em(Vec<Inline>)
+    Link { href: str, body: Vec<Inline> }
+}
+
+/// One code block. Neighbours with a `tab` label render as one tabbed group.
+pub struct Listing {
+    /// Unique on the page. The first one in a tabbed group names the group.
+    pub id: str = ""
+    pub lang: str
+    pub title: str = ""
+    pub tab: str = ""
+    /// One-based line numbers to emphasise.
+    pub marks: Vec<u64> = []
+    pub text: str
+}
+
+/// A content mistake, reported with enough to find it.
+@derive(Eq, Show)
+pub struct BadPage {
+    pub page: str
+    pub line: u64 = 0
+    pub why: str
+}
+
+/// Address inside the docs. `Site.url` adds the folder they sit in.
+pub fn Page.path(p: Page) -> str {
+    if p.slug == "index" { "/" } else { "/${p.slug}/" }
+}
+
+pub fn Page.markdown_path(p: Page) -> str { "/${p.slug}.md" }
+
+pub fn Site.url(s: Site, path: str) -> str { "${s.base}${path}" }
+
+pub fn Site.asset(s: Site, name: str) -> str {
+    for (key, url) in s.assets {
+        if key == name { return url.clone() }
+    }
+    ""
+}
+
+/// Text content with all formatting removed.
+pub fn plain(spans: [Inline]) -> str {
+    let out = ""
+    push_plain(spans, mut out)
+    out
+}
+
+priv fn push_plain(spans: [Inline], mut out: str) {
+    for s in spans {
+        match s {
+            .Text(t) | .Code(t) => out.push(t),
+            .Break => out.push(" "),
+            .Strong(kids) | .Em(kids) => push_plain(kids, mut out),
+            .Link { body, .. } => push_plain(body, mut out),
+        }
+    }
+}
+
+/// `"Why a buffer?"` -> `"why-a-buffer"`.
+pub fn slug_of(title: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0..title.len() {
+        let b = title.byte(i)
+        let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if keep {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            out.push(title[i..(i + 1)].lower())
+        } else if b != '\'' {
+            gap = true
+        }
+    }
+    out
+}
+
+test "slug_of keeps letters and digits" {
+    assert slug_of("Why a buffer?") == "why-a-buffer"
+    assert slug_of("  App vs. Slots ") == "app-vs-slots"
+    assert slug_of("What's missing") == "whats-missing"
+    assert slug_of("`Cmds` and `Subs`") == "cmds-and-subs"
+}

@@ -9,6 +9,7 @@ pub const BWOP_HEADER_LEN: u64 = 24u64
 pub const FLAG_UTF16_OFFSETS: u16 = 1u16
 pub const FLAG_NON_ASCII: u16 = 2u16
 pub const FLAG_HAS_BIN: u16 = 4u16
+pub const FLAG_POST_MOUNT: u16 = 8u16
 
 pub const OP_CREATE_EL: u8 = 1u8
 pub const OP_CREATE_TEXT: u8 = 2u8
@@ -55,29 +56,13 @@ pub const OP_CMD_VISIBLE_SUB: u8 = 42u8
 pub const OP_CMD_ONLINE_SUB: u8 = 43u8
 pub const OP_CMD_FETCH_TIMEOUT: u8 = 44u8
 pub const OP_SET_PATH: u8 = 45u8
-// 46 is upstream's OP_CREATE_EL_NS (anomalyco/blood-web fix/svg-namespace).
-pub const OP_CMD_WORKER_START: u8 = 47u8
-pub const OP_CMD_WORKER_POST: u8 = 48u8
-pub const OP_CMD_WORKER_STOP: u8 = 49u8
-pub const OP_CMD_REVOKE_URL: u8 = 50u8
 pub const OP_CREATE_EL_NS: u8 = 46u8
+pub const OP_CMD_HOST: u8 = 47u8
+pub const OP_CMD_EVENT_CTRL: u8 = 48u8
 
 pub const NS_HTML: u8 = 0u8
 pub const NS_SVG: u8 = 1u8
 pub const NS_MATH: u8 = 2u8
-
-// The fork's browser commands (`browser.blood`), well above upstream's numbers.
-pub const OP_CMD_PREVENT: u8 = 64u8
-pub const OP_CMD_GO: u8 = 65u8
-pub const OP_CMD_TITLE: u8 = 66u8
-pub const OP_CMD_SCROLL: u8 = 67u8
-pub const OP_CMD_COPY: u8 = 68u8
-pub const OP_CMD_STORE: u8 = 69u8
-pub const OP_CMD_STORED_SUB: u8 = 70u8
-pub const OP_CMD_MEDIA_SUB: u8 = 71u8
-pub const OP_CMD_FRAME_SUB: u8 = 72u8
-pub const OP_CMD_LAYOUT_SUB: u8 = 73u8
-pub const OP_CMD_STYLE: u8 = 74u8
 
 pub const CAP_CANVAS2D: u8 = 1u8
 pub const CAP_GPU: u8 = 2u8
@@ -105,10 +90,4 @@ pub const IN_ROUTE: u8 = 6u8
 pub const IN_SHORTCUT: u8 = 8u8
 pub const IN_VISIBLE: u8 = 9u8
 pub const IN_ONLINE: u8 = 10u8
-pub const IN_WORKER: u8 = 11u8
-// The fork's browser inputs (`browser.blood`): kind, a key (`str`) and a payload (`bytes`).
-pub const IN_STORED: u8 = 32u8
-pub const IN_MEDIA: u8 = 33u8
-pub const IN_FRAME: u8 = 34u8
-pub const IN_LAYOUT: u8 = 35u8
-pub const IN_GPU_CONTEXT: u8 = 36u8
+pub const IN_HOST: u8 = 11u8

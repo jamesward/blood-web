@@ -1,0 +1,223 @@
+/// Builds the showcase site into `target/showcase-dist`. `measure` records new measurements for it,
+/// and `weigh` only our own sizes. Run it from the repository root; `examples/showcase/README.md`
+/// lists the steps.
+namespace showcase.gen
+
+priv const OUT: str = "target/showcase-dist"
+priv const MEASURED: str = "examples/showcase/measured.json"
+priv const README: str = "examples/showcase/README.md"
+priv const STYLES: [str; 3] = [
+    "examples/showcase/site/css/base.css",
+    "examples/showcase/site/css/home.css",
+    "examples/showcase/site/css/demos.css",
+]
+priv const ICON: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><path fill=\"#e8262e\" d=\"M0 0h16v16H0zM5 5v6h6V5z\" fill-rule=\"evenodd\"/></svg>"
+
+/// Printing a size changes the page's size, so the build repeats until both agree.
+priv const ROUNDS: u64 = 12u64
+
+/// Some pages have no exact answer: "488 B" compresses to 487 bytes and "487 B" to 488. One byte
+/// counts as agreement, or 0.2% of a larger page.
+priv fn agrees(printed: showcase.site.Weight, actual: showcase.site.Weight) -> bool {
+    let (a, b) = (printed.html.br, actual.html.br)
+    let rest = actual.clone()
+    rest.html = printed.html
+    rest == printed && (if a > b { a - b } else { b - a }) <= std.num.max(actual.total().br / 500u64, 1u64)
+}
+
+test "a page may end one byte away from the size it prints" {
+    let printed = showcase.site.Weight { html: showcase.site.Size { raw: 900u64, br: 488u64 } }
+    let near = showcase.site.Weight { html: showcase.site.Size { raw: 901u64, br: 487u64 } }
+    let far = showcase.site.Weight { html: showcase.site.Size { raw: 900u64, br: 486u64 } }
+    let other = showcase.site.Weight { html: printed.html, css: showcase.site.Size { raw: 1u64, br: 1u64 } }
+    assert agrees(printed, near) && !agrees(printed, far) && !agrees(printed, other)
+}
+
+/// A page that kept changing size: what it printed about itself, and what it weighed.
+pub struct Unsettled { pub page: str, pub printed: u64, pub actual: u64 }
+
+/// `(id, tab, what it replaces, about, path, first line, line after the last)`.
+priv const SAMPLES: [(str, str, str, str, str, str, str); 6] = [
+    ("app", "", "", "", "examples/showcase/samples/island.blood", "", "// end"),
+    ("slots", "", "", "", "examples/slots-counter/slots_counter.blood", "pub fn mount(", "@export("),
+    ("rpc", "Typed requests", "tRPC, Zod, and React Query", "The browser and the server share one contract. Change a field on one side, and the other stops compiling.", "examples/showcase/samples/booking.blood", "", "// end"),
+    ("sync", "Offline sync", "Replicache", "The seat map’s rules, and the endpoint to put it online. The engine stores, sends, replays, and undoes the edits.", "examples/showcase/ui/seats.blood", "// The browser", "// end"),
+    ("live", "Live updates", "Socket.io", "The socket belongs to the app’s state, so there’s no cleanup code to forget.", "examples/showcase/samples/chat.blood", "", "// end"),
+    ("auth", "Sign-in", "Auth.js", "Passwords, sessions, OAuth, and tokens for agents. Forget the database or an error, and it won’t compile.", "examples/showcase/samples/session.blood", "", "// end"),
+]
+
+/// The seat map runs in one tab, so the endpoint it would need is in a file of its own.
+priv const SEATS_ENDPOINT: str = "examples/showcase/samples/seats.blood"
+
+/// Characters that fit in the code windows beside other things on a laptop. The widget's window has
+/// a whole column.
+priv fn widest(id: str) -> u64 { if id == "slots" { 80u64 } else { 62u64 } }
+
+/// Characters, not bytes. A continuation byte starts with the bits `10`.
+priv fn chars(line: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..line.len() { if line.byte(i) & 0xC0u8 != 0x80u8 { n += 1u64 } }
+    n
+}
+
+priv fn read_samples() -> Vec<showcase.site.Sample> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadArgument } {
+    let out: Vec<showcase.site.Sample> = []
+    for i in 0..SAMPLES.len() {
+        let (id, tab, replaces, about, path, from, to) = SAMPLES[i]
+        let text = showcase.site.cut(std.sys.Fs.read_text(path)?, from, to)
+        if text.is_empty() { fail BadArgument { what: "a sample in ${path}" } }
+        if id == "sync" { text.push("\n\n${showcase.site.cut(std.sys.Fs.read_text(SEATS_ENDPOINT)?, "", "// end")}") }
+        let lines = text.split("\n")
+        for k in 0..lines.len() {
+            if chars(lines[k]) > widest(id) { fail BadArgument { what: "at most ${widest(id)} characters in \"${lines[k]}\" in ${path}" } }
+        }
+        out.push(showcase.site.Sample {
+            id: id.clone(), tab: tab.clone(), replaces: replaces.clone(), about: about.clone(), path: path.clone(), text,
+        })
+    }
+    out
+}
+
+test "a line’s length counts characters" { assert chars("a’é") == 3u64 && chars("").to_f64() == 0.0 }
+
+/// The shell block of the README, without its fences.
+priv fn commands(readme: str) -> str {
+    let block = showcase.site.cut(readme, "```sh", "```\n")
+    let lines = block.split("\n")
+    let out: Vec<str> = []
+    for i in 1..lines.len() {
+        if lines[i] == "```" { break }
+        out.push(lines[i].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn read_measured() -> showcase.site.Measured needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.json.decode<showcase.site.Measured>(std.sys.Fs.read_text(MEASURED)?)?
+}
+
+priv fn first_facts() -> showcase.site.Facts
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, BadArgument }
+{
+    let measured = read_measured()?
+    if measured.gap() is .Some(what) { fail BadArgument { what: "${what} in ${MEASURED}" } }
+    if measured.false_claim() is .Some(what) { fail BadArgument { what: "numbers that show ${what}, or new words on the page" } }
+    let imports = wasm_imports(std.sys.Fs.read("target/showcase.wasm")?)?
+    if imports > 0u64 { fail BadArgument { what: "a module that imports nothing, as the home page says, and not ${imports} things" } }
+    showcase.site.Facts {
+        measured,
+        home: showcase.site.Weight {}, start: showcase.site.Weight {}, method: showcase.site.Weight {},
+        slots: showcase.site.Weight {}, missing: showcase.site.Weight {},
+        tap: weigh(std.sys.Fs.read("js/blood-tap.min.js")?)?,
+        boot: weigh(std.sys.Fs.read("js/blood-boot-prod.min.js")?)?,
+        slots_boot: weigh(std.sys.Fs.read("js/blood-boot-slots-pure.min.js")?)?,
+        motion: weigh(std.sys.Fs.read("js/blood-motion.min.js")?)?,
+        net: weigh(std.sys.Fs.read("js/blood-net.min.js")?)?,
+        host: weigh(std.sys.Fs.read("js/blood-host.min.js")?)?,
+        samples: read_samples()?,
+        toolchain: toolchain()?,
+        commands: commands(std.sys.Fs.read_text(README)?),
+        css_url: "", wasm_url: "", slots_wasm_url: "",
+    }
+}
+
+priv fn head(f: showcase.site.Facts, title: str, description: str) -> web.Head {
+    web.Head {
+        title: title.clone(), description: description.clone(), icons: web.Icons { svg: "/favicon.svg" },
+        color_scheme: "dark light", theme_color: "#0d0a0a", styles: [f.css_url.clone()],
+    }
+}
+
+/// Writes every page once with the facts so far.
+priv fn write_site(mut f: showcase.site.Facts) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let site = web.build.Site.new(OUT)
+    site.clean = true
+    site.prune = false
+    site.emit_manifest = false
+    f.css_url = site.add_css_bundle("site.css", STYLES)?
+    f.wasm_url = site.add_asset("showcase.wasm", "target/showcase.wasm")?
+    f.slots_wasm_url = site.add_asset("slots-counter.wasm", "target/slots-counter.wasm")?
+    site.add_raw("favicon.svg", ICON)
+    let pitch = "Web apps that run in the browser as WebAssembly, with no Node or npm. Ship static files, or add a Blood server or a Cloudflare Worker."
+    site.add_page("/", head(f, "blood-web: full-stack web apps, written in Blood", pitch)) { v => showcase.site.home(f, mut v) }
+    let first = "Compile an app for the browser and build a site around it."
+    site.add_page("/start", head(f, "Start by hand: blood-web", first)) { v => showcase.site.start(f, mut v) }
+    let sources = "Where every number on this site comes from, and the commands that produce it."
+    site.add_page("/method", head(f, "How it was measured: blood-web", sources)) { v => showcase.site.method(f, mut v) }
+    let small = "The smallest WebAssembly widget blood-web can ship, running."
+    let pure = web.build.PageOptions { runtime: .Some(.SlotsPure) }
+    site.add_page("/slots", head(f, "A live widget: blood-web", small), pure) { v => showcase.site.slots(f, mut v) }
+    let lost = head(f, "No page here: blood-web", "This page doesn’t exist.")
+    lost.noindex = true
+    site.add_page("/404.html", lost) { v => showcase.site.missing(f, mut v) }
+    let _ = site.build()?
+}
+
+/// The pages whose weight is printed on them, by file.
+priv const PAGES: [str; 5] = ["index.html", "start/index.html", "method/index.html", "slots/index.html", "404.html"]
+
+priv fn printed(f: showcase.site.Facts, page: u64) -> showcase.site.Weight {
+    match page { 0u64 => f.home.clone(), 1u64 => f.start.clone(), 2u64 => f.method.clone(), 3u64 => f.slots.clone(), _ => f.missing.clone() }
+}
+
+priv fn build() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, BadArgument, Unsettled } {
+    let f = first_facts()?
+    let off = Unsettled { page: "", printed: 0u64, actual: 0u64 }
+    for round in 0..ROUNDS {
+        write_site(mut f)?
+        let files = weigh_dir(OUT)?
+        off.page = ""
+        let now: Vec<showcase.site.Weight> = []
+        for i in 0..PAGES.len() {
+            let w = page_weight(files, PAGES[i])?
+            let was = printed(f, i)
+            if !agrees(was, w) { off = Unsettled { page: PAGES[i].clone(), printed: was.total().br, actual: w.total().br } }
+            now.push(move w)
+        }
+        if off.page.is_empty() {
+            std.sys.Stdio.write_out("Sizes settled after ${round + 1u64} rounds. Home page: ${now[0u64].total().br} bytes.\n")?
+            for i in 0..files.len() {
+                std.sys.Stdio.write_out("${files[i].size.raw}\t${files[i].size.br}\t${files[i].rel}\n")?
+            }
+            return
+        }
+        f.home = now[0u64].clone()
+        f.start = now[1u64].clone()
+        f.method = now[2u64].clone()
+        f.slots = now[3u64].clone()
+        f.missing = now[4u64].clone()
+    }
+    fail move off
+}
+
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("showcase: ${text}")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.is_empty() {
+                build()?
+            } else {
+                let m = match args[0u64] {
+                    "measure" => measure(args)?,
+                    "weigh" => reweigh(args, read_measured()?)?,
+                    _ => fail BadArgument { what: "measure, weigh, or nothing at all" },
+                }
+                std.sys.Fs.write(MEASURED, std.bytes.of_str("${std.json.encode_pretty(m)}\n"))?
+            }
+            0u8
+        } catch {
+            std.sys.IoError { path, kind, .. } => complain("${path}: ${kind}"),
+            std.sys.Nonzero { output } => complain(output.stderr),
+            std.json.Bad { .. } => complain("${MEASURED} or a benchmark file isn’t valid"),
+            std.Malformed { .. } => complain("a source file isn’t UTF-8"),
+            BadArgument { what } => complain("expected ${what}"),
+            Unsettled { page, printed, actual } => complain("${page} says ${printed} bytes but weighs ${actual}"),
+        }
+    }
+}

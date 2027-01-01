@@ -148,10 +148,13 @@ pub fn Query.load<T: Storable, E: Storable, M>(
     }
 }
 
-/// Forces a refetch of the last `Request` if present and not already in flight.
+/// Forces a refetch of the last `Request` if present, aborting and superseding any
+/// in-flight request so refreshing after a write never keeps stale data.
 pub fn Query.refresh<T: Storable, E: Storable, M>(mut q: Query<T, E>, mut c: Cmds<M>) {
-    if q.active is .Some(_) { return }
     let .Some(req) = q.last_req else { return }
+    if q.active is .Some(old) {
+        c.abort(old)
+    }
     let id = saved_fire(req, mut c)
     q.active = .Some(id)
     q.state.begin()

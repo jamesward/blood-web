@@ -1,0 +1,249 @@
+/// Unit and loopback-proxy tests for `web.dev`.
+namespace web.dev
+
+priv fn parse_dev_req(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 8192u64) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}
+
+test "resolve_under handles Windows drive-qualified, UNC, and backslash paths" {
+    assert resolve_under("/srv/app", "C:\\out\\app.wasm") == "C:\\out\\app.wasm"
+    assert resolve_under("/srv/app", "c:/out/app.wasm") == "c:/out/app.wasm"
+    assert resolve_under("/srv/app", "\\\\server\\share\\app.wasm") == "\\\\server\\share\\app.wasm"
+    assert resolve_under("/srv/app", "//server/share/app.wasm") == "//server/share/app.wasm"
+    // Drive-relative and non-letter prefixes are not absolute.
+    assert resolve_under("/srv/app", "C:rel.wasm") == "/srv/app/C:rel.wasm"
+    assert resolve_under("/srv/app", "1:\\rel.wasm") == "/srv/app/1:\\rel.wasm"
+    // Windows-style roots preserve drive/UNC roots and backslash separators.
+    assert resolve_under("C:\\", "target\\app.wasm") == "C:\\target\\app.wasm"
+    assert resolve_under("C:\\\\", ".") == "C:\\"
+    assert resolve_under("C:\\app\\", "js") == "C:\\app\\js"
+    assert resolve_under("C:/app/", "js") == "C:/app/js"
+    assert resolve_under("\\\\server\\share\\", "js") == "\\\\server\\share\\js"
+}
+
+test "make_build_env leaves BLOOD_OBJ_CACHE unset by default and resolves explicit paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cfg = Config {
+            wasm_entry: "app.wasm.bw_call",
+            server_entry: "app.server.main",
+        }
+        let env = make_build_env(cfg, false)
+        let inherited = std.sys.Env.var("BLOOD_OBJ_CACHE")
+        let saw_obj = false
+        for i in 0..env.len() {
+            if env[i].starts_with("BLOOD_OBJ_CACHE=") { saw_obj = true }
+        }
+        assert saw_obj == (inherited is .Some(_))
+
+        let rel = Config {
+            wasm_entry: "app.wasm.bw_call",
+            server_entry: "app.server.main",
+            obj_cache: "../bw-dev-obj-cache-test",
+        }
+        let resolved = resolve_obj_cache(rel)
+        assert is_abs_path(resolved)
+        assert !resolved.contains("..")
+    }
+}
+
+test "build_upstream forwards auth and end-to-end headers and strips hop-by-hop headers" {
+    let raw = "POST /api/save?x=1 HTTP/1.1\r\nHost: localhost:3000\r\nCookie: sid=abc\r\nCookie: theme=dark\r\nAuthorization: Bearer tok_123\r\nOrigin: http://localhost:3000\r\nReferer: http://localhost:3000/items\r\nContent-Type: application/json\r\nAccept: application/json\r\nAccept-Encoding: gzip, br\r\nIf-None-Match: \"v1\"\r\nX-Custom: keep\r\nConnection: keep-alive, X-Hop-Secret\r\nKeep-Alive: timeout=5\r\nX-Hop-Secret: drop-me\r\nProxy-Authorization: Basic zzz\r\nTE: trailers\r\nTrailer: X-Sum\r\nUpgrade: h2c\r\nContent-Length: 2\r\n\r\n{}"
+    let .Some(req) = parse_dev_req(raw) else { assert false; return }
+
+    let up = build_upstream(req, 4123u16, false)
+    assert up.url == "http://127.0.0.1:4123/api/save?x=1"
+    assert up.headers.get_all("cookie") == ["sid=abc", "theme=dark"]
+    assert up.headers.get("authorization") == .Some("Bearer tok_123")
+    assert up.headers.get("origin") == .Some("http://localhost:3000")
+    assert up.headers.get("referer") == .Some("http://localhost:3000/items")
+    assert up.headers.get("content-type") == .Some("application/json")
+    assert up.headers.get("accept") == .Some("application/json")
+    assert up.headers.get("accept-encoding") == .Some("gzip, br")
+    assert up.headers.get("if-none-match") == .Some("\"v1\"")
+    assert up.headers.get("x-custom") == .Some("keep")
+    assert up.headers.get("x-forwarded-host") == .Some("localhost:3000")
+
+    assert !up.headers.contains("host")
+    assert !up.headers.contains("connection")
+    assert !up.headers.contains("keep-alive")
+    assert !up.headers.contains("x-hop-secret")
+    assert !up.headers.contains("proxy-authorization")
+    assert !up.headers.contains("te")
+    assert !up.headers.contains("trailer")
+    assert !up.headers.contains("upgrade")
+    assert !up.headers.contains("content-length")
+
+    // SSE strips Accept-Encoding so frames are not buffered by compression.
+    let sse = build_upstream(req, 4123u16, true)
+    assert !sse.headers.contains("accept-encoding")
+    assert sse.headers.get_all("cookie") == ["sid=abc", "theme=dark"]
+}
+
+priv layer ProxyEchoUpstream: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/login", 1u32)?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let cookie = req.header("Cookie") ?? ""
+        let auth = req.header("Authorization") ?? ""
+        let origin = req.header("Origin") ?? ""
+        let referer = req.header("Referer") ?? ""
+        let fhost = req.header("X-Forwarded-Host") ?? ""
+        let body = "${cookie}|${auth}|${origin}|${referer}|${fhost}"
+        let resp = http.Response.text(303u16, body)
+            .with_added_header("Set-Cookie", "sid=one; HttpOnly; Path=/")
+            .with_added_header("Set-Cookie", "csrf=two; Path=/")
+            .with_added_header("Location", "/app")
+            .with_added_header("WWW-Authenticate", "Bearer realm=\"dev\"")
+            .with_added_header("Cache-Control", "no-store")
+            .with_added_header("Allow", "POST")
+            .with_added_header("Keep-Alive", "timeout=5")
+            .with_added_header("Proxy-Authenticate", "Basic")
+        .Reply(move resp)
+    }
+}
+
+priv fn count_header_lines(raw: str, prefix: str) -> u64 {
+    let n: u64 = 0u64
+    for line in std.text.split(raw, "\r\n") {
+        if line.is_empty() { break }
+        if line.starts_with(prefix) { n += 1u64 }
+    }
+    n
+}
+
+priv shareable service ProxyGate {
+    fn mark_ready()
+    fn wait_ready() -> bool
+    fn mark_done()
+    fn wait_done() -> bool
+}
+
+priv layer ProxyGateMem: ProxyGate {
+    let ready: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    fn mark_ready() { ready.notify_all() }
+    fn wait_ready() -> bool { ready.wait_timeout(5_000_000_000u64) }
+    fn mark_done() { done.notify_all() }
+    fn wait_done() -> bool { done.wait_timeout(5_000_000_000u64) }
+}
+
+test "DevExchange proxy preserves Cookie, Authorization, and multiple Set-Cookie headers" {
+    let cfg = Config {
+        wasm_entry: "app.wasm.bw_call",
+        server_entry: "app.server.main",
+    }
+    let state = Shared.new_mutex<SharedState>(SharedState.new("000000000000"))
+    defer state.release_mutex()
+
+    let pcfg = http.PipeConfig {
+        client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+        max_in_flight: 16u64,
+    }
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        tls.Disabled,
+        http.DnsLookup,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        http.PipeLane.Live(pcfg),
+        Context.Live(cfg, state),
+        ProxyGateMem,
+    } {
+        let (px_srv, px_handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer px_handle.release()
+        let px_port = px_srv.port()
+        let px_stop = px_handle.share()
+        defer px_stop.release()
+
+        let (px_ok, raw_reply) = scope {
+            let t_up = fork {
+                let _ran = try {
+                    let (up_srv, up_handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+                    defer up_handle.release()
+                    let up_stop = up_handle.share()
+                    defer up_stop.release()
+                    Context.record_server(up_srv.port(), 0u64, 0u64, "000000000000")
+                    ProxyGate.mark_ready()
+                    scope {
+                        let t_watch = fork {
+                            let _ = ProxyGate.wait_done()
+                            up_stop.shutdown()
+                        }
+                        let _ = provide {
+                            http.SseHub.None,
+                            http.Ticker.None,
+                            http.WorkerLane.None,
+                            http.PipeLane.None,
+                            ProxyEchoUpstream,
+                        } {
+                            let r: Option<()> = try up_srv.run()
+                            r is .Some(())
+                        }
+                        ProxyGate.mark_done()
+                        let _ = std.tasks.Task.join_ok<()>(move t_watch)
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        ProxyGate.mark_ready()
+                        false
+                    },
+                }
+            }
+
+            let t_cli = fork {
+                let _ = ProxyGate.wait_ready()
+                let reply: str = try {
+                    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), px_port)
+                    let fd = std.sys.Net.connect(addr, .None)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    let wire = "POST /login HTTP/1.1\r\nHost: localhost:${px_port}\r\nCookie: sid=abc\r\nAuthorization: Bearer tok_9\r\nOrigin: http://localhost:${px_port}\r\nReferer: http://localhost:${px_port}/\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    std.sys.Net.send(fd, wire)?
+                    let buf = std.bytes.Bytes.new()
+                    while buf.len() < 16_384u64 {
+                        let got = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+                        if got == 0u64 { break }
+                    }
+                    std.bytes.Bytes.into_str_lossy(move buf)
+                } catch {
+                    std.sys.IoError { .. } => "io-err",
+                }
+                px_stop.shutdown()
+                reply
+            }
+
+            let ok: bool = provide {
+                http.Ticker.None,
+                http.WorkerLane.None,
+                DevExchange,
+            } {
+                let r: Option<()> = try px_srv.run()
+                r is .Some(())
+            }
+            let reply = std.tasks.Task.join_ok<str>(move t_cli)
+            ProxyGate.mark_done()
+            let _ = std.tasks.Task.join_ok<()>(move t_up)
+            (ok, reply)
+        }
+
+        assert px_ok
+        assert raw_reply.starts_with("HTTP/1.1 303")
+        assert count_header_lines(raw_reply, "Set-Cookie: ") == 2u64
+        assert raw_reply.contains("Set-Cookie: sid=one; HttpOnly; Path=/\r\n")
+        assert raw_reply.contains("Set-Cookie: csrf=two; Path=/\r\n")
+        assert raw_reply.contains("Location: /app\r\n")
+        assert raw_reply.contains("WWW-Authenticate: Bearer realm=\"dev\"\r\n")
+        assert raw_reply.contains("Cache-Control: no-store\r\n")
+        assert raw_reply.contains("Allow: POST\r\n")
+        assert !raw_reply.contains("Keep-Alive:")
+        assert !raw_reply.contains("Proxy-Authenticate:")
+        assert raw_reply.contains("sid=abc|Bearer tok_9|http://localhost:${px_port}|http://localhost:${px_port}/|localhost:${px_port}")
+    }
+}

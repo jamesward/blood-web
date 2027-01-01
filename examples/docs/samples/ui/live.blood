@@ -1,0 +1,37 @@
+/// A one-way live stream: the number of people in the queue.
+namespace samples.live
+
+@derive(Default)
+pub struct State { pub waiting: str, pub online: bool }
+
+pub enum Msg { News(web.StreamEvent) }
+
+// docs:start browser
+pub fn listen(_s: State, mut sub: web.Subs<Msg>) {
+    sub.events("queue", "/live/queue") { move e => .News(move e) }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _c: web.Cmds<Msg>) {
+    let .News(event) = move msg
+    match move event {
+        .Open => s.online = true,
+        .Event { data, .. } => s.waiting = move data,
+        .Retrying(_) | .Stopped(_) => s.online = false,
+    }
+}
+// docs:end browser
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.p { v => v.text(if s.online { "${s.waiting} people waiting" } else { "Connecting" }) }
+}
+
+pub fn app() -> web.App<State, Msg> {
+    web.App.new("queue", draw, on).listen(listen)
+}
+
+test "a number from the stream shows up" {
+    let t = web.TestApp.new(app(), ())?
+    t.send(.News(.Open))
+    t.send(.News(.Event { id: "", name: "message", data: "12" }))
+    assert t.render_html().contains("12 people waiting")
+}

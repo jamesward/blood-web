@@ -10,4 +10,4 @@
 ///   filtering and snapshot projection.
 /// - Wire types ([[PushRequest]], [[PushResponse]], [[PullRequest]], [[PullResponse]], [[Poke]])
 ///   derive `std.Json` with named fields and named enum tags.
-namespace sync;
+namespace sync

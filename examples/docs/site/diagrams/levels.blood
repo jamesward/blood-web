@@ -1,0 +1,159 @@
+/// Introduction: what each kind of page downloads, and what that code does for it.
+namespace docs.site
+
+/// What the pointer does. It ends where it began, so the loop has no seam.
+pub struct Levels { copy: i64, plus: [i64; 2], minus: [i64; 2] }
+
+priv const LEVELS: Levels = Levels { copy: 1_300, plus: [4_300, 5_100], minus: [6_600, 7_300] }
+
+priv const KINDS: [(str, str); 3] = [
+    ("Static HTML", "Text, links, forms"),
+    ("Built-in actions", "Copy, tabs, menus"),
+    ("Interactive app", "Your code and state"),
+]
+
+priv fn levels(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("levels", 10_000)
+    web.docs.diagram.stage(mut f, 284, 418, mut v) { wide, f, v =>
+        if wide { levels_wide(mut f, mut v) } else { levels_narrow(mut f, mut v) }
+    }
+    f
+}
+
+priv fn levels_wide(mut f: web.docs.diagram.Film, mut v: web.View<()>) {
+    let page: fn(i64) -> web.docs.diagram.Box = { i => web.docs.diagram.Box { x: i * 238, y: 40, w: 218, h: 104 } }
+    for i in 0i64..3 {
+        let (name, use_for) = KINDS[i.to_u64()]
+        let b = page(i)
+        web.docs.diagram.say("head", b.x, 11, name, mut v)
+        web.docs.diagram.say("dim", b.x, 28, use_for, mut v)
+        level_page(mut f, i, b, mut v)
+        web.docs.diagram.say("big", b.x, 175, in_kb(level_bytes(i)), mut v)
+        web.docs.diagram.end("dim", b.right(), 175, if i == 0 { "downloaded once" } else { "1 square = 1 kB" }, mut v)
+        meter(i, web.docs.diagram.Spot { x: b.x, y: 187 }, 17, mut v)
+        level_note(i, web.docs.diagram.Spot { x: b.x, y: 264 }, mut v)
+    }
+    level_pointer(mut f, page(1), page(2), mut v)
+}
+
+priv fn levels_narrow(mut f: web.docs.diagram.Film, mut v: web.View<()>) {
+    let page: fn(i64) -> web.docs.diagram.Box = { i => web.docs.diagram.Box { x: 0, y: i * 148 + 20, w: 152, h: 100 } }
+    for i in 0i64..3 {
+        let (name, use_for) = KINDS[i.to_u64()]
+        let b = page(i)
+        web.docs.diagram.say("head", 0, b.y - 9, name, mut v)
+        web.docs.diagram.say("dim", 170, b.y - 9, use_for, mut v)
+        level_page(mut f, i, b, mut v)
+        web.docs.diagram.say("big", 170, b.y + 14, in_kb(level_bytes(i)), mut v)
+        meter(i, web.docs.diagram.Spot { x: 170, y: b.y + 26 }, 11, mut v)
+        level_note(i, web.docs.diagram.Spot { x: 170, y: b.y + 81 }, mut v)
+    }
+    level_pointer(mut f, page(1), page(2), mut v)
+}
+
+priv fn level_bytes(i: i64) -> u64 {
+    match i { 0 => 0, 1 => total_of("tap") ?? 0, _ => total_of("app-counter+boot") ?? 0 }
+}
+
+/// One square for every kilobyte, eleven in a row. All three have the same grid behind them.
+priv fn meter(i: i64, corner: web.docs.diagram.Spot, size: i64, mut v: web.View<()>) {
+    let all = squares(level_bytes(2))
+    let filled = squares(level_bytes(i))
+    let script = if i == 1 { filled } else { squares(total_of("boot") ?? 0) }
+    for n in 0..all {
+        let class = if n >= filled { "square" } else if n < script { "square script" } else { "square code" }
+        web.docs.diagram.fill(class, square_at(corner, size, n), web.docs.diagram.CONTROL, mut v)
+    }
+}
+
+/// Whole kilobytes.
+priv fn squares(bytes: u64) -> u64 { (bytes + 500) / 1000 }
+
+priv fn square_at(corner: web.docs.diagram.Spot, size: i64, n: u64) -> web.docs.diagram.Box {
+    let (column, row) = ((n % 11).to_i64(), (n / 11).to_i64())
+    web.docs.diagram.Box { x: corner.x + column * (size + 3), y: corner.y + row * (size + 3), w: size, h: size }
+}
+
+priv fn level_note(i: i64, at: web.docs.diagram.Spot, mut v: web.View<()>) {
+    if i == 0 { web.docs.diagram.say("small quiet", at.x, at.y, "No script, no Wasm", mut v) }
+    if i == 1 {
+        key("square script", at, mut v)
+        web.docs.diagram.say("small soft", at.x + 15, at.y, "One script, no Wasm", mut v)
+    }
+    if i == 2 {
+        let next = web.docs.diagram.Spot { x: at.x, y: at.y + 18 }
+        let script = squares(total_of("boot") ?? 0)
+        key("square script", at, mut v)
+        web.docs.diagram.say("small soft", at.x + 15, at.y, "Runtime ${script} kB", mut v)
+        key("square code", next, mut v)
+        web.docs.diagram.say("small soft", next.x + 15, next.y, "Your Wasm ${squares(level_bytes(i)) - script} kB", mut v)
+    }
+}
+
+priv fn key(class: str, at: web.docs.diagram.Spot, mut v: web.View<()>) {
+    web.docs.diagram.fill(class, web.docs.diagram.Box { x: at.x, y: at.y - 9, w: 9, h: 9 }, 2, mut v)
+}
+
+/// Three small pages. The first has nothing to press.
+priv fn level_page(mut f: web.docs.diagram.Film, i: i64, b: web.docs.diagram.Box, mut v: web.View<()>) {
+    let (left, right) = (b.x + 14, b.right() - 14)
+    web.docs.diagram.frame("window", b, web.docs.diagram.CARD, mut v)
+    if i == 0 {
+        web.docs.diagram.say("small head", left, b.y + 24, "Opening hours", mut v)
+        for (row, day, hours) in [(0i64, "Mon to Fri", "9–17"), (1, "Saturday", "10–14")] {
+            web.docs.diagram.say("small quiet", left, b.y + 45 + row * 17, day, mut v)
+            web.docs.diagram.end("small quiet number", right, b.y + 45 + row * 17, hours, mut v)
+        }
+        web.docs.diagram.say("small link", left, b.y + 84, "Directions", mut v)
+    }
+    if i == 1 {
+        let t = LEVELS
+        let copy = copy_button(b)
+        web.docs.diagram.say("small head", left, b.y + 24, "Your voucher", mut v)
+        web.docs.diagram.frame("control", web.docs.diagram.Box { x: left, y: b.y + 38, w: b.w - 28, h: 32 }, web.docs.diagram.CONTROL, mut v)
+        web.docs.diagram.say("mono small", left + 10, b.y + 58, "WINTER", mut v)
+        web.docs.diagram.frame("key", copy, web.docs.diagram.CONTROL, mut v)
+        web.docs.diagram.reads(mut f, "middle", "small", web.docs.diagram.Spot { x: copy.cx(), y: copy.cy() + 4 }, "Copy", [
+            (t.copy, "Copied"), (t.copy + 1_500, "Copy"),
+        ], mut v)
+        web.docs.diagram.lit(mut f, copy, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: copy.cx(), y: copy.cy() }, [t.copy], mut v)
+        web.docs.diagram.say("small quiet", left, b.y + 88, "Until 31 January", mut v)
+    }
+    if i == 2 {
+        let t = LEVELS
+        let step = stepper(b)
+        web.docs.diagram.say("small head", left, b.y + 24, "Concert", mut v)
+        web.docs.diagram.say("small quiet", left, b.y + 54, "Tickets", mut v)
+        web.docs.diagram.plus_minus("control", "small", step, mut v)
+        let counts = [
+            (t.plus[0], "3"), (t.plus[1], "4"), (t.minus[0], "3"), (t.minus[1], "2"),
+        ]
+        web.docs.diagram.reads(mut f, "middle", "small number", web.docs.diagram.Spot { x: step.cx(), y: step.y + 16 }, "2", counts, mut v)
+        web.docs.diagram.lit(mut f, step, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: step.right() - step.w / 6, y: step.cy() }, t.plus, mut v)
+        web.docs.diagram.lit(mut f, step, web.docs.diagram.CONTROL, web.docs.diagram.Spot { x: step.x + step.w / 6, y: step.cy() }, t.minus, mut v)
+        web.docs.diagram.fill("rule", web.docs.diagram.Box { x: left, y: b.y + 69, w: b.w - 28, h: 1 }, 0, mut v)
+        web.docs.diagram.say("small quiet", left, b.y + 88, "Total", mut v)
+        let totals = [
+            (t.plus[0], "$45"), (t.plus[1], "$60"), (t.minus[0], "$45"), (t.minus[1], "$30"),
+        ]
+        web.docs.diagram.reads(mut f, "end", "small number", web.docs.diagram.Spot { x: right, y: b.y + 88 }, "$30", totals, mut v)
+    }
+}
+
+priv fn copy_button(b: web.docs.diagram.Box) -> web.docs.diagram.Box { web.docs.diagram.Box { x: b.right() - 14 - 54, y: b.y + 42, w: 50, h: 24 } }
+priv fn stepper(b: web.docs.diagram.Box) -> web.docs.diagram.Box {
+    let w: i64 = if b.w > 200 { 75 } else { 60 }
+    web.docs.diagram.Box { x: b.right() - 14 - w, y: b.y + 38, w, h: 24 }
+}
+
+/// One pointer for the whole picture. It walks from the copy button to the tickets and back.
+priv fn level_pointer(mut f: web.docs.diagram.Film, tap: web.docs.diagram.Box, app: web.docs.diagram.Box, mut v: web.View<()>) {
+    let t = LEVELS
+    let (copy, step) = (copy_button(tap), stepper(app))
+    let home = web.docs.diagram.press_on(copy)
+    web.docs.diagram.pointer(mut f, home, [
+        web.docs.diagram.Hop { at: t.plus[0] - 1_250, over: 1_000, to: web.docs.diagram.Spot { x: step.right() - step.w / 6 + 4, y: step.y + 18 } },
+        web.docs.diagram.Hop { at: t.minus[0] - 800, over: 560, to: web.docs.diagram.Spot { x: step.x + step.w / 6 + 4, y: step.y + 18 } },
+        web.docs.diagram.Hop { at: t.minus[1] + 800, over: 1_000, to: home },
+    ], [t.copy, t.plus[0], t.plus[1], t.minus[0], t.minus[1]], mut v)
+}

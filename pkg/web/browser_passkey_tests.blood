@@ -1,0 +1,393 @@
+/// Tests for `pkg/web/browser_passkey.blood`: `HC_WEBAUTHN` encoding, `HK_WEBAUTHN_REPLY` decoding,
+/// redacted `std.Show`, `TestApp` / `Subs.passkey` routing, and `std.Tape` fuzzing.
+namespace web
+
+priv fn route_passkey(key: str, move payload: Vec<u8>) -> Vec<PasskeyReply> {
+    let sub = subs_route<PasskeyReply>(
+        .Host { kind: HK_WEBAUTHN_REPLY, key: key.clone() },
+        move payload,
+    )
+    sub.passkey { move reply => reply }
+    subs_finish_route(move sub)
+}
+
+priv fn pk_repeat_x(n: u64) -> str {
+    let s = ""
+    for _i in 0..n { s.push("x") }
+    s
+}
+
+priv fn mk_pk_status(id: u64, status: u8) -> Vec<u8> {
+    let w = WireOut.with_capacity(9u64)
+    w.u64(id)
+    w.u8(status)
+    w.into_vec()
+}
+
+priv fn mk_pk_str(id: u64, status: u8, val: str) -> Vec<u8> {
+    let w = WireOut.with_capacity(13u64 + val.len())
+    w.u64(id)
+    w.u8(status)
+    w.str(val)
+    w.into_vec()
+}
+
+priv fn mk_pk_avail(id: u64, flags: u8) -> Vec<u8> {
+    let w = WireOut.with_capacity(10u64)
+    w.u64(id)
+    w.u8(PK_REP_AVAILABILITY)
+    w.u8(flags)
+    w.into_vec()
+}
+
+test "Cmds.passkey_* encodes create, get, abort, and available over HC_WEBAUTHN" {
+    let c = Cmds.new<()>()
+    let id1 = c.passkey_create("{\"challenge\":\"AQ\"}")
+    let id2 = c.passkey_get("{\"challenge\":\"Ag\"}")
+    let id3 = c.passkey_get("{\"challenge\":\"Aw\"}", .Conditional)
+    let id4 = c.passkey_get("{\"challenge\":\"BA\"}", .Required)
+    let id5 = c.passkey_get("{\"challenge\":\"BQ\"}", .Silent)
+    c.passkey_abort(id3)
+    let id6 = c.passkey_available()
+
+    assert id1.raw() == 1u64
+    assert id2.raw() == 2u64
+    assert id3.raw() == 3u64
+    assert id4.raw() == 4u64
+    assert id5.raw() == 5u64
+    assert id6.raw() == 6u64
+
+    let ops = emit_single_host_ops(c)
+    assert ops.len() == 7u64
+    for i in 0..7u64 { assert ops[i].0 == HC_WEBAUTHN }
+
+    // 0: create
+    let r0 = WireIn.new(ops[0u64].1)
+    assert r0.u8()? == PK_OP_CREATE
+    assert r0.u64()? == 1u64
+    assert r0.str()? == "{\"challenge\":\"AQ\"}"
+    assert r0.remaining() == 0u64
+
+    // 1..4: get with each mediation mode
+    let expected_med: [u8; 4] = [0u8, 1u8, 2u8, 3u8]
+    for i in 0..4u64 {
+        let rg = WireIn.new(ops[1u64 + i].1)
+        assert rg.u8()? == PK_OP_GET
+        assert rg.u64()? == 2u64 + i
+        let _json = rg.str()?
+        assert rg.u8()? == expected_med[i]
+        assert rg.remaining() == 0u64
+    }
+
+    // 5: abort
+    let r5 = WireIn.new(ops[5u64].1)
+    assert r5.u8()? == PK_OP_ABORT
+    assert r5.u64()? == 3u64
+    assert r5.remaining() == 0u64
+
+    // 6: available
+    let r6 = WireIn.new(ops[6u64].1)
+    assert r6.u8()? == PK_OP_AVAILABLE
+    assert r6.u64()? == 6u64
+    assert r6.remaining() == 0u64
+}
+
+test "Cmds.passkey_* rejects empty and oversized options_json with PK_OP_INVALID" {
+    let c = Cmds.new<()>()
+    let too_big = pk_repeat_x(MAX_PASSKEY_OPTIONS_BYTES + 1u64)
+    let exact = pk_repeat_x(MAX_PASSKEY_OPTIONS_BYTES)
+
+    let e1 = c.passkey_create("")
+    let e2 = c.passkey_create(too_big)
+    let e3 = c.passkey_get("")
+    let e4 = c.passkey_get(too_big, .Conditional)
+    let ok = c.passkey_create(exact)
+
+    assert e1.raw() == 1u64 && e2.raw() == 2u64 && e3.raw() == 3u64 && e4.raw() == 4u64
+    assert ok.raw() == 5u64
+
+    let ops = emit_single_host_ops(c)
+    assert ops.len() == 5u64
+    for i in 0..4u64 {
+        assert ops[i].0 == HC_WEBAUTHN
+        let r = WireIn.new(ops[i].1)
+        assert r.u8()? == PK_OP_INVALID
+        assert r.u64()? == i + 1u64
+        assert r.remaining() == 0u64
+    }
+    let rok = WireIn.new(ops[4u64].1)
+    assert rok.u8()? == PK_OP_CREATE
+    assert rok.u64()? == 5u64
+    assert rok.str()?.len() == MAX_PASSKEY_OPTIONS_BYTES
+    assert rok.remaining() == 0u64
+}
+
+test "Cmds.passkey_* shares monotonic RequestId counter with Cmds.fetch and Cmds.scope" {
+    let c = Cmds.new<u32>()
+    let f1 = c.fetch(Request.get("/a"))
+    let p1 = c.passkey_available()
+    let scoped_id: u64 = 0u64
+    c.scope({ move x: u32 => x }) { mut child =>
+        let p2 = child.passkey_create("{}")
+        scoped_id = p2.raw()
+    }
+    let f2 = c.fetch(Request.get("/b"))
+    assert f1.raw() == 1u64
+    assert p1.raw() == 2u64
+    assert scoped_id == 3u64
+    assert f2.raw() == 4u64
+}
+
+test "Subs.passkey sets wants_host and strictly decodes all HK_WEBAUTHN_REPLY statuses" {
+    let sc = subs_collect<PasskeyReply>(false)
+    sc.passkey { move reply => reply }
+    assert sc.core.wants_host
+    assert sc.core.host_decls.is_empty()
+
+    let cred = "{\"id\":\"AQ\",\"type\":\"public-key\"}"
+    assert route_passkey("", mk_pk_str(7u64, PK_REP_OK, cred)) == [
+        PasskeyReply { id: RequestId { raw: 7u64 }, outcome: .Credential(cred.clone()) },
+    ]
+    // Non-empty key is ignored.
+    assert route_passkey("other", mk_pk_str(7u64, PK_REP_OK, cred)).is_empty()
+
+    assert route_passkey("", mk_pk_status(1u64, PK_REP_CANCELLED)) == [
+        PasskeyReply { id: RequestId { raw: 1u64 }, outcome: .Error(.Cancelled) },
+    ]
+    assert route_passkey("", mk_pk_status(2u64, PK_REP_UNSUPPORTED)) == [
+        PasskeyReply { id: RequestId { raw: 2u64 }, outcome: .Error(.Unsupported) },
+    ]
+    assert route_passkey("", mk_pk_status(3u64, PK_REP_INVALID_STATE)) == [
+        PasskeyReply { id: RequestId { raw: 3u64 }, outcome: .Error(.InvalidState) },
+    ]
+    assert route_passkey("", mk_pk_status(4u64, PK_REP_SECURITY)) == [
+        PasskeyReply { id: RequestId { raw: 4u64 }, outcome: .Error(.Security) },
+    ]
+    assert route_passkey("", mk_pk_status(5u64, PK_REP_INVALID_OPTIONS)) == [
+        PasskeyReply { id: RequestId { raw: 5u64 }, outcome: .Error(.InvalidOptions) },
+    ]
+    assert route_passkey("", mk_pk_str(6u64, PK_REP_FAILED, "NotSupportedError: alg")) == [
+        PasskeyReply { id: RequestId { raw: 6u64 }, outcome: .Error(.Failed("NotSupportedError: alg")) },
+    ]
+    assert route_passkey("", mk_pk_avail(0xffff_ffff_ffff_ffffu64, 0u8)) == [
+        PasskeyReply {
+            id: RequestId { raw: 0xffff_ffff_ffff_ffffu64 },
+            outcome: .Availability(PasskeyAvailability { supported: false, platform: false, conditional: false }),
+        },
+    ]
+    assert route_passkey("", mk_pk_avail(8u64, 7u8)) == [
+        PasskeyReply {
+            id: RequestId { raw: 8u64 },
+            outcome: .Availability(PasskeyAvailability { supported: true, platform: true, conditional: true }),
+        },
+    ]
+    assert route_passkey("", mk_pk_avail(9u64, 3u8)) == [
+        PasskeyReply {
+            id: RequestId { raw: 9u64 },
+            outcome: .Availability(PasskeyAvailability { supported: true, platform: true, conditional: false }),
+        },
+    ]
+
+    // Truncated, unknown status, empty credential, trailing bytes, unknown avail bit, bad UTF-8, oversized.
+    assert route_passkey("", []).is_empty()
+    assert route_passkey("", [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]).is_empty()
+    assert route_passkey("", mk_pk_status(1u64, 8u8)).is_empty()
+    assert route_passkey("", mk_pk_status(1u64, 255u8)).is_empty()
+    assert route_passkey("", mk_pk_str(1u64, PK_REP_OK, "")).is_empty()
+    assert route_passkey("", mk_pk_status(1u64, PK_REP_OK)).is_empty()
+    assert route_passkey("", mk_pk_status(1u64, PK_REP_FAILED)).is_empty()
+    assert route_passkey("", mk_pk_status(1u64, PK_REP_AVAILABILITY)).is_empty()
+    assert route_passkey("", mk_pk_avail(1u64, 8u8)).is_empty()
+    assert route_passkey("", mk_pk_avail(1u64, 0xffu8)).is_empty()
+
+    let trail = mk_pk_status(1u64, PK_REP_CANCELLED)
+    trail.push(0u8)
+    assert route_passkey("", move trail).is_empty()
+
+    let trail_ok = mk_pk_str(1u64, PK_REP_OK, "{}")
+    trail_ok.push(0u8)
+    assert route_passkey("", move trail_ok).is_empty()
+
+    let trail_av = mk_pk_avail(1u64, 1u8)
+    trail_av.push(0u8)
+    assert route_passkey("", move trail_av).is_empty()
+
+    let bad_utf8 = WireOut.new()
+    bad_utf8.u64(1u64); bad_utf8.u8(PK_REP_OK); bad_utf8.bytes([0xffu8, 0xfeu8])
+    assert route_passkey("", bad_utf8.into_vec()).is_empty()
+
+    let bad_err_utf8 = WireOut.new()
+    bad_err_utf8.u64(1u64); bad_err_utf8.u8(PK_REP_FAILED); bad_err_utf8.bytes([0xc3u8, 0x28u8])
+    assert route_passkey("", bad_err_utf8.into_vec()).is_empty()
+
+    let big_err = pk_repeat_x(MAX_PASSKEY_ERROR_BYTES + 1u64)
+    assert route_passkey("", mk_pk_str(1u64, PK_REP_FAILED, big_err)).is_empty()
+
+    let big_ok = pk_repeat_x(MAX_PASSKEY_RESPONSE_BYTES + 1u64)
+    assert route_passkey("", mk_pk_str(1u64, PK_REP_OK, big_ok)).is_empty()
+
+    let oom = WireOut.new()
+    oom.u64(1u64); oom.u8(PK_REP_OK); oom.u32(0xffff_ffffu32)
+    assert route_passkey("", oom.into_vec()).is_empty()
+}
+
+test "PasskeyOutcome and PasskeyReply redact credential JSON in std.Show" {
+    let secret = "{\"id\":\"SECRET_CRED_ID\",\"response\":{\"signature\":\"SECRET_SIG\"}}"
+    let outcome: PasskeyOutcome = .Credential(secret.clone())
+    let reply = PasskeyReply { id: RequestId { raw: 42u64 }, outcome: .Credential(secret) }
+    for shown in [std.text.show(outcome), std.text.show(reply)] {
+        assert shown.contains("<redacted>")
+        assert !shown.contains("SECRET_CRED_ID")
+        assert !shown.contains("SECRET_SIG")
+    }
+    let avail = std.text.show(PasskeyOutcome.Availability(PasskeyAvailability {
+        supported: true, platform: true, conditional: false,
+    }))
+    assert avail.contains("Availability(") && avail.contains("true")
+    let err = std.text.show(PasskeyOutcome.Error(.InvalidState))
+    assert err.contains("InvalidState")
+}
+
+@derive(Eq, Show, Default)
+priv struct PkTestState {
+    pub pending: Option<RequestId>
+    pub status: str
+}
+
+@derive(Eq, Show)
+priv enum PkTestMsg {
+    Start
+    Reply(PasskeyReply)
+}
+
+priv fn pk_test_on(mut s: PkTestState, move m: PkTestMsg, mut c: Cmds<PkTestMsg>) {
+    match move m {
+        .Start => {
+            s.pending = .Some(c.passkey_get("{\"challenge\":\"AQ\"}", .Conditional))
+            s.status = "waiting"
+        },
+        .Reply(r) => {
+            if s.pending != .Some(r.id) { return }
+            s.pending = .None
+            s.status = match r.outcome {
+                .Credential(json) => "ok:${json.len()}",
+                .Availability(a) => if a.supported { "avail:yes" } else { "avail:no" },
+                .Error(.Cancelled) => "cancelled",
+                .Error(_) => "err",
+            }
+        },
+    }
+}
+
+priv fn pk_test_draw(s: PkTestState, mut v: View<PkTestMsg>) {
+    v.span { v => v.text(s.status) }
+}
+
+priv fn pk_test_listen(_s: PkTestState, mut sub: Subs<PkTestMsg>) {
+    sub.passkey { move r => .Reply(move r) }
+}
+
+test "TestApp and IN_HOST route Subs.passkey without polluting fetch in_flight" {
+    let t = TestApp.new(App.new("pk", pk_test_draw, pk_test_on).listen(pk_test_listen), ())?
+    t.send(.Start)
+    assert t.state().status == "waiting"
+    let .Some(rid) = t.state().pending else { assert false; return }
+    assert t.fetches().is_empty()
+
+    // Stale/mismatched request ID is ignored by the app reducer.
+    test_app_route(mut t, .Host { kind: HK_WEBAUTHN_REPLY, key: "" }, mk_pk_status(rid.raw() + 99u64, PK_REP_CANCELLED))
+    assert t.state().status == "waiting"
+
+    // Matching reply transitions state.
+    test_app_route(mut t, .Host { kind: HK_WEBAUTHN_REPLY, key: "" }, mk_pk_str(rid.raw(), PK_REP_OK, "{\"id\":\"ok\"}"))
+    assert t.state().status == "ok:11"
+    assert t.state().pending is .None
+
+    // SSR mount emits data-bw-feat="host" via Subs.passkey setting wants_host.
+    let v = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v.mount(App.new("pk", pk_test_draw, pk_test_on).listen(pk_test_listen), src: "/pk.wasm")
+    let View { core, routed: _ } = v
+    let html = ViewCore.into_ssr_html(move core)
+    assert html.contains("data-bw-feat=\"host\"")
+}
+
+priv fn make_seed_pk_reply(kind: u64) -> Vec<u8> {
+    match kind % 8u64 {
+        0u64 => mk_pk_str(1u64, PK_REP_OK, "{\"id\":\"AQ\"}"),
+        1u64 => mk_pk_status(2u64, PK_REP_CANCELLED),
+        2u64 => mk_pk_status(3u64, PK_REP_UNSUPPORTED),
+        3u64 => mk_pk_status(4u64, PK_REP_INVALID_STATE),
+        4u64 => mk_pk_status(5u64, PK_REP_SECURITY),
+        5u64 => mk_pk_status(6u64, PK_REP_INVALID_OPTIONS),
+        6u64 => mk_pk_str(7u64, PK_REP_FAILED, "ConstraintError: bad"),
+        _ => mk_pk_avail(8u64, 5u8),
+    }
+}
+
+priv fn fuzz_one_pk_reply(mut t: std.Tape) -> bool {
+    let buf: Vec<u8> = match t.pick(5u64) {
+        0u64 => t.bytes(128u64),
+        1u64 => {
+            let s = make_seed_pk_reply(t.pick(8u64))
+            let n = t.uint_span(0u64, s.len())
+            s[0u64..n].to_vec()
+        },
+        2u64 => {
+            let s = make_seed_pk_reply(t.pick(8u64))
+            let extra = t.uint_span(1u64, 8u64)
+            for _i in 0..extra { s.push(t.pick(256u64).to_u8()) }
+            s
+        },
+        3u64 => {
+            let s = make_seed_pk_reply(t.pick(8u64))
+            if !s.is_empty() {
+                let idx = t.pick(s.len())
+                s[idx] = s[idx] ^ (1u8 << t.pick(8u64).to_u8())
+            }
+            s
+        },
+        _ => {
+            let w = WireOut.new()
+            w.u64(t.pick(1000u64))
+            let tag = match t.pick(4u64) {
+                0u64 => PK_REP_OK,
+                1u64 => PK_REP_FAILED,
+                2u64 => PK_REP_AVAILABILITY,
+                _ => t.pick(256u64).to_u8(),
+            }
+            w.u8(tag)
+            let len_val: u32 = match t.pick(5u64) {
+                0u64 => 0u32,
+                1u64 => 1u32,
+                2u64 => (MAX_PASSKEY_ERROR_BYTES + 1u64).to_u32(),
+                3u64 => 0x7fff_ffffu32,
+                _ => 0xffff_ffffu32,
+            }
+            w.u32(len_val)
+            let tail = t.bytes(16u64)
+            let out = w.into_vec()
+            for i in 0..tail.len() { out.push(tail[i]) }
+            out
+        },
+    }
+    let decoded = try { decode_passkey_reply(buf)? }
+    match decoded {
+        .Ok(r) => match r.outcome {
+            .Credential(json) => !json.is_empty() && json.len() <= MAX_PASSKEY_RESPONSE_BYTES,
+            .Error(.Failed(msg)) => msg.len() <= MAX_PASSKEY_ERROR_BYTES,
+            _ => true,
+        },
+        .Err(_) => true,
+    }
+}
+
+test "HK_WEBAUTHN_REPLY decoder handles arbitrary and mutated binary payloads safely" {
+    verify.property(.{ name: "passkey_reply_fuzz", seed: 20261231u64, trials: 500u64, shrink_replays: 64u64 }) { mut t =>
+        fuzz_one_pk_reply(mut t)
+    }
+}
+
+test "HK_WEBAUTHN_REPLY binary fuzzes a single mutated payload" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert fuzz_one_pk_reply(mut t)
+}

@@ -1,0 +1,52 @@
+/// The server half of the WebSocket page. It stops where blood-web does, at the handshake.
+namespace samples.server.chat
+
+// docs:start upgrade
+pub layer Chat: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/chat", 1)?
+    }
+
+    fn handle(
+        _meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody,
+    ) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(r) { return .Reply(r) }
+        web.http.ws_upgrade(req, "https://app.example") //!hl
+    }
+
+    fn on_upgrade(
+        _meta: http.RequestMeta, _flight: http.FlightId, move conn: http.DetachedConn,
+    ) -> Option<http.DetachedConn> {
+        // Take `conn` and return `.None` to keep it open. Handing it back closes it.
+        .Some(move conn)
+    }
+}
+// docs:end upgrade
+
+test "only our own pages can open the socket" {
+    assert answer("https://app.example", true) == 101
+    assert answer("https://evil.example", true) == 403
+    assert answer("", true) == 403
+    assert answer("https://app.example", false) == 426
+}
+
+priv fn answer(origin: str, upgrade: bool) -> u16 {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET /chat HTTP/1.1\r\nHost: app.example\r\n")
+    if !origin.is_empty() { rx.push_str("Origin: ${origin}\r\n") }
+    if upgrade {
+        rx.push_str("Upgrade: websocket\r\nConnection: Upgrade\r\n")
+        rx.push_str("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+    }
+    rx.push_str("\r\n")
+    let scan: u64 = 0
+    let req = match http.next_request(rx.view_of(), mut scan, 4096) {
+        .Whole { req } => http.Request.from_wire(req, move rx),
+        _ => return 0,
+    }
+    match web.http.ws_upgrade(req, "https://app.example") {
+        .Reply(r) => r.status,
+        .Upgrade { head, .. } => head.status,
+        _ => 0,
+    }
+}

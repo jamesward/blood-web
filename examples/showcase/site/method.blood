@@ -1,0 +1,161 @@
+/// Where the numbers come from, and how to get them again.
+namespace showcase.site
+
+/// `label` for frameworks in the tables, with the full version.
+priv fn full_name(m: Measured, id: str) -> str {
+    let f = m.framework(id.replace("-bun", ""))
+    if f.ours { return f.name.clone() }
+    "${f.name} ${f.version}${if id.ends_with("-bun") { " on Bun" } else { "" }}"
+}
+
+/// Everyone's timings of `op`, fastest first.
+priv fn timing_rows(m: Measured, op: str, rate: bool) -> Vec<Vec<str>> {
+    let all: Vec<Timing> = []
+    for i in 0..m.timings.len() { if m.timings[i].op == op { all.push(m.timings[i].clone()) } }
+    all.sort_by_key { t => t.ns.median.to_u64() }
+    let out: Vec<Vec<str>> = []
+    for i in 0..all.len() {
+        let t = all[i]
+        // Rendering on a server has one mode.
+        let name = if t.name == "app" && op.starts_with("ssr-") { "blood-web" } else { full_name(m, t.name) }
+        let row: Vec<str> = [move name, duration(t.ns.median), duration(t.ns.min), duration(t.ns.p95)]
+        if rate { row.push(per_second(t.ns.median)) }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn timing_table(m: Measured, title: str, op: str, rate: bool, mut v: web.View<()>) {
+    let heads: Vec<str> = [title.clone(), "Median", "Fastest", "95th percentile"]
+    if rate { heads.push("Pages per second") }
+    grid(heads, timing_rows(m, op, rate), mut v)
+}
+
+/// Every build of one app, smallest first.
+priv fn size_table(m: Measured, title: str, app: SameApp, mut v: web.View<()>) {
+    let all: Vec<(str, Size)> = []
+    for i in 0..m.frameworks.len() {
+        let f = m.frameworks[i].clone()
+        all.push((full_name(m, f.id), m.size_of(f.id, app)))
+        if f.smaller is .Some(s) {
+            let size = match app { .Counter => s.counter, .Todo => s.todo, .Table => Size.zero() }
+            if size.br > 0u64 { all.push(("${f.name}, ${s.how.replace("`", "")}", size)) }
+        }
+    }
+    if app is .Counter { all.push(("blood-web · full app, with requests, timers, links, and motion", m.everything)) }
+    all.sort_by_key { a => a.1.br }
+    let heads: [str; 3] = [title.clone(), "Bytes", "Compressed"]
+    let rows: Vec<Vec<str>> = []
+    for i in 0..all.len() { rows.push([all[i].0.clone(), grouped(all[i].1.raw), grouped(all[i].1.br)]) }
+    grid(heads, rows, mut v)
+}
+
+priv fn build_table(m: Measured, mut v: web.View<()>) {
+    let heads: [str; 5] = ["Framework", "Clean build", "Fastest", "Packages", "On disk"]
+    let rows: Vec<Vec<str>> = []
+    for i in 0..m.frameworks.len() {
+        let f = m.frameworks[i].clone()
+        let t = m.timing(f.id, "build")
+        if t.ns.median <= 0.0 { continue }
+        let disk = "${tenths(f.disk.to_f64() / 1_000_000.0)} MB"
+        rows.push([if f.ours { "blood-web" } else { full_name(m, f.id) }, duration(t.ns.median), duration(t.ns.min), "${f.packages}", disk])
+    }
+    grid(heads, rows, mut v)
+}
+
+priv fn own_table(m: Measured, mut v: web.View<()>) {
+    let heads: [str; 5] = ["Work", "Median", "Fastest", "Bytes", "DOM edits"]
+    let patches: [(str, str); 4] = [
+        ("Patch: 1 row of 1,000 changes", "mark"), ("Patch: every 10th row changes", "update"),
+        ("Patch: 2 rows swap", "swap"), ("Patch: 1,000 rows appear", "create"),
+    ]
+    let rows: Vec<Vec<str>> = []
+    for i in 0..4u64 {
+        let t = m.timing("app", "patch_${patches[i].1}")
+        let p = m.patch(patches[i].1)
+        rows.push([patches[i].0.clone(), duration(t.ns.median), duration(t.ns.min), grouped(p.bytes), grouped(p.ops.to_u64())])
+    }
+    let others: [(str, str, str); 5] = [
+        ("100 orders to `web.Wire`", "wire_encode", grouped(m.wire.raw)), ("100 orders to JSON", "json_encode", grouped(m.json.raw)),
+        ("100 orders from `web.Wire`", "wire_decode", grouped(m.wire.raw)), ("100 orders from JSON", "json_decode", grouped(m.json.raw)),
+        ("Sync: check one edit and apply it", "sync_push", ""),
+    ]
+    for i in 0..5u64 {
+        let t = m.timing("app", others[i].1)
+        rows.push([others[i].0.replace("`", ""), duration(t.ns.median), duration(t.ns.min), others[i].2.clone(), ""])
+    }
+    grid(heads, rows, mut v)
+}
+
+priv fn files_table(f: Facts, mut v: web.View<()>) {
+    let heads: [str; 3] = ["File", "Bytes", "Compressed"]
+    let list: [(str, Size); 8] = [
+        ("blood-tap.min.js, for simple interactions", f.tap), ("blood-boot-slots-pure.min.js, for direct mode", f.slots_boot),
+        ("blood-boot-prod.min.js, for full apps", f.boot), ("blood-motion.min.js, loaded for motion", f.motion),
+        ("blood-net.min.js, loaded for requests", f.net), ("blood-host.min.js, loaded for browser features", f.host),
+        ("showcase.wasm, the three demos", f.home.wasm), ("slots-counter.wasm, the widget", f.slots.wasm),
+    ]
+    let rows: Vec<Vec<str>> = []
+    for i in 0..8u64 { rows.push([list[i].0.clone(), grouped(list[i].1.raw), grouped(list[i].1.br)]) }
+    grid(heads, rows, mut v)
+}
+
+/// Weighing takes minutes and timing takes hours, so the sizes can come from a newer Blood.
+priv fn versions(m: Measured) -> str {
+    if m.speeds.blood == m.sizes.blood { return "It’s all from Blood ${m.speeds.blood}." }
+    "Our sizes are from Blood ${m.sizes.blood}. Speeds are from the last full run, on Blood ${m.speeds.blood}. Each section says which it used."
+}
+
+priv fn Source.label(s: Source) -> str { "Blood ${s.blood}, ${s.date}" }
+
+pub fn method(f: Facts, mut v: web.View<()>) {
+    let m = f.measured
+    let (speeds, sizes) = (m.speeds.label(), m.sizes.label())
+    v.cls("div", "page") { v =>
+        site_header(.Inner, mut v)
+        v.tag("main") { v =>
+            intro("How it was measured", "Every number on this site, what it covers, and the commands that produce it. Each app looks and behaves the same in every framework. ${versions(m)}", mut v)
+            step("Machine", "Two identical virtual servers that other people use too. Every comparison ran on one of them, with the frameworks taking turns, one short run each. A run was repeated when other work took more than a third of the machine. Charts show the median of all samples. Neighbors only ever make a sample slower, so the tables give the fastest one as well.", mut v) { v =>
+                let facts: [(str, str); 8] = [
+                    ("Speeds", "${speeds}, blood-web ${m.speeds.commit}"), ("Our sizes", "${sizes}, blood-web ${m.sizes.commit}"),
+                    ("Processor", m.cpu.clone()), ("System", m.os.clone()), ("Node", m.node.clone()), ("Bun", m.bun.clone()),
+                    ("Rust", m.rust.clone()), ("Browser", m.browser.clone()),
+                ]
+                v.cls("dl", "specs") { v =>
+                    for i in 0..8u64 {
+                        v.tag("div") { v =>
+                            v.tag("dt") { v => v.text(facts[i].0) }
+                            v.tag("dd") { v => v.text(facts[i].1) }
+                        }
+                    }
+                }
+            }
+            step("Server rendering", "Each framework turns the same orders into the same HTML table, over and over on one thread. Nothing is sent over a network. Each row has five plain text cells (order number, customer, show, seat, and price in cents), plus a class on unpaid rows.", mut v, speeds) { v =>
+                timing_table(m, "1,000 rows", "ssr-1000", true, mut v)
+                timing_table(m, "100 rows", "ssr-100", true, mut v)
+                timing_table(m, "10,000 rows", "ssr-10000", true, mut v)
+            }
+            step("Updates in the browser", "The time from a click until the page has changed, over 20 clicks in each run after 10 to warm up. React, Vue, and the full app skip rows that haven’t changed, with `memo`, `v-memo`, and `View.memo`. The last two tables add the browser’s own layout of the new rows, which costs every framework about the same.", mut v, speeds) { v =>
+                timing_table(m, "Change 1 row of 1,000", "mark", false, mut v)
+                timing_table(m, "Change every 10th row", "update", false, mut v)
+                timing_table(m, "Swap 2 rows", "swap", false, mut v)
+                timing_table(m, "Add 1,000 rows", "create", false, mut v)
+                timing_table(m, "Remove them all", "clear", false, mut v)
+                timing_table(m, "Every 10th row, with layout", "update-layout", false, mut v)
+                timing_table(m, "Add 1,000 rows, with layout", "create-layout", false, mut v)
+            }
+            step("Downloads", "The external `.js` and `.wasm` files a browser fetches before the app works, in bytes. Small inline hydration and startup scripts in the HTML are not included. Compression is Brotli at quality 11. React, Vue, Svelte, and Solid are production Vite builds that take over server HTML. Leptos is a release build optimized for size. Ours come in two modes: direct is `web.slots`, and full app is `web.App`. The full counter and to-do list only handle clicks and typing, so they use the small `web.host.dispatch_bare`. The table is the one timed above. It uses `web.host.dispatch_prod`, which adds `View.memo`, requests, timers, and links. The counter with everything in it also counts the two scripts that load on first use. The other frameworks were weighed on ${m.speeds.date}, and a new Blood doesn’t change them.", mut v, sizes) { v =>
+                size_table(m, "Counter", .Counter, mut v)
+                size_table(m, "To-do list", .Todo, mut v)
+                size_table(m, "Data table", .Table, mut v)
+            }
+            step("Building", "A clean production build of the counter, with downloads kept and everything compiled deleted. For Blood that’s the browser module, and for Leptos it’s the browser module with all its Rust dependencies. While you work, the Blood version rebuilds in ${duration(m.median("app", "edit"))} after a changed line. Packages and disk cover what the project needs besides the language itself, and ours are from Blood ${m.sizes.blood}.", mut v, speeds) { v => build_table(m, mut v) }
+            step("Inside blood-web", "Drawing the table again, comparing it with the last one, and encoding the difference. The rest covers the binary format and the sync engine.", mut v, speeds) { v => own_table(m, mut v) }
+            step("Files on this site", "Each page downloads the ones it uses. 1 kB is 1,000 bytes, as in browser dev tools.", mut v, "Blood ${f.toolchain}") { v => files_table(f, mut v) }
+            step("Run it yourself", "The apps, the benchmarks, and this site are in `examples/showcase`.", mut v) { v =>
+                code_block("examples/showcase", .Shell, f.commands, mut v)
+            }
+        }
+        site_footer(f.method, mut v)
+    }
+}

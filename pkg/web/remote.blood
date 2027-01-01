@@ -3,7 +3,7 @@
 /// failed refreshes (`Failed { prev: .Some(v), .. }`). Pure, `std.Storable`, and `Wire`.
 namespace web
 
-@derive(Eq, Show, Wire)
+@derive(Copy, Eq, Show, Wire)
 pub enum Remote<T, E = NetError> {
     Initial { waiting: bool = false }
     Ready { value: T, waiting: bool = false }

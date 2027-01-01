@@ -1,0 +1,127 @@
+/// Sync: what a person sees is what the server confirmed, plus the changes that still wait.
+namespace docs.site
+
+priv const OVER_REWIND: i64 = 900
+priv const ADDS: i64 = 1_700
+priv const TICKS: i64 = 3_100
+priv const ANSWER: web.docs.diagram.Send = web.docs.diagram.Send { at: 4_700, flight: 460 }
+
+/// The three boxes, the signs between them and the way the server's answer comes in. On a phone
+/// the signs stand in front of the headings.
+pub struct Sum { sure: web.docs.diagram.Box, queue: web.docs.diagram.Box, view: web.docs.diagram.Box, plus: web.docs.diagram.Spot, equals: web.docs.diagram.Spot, indent: i64, way: Vec<web.docs.diagram.Spot> }
+
+priv fn sync_overlay(mut v: web.View<()>) -> web.docs.diagram.Film {
+    let f = web.docs.diagram.Film.new("sync-overlay", 9_600)
+    web.docs.diagram.stage(mut f, 206, 372, mut v) { wide, f, v =>
+        let s = if wide { sum_wide() } else { sum_narrow() }
+        web.docs.diagram.say("head", s.sure.x, s.sure.y - 11, "Confirmed", mut v)
+        web.docs.diagram.say("head", s.queue.x + s.indent, s.queue.y - 11, "Waiting", mut v)
+        web.docs.diagram.say("head", s.view.x + s.indent, s.view.y - 11, "What you see", mut v)
+        web.docs.diagram.mid("sign", s.plus.x, s.plus.y, "+", mut v)
+        web.docs.diagram.mid("sign", s.equals.x, s.equals.y, "=", mut v)
+        if wide { web.docs.diagram.say("dim", s.way[0].x + 10, 190, "your server's answer", mut v) }
+        else { web.docs.diagram.end("small quiet", 324, s.way[0].y - 9, "your server", mut v) }
+        web.docs.diagram.wire(s.way, mut v)
+        overlay_parts(mut f, s, mut v)
+    }
+    f
+}
+
+priv fn sum_wide() -> Sum {
+    Sum {
+        sure: web.docs.diagram.Box { x: 0, y: 22, w: 182, h: 126 },
+        queue: web.docs.diagram.Box { x: 222, y: 22, w: 236, h: 126 },
+        view: web.docs.diagram.Box { x: 498, y: 22, w: 196, h: 126 },
+        plus: web.docs.diagram.Spot { x: 202, y: 91 },
+        equals: web.docs.diagram.Spot { x: 478, y: 91 },
+        indent: 0,
+        way: [web.docs.diagram.Spot { x: 340, y: 204 }, web.docs.diagram.Spot { x: 340, y: 148 }],
+    }
+}
+
+priv fn sum_narrow() -> Sum {
+    Sum {
+        sure: web.docs.diagram.Box { x: 0, y: 22, w: 232, h: 62 },
+        queue: web.docs.diagram.Box { x: 0, y: 126, w: 232, h: 92 },
+        view: web.docs.diagram.Box { x: 0, y: 260, w: 232, h: 112 },
+        plus: web.docs.diagram.Spot { x: 5, y: 116 },
+        equals: web.docs.diagram.Spot { x: 5, y: 250 },
+        indent: 19,
+        way: [web.docs.diagram.Spot { x: 324, y: 158 }, web.docs.diagram.Spot { x: 232, y: 158 }],
+    }
+}
+
+priv fn overlay_parts(mut f: web.docs.diagram.Film, s: Sum, mut v: web.View<()>) {
+    let no = ANSWER.lands()
+    let (sure, queue, view) = (s.sure, s.queue, s.view)
+    web.docs.diagram.card(mut f, "card", sure, web.docs.diagram.CARD, mut v)
+    task_row(web.docs.diagram.Spot { x: sure.x + 14, y: sure.y + 28 }, "Bread", false, mut v)
+    task_row(web.docs.diagram.Spot { x: sure.x + 14, y: sure.y + 51 }, "Eggs", false, mut v)
+
+    // The first change is refused, and the second one stays.
+    let (first, second) = (queue.y + 28, queue.y + if queue.h > 100 { 74 } else { 68 })
+    web.docs.diagram.card(mut f, "card", queue, web.docs.diagram.CARD, mut v)
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.returns(OVER_REWIND, ADDS)], mut v)
+        web.docs.diagram.say("small", queue.x + 14, first, "Add Milk", mut v)
+        web.docs.diagram.reads(mut f, "end", "small quiet", web.docs.diagram.Spot { x: queue.right() - 14, y: first }, "", [
+            (ADDS, "waiting"), (no, ""),
+        ], mut v)
+    }
+    v.tag("g") { v =>
+        f.play([refusal(no)], mut v)
+        // Only the line shows. It's part of the text, so it's as long as the words in any font.
+        v.cls("text", "small struck") { v =>
+            web.docs.diagram.at("x", queue.x + 14, mut v)
+            web.docs.diagram.at("y", first, mut v)
+            v.tag("tspan") { v => v.text("Add Milk") }
+        }
+        web.docs.diagram.end("small bad", queue.right() - 14, first, "refused", mut v)
+        web.docs.diagram.say("small bad", queue.x + 14, first + 17, "The list is full.", mut v)
+    }
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.returns(OVER_REWIND, TICKS)], mut v)
+        web.docs.diagram.say("small", queue.x + 14, second, "Tick Bread", mut v)
+        web.docs.diagram.end("small quiet", queue.right() - 14, second, "waiting", mut v)
+    }
+
+    web.docs.diagram.card(mut f, "window", view, web.docs.diagram.CARD, mut v)
+    let bread = web.docs.diagram.Spot { x: view.x + 14, y: view.y + 28 }
+    task_row(bread, "Bread", false, mut v)
+    v.tag("g") { v =>
+        f.play([web.docs.diagram.returns(OVER_REWIND, TICKS)], mut v)
+        task_row(bread, "", true, mut v)
+    }
+    task_row(web.docs.diagram.Spot { x: bread.x, y: bread.y + 23 }, "Eggs", false, mut v)
+    v.tag("g") { v =>
+        v.attr("opacity", "0")
+        f.play([web.docs.diagram.track("opacity", "0", [web.docs.diagram.go(ADDS, 160, "1", .Enter), web.docs.diagram.go(no, 260, "0", .Exit)])], mut v)
+        task_row(web.docs.diagram.Spot { x: bread.x, y: bread.y + 46 }, "Milk", false, mut v)
+    }
+    v.tag("g") { v =>
+        f.play([refusal(no)], mut v)
+        web.docs.diagram.say("small bad", bread.x, view.bottom() - 14, "Milk: the list is full.", mut v)
+    }
+
+    let milk = web.docs.diagram.Spot { x: bread.x + 6, y: bread.y + 42 }
+    web.docs.diagram.lit(mut f, queue, web.docs.diagram.CARD, web.docs.diagram.Spot { x: queue.x + 20, y: first }, [ADDS], mut v)
+    web.docs.diagram.lit(mut f, view, web.docs.diagram.CARD, milk, [ADDS], mut v)
+    web.docs.diagram.lit(mut f, queue, web.docs.diagram.CARD, web.docs.diagram.Spot { x: queue.x + 20, y: second }, [TICKS], mut v)
+    web.docs.diagram.lit(mut f, view, web.docs.diagram.CARD, web.docs.diagram.Spot { x: bread.x + 6, y: bread.y - 4 }, [TICKS], mut v)
+    web.docs.diagram.lit(mut f, view, web.docs.diagram.CARD, milk, [no], mut v, .No)
+    web.docs.diagram.signal(mut f, [ANSWER], s.way, mut v, .No)
+
+    let box = web.docs.diagram.Spot { x: bread.x + 9, y: bread.y }
+    web.docs.diagram.pointer(mut f, box, [
+        web.docs.diagram.Hop { at: OVER_REWIND, over: 540, to: web.docs.diagram.Spot { x: view.x + 108, y: view.y + 62 } },
+        web.docs.diagram.Hop { at: TICKS - 640, over: 540, to: box },
+    ], [TICKS], mut v)
+}
+
+/// What the server's refusal leaves behind.
+priv fn refusal(no: i64) -> web.docs.diagram.Track { web.docs.diagram.returns(OVER_REWIND, no) }
+
+priv fn task_row(at: web.docs.diagram.Spot, name: str, done: bool, mut v: web.View<()>) {
+    web.docs.diagram.task_box(web.docs.diagram.Spot { x: at.x, y: at.y - 9 }, done, mut v)
+    if !name.is_empty() { web.docs.diagram.say("small", at.x + 19, at.y, name, mut v) }
+}

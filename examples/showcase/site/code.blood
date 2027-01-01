@@ -1,0 +1,51 @@
+/// Code on the page: regions cut from checked source files, colored when the site is built.
+namespace showcase.site
+
+/// The lines of `src` from the first one starting with `from` up to the next one starting with
+/// `to`. An empty `from` starts below the `namespace` line; an empty `to` runs to the end.
+pub fn cut(src: str, from: str, to: str) -> str {
+    let lines = src.split("\n")
+    let picked: Vec<str> = []
+    let open = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if open && !to.is_empty() && line.starts_with(to) { break }
+        if !open {
+            if from.is_empty() { open = line.starts_with("namespace "); continue }
+            open = line.starts_with(from)
+        }
+        if open { picked.push(line.clone()) }
+    }
+    std.text.join(picked, "\n").trim()
+}
+
+/// A code window: its title, a copy button, and numbered lines.
+pub fn code_block(title: str, lang: Lang, src: str, mut v: web.View<()>) {
+    let numbers = ""
+    for i in 0..src.split("\n").len() { numbers.push("${i + 1u64}\n") }
+    v.cls("figure", "code") { v =>
+        v.cls("figcaption", "code__head") { v =>
+            v.tag("span") { v => v.text(title) }
+            v.tap_button(.Copy { text: src.clone() }, class: "code__copy") { v => v.text("Copy") }
+        }
+        v.cls("div", "code__body") { v =>
+            v.pre(class: "code__nums", decorative: true) { v => v.text(numbers) }
+            v.cls("pre", "code__text") { v => v.tag("code") { v => v.html(highlight(lang, src)) } }
+        }
+    }
+}
+
+/// One line to copy: a command or a prompt.
+pub fn command(lang: Option<Lang>, line: str, mut v: web.View<()>) {
+    v.cls("div", "command") { v =>
+        v.tag("code") { v => if lang is .Some(l) { v.html(highlight(l, line)) } else { v.text(line) } }
+        v.tap_button(.Copy { text: line.clone() }, class: "code__copy") { v => v.text("Copy") }
+    }
+}
+
+test "a cut starts at one marker and stops before the next" {
+    let src = "/// Doc\nnamespace a\n\nfn b() {}\n// end\nfn c() {}"
+    assert cut(src, "", "// end") == "fn b() {}"
+    assert cut(src, "fn c", "") == "fn c() {}"
+    assert cut(src, "missing", "").is_empty()
+}

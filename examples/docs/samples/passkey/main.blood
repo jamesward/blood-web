@@ -1,0 +1,19 @@
+/// The server from `samples/server/passkey.blood`. Passkeys need AWS-LC, so it has its own package.
+namespace samples.passkey
+
+// docs:start main
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Open("app.db", .{}),
+        web.auth.sql.Store,
+        web.auth.sql.PasskeyStore, //!hl
+        crypto.awslc.Sys, //!hl
+        crypto.awslc.Live, //!hl
+        samples.server.passkey.PasskeyApi,
+    } {
+        samples.server.auth.create_tables()?
+        http.serve(8080)?
+    }
+}
+// docs:end main

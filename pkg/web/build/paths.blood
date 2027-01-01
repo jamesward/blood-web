@@ -26,6 +26,7 @@ pub fn content_hash(bytes: [u8]) -> str {
 
 /// Default Cloudflare Pages `_headers` rules for static sites built by `web.build`.
 pub fn cloudflare_headers() -> str {
+    // Emit only `/*.wasm`: Cloudflare's `*` crosses `/` and comma-joins duplicate Content-Type rules (breaking compileStreaming); single-segment hosts can add `/assets/*.wasm` via `Site.header`.
     "/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n  X-Frame-Options: DENY\n\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n\n/*.wasm\n  Content-Type: application/wasm\n"
 }
 

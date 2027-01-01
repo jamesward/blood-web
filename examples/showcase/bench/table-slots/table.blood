@@ -1,0 +1,142 @@
+/// Each row is a clone of one template. Changing a name or a class writes to a node whose number
+/// the list already knows; only a reorder compares keys.
+namespace bench_table_slots
+
+priv const SHELL_HTML: str = "<div class=\"bench\"><div class=\"bench__bar\"><button type=\"button\" data-op=\"create\">Create</button><button type=\"button\" data-op=\"update\">Update</button><button type=\"button\" data-op=\"mark\">Mark</button><button type=\"button\" data-op=\"swap\">Swap</button><button type=\"button\" data-op=\"clear\">Clear</button></div><table class=\"orders\"><tbody></tbody></table></div>"
+priv const ROW_HTML: str = "<tr><td> </td><td> </td><td> </td><td> </td><td> </td></tr>"
+priv const BODY: u32 = 6u32
+priv const CUSTOMER: u32 = 2u32
+
+/// Per-row DOM state that `Update` and `Mark` can change after a row is spawned.
+@derive(Copy)
+priv struct Row {
+    open: bool
+    edited: bool
+}
+
+pub struct State {
+    pub rows: Vec<bench_table.Order>
+    priv list: web.slots.List<Row>
+}
+
+pub fn init(_props: [u8]) -> State { State { rows: [], list: web.slots.List.new<Row>(0u32) } }
+
+@inline(never)
+priv fn add_row(
+    o: bench_table.Order, parent: u32, t: web.slots.Template, mut a: web.slots.Arena<bench_table.Msg>,
+) -> (web.slots.Instance, Row) {
+    let slots: [web.slots.TextSlot; 5] = [
+        web.slots.TextSlot.from_offset(1u32), web.slots.TextSlot.from_offset(2u32), web.slots.TextSlot.from_offset(3u32),
+        web.slots.TextSlot.from_offset(4u32), web.slots.TextSlot.from_offset(5u32),
+    ]
+    let vals: [str; 5] = ["${o.id}", o.customer.clone(), o.show.clone(), "${o.seat}", "${o.cents}"]
+    let binds: [web.slots.Binding; 0] = []
+    let row = t.spawn(parent, slots, vals, binds, mut a)
+    if !o.paid { a.ops.set_attr(row.root(), "class", "is-open") }
+    (row, Row { open: !o.paid, edited: false })
+}
+
+priv fn sync_rows(mut s: State, mut a: web.slots.Arena<bench_table.Msg>) {
+    let paths: Vec<Vec<u32>> = [[0u32, 0u32], [1u32, 0u32], [2u32, 0u32], [3u32, 0u32], [4u32, 0u32]]
+    let tpl = web.slots.Template.trusted_static(2u32, ROW_HTML, move paths)
+    s.list.sync_spawn<Row, bench_table.Order, bench_table.Msg>(
+        s.rows.view_of(), tpl, { o => o.id }, add_row, { _o, _row, _item, _a => }, { move _item, _a => }, mut a,
+    )
+}
+
+/// Resets customer names and open classes on rows reused across a second `Create`.
+priv fn reset_rows(mut s: State, mut a: web.slots.Arena<bench_table.Msg>) {
+    for i in 0..s.rows.len() {
+        let id = s.list.entries[i].base_node_id
+        if s.list.entries[i].item.edited {
+            s.list.entries[i].item.edited = false
+            a.ops.set_text(id + CUSTOMER, s.rows[i].customer)
+        }
+        let open = !s.rows[i].paid
+        if s.list.entries[i].item.open != open {
+            s.list.entries[i].item.open = open
+            if open { a.ops.set_attr(id, "class", "is-open") } else { a.ops.del_attr(id, "class") }
+        }
+    }
+}
+
+pub fn mount(mut s: State, mut a: web.slots.Arena<bench_table.Msg>) {
+    let paths: Vec<Vec<u32>> = [
+        [0u32, 0u32], [0u32, 1u32], [0u32, 2u32], [0u32, 3u32], [0u32, 4u32], [1u32, 0u32],
+    ]
+    let tpl = web.slots.Template.trusted_static(1u32, SHELL_HTML, move paths, false)
+    let binds: Vec<web.slots.Binding> = []
+    for i in 0..bench_table.OPS.len() {
+        binds.push(a.binding(web.slots.ElementSlot.from_offset(i.to_u32() + 1u32), web.EV_CLICK, bench_table.OPS[i].2))
+    }
+    let texts: [web.slots.TextSlot; 0] = []
+    let vals: [str; 0] = []
+    let shell = tpl.spawn(web.ROOT_ID, texts, vals, binds, mut a)
+    s.list = web.slots.List.new<Row>(shell.root() + BODY)
+    sync_rows(mut s, mut a)
+}
+
+pub fn on_event(
+    mut s: State, move msg: bench_table.Msg, _ev: u8, _payload: [u8], mut a: web.slots.Arena<bench_table.Msg>,
+) {
+    match msg {
+        .Create => {
+            let had_rows = !s.list.entries.is_empty()
+            bench_table.change(mut s.rows, msg)
+            sync_rows(mut s, mut a)
+            if had_rows { reset_rows(mut s, mut a) }
+        },
+        .Swap | .Clear => { bench_table.change(mut s.rows, msg); sync_rows(mut s, mut a) },
+        .Update => {
+            bench_table.change(mut s.rows, msg)
+            let i: u64 = 0u64
+            while i < s.rows.len() {
+                s.list.entries[i].item.edited = true
+                a.ops.set_text(s.list.entries[i].base_node_id + CUSTOMER, s.rows[i].customer)
+                i += 10u64
+            }
+        },
+        .Mark => {
+            bench_table.change(mut s.rows, msg)
+            for i in 0..s.rows.len() {
+                let open = !s.rows[i].paid
+                if s.list.entries[i].item.open == open { continue }
+                s.list.entries[i].item.open = open
+                let id = s.list.entries[i].base_node_id
+                if open { a.ops.set_attr(id, "class", "is-open") } else { a.ops.del_attr(id, "class") }
+            }
+        },
+    }
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.slots.dispatch<State, bench_table.Msg>(init, mount, on_event, op, h, arg, input, mut out)
+}
+
+priv fn step(mut s: State, mut a: web.slots.Arena<bench_table.Msg>, msg: bench_table.Msg) -> u32 {
+    let none: [u8; 0] = []
+    a.begin()
+    on_event(mut s, msg, 0u8, none, mut a)
+    a.ops.count
+}
+
+test "Create resets reused rows after Update and Mark" {
+    let a = web.slots.Arena.new<bench_table.Msg>()
+    let none: [u8; 0] = []
+    let s = init(none)
+    mount(mut s, mut a)
+    let _ = step(mut s, mut a, .Create)
+    assert step(mut s, mut a, .Create) == 0u32
+
+    assert step(mut s, mut a, .Update) == 100u32
+    assert s.list.entries[0u64].item.edited && s.rows[0u64].customer.ends_with(" !")
+    assert step(mut s, mut a, .Create) == 100u32
+    assert !s.list.entries[0u64].item.edited && !s.rows[0u64].customer.ends_with(" !")
+
+    let was_open = s.list.entries[500u64].item.open
+    assert step(mut s, mut a, .Mark) == 1u32
+    assert s.list.entries[500u64].item.open != was_open
+    assert step(mut s, mut a, .Create) == 1u32
+    assert s.list.entries[500u64].item.open == was_open
+}

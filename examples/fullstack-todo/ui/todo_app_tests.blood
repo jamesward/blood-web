@@ -9,7 +9,7 @@ priv fn mount_app(props: todo.InitialProps = todo.InitialProps {}, seed: (u64, u
 
 priv fn drain_initial_pull(mut t: web.TestApp<State, Msg>, seq: u64 = 0u64, through: u64 = 0u64) {
     if t.state().room.pull_request() is .Some(pid) {
-        let resp: sync.PullResponse<todo.TodoState, todo.TodoEvent> = .{
+        let resp: sync.PullResponse<todo.State, todo.Event> = .{
             seq,
             through,
             body: .Changes { from_seq: seq, events: [] },
@@ -56,7 +56,7 @@ test "create then immediate set_done preserves order and stable 128-bit key" {
     let req1 = find_req(t, push1) ?? fail NotFound {}
     assert req1.timeout_ms > 0u32
     let .Json(raw1) = req1.body else { fail NotFound {} }
-    let body1 = std.json.decode<sync.PushRequest<todo.TodoOp>>(raw1)?
+    let body1 = std.json.decode<sync.PushRequest<todo.Op>>(raw1)?
     assert body1.ops.len() == 1u64
     assert body1.ops[0u64].id == 1u64
     assert body1.ops[0u64].op is .Create { .. }
@@ -67,7 +67,7 @@ test "create then immediate set_done preserves order and stable 128-bit key" {
     assert push2 != push1
     let req2 = find_req(t, push2) ?? fail NotFound {}
     let .Json(raw2) = req2.body else { fail NotFound {} }
-    let body2 = std.json.decode<sync.PushRequest<todo.TodoOp>>(raw2)?
+    let body2 = std.json.decode<sync.PushRequest<todo.Op>>(raw2)?
     assert body2.ops.len() == 1u64
     assert body2.ops[0u64].id == 2u64
     assert body2.ops[0u64].op == .SetDone { id, done: true }
@@ -92,7 +92,7 @@ test "push 200 before pull produces zero flicker" {
     // Now pull arrives with seq=1, through=1, and server-stamped created_at.
     let pull_id = t.state().room.pull_request() ?? fail NotFound {}
     let saved = todo.Todo { id, title: "No flicker", done: false, created_at: 999i64 }
-    let pr: sync.PullResponse<todo.TodoState, todo.TodoEvent> = .{
+    let pr: sync.PullResponse<todo.State, todo.Event> = .{
         seq: 1u64,
         through: 1u64,
         body: .Changes { from_seq: 0u64, events: [.{ seq: 1u64, event: .Created(saved) }] },
@@ -115,7 +115,7 @@ test "pull before push reject reports error once and restores draft" {
     let push_id = t.state().room.push_request() ?? fail NotFound {}
 
     // Server processed & rejected op 1, and pull returns through=1 BEFORE push 200.
-    let pr: sync.PullResponse<todo.TodoState, todo.TodoEvent> = .{
+    let pr: sync.PullResponse<todo.State, todo.Event> = .{
         seq: 0u64,
         through: 1u64,
         body: .Changes { from_seq: 0u64, events: [] },
@@ -205,12 +205,12 @@ test "tail truncation snapshot with through keeps unconfirmed op" {
     t.reply_json(p1, 200u16, sync.PushResponse { through: 1u64, rejected: [] })
     let pull_id = t.state().room.pull_request() ?? fail NotFound {}
 
-    let remote_id = todo.TodoId.new(9u64, 9u64)
-    let snap_state = todo.TodoState.from_vec([
+    let remote_id = todo.Id.new(9u64, 9u64)
+    let snap_state = todo.State.from_vec([
         .{ id: id1, title: "Confirmed", done: false, created_at: 10i64 },
         .{ id: remote_id, title: "From peer", done: true, created_at: 20i64 },
     ])
-    let pr: sync.PullResponse<todo.TodoState, todo.TodoEvent> = .{
+    let pr: sync.PullResponse<todo.State, todo.Event> = .{
         seq: 50u64,
         through: 1u64,
         body: .Snapshot { state: snap_state },
@@ -235,7 +235,7 @@ test "dead SSE triggers fallback poll and Query + Room coexist" {
     let meta_req = t.state().meta.active_request() ?? fail NotFound {}
     t.reply_json(meta_req, 200u16, todo.ServerMeta {
         greeting: "Live SQLite",
-        build_tag: "blood 0.0.28",
+        build_tag: "blood 0.0.30",
         contract_hash: "abc",
         total: 0i64,
     })
@@ -289,7 +289,7 @@ test "HMR reset assigns fresh ClientId from Env.seed and rejects duplicate seed"
     let s = init(.{})
     let c = web.Cmds.new<Msg>()
     on_mount(mut s, web.Env { seed: (0xaaaau64, 0xbbbbu64) }, mut c)
-    let same = try { s.room.reset(web.Env { seed: (0xaaaau64, 0xbbbbu64) }, todo.TodoState.from_vec([]), mut c)? }
+    let same = try { s.room.reset(web.Env { seed: (0xaaaau64, 0xbbbbu64) }, todo.State.from_vec([]), mut c)? }
     assert same is .Err(_)
 
     // TestApp.reset with a fresh seed mints a new ClientId and monotonic RequestId.

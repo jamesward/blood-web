@@ -1,0 +1,69 @@
+/// Examples for the Tap page.
+namespace samples.tap
+
+// docs:start copy
+pub fn copy_link(url: str, mut v: web.View<()>) {
+    v.tap_button(.Copy { text: url.clone() }) { v => v.text("Copy link") }
+}
+// docs:end copy
+
+// docs:start tabs
+pub fn install(mut v: web.View<()>) {
+    v.div(role: "tablist", label: "Operating system") { v =>
+        tab("mac", "macOS", true, mut v)
+        tab("linux", "Linux", false, mut v)
+    }
+    panel("mac", true, "brew install lld", mut v)
+    panel("linux", false, "sudo apt install lld", mut v)
+}
+
+priv fn tab(id: str, name: str, open: bool, mut v: web.View<()>) {
+    let tap: web.Tap = .Tab {
+        group: "os",
+        panel: id.clone(),
+        selected: open,
+        query: "os",
+    }
+    v.tap_button(move tap) { v => v.text(name) }
+}
+
+priv fn panel(id: str, open: bool, command: str, mut v: web.View<()>) {
+    v.div(role: "tabpanel", hidden: !open) { v =>
+        v.attr("data-bw-panel-group", "os") //!hl
+        v.attr("data-bw-panel-id", id) //!hl
+        v.code { v => v.text(command) }
+    }
+}
+// docs:end tabs
+
+// docs:start toggle
+pub fn menu(mut v: web.View<()>) {
+    v.tap_button(.Toggle { target: "menu" }) { v => v.text("Menu") }
+    v.nav(id: "menu", hidden: true) { v =>
+        v.link("/docs/") { v => v.text("Docs") }
+    }
+}
+// docs:end toggle
+
+// docs:start theme
+pub fn theme_buttons(mut v: web.View<()>) {
+    for theme in ["light", "dark"] {
+        let tap: web.Tap = .DocAttr {
+            name: "data-theme",
+            value: theme.clone(),
+            remember: true,
+        }
+        v.tap_button(move tap) { v => v.text(theme) }
+    }
+}
+// docs:end theme
+
+test "the menu button starts closed" {
+    let html = web.render_html { v => menu(mut v) }
+    assert html.contains("aria-expanded=\"false\"")
+}
+
+test "tap buttons are plain HTML" {
+    let html = web.render_html { v => copy_link("https://example.com", mut v) }
+    assert html == "<button type=\"button\" data-bw-tap=\"copy\" data-bw-copy=\"https://example.com\" data-bw-done=\"Copied\">Copy link</button>"
+}

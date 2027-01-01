@@ -1,0 +1,47 @@
+// The package file for an app outside this repository. It can't be a workspace member, so nothing
+// compiles it here. After a change, copy it next to the files of tutorial step 3 and build that.
+// docs:start file
+Package {
+    name: "app"
+    toolchain: "0.0.30"
+    entry: "app.main"
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep {
+            name: "web"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git"
+                branch: "dev"
+                path: "pkg/web"
+            }
+        }
+        Dep {
+            name: "web.runtime"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git"
+                branch: "dev"
+                path: "pkg/web/runtime"
+            }
+        }
+        Dep {
+            name: "web.http"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git"
+                branch: "dev"
+                path: "pkg/web/http"
+            }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
+// docs:end file

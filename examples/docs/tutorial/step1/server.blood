@@ -1,0 +1,32 @@
+// docs:start file
+namespace tasks1
+
+priv const HOME: u32 = 1
+
+pub layer Site: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", HOME)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        home()
+    }
+}
+
+priv fn home() -> http.Response {
+    web.http.page(web.Head { title: "Tasks" }, .Static) { v =>
+        v.main { v =>
+            v.h1 { v => v.text("Tasks") }
+            v.p { v => v.text("Nothing to do yet.") }
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Site } {
+        std.sys.Stdio.eprintln("http://localhost:8080")
+        http.serve(8080)?
+    }
+}
+// docs:end file

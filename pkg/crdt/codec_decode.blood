@@ -1,0 +1,688 @@
+/// `BCRD` v1 binary delta and snapshot decoder with atomic merge and rollback.
+namespace crdt
+
+@derive(Copy, Eq)
+priv struct DecCg {
+    delta_lv: u32
+    agent: u32
+    seq: u32
+    len: u32
+    p_start: u32
+    p_len: u32
+    tag: u8 // 0 = default, 1 = root, 2 = explicit
+}
+
+@derive(Copy, Eq)
+priv struct SpanMap {
+    d_start: u32
+    l_start: u32
+    len: u32
+}
+
+priv fn push_span_map(mut m: Vec<SpanMap>, d_start: u32, l_start: u32, len: u32) {
+    let n: u64 = m.len()
+    if n > 0 {
+        let prev: SpanMap = m[n - 1]
+        if prev.d_start + prev.len == d_start && prev.l_start + prev.len == l_start {
+            m.set(n - 1, SpanMap { d_start: prev.d_start, l_start: prev.l_start, len: prev.len + len }) ?? ()
+            return
+        }
+    }
+    m.push(SpanMap { d_start, l_start, len })
+}
+
+priv fn map_delta_lv(m: [SpanMap], dlv: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = m.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let sm: SpanMap = m[mid]
+        if dlv < sm.d_start {
+            hi = mid
+        } else if dlv >= sm.d_start + sm.len {
+            lo = mid + 1
+        } else {
+            return sm.l_start + (dlv - sm.d_start)
+        }
+    }
+    NONE_U32
+}
+
+/// Finds the `DecCg` index whose span ends at `dlv` (i.e. `delta_lv + len - 1 == dlv`).
+priv fn find_dec_cg_ending_at(cgs: [DecCg], dlv: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = cgs.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let c: DecCg = cgs[mid]
+        let end: u32 = c.delta_lv + c.len - 1
+        if end < dlv {
+            lo = mid + 1
+        } else if end > dlv {
+            hi = mid
+        } else {
+            return .Some(mid)
+        }
+    }
+    .None
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() { return false }
+    for i: u64 in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn dec_ins_byte_range(ins_slice: [u8], base_b: u64, blen_tot: u64, op_len: u32, off: u32, take: u32) -> (u64, u64) {
+    if blen_tot == op_len.to_u64() {
+        let b0: u64 = base_b + off.to_u64()
+        return (b0, b0 + take.to_u64())
+    }
+    let sub: [u8] = ins_slice[base_b..(base_b + blen_tot)]
+    let rel0: u64 = utf8_char_to_byte(sub, off.to_u64())
+    let rel1: u64 = utf8_advance_chars(sub, rel0, take.to_u64())
+    (base_b + rel0, base_b + rel1)
+}
+
+priv fn resolve_dec_cg_parents(
+    ol: OpLog,
+    c: DecCg,
+    cur_d: u32,
+    dec_parents: [u32],
+    ext_local: [u32],
+    dmap: [SpanMap],
+    mut raw_p: Vec<u32>,
+    mut norm_p: Vec<u32>,
+) -> Result<(), Error> {
+    if cur_d == c.delta_lv {
+        raw_p.clear()
+        if c.tag == 0 {
+            if c.delta_lv > 0 {
+                raw_p.push(map_delta_lv(dmap, c.delta_lv - 1))
+            }
+        } else if c.tag == 2 {
+            let ps: u64 = c.p_start.to_u64()
+            for j: u64 in 0..c.p_len.to_u64() {
+                let enc_p: u32 = dec_parents[ps + j]
+                let lp: u32 = if (enc_p & 1) == 0 {
+                    ext_local[(enc_p >> 1).to_u64()]
+                } else {
+                    map_delta_lv(dmap, c.delta_lv - 1 - (enc_p >> 1))
+                }
+                raw_p.push(lp)
+            }
+        }
+        normalize_parents(raw_p.view_of(), ol.cg.next_lv, mut norm_p)?
+        if norm_p.len() > 1 {
+            minimize_frontier(ol.cg, mut norm_p)
+        }
+        return .Ok(())
+    }
+    let prev_lv: u32 = map_delta_lv(dmap, cur_d - 1)
+    if prev_lv >= ol.cg.next_lv {
+        return .Err(.InvalidParent)
+    }
+    norm_p.clear()
+    norm_p.push(prev_lv)
+    .Ok(())
+}
+
+/// Decodes a `BCRD` v1 delta/snapshot and atomically merges it into `(ol, content, frontier)`.
+pub fn decode_and_merge_bytes(mut ol: OpLog, mut content: TextRope, mut frontier: Vec<u32>, bytes: [u8]) -> Result<(), Error> {
+    let sink: PatchSink = patch_sink_none()
+    decode_and_merge_bytes_sink(mut ol, mut content, mut frontier, bytes, mut sink)
+}
+
+/// Decodes a `BCRD` v1 delta/snapshot and atomically merges it, recording patches into `sink`.
+pub fn decode_and_merge_bytes_sink(mut ol: OpLog, mut content: TextRope, mut frontier: Vec<u32>, bytes: [u8], mut sink: PatchSink) -> Result<(), Error> {
+    let n: u64 = bytes.len()
+    if n < 10 { return .Err(.UnexpectedEof) }
+    if bytes[0] != CODEC_MAGIC_0 || bytes[1] != CODEC_MAGIC_1 || bytes[2] != CODEC_MAGIC_2 || bytes[3] != CODEC_MAGIC_3 {
+        return .Err(.InvalidMagic)
+    }
+    if bytes[4] != CODEC_VERSION || bytes[5] != 0 {
+        return .Err(.UnsupportedVersion)
+    }
+    let payload_end: u64 = n - 4
+    let expected_crc: u32 = std.bytes.load_u32_le(bytes, payload_end)
+    let actual_crc: u32 = std.hash.crc32(bytes[0..payload_end])
+    if actual_crc != expected_crc {
+        return .Err(.InvalidChecksum)
+    }
+    let rd: Reader = Reader { off: 6, end: payload_end }
+    let num_agents: u64 = read_u32_leb(bytes, mut rd)?.to_u64()
+    if num_agents > rd.end - rd.off { return .Err(.UnexpectedEof) }
+    let delta_agents: Vec<str> = Vec.with_capacity<str>(num_agents)
+    let seen_agents: Map<str, u32> = Map.new<str, u32>()
+    for i: u64 in 0..num_agents {
+        let slen: u64 = read_u32_leb(bytes, mut rd)?.to_u64()
+        if slen > rd.end - rd.off { return .Err(.UnexpectedEof) }
+        let slice: [u8] = bytes[rd.off..(rd.off + slen)]
+        let name: str = std.text.from_utf8_slice(slice) catch { std.Malformed { .. } => return .Err(.InvalidUtf8) }
+        rd.off = rd.off + slen
+        if seen_agents.contains(name) { return .Err(.DuplicateAgent) }
+        seen_agents.insert(name.clone(), i.to_u32())
+        delta_agents.push(move name)
+    }
+    let num_ext: u64 = read_u32_leb(bytes, mut rd)?.to_u64()
+    if num_ext > rd.end - rd.off { return .Err(.UnexpectedEof) }
+    let ext_parents: Vec<RawVersion> = Vec.with_capacity<RawVersion>(num_ext)
+    for _: u64 in 0..num_ext {
+        let a: u32 = read_u32_leb(bytes, mut rd)?
+        let s: u32 = read_u32_leb(bytes, mut rd)?
+        if a.to_u64() >= num_agents { return .Err(.InvalidAgent) }
+        if s > MAX_LV { return .Err(.Overflow) }
+        ext_parents.push(RawVersion { agent: a, seq: s })
+    }
+    let num_cg: u64 = read_u32_leb(bytes, mut rd)?.to_u64()
+    if num_cg > rd.end - rd.off { return .Err(.UnexpectedEof) }
+    let dec_cgs: Vec<DecCg> = Vec.with_capacity<DecCg>(num_cg)
+    let dec_parents: Vec<u32> = Vec.new<u32>()
+    let last_seq: Vec<u64> = Vec.filled<u64>(num_agents, 0)
+    let total_delta_lvs: u32 = 0
+    for _: u64 in 0..num_cg {
+        let a: u32 = read_u32_leb(bytes, mut rd)?
+        if a.to_u64() >= num_agents { return .Err(.InvalidAgent) }
+        let ds_u: u64 = read_u64_leb(bytes, mut rd)?
+        let seq: u32 = add_signed_u32_bounded(last_seq[a.to_u64()], zigzag_dec(ds_u), MAX_LV.to_u64(), .Overflow)?
+        let slen: u32 = read_u32_leb(bytes, mut rd)?
+        if slen == 0 { return .Err(.InvalidOp) }
+        if MAX_LV - seq < slen || MAX_LV - total_delta_lvs < slen { return .Err(.Overflow) }
+        last_seq.set(a.to_u64(), (seq + slen).to_u64()) ?? ()
+        let ptag: u32 = read_u32_leb(bytes, mut rd)?
+        let ps: u32 = dec_parents.len().to_u32()
+        let pl: u32 = 0
+        let tag: u8 = 0
+        if ptag == 0 {
+            tag = 0
+        } else if ptag == 1 {
+            tag = 1
+        } else {
+            tag = 2
+            let cnt: u64 = (ptag - 1).to_u64()
+            if cnt > rd.end - rd.off { return .Err(.UnexpectedEof) }
+            for _: u64 in 0..cnt {
+                let raw_p: u32 = read_u32_leb(bytes, mut rd)?
+                let val: u32 = raw_p >> 1
+                if (raw_p & 1) == 0 {
+                    if val.to_u64() >= num_ext { return .Err(.InvalidParent) }
+                } else {
+                    if val >= total_delta_lvs { return .Err(.InvalidParent) }
+                }
+                dec_parents.push(raw_p)
+            }
+            pl = cnt.to_u32()
+        }
+        dec_cgs.push(DecCg {
+            delta_lv: total_delta_lvs,
+            agent: a,
+            seq,
+            len: slen,
+            p_start: ps,
+            p_len: pl,
+            tag,
+        })
+        total_delta_lvs = total_delta_lvs + slen
+    }
+    let num_ops: u64 = read_u32_leb(bytes, mut rd)?.to_u64()
+    if num_ops > rd.end - rd.off { return .Err(.UnexpectedEof) }
+    let dec_ops: Vec<EncOp> = Vec.with_capacity<EncOp>(num_ops)
+    let op_lv_starts: Vec<u32> = Vec.with_capacity<u32>(num_ops)
+    let op_byte_offs: Vec<u32> = Vec.with_capacity<u32>(num_ops)
+    let op_byte_lens: Vec<u32> = Vec.with_capacity<u32>(num_ops)
+    let op_sum: u32 = 0
+    let ins_chars_sum: u64 = 0
+    let prev_pos: u64 = 0
+    for _: u64 in 0..num_ops {
+        let hdr: u64 = read_u64_leb(bytes, mut rd)?
+        let kind: u8 = (hdr & 3).to_u8()
+        let olen_u64: u64 = hdr >> 2
+        if kind > 2 || olen_u64 == 0 || olen_u64 > MAX_LV.to_u64() { return .Err(.InvalidOp) }
+        let olen: u32 = olen_u64.to_u32()
+        if total_delta_lvs - op_sum < olen { return .Err(.LengthMismatch) }
+        let dp_u: u64 = read_u64_leb(bytes, mut rd)?
+        let pos: u32 = add_signed_u32_bounded(prev_pos, zigzag_dec(dp_u), MAX_LV.to_u64(), .InvalidPosition)?
+        prev_pos = op_next_pos(kind, pos, olen).to_u64()
+        op_lv_starts.push(op_sum)
+        dec_ops.push(EncOp { kind, pos, len: olen })
+        op_byte_offs.push(0)
+        op_byte_lens.push(0)
+        op_sum = op_sum + olen
+        if kind == OP_INS {
+            ins_chars_sum = ins_chars_sum + olen.to_u64()
+        }
+    }
+    if op_sum != total_delta_lvs { return .Err(.LengthMismatch) }
+    let total_ins_bytes: u64 = read_u32_leb(bytes, mut rd)?.to_u64()
+    if total_ins_bytes > rd.end - rd.off { return .Err(.UnexpectedEof) }
+    let ins_off: u64 = rd.off
+    rd.off = rd.off + total_ins_bytes
+    if rd.off != payload_end { return .Err(.TrailingBytes) }
+    let ins_slice: [u8] = bytes[ins_off..(ins_off + total_ins_bytes)]
+    let ins_is_ascii: bool = std.bytes.is_ascii(ins_slice)
+    if ins_is_ascii {
+        if total_ins_bytes != ins_chars_sum { return .Err(.LengthMismatch) }
+    } else {
+        if !std.bytes.is_valid_utf8(ins_slice) { return .Err(.InvalidUtf8) }
+        let cc: u64 = utf8_char_len(ins_slice).to_u64()
+        if cc != ins_chars_sum { return .Err(.LengthMismatch) }
+    }
+    // Check internal duplicate `(agent, seq)` inside the delta itself.
+    if num_cg > 1 {
+        let per_a_max: Vec<u32> = Vec.filled<u32>(num_agents, 0)
+        let need_sort_check: bool = for i: u64 in 0..num_cg {
+            let c: DecCg = dec_cgs[i]
+            let ai: u64 = c.agent.to_u64()
+            if c.seq < per_a_max[ai] {
+                break true
+            }
+            per_a_max.set(ai, c.seq + c.len) ?? ()
+        } else {
+            false
+        }
+        if need_sort_check {
+            for a: u64 in 0..num_agents {
+                let ranges: Vec<u64> = Vec.new<u64>()
+                for i: u64 in 0..num_cg {
+                    let c: DecCg = dec_cgs[i]
+                    if c.agent.to_u64() == a {
+                        ranges.push((c.seq.to_u64() << 32) | (c.seq + c.len).to_u64())
+                    }
+                }
+                if ranges.len() > 1 {
+                    ranges.sort_unstable()
+                    let prev_end: u64 = ranges[0] & 0xffff_ffff
+                    for j: u64 in 1..ranges.len() {
+                        let s: u64 = ranges[j] >> 32
+                        let e: u64 = ranges[j] & 0xffff_ffff
+                        if s < prev_end { return .Err(.ConflictingOp) }
+                        prev_end = e
+                    }
+                }
+            }
+        }
+    }
+    // Resolve external parents before mutating `ol`.
+    let ext_local: Vec<u32> = Vec.with_capacity<u32>(num_ext)
+    for i: u64 in 0..num_ext {
+        let ep: RawVersion = ext_parents[i]
+        let name: str = delta_agents[ep.agent.to_u64()]
+        let la: u32 = match ol.cg.find_agent(name) {
+            .Some(v) => v
+            .None => return .Err(.MissingParent)
+        }
+        let llv: u32 = match ol.cg.raw_to_lv(la, ep.seq) {
+            .Some(v) => v
+            .None => return .Err(.MissingParent)
+        }
+        ext_local.push(llv)
+    }
+    if total_delta_lvs == 0 {
+        for i: u64 in 0..num_agents {
+            let _ = ol.cg.get_or_create_agent(delta_agents[i])
+        }
+        return .Ok(())
+    }
+    // Fast path: merging a complete snapshot into an empty document.
+    if ol.cg.next_lv == 0 {
+        let cp: OpLogCheckpoint = ol.checkpoint()
+        let local_agents: Vec<u32> = Vec.with_capacity<u32>(num_agents)
+        for i: u64 in 0..num_agents {
+            local_agents.push(ol.cg.get_or_create_agent(delta_agents[i]))
+        }
+        let cgv: [DecCg] = dec_cgs.view_of()
+        let has_child: Vec<bool> = Vec.filled<bool>(num_cg, false)
+        let raw_p: Vec<u32> = Vec.new<u32>()
+        let norm_p: Vec<u32> = Vec.new<u32>()
+        for i: u64 in 0..num_cg {
+            let c: DecCg = cgv[i]
+            raw_p.clear()
+            if c.tag == 0 {
+                if c.delta_lv > 0 {
+                    raw_p.push(c.delta_lv - 1)
+                    has_child.set(i - 1, true) ?? ()
+                }
+            } else if c.tag == 2 {
+                let ps: u64 = c.p_start.to_u64()
+                for j: u64 in 0..c.p_len.to_u64() {
+                    let enc_p: u32 = dec_parents[ps + j]
+                    let p: u32 = if (enc_p & 1) == 0 {
+                        ext_local[(enc_p >> 1).to_u64()]
+                    } else {
+                        c.delta_lv - 1 - (enc_p >> 1)
+                    }
+                    raw_p.push(p)
+                    if find_dec_cg_ending_at(cgv, p) is .Some(ci) {
+                        has_child.set(ci, true) ?? ()
+                    }
+                }
+            }
+            if raw_p.len() <= 1 {
+                norm_p.clear()
+                if raw_p.len() == 1 { norm_p.push(raw_p[0]) }
+            } else {
+                if normalize_parents(raw_p.view_of(), ol.cg.next_lv, mut norm_p) is .Err(e) {
+                    ol.restore(cp)
+                    return .Err(e)
+                }
+                minimize_frontier(ol.cg, mut norm_p)
+            }
+            let la: u32 = local_agents[c.agent.to_u64()]
+            if ol.cg.add_span(la, c.seq, c.len, norm_p.view_of()) is .Err(e) {
+                ol.restore(cp)
+                return .Err(e)
+            }
+        }
+        // Bulk append op runs (splitting any cross-CgEntry run) and ins_content.
+        let base_ins_off: u64 = ol.ins_content.len()
+        if !fits_max_bytes(base_ins_off, total_ins_bytes) {
+            ol.restore(cp)
+            return .Err(.Overflow)
+        }
+        ol.ins_content.reserve_u8(total_ins_bytes)
+        if total_ins_bytes > 0 {
+            ol.ins_content.push_bytes(ins_slice)
+        }
+        let cge: [CgEntry] = ol.cg.entries.view_of()
+        let cg_n: u64 = cge.len()
+        let cg_idx: u64 = 0
+        ol.ops.reserve(num_ops)
+        let b_cur: u64 = 0
+        for i: u64 in 0..num_ops {
+            let eo: EncOp = dec_ops[i]
+            let lv_s: u32 = op_lv_starts[i]
+            let eo_end: u32 = lv_s + eo.len
+            let eo_blen: u64 = if eo.kind == OP_INS {
+                if ins_is_ascii {
+                    eo.len.to_u64()
+                } else {
+                    utf8_advance_chars(ins_slice, b_cur, eo.len.to_u64()) - b_cur
+                }
+            } else {
+                0
+            }
+            while cg_idx < cg_n && cge[cg_idx].span_start + cge[cg_idx].span_len <= lv_s {
+                cg_idx = cg_idx + 1
+            }
+            if cg_idx < cg_n && eo_end <= cge[cg_idx].span_start + cge[cg_idx].span_len {
+                if eo.kind == OP_INS {
+                    ol.ops.push(OpRun {
+                        lv_start: lv_s,
+                        len: eo.len,
+                        pos: eo.pos,
+                        content_off: (base_ins_off + b_cur).to_u32(),
+                        content_bytes: eo_blen.to_u32(),
+                        kind: OP_INS,
+                    })
+                } else {
+                    ol.ops.push(OpRun {
+                        lv_start: lv_s,
+                        len: eo.len,
+                        pos: eo.pos,
+                        content_off: 0,
+                        content_bytes: 0,
+                        kind: eo.kind,
+                    })
+                }
+            } else {
+                let dummy: OpRun = OpRun {
+                    lv_start: lv_s,
+                    len: eo.len,
+                    pos: eo.pos,
+                    content_off: 0,
+                    content_bytes: 0,
+                    kind: eo.kind,
+                }
+                let run_ascii: bool = eo.kind == OP_INS && eo_blen == eo.len.to_u64()
+                let cur_lv: u32 = lv_s
+                let cur_b: u64 = b_cur
+                while cur_lv < eo_end {
+                    while cg_idx < cg_n && cge[cg_idx].span_start + cge[cg_idx].span_len <= cur_lv {
+                        cg_idx = cg_idx + 1
+                    }
+                    let ce_end: u32 = cge[cg_idx].span_start + cge[cg_idx].span_len
+                    let seg_end: u32 = min_u32(eo_end, ce_end)
+                    let off: u32 = cur_lv - lv_s
+                    let take: u32 = seg_end - cur_lv
+                    let sub_p: u32 = op_sub_pos(dummy, off, take)
+                    if eo.kind == OP_INS {
+                        let next_b: u64 = if run_ascii {
+                            cur_b + take.to_u64()
+                        } else {
+                            utf8_advance_chars(ins_slice, cur_b, take.to_u64())
+                        }
+                        ol.ops.push(OpRun {
+                            lv_start: cur_lv,
+                            len: take,
+                            pos: sub_p,
+                            content_off: (base_ins_off + cur_b).to_u32(),
+                            content_bytes: (next_b - cur_b).to_u32(),
+                            kind: OP_INS,
+                        })
+                        cur_b = next_b
+                    } else {
+                        ol.ops.push(OpRun {
+                            lv_start: cur_lv,
+                            len: take,
+                            pos: sub_p,
+                            content_off: 0,
+                            content_bytes: 0,
+                            kind: eo.kind,
+                        })
+                    }
+                    cur_lv = seg_end
+                }
+            }
+            b_cur = b_cur + eo_blen
+        }
+        let tips: Vec<u32> = Vec.new<u32>()
+        for i: u64 in 0..num_cg {
+            if !has_child[i] {
+                let c: DecCg = cgv[i]
+                tips.push(c.delta_lv + c.len - 1)
+            }
+        }
+        if tips.len() > 1 {
+            minimize_frontier(ol.cg, mut tips)
+        }
+        if merge_into_branch_with_sink(mut content, mut frontier, ol, tips.view_of(), mut sink) is .Err(e) {
+            sink.items.clear()
+            sink.needs_resync = false
+            ol.restore(cp)
+            content.clear()
+            frontier.clear()
+            return .Err(e)
+        }
+        return .Ok(())
+    }
+    // General path: precompute per-op byte offsets for slicing, then insert only missing ranges.
+    let b_cur: u64 = 0
+    for i: u64 in 0..num_ops {
+        let eo: EncOp = dec_ops[i]
+        if eo.kind == OP_INS {
+            let blen: u64 = if ins_is_ascii {
+                eo.len.to_u64()
+            } else {
+                utf8_advance_chars(ins_slice, b_cur, eo.len.to_u64()) - b_cur
+            }
+            op_byte_offs.set(i, b_cur.to_u32()) ?? ()
+            op_byte_lens.set(i, blen.to_u32()) ?? ()
+            b_cur = b_cur + blen
+        }
+    }
+    let cp: OpLogCheckpoint = ol.checkpoint()
+    let old_frontier: Vec<u32> = frontier.clone()
+    let local_agents: Vec<u32> = Vec.with_capacity<u32>(num_agents)
+    for i: u64 in 0..num_agents {
+        local_agents.push(ol.cg.get_or_create_agent(delta_agents[i]))
+    }
+    let dmap: Vec<SpanMap> = Vec.with_capacity<SpanMap>(num_cg)
+    let added_tips: Vec<u32> = Vec.new<u32>()
+    let raw_p: Vec<u32> = Vec.new<u32>()
+    let norm_p: Vec<u32> = Vec.new<u32>()
+    let sub_p: Vec<u32> = Vec.new<u32>()
+    let op_cursor: u64 = 0
+    let cgv: [DecCg] = dec_cgs.view_of()
+
+    for i: u64 in 0..num_cg {
+        let c: DecCg = cgv[i]
+        let la: u32 = local_agents[c.agent.to_u64()]
+        let cur_d: u32 = c.delta_lv
+        let end_d: u32 = c.delta_lv + c.len
+        let cur_seq: u32 = c.seq
+        while cur_d < end_d {
+            let rem: u32 = end_d - cur_d
+            let lb: u64 = ol.cg.agent_span_lower_bound(la, cur_seq)
+            let ae_len: u64 = ol.cg.agent_entries[la.to_u64()].len()
+            if lb < ae_len {
+                let sp: AgentSpan = ol.cg.agent_entries[la.to_u64()][lb]
+                if sp.seq_start <= cur_seq {
+                    // Already present in `ol`: verify exact causal & op equivalence before skipping.
+                    let avail: u32 = (sp.seq_start + sp.len) - cur_seq
+                    let take: u32 = min_u32(rem, avail)
+                    let existing_lv: u32 = sp.lv_start + (cur_seq - sp.seq_start)
+                    if resolve_dec_cg_parents(ol, c, cur_d, dec_parents.view_of(), ext_local.view_of(), dmap.view_of(), mut raw_p, mut norm_p) is .Err(e) {
+                        ol.restore(cp)
+                        return .Err(e)
+                    }
+                    if !ol.cg.lv_parents_eq(existing_lv, norm_p.view_of()) || !ol.cg.is_strictly_linear(existing_lv, existing_lv + take) {
+                        ol.restore(cp)
+                        return .Err(.ConflictingOp)
+                    }
+                    let chk_d: u32 = cur_d
+                    let chk_l: u32 = existing_lv
+                    let chk_end: u32 = cur_d + take
+                    let chk_oi: u64 = op_cursor
+                    let ex_oi: u64 = ol.op_index_of(chk_l)
+                    let ex_ins: [u8] = ol.ins_content.view_of()
+                    while chk_d < chk_end {
+                        while op_lv_starts[chk_oi] + dec_ops[chk_oi].len <= chk_d {
+                            chk_oi = chk_oi + 1
+                        }
+                        while ol.ops[ex_oi].lv_start + ol.ops[ex_oi].len <= chk_l {
+                            ex_oi = ex_oi + 1
+                        }
+                        let eo: EncOp = dec_ops[chk_oi]
+                        let d_ls: u32 = op_lv_starts[chk_oi]
+                        let er: OpRun = ol.ops[ex_oi]
+                        let d_rem: u32 = (d_ls + eo.len) - chk_d
+                        let e_rem: u32 = (er.lv_start + er.len) - chk_l
+                        let step: u32 = min_u32(chk_end - chk_d, min_u32(d_rem, e_rem))
+                        let d_off: u32 = chk_d - d_ls
+                        let e_off: u32 = chk_l - er.lv_start
+                        let dummy_chk: OpRun = OpRun {
+                            lv_start: d_ls,
+                            len: eo.len,
+                            pos: eo.pos,
+                            content_off: op_byte_offs[chk_oi],
+                            content_bytes: op_byte_lens[chk_oi],
+                            kind: eo.kind,
+                        }
+                        let d_pos: u32 = op_sub_pos(dummy_chk, d_off, step)
+                        let e_pos: u32 = op_sub_pos(er, e_off, step)
+                        let kind_ok: bool = eo.kind == er.kind || (step == 1 && eo.kind != OP_INS && er.kind != OP_INS)
+                        if !kind_ok || d_pos != e_pos {
+                            ol.restore(cp)
+                            return .Err(.ConflictingOp)
+                        }
+                        if eo.kind == OP_INS {
+                            let (db0, db1): (u64, u64) = dec_ins_byte_range(ins_slice, op_byte_offs[chk_oi].to_u64(), op_byte_lens[chk_oi].to_u64(), eo.len, d_off, step)
+                            let (eb0, eb1): (u64, u64) = ol.ins_byte_range(er, e_off, step)
+                            if !bytes_eq(ins_slice[db0..db1], ex_ins[eb0..eb1]) {
+                                ol.restore(cp)
+                                return .Err(.ConflictingOp)
+                            }
+                        }
+                        chk_d = chk_d + step
+                        chk_l = chk_l + step
+                    }
+                    op_cursor = chk_oi
+                    push_span_map(mut dmap, cur_d, existing_lv, take)
+                    cur_d = cur_d + take
+                    cur_seq = cur_seq + take
+                    continue
+                }
+                let gap: u32 = sp.seq_start - cur_seq
+                rem = min_u32(rem, gap)
+                cp.used_out_of_order = true
+            }
+            // Insert missing sub-range `[cur_d .. cur_d + rem)`.
+            if resolve_dec_cg_parents(ol, c, cur_d, dec_parents.view_of(), ext_local.view_of(), dmap.view_of(), mut raw_p, mut norm_p) is .Err(e) {
+                ol.restore(cp)
+                return .Err(e)
+            }
+            let seg_end_d: u32 = cur_d + rem
+            let seg_cur_d: u32 = cur_d
+            let seg_cur_seq: u32 = cur_seq
+            let first_piece: bool = true
+            let local_start_of_seg: u32 = ol.cg.next_lv
+            while seg_cur_d < seg_end_d {
+                while op_lv_starts[op_cursor] + dec_ops[op_cursor].len <= seg_cur_d {
+                    op_cursor = op_cursor + 1
+                }
+                let eo: EncOp = dec_ops[op_cursor]
+                let ols: u32 = op_lv_starts[op_cursor]
+                let r_end: u32 = min_u32(seg_end_d, ols + eo.len)
+                let off: u32 = seg_cur_d - ols
+                let take: u32 = r_end - seg_cur_d
+                let p_view: [u32] = if first_piece {
+                    norm_p.view_of()
+                } else {
+                    sub_p.clear()
+                    sub_p.push(ol.cg.next_lv - 1)
+                    sub_p.view_of()
+                }
+                let dummy_run: OpRun = OpRun {
+                    lv_start: ols,
+                    len: eo.len,
+                    pos: eo.pos,
+                    content_off: op_byte_offs[op_cursor],
+                    content_bytes: op_byte_lens[op_cursor],
+                    kind: eo.kind,
+                }
+                let sub_pos: u32 = op_sub_pos(dummy_run, off, take)
+                if eo.kind == OP_INS {
+                    let (b0, b1): (u64, u64) = dec_ins_byte_range(ins_slice, op_byte_offs[op_cursor].to_u64(), op_byte_lens[op_cursor].to_u64(), eo.len, off, take)
+                    if ol.push_insert(la, seg_cur_seq, p_view, sub_pos, ins_slice, b0, b1 - b0, take) is .Err(e) {
+                        ol.restore(cp)
+                        return .Err(e)
+                    }
+                } else {
+                    if ol.push_delete(la, seg_cur_seq, p_view, eo.kind, sub_pos, take) is .Err(e) {
+                        ol.restore(cp)
+                        return .Err(e)
+                    }
+                }
+                first_piece = false
+                seg_cur_d = r_end
+                seg_cur_seq = seg_cur_seq + take
+            }
+            push_span_map(mut dmap, cur_d, local_start_of_seg, rem)
+            advance_frontier(mut added_tips, local_start_of_seg + rem - 1, norm_p.view_of())
+            cur_d = seg_end_d
+            cur_seq = cur_seq + rem
+        }
+    }
+    if ol.cg.next_lv > cp.next_lv {
+        if added_tips.len() > 1 {
+            minimize_frontier(ol.cg, mut added_tips)
+        }
+        if merge_into_branch_with_sink(mut content, mut frontier, ol, added_tips.view_of(), mut sink) is .Err(e) {
+            sink.items.clear()
+            sink.needs_resync = false
+            ol.restore(cp)
+            frontier.clear()
+            for i: u64 in 0..old_frontier.len() {
+                frontier.push(old_frontier[i])
+            }
+            if checkout_at_frontier(ol, frontier.view_of()) is .Ok(restored) {
+                content = move restored
+            }
+            return .Err(e)
+        }
+    }
+    .Ok(())
+}

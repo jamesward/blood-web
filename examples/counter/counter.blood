@@ -34,14 +34,12 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: web.Cmds<Msg>) {
 }
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
-    v.div(class: "counter") { v =>
+    v.cls("div", "counter") { v =>
         if !s.label.is_empty() {
-            v.span(class: "counter__label") { v => v.text(s.label) }
+            v.cls_text("span", "counter__label", s.label)
         }
         v.button("dec", "-", .Dec, class: "counter__btn", label: "Decrement")
-        v.span(class: "counter__val") { v =>
-            v.text("${s.count}")
-        }
+        v.cls_text("span", "counter__val", "${s.count}")
         v.button("inc", "+", .Inc, class: "counter__btn", label: "Increment")
     }
 }

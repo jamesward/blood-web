@@ -1,0 +1,271 @@
+/// Finds where to insert assets and missing island `data-bw-src` attributes in HTML documents.
+namespace web.build
+
+/// Index of the first real `</head>`, else the first real `</body>`, else the end of `html`.
+///
+/// Matches tag names ignoring ASCII case, and skips comments, attribute values, and the text of
+/// `script`, `style`, `title`, and `textarea`.
+priv fn head_insert_at(html: str) -> u64 {
+    let n = html.len()
+    let body: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if html.byte(i) != '<' {
+            i += 1u64
+        } else if css_at(html, i, "<!--") {
+            i = html_comment_end(html, i)
+        } else if html_tag_at(html, i, "</head") {
+            return i
+        } else {
+            if body.is_none() && html_tag_at(html, i, "</body") { body = .Some(i) }
+            let end = html_tag_end(html, i)
+            i = html_next_after_tag(html, i, end)
+        }
+    }
+    body ?? n
+}
+
+/// Advances past raw-text element bodies (`script`, `style`, `title`, `textarea`) starting at `at`.
+priv fn html_next_after_tag(html: str, at: u64, end: u64) -> u64 {
+    if html_tag_at(html, at, "<script") {
+        html_raw_text_end(html, end, "</script")
+    } else if html_tag_at(html, at, "<style") {
+        html_raw_text_end(html, end, "</style")
+    } else if html_tag_at(html, at, "<title") {
+        html_raw_text_end(html, end, "</title")
+    } else if html_tag_at(html, at, "<textarea") {
+        html_raw_text_end(html, end, "</textarea")
+    } else {
+        end
+    }
+}
+
+/// An opening HTML tag carrying `data-bw-island="<name>"` without a `data-bw-src` attribute.
+priv struct IslandSlot {
+    pub name: str
+    /// Byte offset inside the opening tag where ` data-bw-src="..."` should be inserted
+    /// (immediately before `>` or a trailing `/` in `/>`).
+    pub insert_at: u64
+}
+
+/// Returns `true` when `name` is a safe single path segment matching `[A-Za-z0-9._-]+` with no
+/// `.` / `..` traversal, no trailing `.`, and no reserved Windows DOS device name.
+priv fn is_safe_island_name(name: str) -> bool {
+    if name.is_empty() || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    is_safe_rel_segment(name)
+}
+
+/// Decodes the basic HTML attribute character references (`&amp;`, `&quot;`, `&#39;`, `&apos;`,
+/// `&lt;`, `&gt;`) in a single pass so escaped `data-bw-island` values match registered names.
+priv fn decode_html_attr(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == '&' {
+            if css_at(raw, i, "&amp;") {
+                out.push_byte('&')
+                i += 5u64
+            } else if css_at(raw, i, "&quot;") {
+                out.push_byte('"')
+                i += 6u64
+            } else if css_at(raw, i, "&#39;") {
+                out.push_byte('\'')
+                i += 5u64
+            } else if css_at(raw, i, "&apos;") {
+                out.push_byte('\'')
+                i += 6u64
+            } else if css_at(raw, i, "&lt;") {
+                out.push_byte('<')
+                i += 4u64
+            } else if css_at(raw, i, "&gt;") {
+                out.push_byte('>')
+                i += 4u64
+            } else {
+                out.push_byte('&')
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses a single opening tag `html[at..end]` (ending in `>`) and returns an `IslandSlot` when it
+/// has `data-bw-island` and no `data-bw-src`.
+priv fn parse_island_slot(html: str, at: u64, end: u64) -> Option<IslandSlot> {
+    let limit = end - 1u64
+    let j = at + 1u64
+    while j < limit {
+        let b = html.byte(j)
+        if b == '/' || is_css_space(b) { break }
+        j += 1u64
+    }
+    let island_name: Option<str> = .None
+    let has_src = false
+    let last_attr_end = j
+    while j < limit {
+        while j < limit && (is_css_space(html.byte(j)) || html.byte(j) == '/') { j += 1u64 }
+        if j >= limit { break }
+        let ns = j
+        while j < limit {
+            let b = html.byte(j)
+            if is_css_space(b) || b == '=' || b == '/' { break }
+            j += 1u64
+        }
+        let ne = j
+        last_attr_end = j
+        let val = ""
+        while j < limit && is_css_space(html.byte(j)) { j += 1u64 }
+        if j < limit && html.byte(j) == '=' {
+            j += 1u64
+            while j < limit && is_css_space(html.byte(j)) { j += 1u64 }
+            if j < limit && (html.byte(j) == '"' || html.byte(j) == '\'') {
+                let q = html.byte(j)
+                j += 1u64
+                let vs = j
+                while j < limit && html.byte(j) != q { j += 1u64 }
+                val = html[vs..j].clone()
+                if j < limit { j += 1u64 }
+            } else {
+                let vs = j
+                while j < limit && !is_css_space(html.byte(j)) { j += 1u64 }
+                val = html[vs..j].clone()
+            }
+            last_attr_end = j
+        }
+        if ne > ns {
+            let aname = html[ns..ne]
+            if web.eq_ci(aname, "data-bw-src") {
+                has_src = true
+            } else if web.eq_ci(aname, "data-bw-island") && island_name.is_none() {
+                island_name = .Some(decode_html_attr(val))
+            }
+        }
+    }
+    if has_src { return .None }
+    let .Some(name) = island_name else { return .None }
+    let insert_at = limit
+    for p in last_attr_end..limit {
+        if html.byte(p) == '/' {
+            insert_at = p
+            break
+        }
+    }
+    .Some(IslandSlot { name, insert_at })
+}
+
+/// Scans real HTML opening tags in `html` for `data-bw-island` without `data-bw-src`, skipping
+/// text nodes, comments, quoted attribute values, and raw-text elements (`script`, `style`,
+/// `title`, `textarea`).
+priv fn scan_island_slots(html: str) -> Vec<IslandSlot> {
+    let slots: Vec<IslandSlot> = []
+    let n = html.len()
+    let i: u64 = 0u64
+    while i < n {
+        if html.byte(i) != '<' {
+            i += 1u64
+        } else if css_at(html, i, "<!--") {
+            i = html_comment_end(html, i)
+        } else {
+            let end = html_tag_end(html, i)
+            if i + 1u64 < n && end > i + 1u64 && html.byte(end - 1u64) == '>' {
+                let first = web.to_lower_ascii(html.byte(i + 1u64))
+                if first >= 'a' && first <= 'z' {
+                    if parse_island_slot(html, i, end) is .Some(slot) {
+                        slots.push(move slot)
+                    }
+                }
+            }
+            i = html_next_after_tag(html, i, end)
+        }
+    }
+    slots
+}
+
+/// Inserts HTML-escaped ` data-bw-src="<url>"` attributes at the sorted byte offsets in `edits`.
+priv fn inject_island_srcs(html: str, edits: [(u64, str)]) -> str {
+    if edits.is_empty() { return html.clone() }
+    let extra: u64 = 0u64
+    for i in 0..edits.len() {
+        extra += edits[i].1.len() + 16u64
+    }
+    let out = std.bytes.Bytes.with_capacity(html.len() + extra)
+    let cur: u64 = 0u64
+    for i in 0..edits.len() {
+        let (at, url) = edits[i]
+        if at > cur { out.push_str(html[cur..at]) }
+        out.push_str(" data-bw-src=\"")
+        web.push_escaped(mut out, url)
+        out.push_byte('"')
+        cur = at
+    }
+    if cur < html.len() { out.push_str(html[cur..html.len()]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether the tag at `at` opens with `want` (lowercase, like `"</head"`) as its whole name.
+priv fn html_tag_at(html: str, at: u64, want: str) -> bool {
+    let end = at + want.len()
+    if end >= html.len() || !css_at_ci(html, at, want) { return false }
+    let b = html.byte(end)
+    b == '>' || b == '/' || is_css_space(b)
+}
+
+/// Index just past the comment that opens at `at`, or the end of `html`. `<!-->` is a whole comment.
+priv fn html_comment_end(html: str, at: u64) -> u64 {
+    let i = at + 2u64
+    while i < html.len() {
+        if css_at(html, i, "-->") { return i + 3u64 }
+        if i >= at + 4u64 && css_at(html, i, "--!>") { return i + 4u64 }
+        i += 1u64
+    }
+    html.len()
+}
+
+/// Index just past the tag that opens at `at`, or the end of `html`. A `<` that opens no tag is
+/// one byte of text. A quote only delimits a value directly after `=`.
+priv fn html_tag_end(html: str, at: u64) -> u64 {
+    let n = html.len()
+    let i = at + 1u64
+    if i >= n { return n }
+    let first = web.to_lower_ascii(html.byte(i))
+    let is_tag = first >= 'a' && first <= 'z'
+    if !is_tag && first != '/' && first != '!' && first != '?' { return i }
+    let after_eq = false
+    while i < n {
+        let b = html.byte(i)
+        if b == '>' { return i + 1u64 }
+        if after_eq && (b == '"' || b == '\'') {
+            i += 1u64
+            while i < n && html.byte(i) != b { i += 1u64 }
+            after_eq = false
+        } else if !is_css_space(b) {
+            after_eq = b == '='
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Index of the end tag `close` (lowercase, like `"</script"`) at or after `at`, or the end of `html`.
+priv fn html_raw_text_end(html: str, at: u64, close: str) -> u64 {
+    let i = at
+    while i < html.len() {
+        if html.byte(i) == '<' && html_tag_at(html, i, close) { return i }
+        i += 1u64
+    }
+    html.len()
+}

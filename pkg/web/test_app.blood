@@ -15,6 +15,8 @@ pub struct TestApp<S, M> {
     priv navigations: Vec<(str, bool)>
     priv loads: Vec<str>
     priv reloads: u64
+    /// The fork's: the `blood-host.js` commands (`Cmds.request_frame`, `Cmds.measure`, …) as `(sub-op, payload)`.
+    priv host_cmds: Vec<(u8, Vec<u8>)>
 }
 
 priv fn parse_method(m: str) -> Method {
@@ -63,6 +65,8 @@ priv fn test_app_record<S, M>(mut t: TestApp<S, M>, move pending: Vec<HostCmd>) 
             t.loads.push(move hc.url)
         } else if hc.kind == HOST_CMD_RELOAD {
             t.reloads += 1u64
+        } else if hc.kind == HOST_CMD_EXT {
+            t.host_cmds.push((hc.id.to_u8(), move hc.body))
         }
     }
 }
@@ -84,6 +88,9 @@ priv fn test_app_drain<S: Storable, M: Storable>(mut t: TestApp<S, M>, move init
             record_host_cmds(mut t.store, mut pending, move host)
             for qm in move queued { queue.push(move qm) }
         }
+    }
+    if !queue.is_empty() {
+        Store.push_fault(mut t.store, "Cmds.send exceeded 16 rounds; remaining messages dropped", "")
     }
     test_app_record(mut t, move pending)
 }
@@ -151,6 +158,7 @@ pub fn TestApp.new<S: Storable, M: Storable, P: Default>(
         navigations: [],
         loads: [],
         reloads: 0u64,
+        host_cmds: [],
     }
     if app.mount_fn is .Some(mf) {
         let cmds = cmds_with_next_req<M>(t.store.next_req)
@@ -172,6 +180,241 @@ pub fn TestApp.state<S, M>(t: TestApp<S, M>) -> view S from { t } { t.state }
 /// Dispatches `msg` (and any chained `Cmds.send` messages) through `on`.
 pub fn TestApp.send<S: Storable, M: Storable>(mut t: TestApp<S, M>, move msg: M) {
     test_app_drain(mut t, [move msg])
+}
+
+priv enum FoundHandlers {
+    None
+    Disabled
+    Ids(Vec<u64>)
+}
+
+priv fn test_app_node_disabled(tree: Tree, idx: u64) -> bool {
+    let node = tree.nodes[idx]
+    if node.extra_idx != NO_NODE {
+        let ex = tree.extras[node.extra_idx.to_u64()]
+        for i in 0..ex.bool_props.len() {
+            let p = ex.bool_props[i]
+            if Tree.span_eq_str(tree, p.name, "disabled") {
+                return p.val
+            }
+        }
+    }
+    Tree.has_attr(tree, idx, "disabled")
+}
+
+priv fn test_app_collect_node_handlers(tree: Tree, idx: u64, ev_code: u8) -> FoundHandlers {
+    let node = tree.nodes[idx]
+    let off = node.handler_off.to_u64()
+    let len = node.handler_len.to_u64()
+    let ids: Vec<u64> = []
+    for j in 0..len {
+        let hs = tree.handlers[off + j]
+        if hs.ev_code == ev_code { ids.push(hs.id) }
+    }
+    if ids.is_empty() { return .None }
+    if test_app_node_disabled(tree, idx) { return .Disabled }
+    .Ids(move ids)
+}
+
+priv fn test_app_find_keyed(tree: Tree, target_id: u64, ev_code: u8) -> FoundHandlers {
+    for i in 0..tree.nodes.len() {
+        let node = tree.nodes[i]
+        if (node.kind is .Elem) && node.key_id == target_id {
+            let res = test_app_collect_node_handlers(tree, i, ev_code)
+            if !(res is .None) { return res }
+        }
+    }
+    .None
+}
+
+priv fn test_app_find_in_scope(tree: Tree, target_id: u64, ev_code: u8, extra_ords: u64) -> FoundHandlers {
+    let has_ev = for i in 0..tree.handlers.len() {
+        if tree.handlers[i].ev_code == ev_code { break true }
+    } else { false }
+    if !has_ev { return .None }
+    let bindings: u64 = 0u64
+    for i in 0..tree.extras.len() {
+        bindings += tree.extras[i].bindings.len()
+    }
+    // `View.animate` consumes a scope ordinal without registering a handler, so
+    // include live springs and bindings alongside handlers when bounding the scan.
+    let limit = tree.handlers.len() + extra_ords + bindings
+    for ord in 0..limit {
+        let want = wire_mix(wire_mix(target_id, ord), ev_code.to_u64())
+        for i in 0..tree.nodes.len() {
+            let node = tree.nodes[i]
+            if !(node.kind is .Elem) { continue }
+            let off = node.handler_off.to_u64()
+            let len = node.handler_len.to_u64()
+            for j in 0..len {
+                let hs = tree.handlers[off + j]
+                if hs.ev_code == ev_code && hs.id == want {
+                    return test_app_collect_node_handlers(tree, i, ev_code)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn test_app_has_memo_key(memo_subs: [Option<MemoSub>], key: u64) -> bool {
+    for i in 0..memo_subs.len() {
+        if memo_subs[i] is .Some(sub) && sub.key == key { return true }
+    }
+    false
+}
+
+priv fn test_app_path_ids(path: str, memo_subs: [Option<MemoSub>]) -> Vec<u64> {
+    let cur: Vec<u64> = [Id.root().raw()]
+    if path.is_empty() { return cur }
+    for seg in path.split("/") {
+        let memo_key: Option<u64> = if !memo_subs.is_empty() {
+            let parsed: Option<u64> = try { std.num.parse_u64(seg)? }
+            match parsed {
+                .Some(n) => if test_app_has_memo_key(memo_subs, n) { .Some(n) } else { .None },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let next: Vec<u64> = []
+        for i in 0..cur.len() {
+            let base = cur[i]
+            let child = Id.from_bits(base).child(seg).raw()
+            next.push(child)
+            if memo_key is .Some(n) {
+                let mixed = wire_mix(base, n)
+                if mixed != child { next.push(mixed) }
+            }
+        }
+        cur = move next
+    }
+    cur
+}
+
+priv fn test_app_find_handlers(
+    tree: Tree,
+    memo_subs: [Option<MemoSub>],
+    targets: [u64],
+    ev_code: u8,
+    extra_ords: u64,
+) -> Vec<u64> {
+    // Prefer handlers attached directly to the keyed element matching `path`.
+    for ti in 0..targets.len() {
+        let target_id = targets[ti]
+        match test_app_find_keyed(tree, target_id, ev_code) {
+            .Ids(ids) => return ids,
+            .Disabled => return [],
+            .None => (),
+        }
+        for mi in 0..memo_subs.len() {
+            if memo_subs[mi] is .Some(sub) {
+                match test_app_find_keyed(sub.tree, target_id, ev_code) {
+                    .Ids(ids) => return ids,
+                    .Disabled => return [],
+                    .None => (),
+                }
+            }
+        }
+    }
+    // Fall back to the first element with a matching handler registered directly inside
+    // the matching scope (e.g. an unkeyed element in `View.scope`, `View.each`, `View.memo`, or root).
+    for ti in 0..targets.len() {
+        let target_id = targets[ti]
+        match test_app_find_in_scope(tree, target_id, ev_code, extra_ords) {
+            .Ids(ids) => return ids,
+            .Disabled => return [],
+            .None => (),
+        }
+        for mi in 0..memo_subs.len() {
+            if memo_subs[mi] is .Some(sub) {
+                match test_app_find_in_scope(sub.tree, target_id, ev_code, extra_ords) {
+                    .Ids(ids) => return ids,
+                    .Disabled => return [],
+                    .None => (),
+                }
+            }
+        }
+    }
+    []
+}
+
+priv fn test_app_fire_dom<S: Storable, M: Storable>(
+    mut t: TestApp<S, M>,
+    path: str,
+    ev_code: u8,
+    payload: [u8],
+) -> bool {
+    let draw_fn = t.draw_fn
+    let store = std.mem.replace(mut t.store, Store.new())
+    let rv = view_from_core<M>(ViewCore.new_render(move store, false))
+    draw_fn(t.state, mut rv)
+    let View { core: rcore, .. } = rv
+    let ViewCore { tree, store: after_render, memo_subs, .. } = rcore
+    Store.sweep(mut after_render)
+    let extra_ords = after_render.springs.len()
+    let targets = test_app_path_ids(path, memo_subs.view_of())
+    let handler_ids = test_app_find_handlers(tree, memo_subs.view_of(), targets.view_of(), ev_code, extra_ords)
+    t.store = move after_render
+    if handler_ids.is_empty() { return false }
+    let fired = false
+    for i in 0..handler_ids.len() {
+        let handler_id = handler_ids[i]
+        let cur_store = std.mem.replace(mut t.store, Store.new())
+        let v = view_from_core<M>(ViewCore.new_route(
+            move cur_store,
+            .Dom { handler_id, ev_code },
+            payload.to_vec(),
+        ))
+        draw_fn(t.state, mut v)
+        let View { core, routed } = v
+        let ViewCore { store: back, local_dirty, .. } = core
+        t.store = move back
+        if !routed.is_empty() {
+            test_app_drain(mut t, move routed)
+            fired = true
+        } else if local_dirty {
+            fired = true
+        }
+    }
+    fired
+}
+
+/// Clicks the element at the `/`-separated key `path` (e.g. `"clear"`, `"filter/clear"`),
+/// routing a real `EV_CLICK` through `draw`. Returns `false` when no click handler matches.
+pub fn TestApp.click<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(PointerEvent {})
+    test_app_fire_dom(mut t, path, EV_CLICK, pl.view_of())
+}
+
+/// Sends an `EV_INPUT` with `value` to the control at the `/`-separated key `path`
+/// (matching `View.field`). Returns `false` when no input handler matches.
+pub fn TestApp.input<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str, value: str) -> bool {
+    let pl = encode_raw(InputEvent { value: value.clone() })
+    test_app_fire_dom(mut t, path, EV_INPUT, pl.view_of())
+}
+
+/// Sends an `EV_CHANGE` with `checked` to the checkbox at the `/`-separated key `path`
+/// (matching `View.checkbox`). Returns `false` when no change handler matches.
+pub fn TestApp.toggle<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str, checked: bool) -> bool {
+    let pl = encode_raw(InputEvent { checked })
+    test_app_fire_dom(mut t, path, EV_CHANGE, pl.view_of())
+}
+
+/// Submits the form at the `/`-separated key `path` with `fields` (preserving order and
+/// duplicates, percent-encoded like `Form.to_urlencoded`). Returns `false` when no submit
+/// handler matches.
+pub fn TestApp.submit<S: Storable, M: Storable>(
+    mut t: TestApp<S, M>,
+    path: str,
+    fields: [(str, str)],
+) -> bool {
+    let f = Form.new()
+    for i in 0..fields.len() {
+        f.add(fields[i].0, fields[i].1)
+    }
+    let pl = std.bytes.of_str(f.to_urlencoded())
+    test_app_fire_dom(mut t, path, EV_SUBMIT, pl.view_of())
 }
 
 /// All fetches emitted since initialization, in order.
@@ -209,6 +452,11 @@ pub fn TestApp.loads<S, M>(t: TestApp<S, M>) -> [str] {
 /// Number of `Cmds.reload` calls emitted since initialization.
 pub fn TestApp.reloads<S, M>(t: TestApp<S, M>) -> u64 {
     t.reloads
+}
+
+/// Runtime `Fault`s recorded since initialization (e.g. a `Cmds.send` loop exceeding 16 rounds).
+pub fn TestApp.faults<S, M>(t: TestApp<S, M>) -> [Fault] {
+    t.store.faults.view_of()
 }
 
 /// Delivers an HTTP reply for `id` through `App.listen`, matching the real host.

@@ -16,6 +16,13 @@ priv fn is_safe_attr(name: str, val: str) -> bool {
     web.is_safe_attr_name(name) && (!web.is_url_attr(name) || web.is_safe_url(val))
 }
 
+priv fn is_safe_prop_name(name: str) -> bool {
+    web.is_safe_attr_name(name)
+        && !web.eq_ci(name, "sandbox")
+        && !web.eq_ci(name, "innerhtml")
+        && !web.eq_ci(name, "outerhtml")
+}
+
 priv fn event_flags(kind: u8) -> u8 {
     if kind == web.EV_SUBMIT { 1u8 } else { 0u8 }
 }
@@ -86,6 +93,7 @@ pub fn Instance.set_text_u64(i: Instance, s: TextSlot, val: u64, mut ops: web.Op
 
 pub fn Instance.set_attr(i: Instance, s: ElementSlot, name: str, val: str, mut ops: web.OpBuffer) {
     if !is_safe_attr(name, val) { return }
+    if web.eq_ci(name, "sandbox") { ops.set_attr(i.base + s.off, "sandbox", web.sanitize_sandbox(val)); return }
     ops.set_attr(i.base + s.off, name, val)
 }
 
@@ -110,6 +118,7 @@ pub fn Instance.set_bool_attr(i: Instance, s: ElementSlot, name: str, on: bool, 
 }
 
 pub fn Instance.set_prop_str(i: Instance, s: ElementSlot, name: str, val: str, mut ops: web.OpBuffer) {
+    if !is_safe_prop_name(name) { return }
     ops.set_prop_str(i.base + s.off, name, val)
 }
 
@@ -347,9 +356,10 @@ priv fn push_known_attr(mut b: Template.Builder, name: str, val: str) {
 }
 
 /// Appends an escaped static attribute to the currently open start tag.
-/// Unsafe attribute names (`on*`, `srcdoc`) and unsafe URLs are ignored.
+/// Unsafe attribute names (`on*`, `srcdoc`) and unsafe URLs are ignored; `sandbox` is sanitized.
 pub fn Template.Builder.attr(mut b: Template.Builder, name: str, val: str) {
     if !b.in_open_tag || !is_safe_attr(name, val) { return }
+    if web.eq_ci(name, "sandbox") { push_known_attr(mut b, "sandbox", web.sanitize_sandbox(val)); return }
     push_known_attr(mut b, name, val)
 }
 
@@ -754,9 +764,14 @@ pub fn Host.settle<State, Msg: std.Storable>(
 ) -> bool {
     let changed: bool = dirty
     let q = std.mem.replace(mut h.queued, [])
-    for _ in 0..SLOT_MAX_DRAIN {
-        let .Ok(msg) = try { q.remove(0u64)? } else { break }
-        if on(mut h.state, move msg, mut q) { changed = true }
+    let ran: u32 = 0u32
+    while !q.is_empty() && ran < SLOT_MAX_DRAIN {
+        let batch = std.mem.replace(mut q, [])
+        for msg in move batch {
+            if ran >= SLOT_MAX_DRAIN { break }
+            ran += 1u32
+            if on(mut h.state, move msg, mut q) { changed = true }
+        }
     }
     q.clear()
     h.queued = move q

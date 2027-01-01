@@ -1,0 +1,52 @@
+/// Unit tests for `web.http.route`.
+namespace web.http
+
+@derive(Eq, Show, web.Route)
+priv enum HttpTestRoute {
+    @web.Route("/") Home
+    @web.Route("/tasks/{id}") Task(u64)
+    @web.Route("/tasks/new") NewTask
+    @web.Route("/users/{name}") User(str)
+}
+
+priv fn parse_route_req(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 4096u64) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}
+
+test "web.http.route parses typed routes from http.Request" {
+    let .Some(r_home) = parse_route_req("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert route<HttpTestRoute>(r_home) == .Some(.Home)
+
+    let .Some(r_task) = parse_route_req("GET /tasks/42?tab=notes HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert route<HttpTestRoute>(r_task) == .Some(.Task(42u64))
+
+    let .Some(r_new) = parse_route_req("GET /tasks/new HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert route<HttpTestRoute>(r_new) == .Some(.NewTask)
+
+    let .Some(r_user) = parse_route_req("GET /users/ada%20lovelace HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert route<HttpTestRoute>(r_user) == .Some(.User("ada lovelace"))
+
+    let .Some(r_bad) = parse_route_req("GET /tasks/nope HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert route<HttpTestRoute>(r_bad) is .None
+
+    let .Some(r_miss) = parse_route_req("GET /assets/app.js HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert route<HttpTestRoute>(r_miss) is .None
+}

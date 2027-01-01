@@ -1,0 +1,14 @@
+/// A server that hot reload can restart, for the deploy page.
+Package {
+    name: "samples.hot"
+    src: "."
+    entry: "samples.hot.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "samples" }
+        Dep { name: "web" }
+        Dep { name: "web.runtime" }
+        Dep { name: "web.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

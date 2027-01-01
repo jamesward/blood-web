@@ -5,6 +5,7 @@ namespace web.slots
 @derive(Copy, Eq, Show)
 priv enum AMsg { Inc }
 
+@derive(Copy)
 priv struct AState {
     priv count: i64
     priv text_did: u32

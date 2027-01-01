@@ -1,0 +1,80 @@
+namespace tasks5
+
+// docs:start state
+@derive(Default)
+pub struct State {
+    pub tasks: web.Query<Vec<Task>, web.NetError> //!hl
+    pub draft: str
+}
+
+pub enum Msg {
+    Type(str)
+    Add(str)
+    Send(Change) //!hl
+    Listed(web.Query.Reply) //!hl
+    Saved //!hl
+}
+// docs:end state
+
+// docs:start on
+pub fn on_mount(mut s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
+    s.tasks.load(list_tasks().request_empty(), mut c)
+}
+
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    s.tasks.listen(mut sub) { move reply => .Listed(reply) }
+    sub.responses { _, move _ => .Saved }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Type(text) => s.draft = move text,
+        .Add(title) => {
+            c.send(.Send(.Add(move title)))
+            s.draft = ""
+        },
+        .Send(change) => { let _ = c.fetch(change_tasks().request_json(change)) },
+        .Listed(reply) => { let _ = s.tasks.receive(reply) },
+        .Saved => s.tasks.refresh(mut c),
+    }
+}
+// docs:end on
+
+// docs:start draw
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.form("add", "", { move form => .Add(form.get("title") ?? "") }) { v =>
+        v.field(
+            "title", "New task", s.draft, placeholder: "New task", required: true,
+        ) { move text => .Type(text) }
+        v.submit("Add")
+    }
+    let .Some(tasks) = s.tasks.value() else { //!hl
+        v.p { v => v.text("Loading...") } //!hl
+        return //!hl
+    } //!hl
+    v.ul { v =>
+        v.each(tasks[..], { t => "${t.id}" }) { t, v => draw_task(t, mut v) }
+    }
+}
+
+priv fn draw_task(t: Task, mut v: web.View<Msg>) {
+    v.li { v =>
+        v.label { v =>
+            v.checkbox("done", t.title, t.done) { on => .Send(.SetDone(t.id, on)) }
+            v.text(t.title)
+        }
+        v.button("remove", "Remove", .Send(.Remove(t.id)))
+    }
+}
+// docs:end draw
+
+// docs:start app
+pub fn app() -> web.App<State, Msg> {
+    web.App.new("tasks", draw, on).on_mount(on_mount).listen(listen) //!hl
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_prod(app(), op, h, arg, input, mut out) //!hl
+}
+// docs:end app

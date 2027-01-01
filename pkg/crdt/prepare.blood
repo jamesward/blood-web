@@ -1,0 +1,727 @@
+/// Exact Eg-walker merge, retreat/advance, and FugueMax integration engine.
+///
+/// Temporary CRDT state (`PrepareState`) is backed by a dual-indexed arena treap:
+/// - Sequence treap (in-order = document order) tracking `sub_count`, `sub_vis`, `sub_ins`,
+///   `sub_eff`, and `s_parent` pointers for O(log N) seek, rank, effective position, split,
+///   and insert.
+/// - Key treap (in-order = sorted disjoint `ItemKey` intervals) for O(log N) lookup by `LV`
+///   or `Underneath` offset during retreat/advance and origin comparison.
+///
+/// Treap priorities are derived on the fly via `mix_prio` so `PrepNode` stays 60 bytes
+/// (`<= 64` bytes, one cache line). Once a merge reaches a critical version (`frontier.len() <= 1`),
+/// `PrepareState` is discarded completely, leaving zero persistent CRDT tombstones.
+namespace crdt
+
+priv const UNDER_BIT: u32 = 0x8000_0000
+priv const UNDER_MASK: u32 = 0x7fff_ffff
+priv const UNDER_INF: u32 = 0x7fff_fffe
+priv const NONE_KEY: u32 = 0xffff_ffff
+
+priv const FLAG_INSERTED: u8 = 1
+priv const FLAG_DEL_A: u8 = 2
+priv const FLAG_DEL_B: u8 = 4
+priv const FLAG_DEL_ANY: u8 = 6
+priv const ORIG_UNDER: u8 = 0
+priv const ORIG_IN_A: u8 = 8
+priv const ORIG_ONLY_B: u8 = 16
+priv const ORIG_MASK: u8 = 24
+
+/// Single 60-byte dual-treap node representing one RLE CRDT span.
+@derive(Copy, Eq)
+priv struct PrepNode {
+    key: u32
+    len: u32
+    origin_left: u32
+    origin_right: u32
+    del_count: u32
+    flags: u8
+    s_left: u32
+    s_right: u32
+    s_parent: u32
+    sub_count: u32
+    sub_vis: u32
+    sub_ins: u32
+    sub_eff: u32
+    k_left: u32
+    k_right: u32
+}
+
+/// Records which target `ItemKey` range a delete LV span `[del_lv .. del_lv + len)` deleted.
+@derive(Copy, Eq)
+priv struct DelTarget {
+    del_lv: u32
+    len: u32
+    target_key: u32
+    rev: bool
+}
+
+/// Temporary Eg-walker prepare state, kept only while a fork is open and discarded at critical versions.
+pub struct PrepareState {
+    priv nodes: Vec<PrepNode>
+    priv s_root: u32
+    priv k_root: u32
+    priv del_targets: Vec<DelTarget>
+    priv tmp_keys: Vec<u32>
+    priv tmp_lens: Vec<u32>
+    priv heap: Vec<u64>
+    priv diff_a: Vec<Span>
+    priv diff_b: Vec<Span>
+}
+
+/// Creates an empty `PrepareState` with zero heap allocations.
+pub fn prep_new() -> PrepareState {
+    PrepareState {
+        nodes: Vec.new<PrepNode>(),
+        s_root: NONE_U32,
+        k_root: NONE_U32,
+        del_targets: Vec.new<DelTarget>(),
+        tmp_keys: Vec.new<u32>(),
+        tmp_lens: Vec.new<u32>(),
+        heap: Vec.new<u64>(),
+        diff_a: Vec.new<Span>(),
+        diff_b: Vec.new<Span>(),
+    }
+}
+
+priv fn prep_clear(mut ps: PrepareState) {
+    ps.nodes.clear()
+    ps.s_root = NONE_U32
+    ps.k_root = NONE_U32
+    ps.del_targets.clear()
+    ps.tmp_keys.clear()
+    ps.tmp_lens.clear()
+    ps.heap.clear()
+    ps.diff_a.clear()
+    ps.diff_b.clear()
+}
+
+/// Returns the number of live temporary nodes currently held in `ps`.
+@inline
+pub fn prep_node_count(ps: PrepareState) -> u64 {
+    ps.nodes.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn s_prio_of(u: u32) -> u32 {
+    mix_prio(u ^ 0x517c_c1b7)
+}
+
+@inline
+@overflow(wrap)
+priv fn k_prio_of(u: u32) -> u32 {
+    mix_prio(u ^ 0x27d4_eb2f)
+}
+
+@inline
+priv fn node_is_inserted(nd: PrepNode) -> bool {
+    (nd.flags & FLAG_INSERTED) != 0
+}
+
+@inline
+priv fn node_vis_len(nd: PrepNode) -> u32 {
+    if (nd.flags & FLAG_INSERTED) != 0 && nd.del_count == 0 { nd.len } else { 0 }
+}
+
+@inline
+priv fn node_eff_len(nd: PrepNode) -> u32 {
+    if (nd.flags & FLAG_DEL_ANY) == 0 { nd.len } else { 0 }
+}
+
+@inline
+priv fn s_pull_ns(mut ns: [PrepNode], u: u32) {
+    if u == NONE_U32 { return }
+    let ui: u64 = u.to_u64()
+    let lc: u32 = ns[ui].s_left
+    let rc: u32 = ns[ui].s_right
+    let fl: u8 = ns[ui].flags
+    let ln_self: u32 = ns[ui].len
+    let ins: u32 = if (fl & FLAG_INSERTED) != 0 { 1 } else { 0 }
+    let vis: u32 = if ins == 1 && ns[ui].del_count == 0 { ln_self } else { 0 }
+    let eff: u32 = if (fl & FLAG_DEL_ANY) == 0 { ln_self } else { 0 }
+    let cnt: u32 = 1
+    if lc != NONE_U32 {
+        let lci: u64 = lc.to_u64()
+        cnt = cnt + ns[lci].sub_count
+        vis = vis + ns[lci].sub_vis
+        ins = ins + ns[lci].sub_ins
+        eff = eff + ns[lci].sub_eff
+        ns[lci].s_parent = u
+    }
+    if rc != NONE_U32 {
+        let rci: u64 = rc.to_u64()
+        cnt = cnt + ns[rci].sub_count
+        vis = vis + ns[rci].sub_vis
+        ins = ins + ns[rci].sub_ins
+        eff = eff + ns[rci].sub_eff
+        ns[rci].s_parent = u
+    }
+    ns[ui].sub_count = cnt
+    ns[ui].sub_vis = vis
+    ns[ui].sub_ins = ins
+    ns[ui].sub_eff = eff
+}
+
+@inline
+priv fn s_pull_up_ns(mut ns: [PrepNode], start: u32) {
+    let cur: u32 = start
+    while cur != NONE_U32 {
+        s_pull_ns(mut ns, cur)
+        cur = ns[cur.to_u64()].s_parent
+    }
+}
+
+priv fn s_split_ns(mut ns: [PrepNode], t: u32, rank: u32) -> (u32, u32) {
+    if t == NONE_U32 {
+        return (NONE_U32, NONE_U32)
+    }
+    let ti: u64 = t.to_u64()
+    let lc: u32 = ns[ti].s_left
+    let lcnt: u32 = if lc != NONE_U32 { ns[lc.to_u64()].sub_count } else { 0 }
+    if rank <= lcnt {
+        let (ll, lr): (u32, u32) = s_split_ns(mut ns, lc, rank)
+        ns[ti].s_left = lr
+        if ll != NONE_U32 { ns[ll.to_u64()].s_parent = NONE_U32 }
+        s_pull_ns(mut ns, t)
+        return (ll, t)
+    }
+    let rc: u32 = ns[ti].s_right
+    let (rl, rr): (u32, u32) = s_split_ns(mut ns, rc, rank - lcnt - 1)
+    ns[ti].s_right = rl
+    if rr != NONE_U32 { ns[rr.to_u64()].s_parent = NONE_U32 }
+    s_pull_ns(mut ns, t)
+    (t, rr)
+}
+
+priv fn s_merge_ns(mut ns: [PrepNode], a: u32, b: u32) -> u32 {
+    if a == NONE_U32 { return b }
+    if b == NONE_U32 { return a }
+    if s_prio_of(a) >= s_prio_of(b) {
+        let ai: u64 = a.to_u64()
+        let nr: u32 = s_merge_ns(mut ns, ns[ai].s_right, b)
+        ns[ai].s_right = nr
+        s_pull_ns(mut ns, a)
+        return a
+    }
+    let bi: u64 = b.to_u64()
+    let nl: u32 = s_merge_ns(mut ns, a, ns[bi].s_left)
+    ns[bi].s_left = nl
+    s_pull_ns(mut ns, b)
+    b
+}
+
+@inline
+priv fn s_insert_at(mut ps: PrepareState, rank: u32, u: u32) {
+    let ns: [PrepNode] = ps.nodes.slice_mut(0, ps.nodes.len())
+    let (l, r): (u32, u32) = s_split_ns(mut ns, ps.s_root, rank)
+    let m: u32 = s_merge_ns(mut ns, l, u)
+    let rt: u32 = s_merge_ns(mut ns, m, r)
+    if rt != NONE_U32 { ns[rt.to_u64()].s_parent = NONE_U32 }
+    ps.s_root = rt
+}
+@inline
+priv fn s_rank_of(ps: PrepareState, u: u32) -> u32 {
+    let ns: [PrepNode] = ps.nodes.view_of()
+    let cur: u32 = u
+    let lc: u32 = ns[cur.to_u64()].s_left
+    let rank: u32 = if lc != NONE_U32 { ns[lc.to_u64()].sub_count } else { 0 }
+    let p: u32 = ns[cur.to_u64()].s_parent
+    while p != NONE_U32 {
+        let pn: PrepNode = ns[p.to_u64()]
+        if pn.s_right == cur {
+            let plc: u32 = pn.s_left
+            let plcnt: u32 = if plc != NONE_U32 { ns[plc.to_u64()].sub_count } else { 0 }
+            rank = rank + plcnt + 1
+        }
+        cur = p
+        p = pn.s_parent
+    }
+    rank
+}
+
+/// Returns total effective (non-deleted) character count strictly preceding node `u`.
+@inline
+priv fn s_eff_before(ps: PrepareState, u: u32) -> u32 {
+    let ns: [PrepNode] = ps.nodes.view_of()
+    let cur: u32 = u
+    let lc: u32 = ns[cur.to_u64()].s_left
+    let eff: u32 = if lc != NONE_U32 { ns[lc.to_u64()].sub_eff } else { 0 }
+    let p: u32 = ns[cur.to_u64()].s_parent
+    while p != NONE_U32 {
+        let pn: PrepNode = ns[p.to_u64()]
+        if pn.s_right == cur {
+            let plc: u32 = pn.s_left
+            let pleff: u32 = if plc != NONE_U32 { ns[plc.to_u64()].sub_eff } else { 0 }
+            eff = eff + pleff + node_eff_len(pn)
+        }
+        cur = p
+        p = pn.s_parent
+    }
+    eff
+}
+
+@inline
+priv fn s_at_rank(ps: PrepareState, rank: u32) -> u32 {
+    let ns: [PrepNode] = ps.nodes.view_of()
+    let cur: u32 = ps.s_root
+    let rem: u32 = rank
+    while cur != NONE_U32 {
+        let nd: PrepNode = ns[cur.to_u64()]
+        let lcnt: u32 = if nd.s_left != NONE_U32 { ns[nd.s_left.to_u64()].sub_count } else { 0 }
+        if rem < lcnt {
+            cur = nd.s_left
+        } else if rem == lcnt {
+            return cur
+        } else {
+            rem = rem - lcnt - 1
+            cur = nd.s_right
+        }
+    }
+    NONE_U32
+}
+
+@inline
+priv fn s_first(ps: PrepareState) -> u32 {
+    let cur: u32 = ps.s_root
+    if cur == NONE_U32 { return NONE_U32 }
+    let ns: [PrepNode] = ps.nodes.view_of()
+    while ns[cur.to_u64()].s_left != NONE_U32 {
+        cur = ns[cur.to_u64()].s_left
+    }
+    cur
+}
+
+@inline
+priv fn s_next(ps: PrepareState, u: u32) -> u32 {
+    let ns: [PrepNode] = ps.nodes.view_of()
+    let rc: u32 = ns[u.to_u64()].s_right
+    if rc != NONE_U32 {
+        let cur: u32 = rc
+        while ns[cur.to_u64()].s_left != NONE_U32 {
+            cur = ns[cur.to_u64()].s_left
+        }
+        return cur
+    }
+    let cur: u32 = u
+    let p: u32 = ns[cur.to_u64()].s_parent
+    while p != NONE_U32 && ns[p.to_u64()].s_right == cur {
+        cur = p
+        p = ns[p.to_u64()].s_parent
+    }
+    p
+}
+
+priv fn s_find_first_ins_at(ns: [PrepNode], t: u32, base_rank: u32, start_rank: u32) -> u32 {
+    if t == NONE_U32 { return NONE_U32 }
+    let nd: PrepNode = ns[t.to_u64()]
+    if nd.sub_ins == 0 { return NONE_U32 }
+    let lcnt: u32 = if nd.s_left != NONE_U32 { ns[nd.s_left.to_u64()].sub_count } else { 0 }
+    let my_rank: u32 = base_rank + lcnt
+    if start_rank < my_rank && nd.s_left != NONE_U32 {
+        let found: u32 = s_find_first_ins_at(ns, nd.s_left, base_rank, start_rank)
+        if found != NONE_U32 { return found }
+    }
+    if my_rank >= start_rank && node_is_inserted(nd) {
+        return t
+    }
+    if nd.s_right != NONE_U32 {
+        return s_find_first_ins_at(ns, nd.s_right, my_rank + 1, start_rank)
+    }
+    NONE_U32
+}
+
+priv fn k_split_ns(mut ns: [PrepNode], t: u32, split_key: u32) -> (u32, u32) {
+    if t == NONE_U32 {
+        return (NONE_U32, NONE_U32)
+    }
+    let ti: u64 = t.to_u64()
+    if ns[ti].key < split_key {
+        let (rl, rr): (u32, u32) = k_split_ns(mut ns, ns[ti].k_right, split_key)
+        ns[ti].k_right = rl
+        return (t, rr)
+    }
+    let (ll, lr): (u32, u32) = k_split_ns(mut ns, ns[ti].k_left, split_key)
+    ns[ti].k_left = lr
+    (ll, t)
+}
+
+priv fn k_merge_ns(mut ns: [PrepNode], a: u32, b: u32) -> u32 {
+    if a == NONE_U32 { return b }
+    if b == NONE_U32 { return a }
+    if k_prio_of(a) >= k_prio_of(b) {
+        let ai: u64 = a.to_u64()
+        let nr: u32 = k_merge_ns(mut ns, ns[ai].k_right, b)
+        ns[ai].k_right = nr
+        return a
+    }
+    let bi: u64 = b.to_u64()
+    let nl: u32 = k_merge_ns(mut ns, a, ns[bi].k_left)
+    ns[bi].k_left = nl
+    b
+}
+
+@inline
+priv fn k_insert(mut ps: PrepareState, u: u32, key: u32) {
+    let ns: [PrepNode] = ps.nodes.slice_mut(0, ps.nodes.len())
+    let (l, r): (u32, u32) = k_split_ns(mut ns, ps.k_root, key)
+    let m: u32 = k_merge_ns(mut ns, l, u)
+    ps.k_root = k_merge_ns(mut ns, m, r)
+}
+@inline
+priv fn k_find(ps: PrepareState, key: u32) -> (u32, u32) {
+    let ns: [PrepNode] = ps.nodes.view_of()
+    let cur: u32 = ps.k_root
+    while cur != NONE_U32 {
+        let nd: PrepNode = ns[cur.to_u64()]
+        if key < nd.key {
+            cur = nd.k_left
+        } else if key >= nd.key + nd.len {
+            cur = nd.k_right
+        } else {
+            return (cur, key - nd.key)
+        }
+    }
+    (NONE_U32, 0)
+}
+
+priv fn prep_alloc(mut ps: PrepareState, key: u32, len: u32, ol: u32, or_: u32, del_count: u32, flags: u8) -> u32 {
+    let idx: u32 = ps.nodes.len().to_u32()
+    let ins_one: u32 = if (flags & FLAG_INSERTED) != 0 { 1 } else { 0 }
+    let vis: u32 = if ins_one == 1 && del_count == 0 { len } else { 0 }
+    let eff: u32 = if (flags & FLAG_DEL_ANY) == 0 { len } else { 0 }
+    ps.nodes.push(PrepNode {
+        key,
+        len,
+        origin_left: ol,
+        origin_right: or_,
+        del_count,
+        flags,
+        s_left: NONE_U32,
+        s_right: NONE_U32,
+        s_parent: NONE_U32,
+        sub_count: 1,
+        sub_vis: vis,
+        sub_ins: ins_one,
+        sub_eff: eff,
+        k_left: NONE_U32,
+        k_right: NONE_U32,
+    })
+    idx
+}
+
+priv fn prep_split_node(mut ps: PrepareState, u: u32, off: u32) -> u32 {
+    let nd: PrepNode = ps.nodes[u.to_u64()]
+    let r_key: u32 = nd.key + off
+    let r_len: u32 = nd.len - off
+    let r_ol: u32 = nd.key + off - 1
+    let v: u32 = prep_alloc(mut ps, r_key, r_len, r_ol, nd.origin_right, nd.del_count, nd.flags)
+    {
+        let ns: [PrepNode] = ps.nodes.slice_mut(0, ps.nodes.len())
+        ns[u.to_u64()].len = off
+        s_pull_up_ns(mut ns, u)
+    }
+    let rnk: u32 = s_rank_of(ps, u)
+    {
+        let ns: [PrepNode] = ps.nodes.slice_mut(0, ps.nodes.len())
+        let (l, r): (u32, u32) = s_split_ns(mut ns, ps.s_root, rnk + 1)
+        let m: u32 = s_merge_ns(mut ns, l, v)
+        let rt: u32 = s_merge_ns(mut ns, m, r)
+        if rt != NONE_U32 { ns[rt.to_u64()].s_parent = NONE_U32 }
+        ps.s_root = rt
+        let (kl, kr): (u32, u32) = k_split_ns(mut ns, ps.k_root, r_key)
+        let km: u32 = k_merge_ns(mut ns, kl, v)
+        ps.k_root = k_merge_ns(mut ns, km, kr)
+    }
+    v
+}
+
+priv fn prep_seek_vis_char(ps: PrepareState, vis_idx: u32) -> Result<(u32, u32), Error> {
+    if ps.s_root == NONE_U32 {
+        return .Err(.InvalidPosition)
+    }
+    let ns: [PrepNode] = ps.nodes.view_of()
+    if vis_idx >= ns[ps.s_root.to_u64()].sub_vis {
+        return .Err(.InvalidPosition)
+    }
+    let cur: u32 = ps.s_root
+    let rem: u32 = vis_idx
+    while cur != NONE_U32 {
+        let nd: PrepNode = ns[cur.to_u64()]
+        let lvis: u32 = if nd.s_left != NONE_U32 { ns[nd.s_left.to_u64()].sub_vis } else { 0 }
+        if rem < lvis {
+            cur = nd.s_left
+        } else {
+            rem = rem - lvis
+            let mv: u32 = node_vis_len(nd)
+            if rem < mv {
+                return .Ok((cur, rem))
+            }
+            rem = rem - mv
+            cur = nd.s_right
+        }
+    }
+    .Err(.InvalidPosition)
+}
+
+@inline
+priv fn key_order_u64(ps: PrepareState, k: u32) -> u64 {
+    let (u, off): (u32, u32) = k_find(ps, k)
+    let r: u32 = s_rank_of(ps, u)
+    ((r.to_u64() + 1) << 32) | off.to_u64()
+}
+
+priv fn prep_set_inserted(mut ps: PrepareState, key_start: u32, len: u32, val: bool) {
+    let cur: u32 = key_start
+    let rem: u32 = len
+    while rem > 0 {
+        let (u, off): (u32, u32) = k_find(ps, cur)
+        let target: u32 = if off > 0 { prep_split_node(mut ps, u, off) } else { u }
+        let tlen: u32 = ps.nodes[target.to_u64()].len
+        let take: u32 = min_u32(rem, tlen)
+        if take < tlen {
+            let _ = prep_split_node(mut ps, target, take)
+        }
+        {
+            let ns: [PrepNode] = ps.nodes.slice_mut(0, ps.nodes.len())
+            let ti: u64 = target.to_u64()
+            if val {
+                ns[ti].flags = ns[ti].flags | FLAG_INSERTED
+            } else {
+                ns[ti].flags = ns[ti].flags & (255 - FLAG_INSERTED)
+            }
+            s_pull_up_ns(mut ns, target)
+        }
+        cur = cur + take
+        rem = rem - take
+    }
+}
+
+priv fn prep_add_del(mut ps: PrepareState, key_start: u32, len: u32, delta: i32) {
+    let cur: u32 = key_start
+    let rem: u32 = len
+    while rem > 0 {
+        let (u, off): (u32, u32) = k_find(ps, cur)
+        let target: u32 = if off > 0 { prep_split_node(mut ps, u, off) } else { u }
+        let tlen: u32 = ps.nodes[target.to_u64()].len
+        let take: u32 = min_u32(rem, tlen)
+        if take < tlen {
+            let _ = prep_split_node(mut ps, target, take)
+        }
+        {
+            let ns: [PrepNode] = ps.nodes.slice_mut(0, ps.nodes.len())
+            let ti: u64 = target.to_u64()
+            ns[ti].del_count = (ns[ti].del_count.to_i64() + delta.to_i64()).to_u32()
+            s_pull_up_ns(mut ns, target)
+        }
+        cur = cur + take
+        rem = rem - take
+    }
+}
+
+priv fn prep_toggle_del_span(mut ps: PrepareState, d0: u32, d1: u32, delta: i32) {
+    let n: u64 = ps.del_targets.len()
+    if n == 0 { return }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let dt: DelTarget = ps.del_targets[mid]
+        if dt.del_lv + dt.len <= d0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let idx: u64 = lo
+    while idx < n {
+        let dt: DelTarget = ps.del_targets[idx]
+        if dt.del_lv >= d1 { break }
+        let o0: u32 = max_u32(d0, dt.del_lv)
+        let o1: u32 = min_u32(d1, dt.del_lv + dt.len)
+        let skip: u32 = o0 - dt.del_lv
+        let take: u32 = o1 - o0
+        let t0: u32 = if !dt.rev {
+            dt.target_key + skip
+        } else {
+            dt.target_key + dt.len - skip - take
+        }
+        prep_add_del(mut ps, t0, take, delta)
+        idx = idx + 1
+    }
+}
+
+priv fn prep_toggle_lv_span(mut ps: PrepareState, ol: OpLog, s: u32, l: u32, is_advance: bool) {
+    let cur: u32 = s
+    let end: u32 = s + l
+    let delta: i32 = if is_advance { 1 } else { -1 }
+    let oi: u64 = ol.op_index_of(cur)
+    while cur < end {
+        let run: OpRun = ol.ops[oi]
+        let r_end: u32 = min_u32(end, run.lv_start + run.len)
+        let take: u32 = r_end - cur
+        if run.kind == OP_INS {
+            prep_set_inserted(mut ps, cur, take, is_advance)
+        } else {
+            prep_toggle_del_span(mut ps, cur, r_end, delta)
+        }
+        cur = r_end
+        oi = oi + 1
+    }
+}
+
+priv fn prep_apply_diff(mut ps: PrepareState, ol: OpLog) {
+    let na: u64 = ps.diff_a.len()
+    for i: u64 in 0..na {
+        let sp: Span = ps.diff_a[i]
+        prep_toggle_lv_span(mut ps, ol, sp.start, sp.len, false)
+    }
+    let nb: u64 = ps.diff_b.len()
+    for i: u64 in 0..nb {
+        let sp: Span = ps.diff_b[i]
+        prep_toggle_lv_span(mut ps, ol, sp.start, sp.len, true)
+    }
+}
+
+priv fn prep_move_frontier(mut ps: PrepareState, ol: OpLog, mut cur_frontier: Vec<u32>, target_parents: [u32], base: Option<u32>) {
+    if frontier_eq(cur_frontier.view_of(), target_parents) {
+        return
+    }
+    let ok: bool = ol.cg.diff_bounded(cur_frontier.view_of(), target_parents, base, mut ps.diff_a, mut ps.diff_b, mut ps.heap)
+    if !ok {
+        let d: DiffResult = ol.cg.diff(cur_frontier.view_of(), target_parents)
+        for i: u64 in 0..d.only_a.len() {
+            let sp: Span = d.only_a[i]
+            prep_toggle_lv_span(mut ps, ol, sp.start, sp.len, false)
+        }
+        for i: u64 in 0..d.only_b.len() {
+            let sp: Span = d.only_b[i]
+            prep_toggle_lv_span(mut ps, ol, sp.start, sp.len, true)
+        }
+    } else {
+        prep_apply_diff(mut ps, ol)
+    }
+    cur_frontier.clear()
+    for i: u64 in 0..target_parents.len() {
+        cur_frontier.push(target_parents[i])
+    }
+}
+
+/// Integrates a new insert span `[lv .. lv + len)` at `pos` using exact FugueMax ordering.
+/// Returns the new node index. When `check_base` is true, rejects writes past `base_len`.
+priv fn prep_integrate_insert(mut ps: PrepareState, ol: OpLog, pos: u32, lv: u32, len: u32, orig_flag: u8, check_base: bool, base_len: u32) -> Result<u32, Error> {
+    let start_rank: u32 = 0
+    let o_left: u32 = NONE_KEY
+    if pos > 0 {
+        let (u, off): (u32, u32) = prep_seek_vis_char(ps, pos - 1)?
+        let un0: PrepNode = ps.nodes[u.to_u64()]
+        if (un0.key & UNDER_BIT) != 0 {
+            let under_end: u32 = (un0.key & UNDER_MASK) + off + 1
+            if under_end >= UNDER_INF || (check_base && under_end > base_len) {
+                return .Err(.InvalidPosition)
+            }
+        }
+        if off + 1 < un0.len {
+            let _ = prep_split_node(mut ps, u, off + 1)
+        }
+        start_rank = s_rank_of(ps, u) + 1
+        o_left = un0.key + off
+    }
+    let total_nodes: u32 = if ps.s_root != NONE_U32 { ps.nodes[ps.s_root.to_u64()].sub_count } else { 0 }
+    let r_node: u32 = if start_rank < total_nodes {
+        s_find_first_ins_at(ps.nodes.view_of(), ps.s_root, 0, start_rank)
+    } else {
+        NONE_U32
+    }
+    let end_rank: u32 = if r_node != NONE_U32 { s_rank_of(ps, r_node) } else { total_nodes }
+    let o_right: u32 = if r_node != NONE_U32 { ps.nodes[r_node.to_u64()].key } else { NONE_KEY }
+
+    let dest_rank: u32 = start_rank
+    if start_rank < end_rank {
+        let ol_pos: u64 = if o_left == NONE_KEY { 0 } else { key_order_u64(ps, o_left) }
+        let end_pos: u64 = if o_right == NONE_KEY { 0xffff_ffff_ffff_ffff } else { (end_rank.to_u64() + 1) << 32 }
+        let scanning: bool = false
+        let cur: u32 = s_at_rank(ps, start_rank)
+        let k: u32 = start_rank
+        while k < end_rank {
+            let other: PrepNode = ps.nodes[cur.to_u64()]
+            let ool_pos: u64 = if other.origin_left == NONE_KEY { 0 } else { key_order_u64(ps, other.origin_left) }
+            if ool_pos < ol_pos {
+                break
+            }
+            if ool_pos == ol_pos {
+                let oor_pos: u64 = if other.origin_right == NONE_KEY {
+                    0xffff_ffff_ffff_ffff
+                } else {
+                    key_order_u64(ps, other.origin_right)
+                }
+                if oor_pos == end_pos {
+                    let cmp: Ordering = ol.compare_lv_global(lv, other.key)
+                    if cmp is .Less {
+                        break
+                    }
+                    scanning = false
+                } else if oor_pos < end_pos {
+                    scanning = true
+                } else {
+                    scanning = false
+                }
+            }
+            if !scanning {
+                dest_rank = k + 1
+            }
+            cur = s_next(ps, cur)
+            k = k + 1
+        }
+    }
+    let flags: u8 = FLAG_INSERTED | orig_flag
+    let nid: u32 = prep_alloc(mut ps, lv, len, o_left, o_right, 0, flags)
+    s_insert_at(mut ps, dest_rank, nid)
+    k_insert(mut ps, nid, lv)
+    .Ok(nid)
+}
+
+priv fn prep_apply_delete(mut ps: PrepareState, pos: u32, lv_start: u32, len: u32, is_back: bool, del_flag: u8) -> Result<(), Error> {
+    ps.tmp_keys.clear()
+    ps.tmp_lens.clear()
+    let rem: u32 = len
+    while rem > 0 {
+        let (u, off): (u32, u32) = prep_seek_vis_char(ps, pos)?
+        let target: u32 = if off > 0 { prep_split_node(mut ps, u, off) } else { u }
+        let tlen: u32 = ps.nodes[target.to_u64()].len
+        let take: u32 = min_u32(rem, tlen)
+        if take < tlen {
+            let _ = prep_split_node(mut ps, target, take)
+        }
+        let tkey: u32 = ps.nodes[target.to_u64()].key
+        {
+            let ns: [PrepNode] = ps.nodes.slice_mut(0, ps.nodes.len())
+            let ti: u64 = target.to_u64()
+            ns[ti].del_count = ns[ti].del_count + 1
+            ns[ti].flags = ns[ti].flags | del_flag
+            s_pull_up_ns(mut ns, target)
+        }
+        ps.tmp_keys.push(tkey)
+        ps.tmp_lens.push(take)
+        rem = rem - take
+    }
+    let cnt: u64 = ps.tmp_keys.len()
+    let done: u32 = 0
+    if !is_back {
+        for i: u64 in 0..cnt {
+            let tk: u32 = ps.tmp_keys[i]
+            let tl: u32 = ps.tmp_lens[i]
+            ps.del_targets.push(DelTarget { del_lv: lv_start + done, len: tl, target_key: tk, rev: false })
+            done = done + tl
+        }
+    } else {
+        let i: u64 = cnt
+        while i > 0 {
+            i = i - 1
+            let tk: u32 = ps.tmp_keys[i]
+            let tl: u32 = ps.tmp_lens[i]
+            ps.del_targets.push(DelTarget { del_lv: lv_start + done, len: tl, target_key: tk, rev: true })
+            done = done + tl
+        }
+    }
+    .Ok(())
+}

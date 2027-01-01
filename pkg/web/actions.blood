@@ -1,0 +1,228 @@
+/// Plain-English Tier 1 built-in action helpers (copy, tabs, toggle, theme, and custom-content
+/// action buttons). All buttons delegate to `View.tap_button` and run via `blood-tap.js` with
+/// zero WebAssembly.
+namespace web
+
+/// Options for `View.copy_button`.
+pub struct CopyButtonOptions {
+    /// Temporary label shown on the button after copying.
+    pub done: view str = "Copied"
+    pub class: view str = ""
+    pub label: view str = ""
+    pub title: view str = ""
+    pub disabled: bool = false
+}
+
+/// Options for `View.tab_button`.
+pub struct TabButtonOptions {
+    /// Whether this tab starts selected (`aria-selected="true"`).
+    pub selected: bool = false
+    /// Optional URL query parameter synced with the active panel (e.g. `"os"` for `?os=linux`).
+    pub query: view str = ""
+    pub class: view str = ""
+    pub label: view str = ""
+    pub title: view str = ""
+    pub disabled: bool = false
+}
+
+/// Options for `View.tab_panel`.
+@derive(Copy)
+pub struct TabPanelOptions {
+    /// Whether this panel starts visible. When `false` (default), emits `hidden`.
+    pub selected: bool = false
+    pub id: view str = ""
+    pub class: view str = ""
+    pub label: view str = ""
+}
+
+/// Options for `View.toggle_button`.
+@derive(Copy)
+pub struct ToggleButtonOptions {
+    /// Whether the target element starts visible (`aria-expanded="true"`).
+    pub open: bool = false
+    pub class: view str = ""
+    pub label: view str = ""
+    pub title: view str = ""
+    pub disabled: bool = false
+}
+
+/// Options for `View.theme_button`.
+pub struct ThemeButtonOptions {
+    /// `data-*` attribute set on `<html>` when clicked (must match `/^data-[a-z0-9-]+$/i` in `blood-tap.js`).
+    pub attr: view str = "data-theme"
+    /// Whether to persist and restore the choice via `localStorage`.
+    pub remember: bool = true
+    /// Whether this button starts pressed (`aria-pressed="true"`).
+    pub pressed: bool = false
+    pub class: view str = ""
+    pub label: view str = ""
+    pub title: view str = ""
+    pub disabled: bool = false
+}
+
+/// Tier 1 declarative action for `View.action_button` when a button draws custom children
+/// (such as an icon). Runs with `blood-tap.js` and zero WebAssembly.
+@derive(Copy)
+pub enum Action {
+    /// Copies the given text to the clipboard and sets `data-bw-copied="1"` for 1400 ms.
+    Copy(view str)
+    /// Selects `panel` inside tab set `group`.
+    Tab { group: view str, panel: view str, selected: bool = false, query: view str = "" }
+    /// Toggles the `hidden` attribute on the element with `id == target`.
+    Toggle { target: view str, open: bool = false }
+    /// Sets `attr` (default `"data-theme"`) to `value` on `<html>`.
+    Theme { value: view str, attr: view str = "data-theme", remember: bool = true, pressed: bool = false }
+}
+
+/// Emits a `<button type="button">` that copies `value` to the clipboard and displays `text`.
+/// After copying, `blood-tap.js` briefly swaps the label to `o.done` (default `"Copied"`).
+pub fn View.copy_button<M>(
+    mut v: View<M>,
+    value: str,
+    text: str,
+    o: CopyButtonOptions = CopyButtonOptions {},
+) {
+    v.tap_button(
+        .Copy { text: value.clone(), done: o.done.to_owned() },
+        Attrs { class: o.class, label: o.label, title: o.title, disabled: o.disabled },
+    ) { v => v.text(text) }
+}
+
+/// Emits a `<button type="button" role="tab">` that activates `panel` within tab set `group`.
+pub fn View.tab_button<M>(
+    mut v: View<M>,
+    group: str,
+    panel: str,
+    text: str,
+    o: TabButtonOptions = TabButtonOptions {},
+) {
+    v.tap_button(
+        .Tab {
+            group: group.clone(),
+            panel: panel.clone(),
+            selected: o.selected,
+            query: o.query.to_owned(),
+        },
+        Attrs { class: o.class, label: o.label, title: o.title, disabled: o.disabled },
+    ) { v => v.text(text) }
+}
+
+/// Emits a `<div role="tabpanel">` linked to `View.tab_button` calls sharing `group` and `panel`.
+/// Hidden by default unless `selected: true` is passed.
+pub fn View.tab_panel<M>(
+    mut v: View<M>,
+    group: str,
+    panel: str,
+    o: TabPanelOptions = TabPanelOptions {},
+    body: (mut View<M>) -> (),
+) {
+    if v.route_done() { return }
+    let had_key = ViewCore.open_el(mut v.core, "div", Attrs {
+        id: o.id,
+        class: o.class,
+        role: "tabpanel",
+        label: o.label,
+        hidden: !o.selected,
+    })
+    ViewCore.set_attr_known(mut v.core, "data-bw-panel-group", group)
+    ViewCore.set_attr_known(mut v.core, "data-bw-panel-id", panel)
+    body(mut v)
+    ViewCore.close_el(mut v.core, had_key)
+}
+
+/// Emits a `<button type="button">` that shows or hides the element whose `id` is `target`,
+/// keeping `aria-expanded` in sync. Pass `open: true` when the target starts visible.
+pub fn View.toggle_button<M>(
+    mut v: View<M>,
+    target: str,
+    text: str,
+    o: ToggleButtonOptions = ToggleButtonOptions {},
+) {
+    let tap: Tap = .Toggle { target: target.clone() }
+    let a = Attrs { class: o.class, label: o.label, title: o.title, disabled: o.disabled }
+    if o.open {
+        v.tap_button(move tap, a) { v =>
+            ViewCore.set_attr_known(mut v.core, "aria-expanded", "true")
+            v.text(text)
+        }
+    } else {
+        v.tap_button(move tap, a) { v => v.text(text) }
+    }
+}
+
+/// Emits a `<button type="button">` that sets a `data-*` attribute (default `"data-theme"`) to
+/// `value` on `<html>` and stores the choice in `localStorage` (unless `remember: false`).
+pub fn View.theme_button<M>(
+    mut v: View<M>,
+    value: str,
+    text: str,
+    o: ThemeButtonOptions = ThemeButtonOptions {},
+) {
+    let tap: Tap = .DocAttr {
+        name: o.attr.to_owned(),
+        value: value.clone(),
+        remember: o.remember,
+    }
+    let a = Attrs { class: o.class, label: o.label, title: o.title, disabled: o.disabled }
+    if o.pressed {
+        v.tap_button(move tap, a) { v =>
+            ViewCore.set_attr_known(mut v.core, "aria-pressed", "true")
+            v.text(text)
+        }
+    } else {
+        v.tap_button(move tap, a) { v => v.text(text) }
+    }
+}
+
+/// Emits a `<button type="button">` wired to a Tier 1 `Action` with custom children (for example
+/// an icon). Pass `label:` so screen readers know what the button does.
+pub fn View.action_button<M>(
+    mut v: View<M>,
+    action: Action,
+    a: Attrs = Attrs {},
+    body: (mut View<M>) -> (),
+) {
+    match action {
+        .Copy(value) => {
+            v.tap_button(.Copy { text: value.to_owned() }, a, body)
+        },
+        .Tab { group, panel, selected, query } => {
+            v.tap_button(
+                .Tab {
+                    group: group.to_owned(),
+                    panel: panel.to_owned(),
+                    selected,
+                    query: query.to_owned(),
+                },
+                a,
+                body,
+            )
+        },
+        .Toggle { target, open } => {
+            let tap: Tap = .Toggle { target: target.to_owned() }
+            if open {
+                v.tap_button(move tap, a) { v =>
+                    ViewCore.set_attr_known(mut v.core, "aria-expanded", "true")
+                    body(mut v)
+                }
+            } else {
+                v.tap_button(move tap, a, body)
+            }
+        },
+        .Theme { value, attr, remember, pressed } => {
+            let tap: Tap = .DocAttr {
+                name: attr.to_owned(),
+                value: value.to_owned(),
+                remember,
+            }
+            if pressed {
+                v.tap_button(move tap, a) { v =>
+                    ViewCore.set_attr_known(mut v.core, "aria-pressed", "true")
+                    body(mut v)
+                }
+            } else {
+                v.tap_button(move tap, a, body)
+            }
+        },
+    }
+}

@@ -1,0 +1,11 @@
+/// The benchmark's order table as an `App` island, and the rows every benchmark uses.
+Package {
+    name: "bench_table"
+    src: "."
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+    ]
+}

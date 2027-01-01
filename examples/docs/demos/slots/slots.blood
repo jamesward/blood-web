@@ -1,0 +1,64 @@
+/// The counter on the Slots page, written with `web.slots`.
+namespace demo.slots
+
+// docs:start counter
+pub enum Msg { Add(i64) }
+
+pub struct State {
+    count: i64
+    row: web.slots.Instance
+    value: web.slots.TextSlot
+}
+
+pub fn init(_props: [u8]) -> State {
+    State {
+        count: 0,
+        // Placeholders: `mount` fills in the real ones.
+        row: web.slots.Instance.from_raw(0, 0),
+        value: web.slots.TextSlot.from_offset(0),
+    }
+}
+
+pub fn mount(mut s: State, mut arena: web.slots.Arena<Msg>) {
+    let b = web.slots.Template.Builder.new(arena.alloc_template_id())
+    b.open("div")
+    b.class("counter")
+    b.open("button")
+    let minus = b.element_slot()
+    b.text("-")
+    b.close()
+    b.open("output")
+    let value = b.text_slot()
+    b.close()
+    b.open("button")
+    let plus = b.element_slot()
+    b.text("+")
+    b.close()
+    let template = b.finish()
+
+    let clicks: [web.slots.Binding; 2] = [
+        arena.binding(minus, web.EV_CLICK, .Add(-1)),
+        arena.binding(plus, web.EV_CLICK, .Add(1)),
+    ]
+    s.row = template.spawn(web.ROOT_ID, [value], ["${s.count}"], clicks, mut arena)
+    s.value = value
+}
+
+pub fn on(
+    mut s: State,
+    move msg: Msg,
+    _event: u8,
+    _payload: [u8],
+    mut arena: web.slots.Arena<Msg>,
+) {
+    match msg { .Add(n) => s.count += n }
+    s.row.set_text_i64(s.value, s.count, mut arena.ops)
+}
+// docs:end counter
+
+// docs:start export
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.slots.dispatch<State, Msg>(init, mount, on, op, h, arg, input, mut out)
+}
+// docs:end export

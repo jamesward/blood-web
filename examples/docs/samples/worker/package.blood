@@ -1,0 +1,9 @@
+/// The Cloudflare Worker on the deploy page. Pure Blood, built to one WebAssembly module.
+Package {
+    name: "samples.worker"
+    src: "."
+    ffi: Ffi { symbols: ["bw_worker_call"] }
+    deps: [
+        Dep { name: "web" }
+    ]
+}

@@ -1,5 +1,5 @@
 /// `OverlayModel`, `PrivacyModel`, and `pkg/verify` safety/liveness/conformance/mutation tests.
-namespace sync;
+namespace sync
 
 // ============================================================================
 // 4. Overlay & Create/Privacy mini-models (for M5, M7, M9 + exhaustive proofs)

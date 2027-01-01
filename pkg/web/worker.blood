@@ -3,9 +3,19 @@
 /// handler, and executes the decoded `Response` (reply, redirect, proxy, asset, fetch).
 namespace web.worker
 
+/// HTTP header name/value pair. `value` is redacted in `Show` output.
+@derive(Eq)
 pub struct Header {
     pub name: str
     pub value: str
+}
+
+impl std.Show for Header {
+    fn show(x: Self, mut s: str) {
+        s.push("Header { name: ")
+        std.Show.show(x.name, mut s)
+        s.push(", value: \"<redacted>\" }")
+    }
 }
 
 pub fn Header.new(name: str, value: str) -> Header {

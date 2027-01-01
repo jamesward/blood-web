@@ -53,58 +53,38 @@ pub layer PingTicker: http.Ticker needs { http.SseHub } {
     }
 }
 
-priv fn json_reply(status: u16, move body: str) -> http.Response {
-    http.Response.text(status, move body)
-        .with_content_type("application/json; charset=utf-8")
-        .with_header("Cache-Control", "no-store")
-}
-
-priv fn server_err_reply(e: sync.ServerError) -> http.Response {
-    match e {
-        .SchemaMismatch { expected, .. } => json_reply(426u16, "{\"expected\":${expected}}"),
-        .Gap { expected, got } => json_reply(409u16, "{\"error\":\"gap\",\"expected\":${expected},\"got\":${got}}"),
-    }
-}
-
-priv fn handle_sync_push(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.SseHub, AppCfg } {
-    let raw = std.text.from_utf8_lossy(req.body_bytes())
-    let .Ok(preq) = try { std.json.decode<sync.PushRequest<todo.TodoOp>>(raw)? } else {
-        return json_reply(400u16, "{\"error\":\"invalid JSON\"}")
+priv fn handle_sync_push(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.SseHub, AppConfig } {
+    let preq = match web.http.decode_sync_push<todo.Op>(req, todo.SYNC_SCHEMA, .{ trust_forwarded_host: AppConfig.dev_mode() }) {
+        .Ok(v) => move v,
+        .Err(resp) => return resp,
     }
     let out = sync_push(DEFAULT_USER, preq) catch {
-        sync.ServerError.SchemaMismatch { expected, got } => return server_err_reply(.SchemaMismatch { expected, got }),
-        sync.ServerError.Gap { expected, got } => return server_err_reply(.Gap { expected, got }),
+        sync.ServerError.SchemaMismatch { expected, got } => return web.http.sync_error_response(.SchemaMismatch { expected, got }),
+        sync.ServerError.Gap { expected, got } => return web.http.sync_error_response(.Gap { expected, got }),
+        sync.sql.BatchTooLarge { .. } => return web.http.rpc_error_response(413u16, "push batch too large"),
         _ => {
             std.sys.Stdio.eprintln("todo-server: sync storage error")
-            return json_reply(500u16, "{\"error\":\"db\"}")
+            return web.http.json_response(500u16, "{\"error\":\"db\"}")
         },
     }
     if out.poke is .Some(pk) { publish_poke(pk) }
-    json_reply(200u16, std.json.encode(out.response))
+    web.http.sync_json_response(200u16, out.response)
 }
 
-priv fn handle_sync_pull(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio } {
-    let q = std.text.from_utf8_lossy(req.query())
-    let since = std.num.parse_u64(web.query(q, "since") ?? "0") ?? 0u64
-    let schema = (std.num.parse_u64(web.query(q, "schema") ?? "${todo.SYNC_SCHEMA}") ?? todo.SYNC_SCHEMA.to_u64()).to_u32()
-    let snap_raw = web.query(q, "snapshot") ?? "0"
-    let force_snapshot = snap_raw == "1" || snap_raw == "true"
-    let chex = web.query(q, "client") ?? ""
-    let client = if chex.is_empty() {
-        sync.ClientId.new(0u64, 0u64)
-    } else {
-        sync.ClientId.from_hex(chex) catch { std.Malformed => return json_reply(400u16, "{\"error\":\"bad client\"}") }
+priv fn handle_sync_pull(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio, AppConfig } {
+    let preq = match web.http.decode_sync_pull(req, todo.SYNC_SCHEMA, .{ trust_forwarded_host: AppConfig.dev_mode() }) {
+        .Ok(v) => move v,
+        .Err(resp) => return resp,
     }
-    let preq = sync.PullRequest { client, schema, since, force_snapshot }
     let resp = sync_pull(DEFAULT_USER, preq) catch {
-        sync.ServerError.SchemaMismatch { expected, got } => return server_err_reply(.SchemaMismatch { expected, got }),
-        sync.ServerError.Gap { expected, got } => return server_err_reply(.Gap { expected, got }),
+        sync.ServerError.SchemaMismatch { expected, got } => return web.http.sync_error_response(.SchemaMismatch { expected, got }),
+        sync.ServerError.Gap { expected, got } => return web.http.sync_error_response(.Gap { expected, got }),
         _ => {
             std.sys.Stdio.eprintln("todo-server: sync storage error")
-            return json_reply(500u16, "{\"error\":\"db\"}")
+            return web.http.json_response(500u16, "{\"error\":\"db\"}")
         },
     }
-    json_reply(200u16, std.json.encode(resp))
+    web.http.sync_json_response(200u16, resp)
 }
 
 priv fn next_target(req: http.Request) -> str {
@@ -116,21 +96,21 @@ priv fn next_target(req: http.Request) -> str {
     if nojs && !base.contains("nojs=1") { "${base}?nojs=1" } else { base }
 }
 
-priv fn serve_named_asset(req: http.Request, name: str) -> http.Response needs { std.sys.Fs, AppCfg } {
+priv fn serve_named_asset(req: http.Request, name: str) -> http.Response needs { std.sys.Fs, AppConfig } {
     if !web.http.is_safe_asset_name(name) { return http.Response.status(400u16) }
-    let no_store = AppCfg.dev_mode()
+    let no_store = AppConfig.dev_mode()
     match name {
-        "todo.wasm" => web.http.serve_file_request(req, AppCfg.wasm_path(), no_store),
-        "app.css" | "inspector.js" => web.http.serve_file_request(req, "${AppCfg.public_dir()}/${name}", no_store),
-        "blood-tap.js" | "blood-boot.js" | "blood-core.js" | "blood-motion.js" | "blood-net.js"
-        | "blood-tap.min.js" | "blood-boot.min.js" | "blood-core.min.js" | "blood-motion.min.js" | "blood-net.min.js" =>
-            web.http.serve_file_request(req, "${AppCfg.js_dir()}/${name}", no_store),
+        "todo.wasm" => web.http.serve_file_request(req, AppConfig.wasm_path(), no_store),
+        "app.css" | "inspector.js" => web.http.serve_file_request(req, "${AppConfig.public_dir()}/${name}", no_store),
+        "blood-tap.js" | "blood-boot.js" | "blood-core.js" | "blood-motion.js" | "blood-net.js" | "blood-host.js"
+        | "blood-tap.min.js" | "blood-boot.min.js" | "blood-core.min.js" | "blood-motion.min.js" | "blood-net.min.js" | "blood-host.min.js" =>
+            web.http.serve_file_request(req, "${AppConfig.js_dir()}/${name}", no_store),
         _ => http.Response.status(404u16),
     }
 }
 
 pub layer TodoExchange: http.Exchange needs {
-    Todos, http.App, sql.Db, http.SseHub, AppCfg, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+    Todos, http.App, sql.Db, http.SseHub, AppConfig, std.sys.Fs, std.sys.Clock, std.sys.Stdio
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -172,7 +152,7 @@ pub layer TodoExchange: http.Exchange needs {
         if rid == R_SOURCE {
             let q = std.text.from_utf8_lossy(req.query())
             let active = web.query(q, "src") ?? "ui"
-            let tabs = load_source_tabs(AppCfg.root_dir())
+            let tabs = load_source_tabs(AppConfig.root_dir())
             let html = render_source_panels_html(tabs, active)
             let base = if web.http.accepts_gzip(req) && html.len() > 1024u64 {
                 let gz = std.compress.gzip.compress_level(std.bytes.of_str(html), 4u8)
@@ -192,25 +172,25 @@ pub layer TodoExchange: http.Exchange needs {
             let nojs = (web.query(q, "nojs") ?? "") == "1"
             let src = web.query(q, "src") ?? "ui"
             let gzip = web.http.accepts_gzip(req)
-            let (seq, items) = db_snapshot()
-            return .Reply(render_showcase(items, filter, .{ seq, nojs, active_src: src, gzip }))
+            let (gen, seq, items) = db_snapshot()
+            return .Reply(render_showcase(items, filter, .{ gen, seq, nojs, active_src: src, gzip }))
         }
         // 0-JS progressive HTML form POSTs (CSRF-checked), routed through the atomic sync log.
         if rid == R_FORM_ADD || rid == R_FORM_TOGGLE || rid == R_FORM_DELETE || rid == R_FORM_CLEAR {
-            if !web.http.check_csrf(req, "") {
+            if !web.http.check_csrf(req, "", AppConfig.dev_mode()) {
                 return .Reply(http.Response.text(403u16, "CSRF check failed"))
             }
             let dest = next_target(req)
-            let op_opt: Option<todo.TodoOp> = if rid == R_FORM_ADD {
+            let op_opt: Option<todo.Op> = if rid == R_FORM_ADD {
                 let pairs = http.Form.parse(std.text.from_utf8_lossy(req.body_bytes()))
                 let title = http.Form.get_cloned(pairs, "title") ?? ""
                 let now = std.sys.Clock.wall().ns.to_u64()
-                let id = todo.TodoId.from_entity(sync.EntityId.derive(sync.ClientId.new(0u64, now), AppCfg.next_seq()))
+                let id = todo.Id.from_entity(sync.EntityId.derive(sync.ClientId.new(0u64, now), AppConfig.next_seq()))
                 .Some(.Create { id, title })
             } else if rid == R_FORM_TOGGLE {
-                match todo.TodoId.from_hex(req.param(0u64) ?? "") {
+                match todo.Id.from_hex(req.param(0u64) ?? "") {
                     .Some(id) => {
-                        let (_seq, items) = db_snapshot()
+                        let (_gen, _seq, items) = db_snapshot()
                         let cur: Option<bool> = for i in 0..items.len() {
                             if items[i].id == id { break .Some(items[i].done) }
                         } else { .None }
@@ -219,7 +199,7 @@ pub layer TodoExchange: http.Exchange needs {
                     .None => .None,
                 }
             } else if rid == R_FORM_DELETE {
-                match todo.TodoId.from_hex(req.param(0u64) ?? "") {
+                match todo.Id.from_hex(req.param(0u64) ?? "") {
                     .Some(id) => .Some(.Delete { id }),
                     .None => .None,
                 }
@@ -231,7 +211,7 @@ pub layer TodoExchange: http.Exchange needs {
             }
             return .Reply(web.http.see_other(dest))
         }
-        let resp = http.App.handle(mut req).with_header("X-Blood-Contract", AppCfg.contract_hash())
+        let resp = http.App.handle(mut req).with_header("X-Blood-Contract", AppConfig.contract_hash())
         .Reply(move resp)
     }
 
@@ -245,7 +225,7 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
         std.sys.Process.ignore_sigpipe()
         let args = cli.parse_self<Args>() catch { u => return cli.report(move u) }
         let root_dir = args.root
-        let db_path = if args.db.is_empty() { "${root_dir}/target/todos.db" } else { args.db }
+        let db_path = if args.db.is_empty() { "${root_dir}/target/todos-v2.db" } else { args.db }
         let wasm_path = if args.wasm.is_empty() { "${root_dir}/target/todo.wasm" } else { args.wasm }
         let release_wasm_path = if args.release_wasm.is_empty() { "${root_dir}/target/todo.release.wasm" } else { args.release_wasm }
         let port_file = args.port_file
@@ -263,7 +243,7 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
         }
         let seq = Atomic.new<u64>(0u64)
         provide {
-            AppCfg.Live(config, move seq),
+            AppConfig.Live(config, move seq),
             sql.sqlite.Open(db_path, readers: 2u64, busy_ms: 5000u64),
             http.SseHub.Memory(.{}),
             PingTicker,

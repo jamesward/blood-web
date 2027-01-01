@@ -1,0 +1,736 @@
+/// Auto-tier SSR page responses (`auto_page`) and unified runtime/static asset serving
+/// (`serve_assets`).
+namespace web.http
+
+/// Options for `web.http.auto_page`.
+@derive(Eq, Show)
+pub struct PageOptions {
+    /// HTTP status code (values outside `100..=599` normalize to `500`).
+    pub status: u16 = 200u16
+    /// Gzip-compress the HTML body (level 4) when it exceeds 1 KiB.
+    pub gzip: bool = false
+    /// Attach the dev/HMR/trace `blood-boot` bundle instead of `blood-boot-prod`.
+    pub dev: bool = false
+    /// URL prefix where embedded `web.runtime` bundles are served (default `"/assets"`).
+    pub assets_prefix: str = "/assets"
+    /// Optional `(island_name, wasm_url)` pairs used to fill missing `data-bw-src` attributes
+    /// on rendered island start tags matching `data-bw-island`.
+    pub islands: Vec<(str, str)> = []
+    /// Optional fallback URL prefix (e.g. `"/assets"`) producing `<prefix>/<name>.wasm` when an
+    /// island tag lacks `data-bw-src` and is not listed in `islands`.
+    pub islands_prefix: str = ""
+    /// Optional explicit tier override; `.None` detects `.Static`, `.Tap`, or `.Island` from the
+    /// rendered body (and `head.include_tap`).
+    pub tier: Option<Tier> = .None
+}
+
+/// Options for `web.http.serve_assets`.
+@derive(Eq, Show)
+pub struct AssetsOptions {
+    /// URL prefix matched against `req.path()` (default `"/assets/"`).
+    pub prefix: str = "/assets/"
+    /// Optional directory on disk holding additional static assets (`.wasm`, `.css`, fonts,
+    /// images). When empty, only embedded `web.runtime` JS bundles are served.
+    pub dir: str = ""
+    /// When `true`, sends `Cache-Control: no-cache` and skips pre-compressed `.br`/`.gz` disk
+    /// siblings so freshly rebuilt files are always served.
+    pub dev: bool = false
+}
+
+priv fn is_html_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+priv fn has_ctrl_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn is_safe_asset_url(raw: str) -> bool {
+    if raw.is_empty() || has_ctrl_byte(raw) { return false }
+    let s = raw.trim()
+    if s.is_empty() || !web.is_safe_url(s) { return false }
+    if web.starts_with_ci(s, "mailto:") || web.starts_with_ci(s, "tel:") { return false }
+    true
+}
+
+priv fn join_url_prefix(prefix: str, file: str) -> str {
+    let end: u64 = prefix.len()
+    while end > 0u64 && prefix.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "/${file}"
+    }
+    let base = prefix[0u64..end]
+    "${base}/${file}"
+}
+
+priv fn normalize_url_prefix(prefix: str) -> str {
+    let end: u64 = prefix.len()
+    while end > 0u64 && prefix.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 { return "/" }
+    let base = prefix[0u64..end]
+    if base.byte(0u64) == '/' {
+        "${base}/"
+    } else {
+        "/${base}/"
+    }
+}
+
+priv fn url_basename(src: str) -> str {
+    let s = src.trim()
+    let end = s.len()
+    for i in 0..end {
+        let b = s.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let start: u64 = 0u64
+    for i in 0..end {
+        if s.byte(i) == '/' { start = i + 1u64 }
+    }
+    s[start..end].clone()
+}
+
+priv fn is_bundle_basename(base: str, stem: str) -> bool {
+    let sl = stem.len()
+    if base.len() < sl + 3u64 || !at_bytes(base, 0u64, stem) || base.byte(sl) != '.' {
+        return false
+    }
+    let rest = base[(sl + 1u64)..base.len()]
+    if rest == "js" || rest == "min.js" { return true }
+    if rest.len() > 3u64 && at_bytes(rest, rest.len() - 3u64, ".js") {
+        return is_hex_token(rest[0u64..(rest.len() - 3u64)])
+    }
+    false
+}
+
+priv fn head_has_runtime_script(head: web.Head, exact_url: str, is_boot: bool) -> bool {
+    for i in 0..head.more.len() {
+        let t = head.more[i]
+        if !web.eq_ci(t.kind, "script") { continue }
+        for j in 0..t.attrs.len() {
+            let (k, v) = t.attrs[j]
+            if !web.eq_ci(k, "src") { continue }
+            if v == exact_url { return true }
+            let base = url_basename(v)
+            let matched = if is_boot {
+                is_bundle_basename(base, "blood-boot")
+                    || is_bundle_basename(base, "blood-boot-prod")
+                    || is_bundle_basename(base, "blood-boot-slots-pure")
+            } else {
+                is_bundle_basename(base, "blood-tap")
+            }
+            if matched { return true }
+        }
+    }
+    false
+}
+
+priv fn at_bytes(s: str, at: u64, want: str) -> bool {
+    if at + want.len() > s.len() { return false }
+    for i in 0..want.len() {
+        if s.byte(at + i) != want.byte(i) { return false }
+    }
+    true
+}
+
+priv fn at_bytes_ci(s: str, at: u64, want: str) -> bool {
+    if at + want.len() > s.len() { return false }
+    for i in 0..want.len() {
+        if web.to_lower_ascii(s.byte(at + i)) != want.byte(i) { return false }
+    }
+    true
+}
+
+priv fn tag_at(html: str, at: u64, want: str) -> bool {
+    let end = at + want.len()
+    if end >= html.len() || !at_bytes_ci(html, at, want) { return false }
+    let b = html.byte(end)
+    b == '>' || b == '/' || is_html_space(b)
+}
+
+priv fn comment_end(html: str, at: u64) -> u64 {
+    let i = at + 2u64
+    while i < html.len() {
+        if at_bytes(html, i, "-->") { return i + 3u64 }
+        if i >= at + 4u64 && at_bytes(html, i, "--!>") { return i + 4u64 }
+        i += 1u64
+    }
+    html.len()
+}
+
+priv fn tag_end(html: str, at: u64) -> u64 {
+    let n = html.len()
+    let i = at + 1u64
+    if i >= n { return n }
+    let first = web.to_lower_ascii(html.byte(i))
+    let is_tag = first >= 'a' && first <= 'z'
+    if !is_tag && first != '/' && first != '!' && first != '?' { return i }
+    let after_eq = false
+    while i < n {
+        let b = html.byte(i)
+        if b == '>' { return i + 1u64 }
+        if after_eq && (b == '"' || b == '\'') {
+            i += 1u64
+            while i < n && html.byte(i) != b { i += 1u64 }
+            after_eq = false
+        } else if !is_html_space(b) {
+            after_eq = b == '='
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn raw_text_end(html: str, at: u64, close: str) -> u64 {
+    let i = at
+    while i < html.len() {
+        if html.byte(i) == '<' && tag_at(html, i, close) { return i }
+        i += 1u64
+    }
+    html.len()
+}
+
+priv fn is_raw_text_tag(tag: str) -> bool {
+    web.eq_ci(tag, "script")
+        || web.eq_ci(tag, "style")
+        || web.eq_ci(tag, "title")
+        || web.eq_ci(tag, "textarea")
+}
+
+priv fn skip_raw_text_after(html: str, after_open: u64, tag: str) -> u64 {
+    let close = if web.eq_ci(tag, "script") { "</script" }
+        else if web.eq_ci(tag, "style") { "</style" }
+        else if web.eq_ci(tag, "title") { "</title" }
+        else { "</textarea" }
+    let pos = raw_text_end(html, after_open, close)
+    if pos < html.len() { tag_end(html, pos) } else { html.len() }
+}
+
+/// Index of the first real `</head>`, else the first real `</body>`, else `html.len()`.
+priv fn find_head_insert_at(html: str) -> u64 {
+    let n = html.len()
+    let body_at: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if html.byte(i) != '<' {
+            i += 1u64
+        } else if at_bytes(html, i, "<!--") {
+            i = comment_end(html, i)
+        } else if tag_at(html, i, "</head") {
+            return i
+        } else {
+            if body_at.is_none() && tag_at(html, i, "</body") { body_at = .Some(i) }
+            let end = tag_end(html, i)
+            i = if tag_at(html, i, "<script") {
+                raw_text_end(html, end, "</script")
+            } else if tag_at(html, i, "<style") {
+                raw_text_end(html, end, "</style")
+            } else if tag_at(html, i, "<title") {
+                raw_text_end(html, end, "</title")
+            } else if tag_at(html, i, "<textarea") {
+                raw_text_end(html, end, "</textarea")
+            } else {
+                end
+            }
+        }
+    }
+    body_at ?? n
+}
+
+priv fn push_module_script(mut out: std.bytes.Bytes, src: str) {
+    out.push_str("<script type=\"module\" src=\"")
+    web.push_escaped(mut out, src)
+    out.push_str("\"></script>")
+}
+
+/// Returns `true` when `name` matches `[A-Za-z0-9._-]+` with no traversal, leading/trailing dot,
+/// or reserved Windows DOS device name.
+priv fn is_safe_island_name(name: str) -> bool {
+    if !is_safe_asset_name(name) || is_dos_device_name(name) { return false }
+    if name.byte(name.len() - 1u64) == '.' { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Decodes the basic HTML attribute character references (`&amp;`, `&quot;`, `&#39;`, `&apos;`,
+/// `&lt;`, `&gt;`) in a single pass so escaped `data-bw-island` values match registered names.
+priv fn decode_html_attr(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == '&' {
+            if at_bytes(raw, i, "&amp;") { out.push_byte('&'); i += 5u64 }
+            else if at_bytes(raw, i, "&quot;") { out.push_byte('"'); i += 6u64 }
+            else if at_bytes(raw, i, "&#39;") { out.push_byte('\''); i += 5u64 }
+            else if at_bytes(raw, i, "&apos;") { out.push_byte('\''); i += 6u64 }
+            else if at_bytes(raw, i, "&lt;") { out.push_byte('<'); i += 4u64 }
+            else if at_bytes(raw, i, "&gt;") { out.push_byte('>'); i += 4u64 }
+            else { out.push_byte('&'); i += 1u64 }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn lookup_island_src(name: str, islands: [(str, str)], islands_prefix: str) -> Option<str> {
+    if name.is_empty() { return .None }
+    for i in 0..islands.len() {
+        let (k, url) = islands[i]
+        if k == name {
+            return if is_safe_asset_url(url) { .Some(url.clone()) } else { .None }
+        }
+    }
+    if !islands_prefix.is_empty() && is_safe_island_name(name) {
+        let url = join_url_prefix(islands_prefix, "${name}.wasm")
+        if is_safe_asset_url(url) { return .Some(url) }
+    }
+    .None
+}
+
+/// Fills missing `data-bw-src` attributes on real opening tags with `data-bw-island` at or after
+/// `start`, skipping comments, attribute values, and raw-text elements.
+priv fn resolve_island_srcs(
+    html: str,
+    start: u64,
+    islands: [(str, str)],
+    islands_prefix: str,
+) -> str {
+    let n = html.len()
+    let i = start
+    let copied: u64 = 0u64
+    let changed = false
+    let out = std.bytes.Bytes.new()
+    while i < n {
+        if html.byte(i) != '<' { i += 1u64; continue }
+        if i + 1u64 >= n { break }
+        let b1 = html.byte(i + 1u64)
+        if b1 == '!' {
+            if at_bytes(html, i, "<!--") {
+                i = comment_end(html, i)
+            } else {
+                let end = html.find_from(">", i + 2u64) ?? n
+                i = if end < n { end + 1u64 } else { n }
+            }
+            continue
+        }
+        if b1 == '/' || !((b1 >= 'a' && b1 <= 'z') || (b1 >= 'A' && b1 <= 'Z')) {
+            i += 1u64
+            continue
+        }
+        let ts = i + 1u64
+        i = ts
+        while i < n {
+            let b = html.byte(i)
+            if b <= 32u8 || b == '>' || b == '/' { break }
+            i += 1u64
+        }
+        let tag = html[ts..i]
+        let island_name = ""
+        let has_src = false
+        while i < n {
+            while i < n && (html.byte(i) <= 32u8 || html.byte(i) == '/') { i += 1u64 }
+            if i >= n || html.byte(i) == '>' { break }
+            let ns = i
+            while i < n {
+                let b = html.byte(i)
+                if b <= 32u8 || b == '=' || b == '>' || b == '/' { break }
+                i += 1u64
+            }
+            let aname = html[ns..i]
+            let is_island = web.eq_ci(aname, "data-bw-island")
+            if web.eq_ci(aname, "data-bw-src") { has_src = true }
+            while i < n && html.byte(i) <= 32u8 { i += 1u64 }
+            if i < n && html.byte(i) == '=' {
+                i += 1u64
+                while i < n && html.byte(i) <= 32u8 { i += 1u64 }
+                if i < n && (html.byte(i) == '"' || html.byte(i) == '\'') {
+                    let q = html.byte(i)
+                    i += 1u64
+                    let vs = i
+                    while i < n && html.byte(i) != q { i += 1u64 }
+                    if is_island && island_name.is_empty() {
+                        island_name = html[vs..i].clone()
+                    }
+                    if i < n { i += 1u64 }
+                } else {
+                    let vs = i
+                    while i < n && html.byte(i) > 32u8 && html.byte(i) != '>' { i += 1u64 }
+                    if is_island && island_name.is_empty() {
+                        island_name = html[vs..i].clone()
+                    }
+                }
+            }
+        }
+        if i < n && html.byte(i) == '>' {
+            if !island_name.is_empty() && !has_src {
+                let decoded_name = decode_html_attr(island_name)
+                if lookup_island_src(decoded_name, islands, islands_prefix) is .Some(src) {
+                    let ins = if i > ts && html.byte(i - 1u64) == '/' { i - 1u64 } else { i }
+                    if !changed {
+                        out = std.bytes.Bytes.with_capacity(n + src.len() + 64u64)
+                        changed = true
+                    }
+                    if ins > copied { out.push_str(html[copied..ins]) }
+                    out.push_str(" data-bw-src=\"")
+                    web.push_escaped(mut out, src)
+                    out.push_byte('"')
+                    copied = ins
+                }
+            }
+            i += 1u64
+        }
+        if is_raw_text_tag(tag) {
+            i = skip_raw_text_after(html, i, tag)
+        }
+    }
+    if !changed { return html.clone() }
+    if copied < n { out.push_str(html[copied..n]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Renders `head` and `body` into an `http.Response`, automatically detecting the page's runtime
+/// tier via `web.render_page`, injecting the matching content-hashed `web.runtime` module scripts
+/// (`blood-tap` for Tier 1, `blood-boot-prod` or `blood-boot` for Tier 2) before `</head>`, and
+/// sending the matching `Content-Security-Policy` (`'wasm-unsafe-eval'` only on `Tier.Island`).
+///
+/// Additive companion to `web.http.page(head, tier, gzip, body)` so existing callers passing an
+/// explicit positional `Tier` keep compiling unchanged.
+pub fn auto_page(
+    head: web.Head,
+    options: PageOptions = PageOptions {},
+    body: (mut web.View<()>) -> (),
+) -> http.Response {
+    let rendered = web.render_page(head, body)
+    let (tier, need_tap, need_boot) = match options.tier {
+        .Some(.Static) => (Tier.Static, false, false),
+        .Some(.Tap) => (Tier.Tap, true, false),
+        .Some(.Island) => (Tier.Island, rendered.has_tap, true),
+        .None => {
+            let has_island = rendered.island_count > 0u64
+            let t = if has_island {
+                Tier.Island
+            } else if rendered.has_tap {
+                Tier.Tap
+            } else {
+                Tier.Static
+            }
+            (t, rendered.has_tap, has_island)
+        },
+    }
+
+    let tap_url = if need_tap { web.runtime.tap_url(options.assets_prefix) } else { "" }
+    let boot_url = if need_boot { web.runtime.boot_url(options.assets_prefix, !options.dev) } else { "" }
+    let want_tap = need_tap && is_safe_asset_url(tap_url) && !head_has_runtime_script(head, tap_url, false)
+    let want_boot = need_boot && is_safe_asset_url(boot_url) && !head_has_runtime_script(head, boot_url, true)
+    let want_islands = rendered.island_count > 0u64
+        && (!options.islands.is_empty() || !options.islands_prefix.is_empty())
+
+    let web.RenderedPage { html, has_tap: _, island_count: _ } = rendered
+    let markup = if want_tap || want_boot || want_islands {
+        let head_at = find_head_insert_at(html)
+        let resolved = if want_islands {
+            resolve_island_srcs(html, head_at, options.islands.view_of(), options.islands_prefix)
+        } else {
+            html
+        }
+        if want_tap || want_boot {
+            let extra = tap_url.len() + boot_url.len() + 96u64
+            let out = std.bytes.Bytes.with_capacity(resolved.len() + extra)
+            if head_at > 0u64 { out.push_str(resolved[0u64..head_at]) }
+            if want_tap { push_module_script(mut out, tap_url) }
+            if want_boot { push_module_script(mut out, boot_url) }
+            if head_at < resolved.len() { out.push_str(resolved[head_at..resolved.len()]) }
+            std.text.from_utf8_lossy(out.view_of())
+        } else {
+            resolved
+        }
+    } else {
+        html
+    }
+
+    let status = if options.status >= 100u16 && options.status <= 599u16 {
+        options.status
+    } else {
+        500u16
+    }
+    html_response(status, move markup, tier, options.gzip)
+}
+
+priv fn matches_ascii3_ci(s: str, a: u8, b: u8, c: u8) -> bool {
+    web.to_lower_ascii(s.byte(0u64)) == a
+        && web.to_lower_ascii(s.byte(1u64)) == b
+        && web.to_lower_ascii(s.byte(2u64)) == c
+}
+
+/// Returns `true` when `seg` is a reserved Windows DOS device name (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`-`COM9`, `LPT1`-`LPT9`, or UTF-8 superscript 1/2/3 variants), ignoring case, any
+/// extension after the first `.` or `:`, and trailing spaces/dots before it.
+priv fn is_dos_device_name(seg: str) -> bool {
+    let end: u64 = seg.len()
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b == '.' || b == ':' {
+            end = i
+            break
+        }
+    }
+    while end > 0u64 {
+        let b = seg.byte(end - 1u64)
+        if b == ' ' || b == '.' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 3u64 {
+        return matches_ascii3_ci(seg, 'c', 'o', 'n')
+            || matches_ascii3_ci(seg, 'p', 'r', 'n')
+            || matches_ascii3_ci(seg, 'a', 'u', 'x')
+            || matches_ascii3_ci(seg, 'n', 'u', 'l')
+    }
+    if end == 4u64 {
+        let d = seg.byte(3u64)
+        if d >= '1' && d <= '9' {
+            return matches_ascii3_ci(seg, 'c', 'o', 'm')
+                || matches_ascii3_ci(seg, 'l', 'p', 't')
+        }
+        return false
+    }
+    if end == 5u64 && seg.byte(3u64) == 0xc2u8 {
+        let d = seg.byte(4u64)
+        if d == 0xb9u8 || d == 0xb2u8 || d == 0xb3u8 {
+            return matches_ascii3_ci(seg, 'c', 'o', 'm')
+                || matches_ascii3_ci(seg, 'l', 'p', 't')
+        }
+    }
+    false
+}
+
+priv fn is_safe_asset_segment(seg: str) -> bool {
+    if seg.is_empty() || seg.byte(0u64) == '.' { return false }
+    let last = seg.byte(seg.len() - 1u64)
+    if last == '.' || last == ' ' { return false }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+        if b == '/' || b == '\\' || b == '%' || b == ':' || b == '<' || b == '>'
+            || b == '"' || b == '|' || b == '?' || b == '*'
+        {
+            return false
+        }
+    }
+    !is_dos_device_name(seg)
+}
+
+/// Validates a relative `/`-separated static asset path, rejecting traversal (`.`, `..`, `\`,
+/// leading/empty segments), percent-escapes (`%2e`, `%2f`, `%5c`, `%00`, double-encoding),
+/// dot-prefixed hidden segments, control/whitespace/Windows-forbidden bytes, trailing dots,
+/// and reserved Windows DOS device names.
+priv fn is_safe_asset_rel_path(rel: str) -> bool {
+    if rel.is_empty() { return false }
+    if rel.byte(0u64) == '/' || rel.byte(0u64) == '\\' { return false }
+    let parts = rel.split("/")
+    for i in 0..parts.len() {
+        if !is_safe_asset_segment(parts[i]) { return false }
+    }
+    true
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    at_bytes_ci(s, s.len() - suffix.len(), suffix)
+}
+
+priv fn is_font_path(path: str) -> bool {
+    ends_with_ci(path, ".woff2")
+        || ends_with_ci(path, ".woff")
+        || ends_with_ci(path, ".ttf")
+        || ends_with_ci(path, ".otf")
+}
+
+priv fn is_hex_token(s: str) -> bool {
+    if s.len() < 8u64 || s.len() > 64u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Returns `true` when `rel`'s filename carries a content-hash segment (`<stem>.<hex>.<ext>` or
+/// `<stem>.<hex>.min.<ext>`, with 8..=64 ASCII hex digits).
+priv fn is_hashed_asset_path(rel: str) -> bool {
+    let start: u64 = 0u64
+    for i in 0..rel.len() {
+        if rel.byte(i) == '/' { start = i + 1u64 }
+    }
+    let leaf = rel[start..rel.len()].clone()
+    let parts = leaf.split(".")
+    let n = parts.len()
+    if n < 3u64 { return false }
+    if is_hex_token(parts[n - 2u64]) { return true }
+    n >= 4u64 && web.eq_ci(parts[n - 2u64], "min") && is_hex_token(parts[n - 3u64])
+}
+
+priv fn asset_mime_for(path: str) -> str {
+    let base = mime_for(path)
+    if base != "application/octet-stream" { return base }
+    if ends_with_ci(path, ".wasm") { return "application/wasm" }
+    if ends_with_ci(path, ".js") || ends_with_ci(path, ".mjs") { return "text/javascript; charset=utf-8" }
+    if ends_with_ci(path, ".css") { return "text/css; charset=utf-8" }
+    if ends_with_ci(path, ".html") { return "text/html; charset=utf-8" }
+    if ends_with_ci(path, ".json") || ends_with_ci(path, ".map") { return "application/json; charset=utf-8" }
+    if ends_with_ci(path, ".webmanifest") { return "application/manifest+json" }
+    if ends_with_ci(path, ".svg") { return "image/svg+xml" }
+    if ends_with_ci(path, ".png") { return "image/png" }
+    if ends_with_ci(path, ".jpg") || ends_with_ci(path, ".jpeg") { return "image/jpeg" }
+    if ends_with_ci(path, ".webp") { return "image/webp" }
+    if ends_with_ci(path, ".avif") { return "image/avif" }
+    if ends_with_ci(path, ".gif") { return "image/gif" }
+    if ends_with_ci(path, ".ico") { return "image/x-icon" }
+    if ends_with_ci(path, ".woff2") { return "font/woff2" }
+    if ends_with_ci(path, ".woff") { return "font/woff" }
+    if ends_with_ci(path, ".ttf") { return "font/ttf" }
+    if ends_with_ci(path, ".otf") { return "font/otf" }
+    if ends_with_ci(path, ".txt") { return "text/plain; charset=utf-8" }
+    if ends_with_ci(path, ".xml") { return "application/xml; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn join_disk_path(dir: str, rel: str) -> str {
+    let end: u64 = dir.len()
+    while end > 0u64 && dir.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "/${rel}"
+    }
+    let base = dir[0u64..end]
+    "${base}/${rel}"
+}
+
+priv fn build_disk_response(
+    move data: Vec<u8>,
+    is_head: bool,
+    ct: str,
+    cc: str,
+    enc: str,
+) -> http.Response {
+    let body = if is_head {
+        if data.is_empty() { http.Body.Empty } else { http.Body.SizedEmpty(data.len()) }
+    } else {
+        http.Body.Bytes(move data)
+    }
+    let resp = http.Response { status: 200u16, content_type: "", headers: "", body: move body }
+        .with_content_type(ct)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", cc)
+    if !enc.is_empty() { resp.with_header("Content-Encoding", enc) } else { resp }
+}
+
+/// Serves embedded `web.runtime` JS bundles (via `serve_runtime` / `web.runtime.lookup`) and,
+/// when `options.dir` is non-empty, static files from disk under `options.prefix` (default
+/// `"/assets/"`). Returns `.None` when the request path does not match, fails path-safety checks,
+/// or names a missing file so callers can compose with `??`.
+///
+/// Sets `X-Content-Type-Options: nosniff`, MIME `Content-Type`, and `Cache-Control`:
+/// `no-cache` when `options.dev` is `true`; otherwise `public, max-age=31536000, immutable` for
+/// content-hashed runtime/disk assets and fonts, and `public, max-age=0, must-revalidate` for
+/// unhashed non-font files. Supports `GET`, `HEAD`, `405` on existing assets, and pre-compressed
+/// `.br`/`.gz` disk siblings when `!options.dev`.
+pub fn serve_assets(
+    req: http.Request,
+    options: AssetsOptions = AssetsOptions {},
+) -> Option<http.Response> needs { std.sys.Fs } {
+    let path = std.text.from_utf8_slice(req.path()) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let norm = normalize_url_prefix(options.prefix)
+    if !path.starts_with(norm) { return .None }
+    let rel = path[norm.len()..path.len()].clone()
+    if rel.is_empty() { return .None }
+
+    if serve_runtime(req, rel) is .Some(resp) {
+        if options.dev && (resp.status == 200u16 || resp.status == 304u16) {
+            return .Some(resp.with_header("Cache-Control", "no-cache"))
+        }
+        return .Some(resp)
+    }
+
+    if options.dir.is_empty() || has_nul_byte(options.dir) { return .None }
+    if !is_safe_asset_rel_path(rel) { return .None }
+    let full = join_disk_path(options.dir, rel)
+
+    let is_head = match req.method() {
+        .Get => false,
+        .Head => true,
+        _ => {
+            let exists = try { std.sys.Fs.exists(full)? } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return if exists { .Some(http.Response.wrong_method("GET, HEAD")) } else { .None }
+        },
+    }
+
+    let ct = asset_mime_for(rel)
+    let cc = if options.dev {
+        "no-cache"
+    } else if is_font_path(rel) || is_hashed_asset_path(rel) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=0, must-revalidate"
+    }
+
+    if !options.dev {
+        if accepts_brotli(req) {
+            let br_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read("${full}.br")? }
+            if br_res is .Ok(data) {
+                return .Some(build_disk_response(move data, is_head, ct, cc, "br")
+                    .with_header("Vary", "Accept-Encoding"))
+            }
+        }
+        if accepts_gzip(req) {
+            let gz_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read("${full}.gz")? }
+            if gz_res is .Ok(data) {
+                return .Some(build_disk_response(move data, is_head, ct, cc, "gzip")
+                    .with_header("Vary", "Accept-Encoding"))
+            }
+        }
+    }
+
+    let data = std.sys.Fs.read(full) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let resp = build_disk_response(move data, is_head, ct, cc, "")
+    .Some(if !options.dev { resp.with_header("Vary", "Accept-Encoding") } else { resp })
+}

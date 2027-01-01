@@ -1,0 +1,56 @@
+/// Every download size in the docs. Pages write `{{app-counter+boot}}` and the diagrams call
+/// `size_of`, so a new measurement is one edit here.
+namespace docs.site
+
+/// Bytes after Brotli at level 11. The `.wasm` files are release builds (`--opt z --lto full`).
+priv fn brotli_bytes(name: str) -> Option<u64> {
+    match name {
+        "tap" => .Some(928),
+        "boot" => .Some(10_552),
+        "boot-slots" => .Some(6_531),
+        "motion" => .Some(912),
+        "net" => .Some(2_412),
+        "host" => .Some(12_145),
+        "worker" => .Some(13_230),
+        "app-counter" => .Some(22_340),
+        "slots-counter" => .Some(8_204),
+        "slots-builder" => .Some(14_592),
+        "app-counter-prod" => .Some(38_308),
+        "app-counter-dev" => .Some(46_851),
+        "tasks3" => .Some(22_320),
+        "tasks4" => .Some(26_982),
+        "tasks5" => .Some(56_454),
+        "tasks6" => .Some(69_672),
+        "links" => .Some(22_781),
+        "kit" => .Some(59_370),
+        _ => .None,
+    }
+}
+
+/// `"tap+boot"` -> `"11.5 kB"`.
+priv fn size_of(names: str) -> Option<str> {
+    let .Some(bytes) = total_of(names) else { return .None }
+    .Some(in_kb(bytes))
+}
+
+priv fn total_of(names: str) -> Option<u64> {
+    let total: u64 = 0
+    for name in names.split("+") {
+        let .Some(bytes) = brotli_bytes(name) else { return .None }
+        total += bytes
+    }
+    .Some(total)
+}
+
+priv fn in_kb(bytes: u64) -> str {
+    if bytes < 1000 { return "${bytes} B" }
+    let tenths = (bytes + 50) / 100
+    "${tenths / 10}.${tenths % 10} kB"
+}
+
+test "sizes add up and round to one decimal" {
+    assert size_of("tap") == .Some("928 B")
+    assert size_of("tap+boot") == .Some("11.5 kB")
+    assert size_of("tap+nothing") == .None
+    assert in_kb(9_950) == "10.0 kB"
+}

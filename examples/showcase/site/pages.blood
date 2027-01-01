@@ -1,0 +1,101 @@
+/// The smaller pages: how to start, the smallest widget, and the 404.
+namespace showcase.site
+
+pub fn intro(title: str, text: str, mut v: web.View<()>) {
+    v.cls("header", "intro") { v =>
+        v.tag("h1") { v => v.text(title) }
+        v.cls("p", "lede") { v => rich(text, mut v) }
+    }
+}
+
+/// `label` says which Blood the numbers below came from.
+pub fn step(title: str, text: str, mut v: web.View<()>, label: str = "", body: (mut web.View<()>) -> ()) {
+    v.cls("section", "part") { v =>
+        v.tag("div") { v =>
+            v.tag("h2") { v => v.text(title) }
+            if !label.is_empty() { v.cls_text("p", "part__label", label) }
+        }
+        v.cls("div", "part__body") { v =>
+            v.tag("p") { v => rich(text, mut v) }
+            body(mut v)
+        }
+    }
+}
+
+pub fn start(f: Facts, mut v: web.View<()>) {
+    let wasm = "--emit cdylib --target wasm32-unknown-unknown --opt z --lto full"
+    v.cls("div", "page") { v =>
+        site_header(.Inner, mut v)
+        v.tag("main") { v =>
+            intro("Start by hand", "You need Blood ${f.toolchain} and an LLVM with `wasm-ld`. The commands run from the root of the repository.", mut v)
+            step("Get the code", "The examples build in place. There’s nothing to install first.", mut v) { v =>
+                command(.Some(.Shell), "git clone https://github.com/anomalyco/blood-web", mut v)
+            }
+            step("Compile an app for the browser", "This writes one WebAssembly file with no imports.", mut v) { v =>
+                command(.Some(.Shell), "blood build counter.bw_call -o target/counter.wasm ${wasm}", mut v)
+            }
+            step("Build a site around it", "A Blood program writes the pages, hashes every file, and adds a script only where a page needs one. Put `target/landing-dist` on any static host.", mut v) { v =>
+                command(.Some(.Shell), "blood build todo_mini.bw_call -o target/todo-mini.wasm ${wasm}", mut v)
+                command(.Some(.Shell), "blood build landing.main -o target/landing-build && ./target/landing-build", mut v)
+            }
+            step("Write your own", "A whole app: its state, its messages, and one function that draws it in both places.", mut v) { v =>
+                code_block("counter.blood", .Blood, f.sample("app").text, mut v)
+            }
+            step("Add it to a project", "Use a full commit SHA from `dev`. The first package is the framework. The second builds sites, and brings the browser scripts with it.", mut v) { v =>
+                command(.Some(.Shell), "blood pkg add github:anomalyco/blood-web@<sha> --path pkg/web", mut v)
+                command(.Some(.Shell), "blood pkg add github:anomalyco/blood-web@<sha> --path pkg/web/build --name web.build", mut v)
+            }
+        }
+        site_footer(f.start, mut v)
+    }
+}
+
+/// A live widget on the smallest runtime. Its server HTML matches the template it takes over.
+pub fn slots(f: Facts, mut v: web.View<()>) {
+    v.cls("div", "page") { v =>
+        site_header(.Inner, mut v)
+        v.tag("main") { v =>
+            let text = "This counter is the whole thing: a small runtime and a WebAssembly module, with no virtual DOM. It runs in this tab and never calls a server."
+            intro("A live widget in ${kb(f.size_of("slots", .Counter).br)}", text, mut v)
+            v.cls("div", "stage stage--counter") { v =>
+                v.tag("div") { v =>
+                    v.attr("data-bw-island", "slots-counter")
+                    v.attr("data-bw-props", "")
+                    v.attr("data-bw-build", "1")
+                    v.attr("data-bw-src", f.slots_wasm_url)
+                    v.attr("data-bw-boot", "eager")
+                    v.cls("div", "counter") { v =>
+                        v.el("button", class: "counter__btn", label: "Decrement") { v => v.text("-") }
+                        v.cls_text("span", "counter__val", "0")
+                        v.el("button", class: "counter__btn", label: "Increment") { v => v.text("+") }
+                    }
+                }
+            }
+            step("When to use one", "This is what the charts call direct mode. A widget has a fixed shape with a few places that change, and `web.slots` writes straight to them. When whole parts of the page come and go, write a full app with `web.App`.", mut v) { v =>
+                let heads: [str; 3] = ["App", "Direct", "Full app"]
+                let same: [(SameApp, str); 3] = [(.Counter, "Counter"), (.Todo, "To-do list"), (.Table, "Data table")]
+                let rows: Vec<Vec<str>> = []
+                for i in 0..3u64 { rows.push([same[i].1.clone(), kb(f.size_of("slots", same[i].0).br), kb(f.size_of("app", same[i].0).br)]) }
+                grid(heads, rows, mut v)
+            }
+            step("The code", "The template is a constant, and each click writes one number into it.", mut v) { v =>
+                code_block("slots_counter.blood", .Blood, f.sample("slots").text, mut v)
+            }
+        }
+        site_footer(f.slots, mut v)
+    }
+}
+
+/// Also the target of the host's 404 rule.
+pub fn missing(f: Facts, mut v: web.View<()>) {
+    v.cls("div", "page") { v =>
+        site_header(.Bare, mut v)
+        v.tag("main") { v =>
+            v.cls("header", "intro") { v =>
+                v.tag("h1") { v => v.text("There’s no page here") }
+                v.cls("p", "row") { v => v.link("/", class: "btn") { v => v.text("Go to the home page") } }
+            }
+        }
+        site_footer(f.missing, mut v)
+    }
+}

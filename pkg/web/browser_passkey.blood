@@ -1,0 +1,253 @@
+/// Opt-in browser WebAuthn / passkeys hook (`navigator.credentials.{create,get}`).
+/// Kept in `namespace web` with `caps: []`, zero `unsafe`, zero FFI, and no dependency on
+/// `web.auth`. Commands and replies multiplex over `OP_CMD_HOST` (47) and `IN_HOST` (11) into
+/// lazy `js/blood-host.js` so apps that never call them pay zero bytes in `blood-boot*.min.js`.
+///
+/// Callers serialize `web.auth.RegistrationOptions` / `AuthenticationOptions` with
+/// `std.json.encode` and decode `PasskeyOutcome.Credential(json)` into
+/// `web.auth.RegistrationResponse` / `AuthenticationResponse` (or forward `json` directly to
+/// their server endpoint via `Request.post(url, .Json(json))`).
+namespace web
+
+/// Maximum UTF-8 byte length of `options_json` accepted by `Cmds.passkey_create` / `passkey_get`.
+pub const MAX_PASSKEY_OPTIONS_BYTES: u64 = 65_536u64
+/// Maximum UTF-8 byte length of a serialized credential JSON response.
+pub const MAX_PASSKEY_RESPONSE_BYTES: u64 = 131_072u64
+/// Maximum UTF-8 byte length of a `PasskeyError.Failed` diagnostic message.
+priv const MAX_PASSKEY_ERROR_BYTES: u64 = 512u64
+
+// Outbound `HC_WEBAUTHN` sub-operations (must match `js/blood-host.js`).
+priv const PK_OP_CREATE: u8 = 1u8
+priv const PK_OP_GET: u8 = 2u8
+priv const PK_OP_ABORT: u8 = 3u8
+priv const PK_OP_AVAILABLE: u8 = 4u8
+priv const PK_OP_INVALID: u8 = 255u8
+
+// Inbound `HK_WEBAUTHN_REPLY` status tags (must match `js/blood-host.js`).
+priv const PK_REP_OK: u8 = 0u8
+priv const PK_REP_CANCELLED: u8 = 1u8
+priv const PK_REP_UNSUPPORTED: u8 = 2u8
+priv const PK_REP_INVALID_STATE: u8 = 3u8
+priv const PK_REP_SECURITY: u8 = 4u8
+priv const PK_REP_INVALID_OPTIONS: u8 = 5u8
+priv const PK_REP_FAILED: u8 = 6u8
+priv const PK_REP_AVAILABILITY: u8 = 7u8
+
+// Availability bitmask flags for `PK_REP_AVAILABILITY`.
+priv const PK_AVAIL_SUPPORTED: u8 = 1u8
+priv const PK_AVAIL_PLATFORM: u8 = 2u8
+priv const PK_AVAIL_CONDITIONAL: u8 = 4u8
+priv const PK_AVAIL_MASK: u8 = 7u8
+
+/// Credential mediation mode passed to `navigator.credentials.get`.
+@derive(Copy, Eq, Show)
+pub enum PasskeyMediation {
+    Optional
+    /// Conditional UI (passkey autofill on `<input autocomplete="username webauthn">`).
+    Conditional
+    Required
+    Silent
+}
+
+/// Wire byte for `PasskeyMediation`.
+pub fn PasskeyMediation.code(m: PasskeyMediation) -> u8 {
+    match m {
+        .Optional => 0u8,
+        .Conditional => 1u8,
+        .Required => 2u8,
+        .Silent => 3u8,
+    }
+}
+
+/// Result of `Cmds.passkey_available`.
+@derive(Copy, Eq, Show)
+pub struct PasskeyAvailability {
+    /// `true` when `PublicKeyCredential` and `navigator.credentials` exist in a secure context.
+    pub supported: bool
+    /// `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()`.
+    pub platform: bool
+    /// `PublicKeyCredential.isConditionalMediationAvailable()`.
+    pub conditional: bool
+}
+
+/// Failure returned inside `PasskeyOutcome.Error`.
+@derive(Eq, Show)
+pub enum PasskeyError {
+    /// User dismissed the prompt, timed out, returned `null`, or the request was aborted
+    /// (`NotAllowedError` / `AbortError`).
+    Cancelled
+    /// `PublicKeyCredential` or `navigator.credentials` is absent, or the context is insecure.
+    Unsupported
+    /// Authenticator rejected the request due to existing state (`InvalidStateError`, e.g. a
+    /// passkey in `excludeCredentials` is already registered).
+    InvalidState
+    /// Origin or RP ID failed browser security checks (`SecurityError`).
+    Security
+    /// Empty, oversized, or malformed `options_json` (bad JSON, invalid base64url, `TypeError`).
+    InvalidOptions
+    /// Any other browser/authenticator error with a bounded diagnostic message.
+    Failed(str)
+}
+
+/// Outcome of a `Cmds.passkey_*` request.
+/// `std.Show` redacts `Credential` so raw attestation/assertion JSON is never logged.
+@derive(Eq)
+pub enum PasskeyOutcome {
+    /// WebAuthn Level 3 `RegistrationResponseJSON` or `AuthenticationResponseJSON`.
+    Credential(str)
+    /// Browser passkey capability flags from `Cmds.passkey_available`.
+    Availability(PasskeyAvailability)
+    /// Ceremony or capability error.
+    Error(PasskeyError)
+}
+
+impl std.Show for PasskeyOutcome {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Credential(_) => s.push("Credential(\"<redacted>\")"),
+            .Availability(a) => {
+                s.push("Availability(")
+                std.Show.show(a, mut s)
+                s.push(")")
+            },
+            .Error(e) => {
+                s.push("Error(")
+                std.Show.show(e, mut s)
+                s.push(")")
+            },
+        }
+    }
+}
+
+/// One-shot reply delivered to `Subs.passkey`. `std.Show` redacts credential payloads.
+@derive(Eq, Show)
+pub struct PasskeyReply {
+    /// Matches the `RequestId` returned by `Cmds.passkey_create`, `passkey_get`, or `passkey_available`.
+    pub id: RequestId
+    pub outcome: PasskeyOutcome
+}
+
+priv fn alloc_passkey_req<M>(mut c: Cmds<M>) -> RequestId {
+    let raw = if c.next_req == 0u64 { 1u64 } else { c.next_req }
+    let nxt = raw.wrapping_add(1u64)
+    c.next_req = if nxt == 0u64 { 1u64 } else { nxt }
+    RequestId { raw }
+}
+
+priv fn push_passkey_invalid<M>(mut c: Cmds<M>, id: RequestId) {
+    let w = WireOut.with_capacity(9u64)
+    w.u8(PK_OP_INVALID)
+    w.u64(id.raw())
+    push_host_cmd(mut c, HC_WEBAUTHN, w.into_vec())
+}
+
+/// Starts a WebAuthn registration ceremony (`navigator.credentials.create`) from a WebAuthn
+/// Level 3 `PublicKeyCredentialCreationOptionsJSON` string (up to `MAX_PASSKEY_OPTIONS_BYTES`).
+/// Receive the reply via `Subs.passkey`.
+pub fn Cmds.passkey_create<M>(mut c: Cmds<M>, options_json: str) -> RequestId {
+    let id = alloc_passkey_req(mut c)
+    if options_json.is_empty() || options_json.len() > MAX_PASSKEY_OPTIONS_BYTES {
+        push_passkey_invalid(mut c, id)
+        return id
+    }
+    let w = WireOut.with_capacity(13u64 + options_json.len())
+    w.u8(PK_OP_CREATE)
+    w.u64(id.raw())
+    w.str(options_json)
+    push_host_cmd(mut c, HC_WEBAUTHN, w.into_vec())
+    id
+}
+
+/// Starts a WebAuthn authentication ceremony (`navigator.credentials.get`) from a WebAuthn
+/// Level 3 `PublicKeyCredentialRequestOptionsJSON` string (up to `MAX_PASSKEY_OPTIONS_BYTES`).
+/// Pass `mediation: .Conditional` for passkey autofill; receive the reply via `Subs.passkey`.
+pub fn Cmds.passkey_get<M>(
+    mut c: Cmds<M>,
+    options_json: str,
+    mediation: PasskeyMediation = .Optional,
+) -> RequestId {
+    let id = alloc_passkey_req(mut c)
+    if options_json.is_empty() || options_json.len() > MAX_PASSKEY_OPTIONS_BYTES {
+        push_passkey_invalid(mut c, id)
+        return id
+    }
+    let w = WireOut.with_capacity(14u64 + options_json.len())
+    w.u8(PK_OP_GET)
+    w.u64(id.raw())
+    w.str(options_json)
+    w.u8(mediation.code())
+    push_host_cmd(mut c, HC_WEBAUTHN, w.into_vec())
+    id
+}
+
+/// Cancels an in-flight `Cmds.passkey_create` or `Cmds.passkey_get` via its `AbortController`
+/// (for example, cancelling conditional autofill before starting a modal passkey prompt).
+pub fn Cmds.passkey_abort<M>(mut c: Cmds<M>, id: RequestId) {
+    let w = WireOut.with_capacity(9u64)
+    w.u8(PK_OP_ABORT)
+    w.u64(id.raw())
+    push_host_cmd(mut c, HC_WEBAUTHN, w.into_vec())
+}
+
+/// Probes whether WebAuthn, a user-verifying platform authenticator, and conditional mediation
+/// are available in the current browser context. Receive `PasskeyOutcome.Availability` via `Subs.passkey`.
+pub fn Cmds.passkey_available<M>(mut c: Cmds<M>) -> RequestId {
+    let id = alloc_passkey_req(mut c)
+    let w = WireOut.with_capacity(9u64)
+    w.u8(PK_OP_AVAILABLE)
+    w.u64(id.raw())
+    push_host_cmd(mut c, HC_WEBAUTHN, w.into_vec())
+    id
+}
+
+priv fn decode_passkey_reply(payload: [u8]) -> PasskeyReply fails { WireError } {
+    let r = WireIn.new(payload)
+    let raw_id = r.u64()?
+    let status = r.u8()?
+    let outcome: PasskeyOutcome = if status == PK_REP_OK {
+        if r.remaining() > 4u64 + MAX_PASSKEY_RESPONSE_BYTES { fail .BadData }
+        let json = r.str()?
+        if json.is_empty() || json.len() > MAX_PASSKEY_RESPONSE_BYTES { fail .BadData }
+        .Credential(move json)
+    } else if status == PK_REP_CANCELLED {
+        .Error(.Cancelled)
+    } else if status == PK_REP_UNSUPPORTED {
+        .Error(.Unsupported)
+    } else if status == PK_REP_INVALID_STATE {
+        .Error(.InvalidState)
+    } else if status == PK_REP_SECURITY {
+        .Error(.Security)
+    } else if status == PK_REP_INVALID_OPTIONS {
+        .Error(.InvalidOptions)
+    } else if status == PK_REP_FAILED {
+        if r.remaining() > 4u64 + MAX_PASSKEY_ERROR_BYTES { fail .BadData }
+        let msg = r.str()?
+        if msg.len() > MAX_PASSKEY_ERROR_BYTES { fail .BadData }
+        .Error(.Failed(move msg))
+    } else if status == PK_REP_AVAILABILITY {
+        let flags = r.u8()?
+        if flags > PK_AVAIL_MASK { fail .BadData }
+        .Availability(PasskeyAvailability {
+            supported: (flags & PK_AVAIL_SUPPORTED) != 0u8,
+            platform: (flags & PK_AVAIL_PLATFORM) != 0u8,
+            conditional: (flags & PK_AVAIL_CONDITIONAL) != 0u8,
+        })
+    } else {
+        fail .BadTag
+    }
+    if r.remaining() != 0u64 { fail .BadData }
+    PasskeyReply { id: RequestId { raw: raw_id }, outcome: move outcome }
+}
+
+/// Receives replies for `Cmds.passkey_create`, `Cmds.passkey_get`, and `Cmds.passkey_available`.
+/// Truncated, malformed, invalid-UTF-8, unknown-status, oversized, or trailing-byte payloads are dropped.
+pub fn Subs.passkey<M>(mut sub: Subs<M>, on_reply: (move PasskeyReply) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_WEBAUTHN_REPLY, "") {
+            let .Ok(reply) = try { decode_passkey_reply(sub.core.payload)? } else { return }
+            sub.routed.push(on_reply(move reply))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}

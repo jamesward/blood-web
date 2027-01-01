@@ -1,0 +1,46 @@
+namespace tasks2
+
+// docs:start routes
+priv const HOME: u32 = 1
+priv const SCRIPT: u32 = 2 //!hl
+
+pub layer Site: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", HOME)?
+        b.add(.Get, "/assets/{name}", SCRIPT)? //!hl
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        match req.route_id() {
+            SCRIPT => web.http.serve_runtime_prefix(req) ?? http.Response.status(404), //!hl
+            _ => home(),
+        }
+    }
+}
+// docs:end routes
+
+// docs:start home
+priv fn home() -> http.Response {
+    let head = web.Head {
+        title: "Tasks",
+        more: [web.Head.Tag.script(web.runtime.tap_url())], //!hl
+    }
+    web.http.page(head, .Tap) { v => //!hl
+        v.main { v =>
+            v.h1 { v => v.text("Tasks") }
+            v.p { v => v.text("Nothing to do yet.") }
+            v.tap_button(.Copy { text: "http://localhost:8080" }) { v => //!hl
+                v.text("Copy link") //!hl
+            } //!hl
+        }
+    }
+}
+// docs:end home
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Site } {
+        std.sys.Stdio.eprintln("http://localhost:8080")
+        http.serve(8080)?
+    }
+}

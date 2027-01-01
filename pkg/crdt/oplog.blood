@@ -1,0 +1,378 @@
+/// Run-length-encoded operation log paired with a `CausalGraph` and flat UTF-8 content buffer.
+namespace crdt
+
+/// One coalesced operation run covering `[lv_start .. lv_start + len)`.
+///
+/// Every `OpRun` lies strictly within a single `CgEntry`, so all operations inside a run
+/// belong to one agent with contiguous sequence numbers and sequential `[lv - 1]` parents.
+@derive(Copy, Eq, Show)
+pub struct OpRun {
+    pub lv_start: u32
+    pub len: u32
+    pub pos: u32
+    pub content_off: u32
+    pub content_bytes: u32
+    pub kind: u8
+}
+
+/// Append-only, run-length-encoded Eg-walker operation log.
+pub struct OpLog {
+    pub cg: CausalGraph
+    pub ops: Vec<OpRun>
+    pub ins_content: Vec<u8>
+}
+
+/// Creates an empty `OpLog`.
+pub fn OpLog.new() -> OpLog {
+    OpLog {
+        cg: CausalGraph.new(),
+        ops: Vec.new<OpRun>(),
+        ins_content: Vec.new<u8>(),
+    }
+}
+
+
+/// Returns total number of single-character operations recorded.
+@inline
+pub fn OpLog.len(ol: OpLog) -> u32 {
+    ol.cg.next_lv
+}
+
+/// Returns total number of coalesced `OpRun` entries.
+@inline
+pub fn OpLog.op_run_count(ol: OpLog) -> u64 {
+    ol.ops.len()
+}
+
+/// Returns the index in `ol.ops` containing `lv` (`lv < ol.len()`).
+@inline
+pub fn OpLog.op_index_of(ol: OpLog, lv: u32) -> u64 {
+    let n: u64 = ol.ops.len()
+    let os: [OpRun] = ol.ops.view_of()
+    let last: OpRun = os[n - 1]
+    if lv >= last.lv_start {
+        return n - 1
+    }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let r: OpRun = os[mid]
+        if lv < r.lv_start {
+            hi = mid
+        } else if lv >= r.lv_start + r.len {
+            lo = mid + 1
+        } else {
+            return mid
+        }
+    }
+    lo
+}
+
+/// Computes `(byte_start, byte_end)` inside `ol.ins_content` for the sub-slice
+/// `[off .. off + sub_len)` of an `OP_INS` run.
+@inline
+pub fn OpLog.ins_byte_range(ol: OpLog, run: OpRun, off: u32, sub_len: u32) -> (u64, u64) {
+    let base: u64 = run.content_off.to_u64()
+    if run.content_bytes == run.len {
+        let b0: u64 = base + off.to_u64()
+        return (b0, b0 + sub_len.to_u64())
+    }
+    let rbytes: u64 = run.content_bytes.to_u64()
+    if off == 0 && sub_len == run.len {
+        return (base, base + rbytes)
+    }
+    let slice: [u8] = ol.ins_content.view_of()[base..(base + rbytes)]
+    let rel0: u64 = utf8_char_to_byte(slice, off.to_u64())
+    let rel1: u64 = utf8_advance_chars(slice, rel0, sub_len.to_u64())
+    (base + rel0, base + rel1)
+}
+
+/// Computes the character position of a sub-slice `[off .. off + sub_len)` of `run`.
+@inline
+pub fn op_sub_pos(run: OpRun, off: u32, sub_len: u32) -> u32 {
+    if run.kind == OP_INS {
+        return run.pos + off
+    }
+    if run.kind == OP_DEL_FWD {
+        return run.pos
+    }
+    run.pos + run.len - off - sub_len
+}
+
+/// Records an insert op run for `(agent, seq, parents)` with validated UTF-8 bytes `bytes[from .. from + count]`.
+/// Coalesces with the previous `OpRun` whenever `cg` coalesced and `pos == last.pos + last.len`.
+pub fn OpLog.push_insert(mut ol: OpLog, agent: u32, seq: u32, parents: [u32], pos: u32, bytes: [u8], from: u64, count: u64, char_len: u32) -> Result<u32, Error> {
+    if count > bytes.len() || from > bytes.len() - count {
+        return .Err(.InvalidPosition)
+    }
+    if char_len == 0 {
+        return .Ok(ol.cg.next_lv)
+    }
+    if !fits_max_bytes(ol.ins_content.len(), count) {
+        return .Err(.Overflow)
+    }
+    let prev_cg_len: u64 = ol.cg.entries.len()
+    let lv_start: u32 = ol.cg.add_span(agent, seq, char_len, parents)?
+    let cg_coalesced: bool = ol.cg.entries.len() == prev_cg_len && prev_cg_len > 0
+    let c_off: u32 = ol.ins_content.len().to_u32()
+    if count == 1 {
+        ol.ins_content.push(bytes[from])
+    } else {
+        ol.ins_content.push_bytes(bytes[from..(from + count)])
+    }
+    let on: u64 = ol.ops.len()
+    if cg_coalesced && on > 0 {
+        let last: OpRun = ol.ops[on - 1]
+        if last.kind == OP_INS && pos >= last.pos && pos - last.pos == last.len {
+            let os: [OpRun] = ol.ops.slice_mut(on - 1, on)
+            os[0].len = last.len + char_len
+            os[0].content_bytes = last.content_bytes + count.to_u32()
+            return .Ok(lv_start)
+        }
+    }
+    ol.ops.push(OpRun {
+        lv_start,
+        len: char_len,
+        pos,
+        content_off: c_off,
+        content_bytes: count.to_u32(),
+        kind: OP_INS,
+    })
+    .Ok(lv_start)
+}
+
+/// Fast path for appending a sequential local insert (parent is already `[next_lv - 1]`).
+@inline
+pub fn OpLog.push_insert_local_fast(mut ol: OpLog, agent: u32, pos: u32, bytes: [u8], from: u64, count: u64, char_len: u32) -> bool {
+    if count > bytes.len() || from > bytes.len() - count || char_len == 0 || ol.ops.is_empty() {
+        return false
+    }
+    if !fits_max_bytes(ol.ins_content.len(), count) {
+        return false
+    }
+    if !ol.cg.try_coalesce_local_seq(agent, char_len) {
+        return false
+    }
+    let c_off: u32 = ol.ins_content.len().to_u32()
+    if count == 1 {
+        ol.ins_content.push(bytes[from])
+    } else {
+        ol.ins_content.push_bytes(bytes[from..(from + count)])
+    }
+    let on: u64 = ol.ops.len()
+    let last: OpRun = ol.ops[on - 1]
+    if last.kind == OP_INS && pos >= last.pos && pos - last.pos == last.len {
+        let os: [OpRun] = ol.ops.slice_mut(on - 1, on)
+        os[0].len = last.len + char_len
+        os[0].content_bytes = last.content_bytes + count.to_u32()
+        return true
+    }
+    let lv_start: u32 = ol.cg.next_lv - char_len
+    ol.ops.push(OpRun {
+        lv_start,
+        len: char_len,
+        pos,
+        content_off: c_off,
+        content_bytes: count.to_u32(),
+        kind: OP_INS,
+    })
+    true
+}
+
+/// Records a delete op run (`kind` is `OP_DEL_FWD` or `OP_DEL_BACK`).
+/// Coalesces consecutive forward deletes (`pos == last.pos`) and single-char backspaces (`pos + 1 == last.pos`).
+pub fn OpLog.push_delete(mut ol: OpLog, agent: u32, seq: u32, parents: [u32], kind: u8, pos: u32, del_len: u32) -> Result<u32, Error> {
+    if del_len == 0 {
+        return .Ok(ol.cg.next_lv)
+    }
+    let prev_cg_len: u64 = ol.cg.entries.len()
+    let lv_start: u32 = ol.cg.add_span(agent, seq, del_len, parents)?
+    let cg_coalesced: bool = ol.cg.entries.len() == prev_cg_len && prev_cg_len > 0
+    let on: u64 = ol.ops.len()
+    if cg_coalesced && on > 0 {
+        let last: OpRun = ol.ops[on - 1]
+        if kind == OP_DEL_FWD && (last.kind == OP_DEL_FWD || (last.kind == OP_DEL_BACK && last.len == 1)) && pos == last.pos {
+            let os: [OpRun] = ol.ops.slice_mut(on - 1, on)
+            os[0].kind = OP_DEL_FWD
+            os[0].len = last.len + del_len
+            return .Ok(lv_start)
+        }
+        if (kind == OP_DEL_BACK || del_len == 1) && (last.kind == OP_DEL_BACK || (last.kind == OP_DEL_FWD && last.len == 1)) && pos <= last.pos && last.pos - pos == del_len {
+            let os: [OpRun] = ol.ops.slice_mut(on - 1, on)
+            os[0].kind = OP_DEL_BACK
+            os[0].pos = pos
+            os[0].len = last.len + del_len
+            return .Ok(lv_start)
+        }
+    }
+    ol.ops.push(OpRun {
+        lv_start,
+        len: del_len,
+        pos,
+        content_off: 0,
+        content_bytes: 0,
+        kind,
+    })
+    .Ok(lv_start)
+}
+
+/// Fast path for appending a sequential local delete (`OP_DEL_FWD`, or 1-char backspace coalescing).
+@inline
+pub fn OpLog.push_delete_local_fast(mut ol: OpLog, agent: u32, pos: u32, del_len: u32) -> bool {
+    if !ol.cg.try_coalesce_local_seq(agent, del_len) {
+        return false
+    }
+    let on: u64 = ol.ops.len()
+    let last: OpRun = ol.ops[on - 1]
+    if (last.kind == OP_DEL_FWD || (last.kind == OP_DEL_BACK && last.len == 1)) && pos == last.pos {
+        let os: [OpRun] = ol.ops.slice_mut(on - 1, on)
+        os[0].kind = OP_DEL_FWD
+        os[0].len = last.len + del_len
+        return true
+    }
+    if del_len == 1 && (last.kind == OP_DEL_BACK || (last.kind == OP_DEL_FWD && last.len == 1)) && pos + 1 == last.pos {
+        let os: [OpRun] = ol.ops.slice_mut(on - 1, on)
+        os[0].kind = OP_DEL_BACK
+        os[0].pos = pos
+        os[0].len = last.len + 1
+        return true
+    }
+    let lv_start: u32 = ol.cg.next_lv - del_len
+    ol.ops.push(OpRun {
+        lv_start,
+        len: del_len,
+        pos,
+        content_off: 0,
+        content_bytes: 0,
+        kind: OP_DEL_FWD,
+    })
+    true
+}
+
+/// Compares two operations `lv_a` and `lv_b` using their global `(agent_name, seq)` tuple.
+@inline
+pub fn OpLog.compare_lv_global(ol: OpLog, lv_a: u32, lv_b: u32) -> Ordering {
+    let ra: RawVersion = ol.cg.lv_to_raw(lv_a)
+    let rb: RawVersion = ol.cg.lv_to_raw(lv_b)
+    if ra.agent != rb.agent {
+        let na: str = ol.cg.agent_names[ra.agent.to_u64()]
+        let nb: str = ol.cg.agent_names[rb.agent.to_u64()]
+        return std.text.cmp(na, nb)
+    }
+    if ra.seq < rb.seq {
+        return .Less
+    }
+    if ra.seq > rb.seq {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Checkpoint allowing O(1) rollback of an `OpLog` if a delta fails validation during merge.
+pub struct OpLogCheckpoint {
+    pub num_agents: u64
+    pub agent_seqs: Vec<u32>
+    pub agent_entry_lens: Vec<u64>
+    pub agent_last_lens: Vec<u32>
+    pub num_cg: u64
+    pub last_cg_len: u32
+    pub parents_pool_len: u64
+    pub next_lv: u32
+    pub num_ops: u64
+    pub last_op: Option<OpRun>
+    pub ins_content_len: u64
+    pub used_out_of_order: bool
+}
+
+/// Captures an append-only rollback checkpoint of `ol`.
+pub fn OpLog.checkpoint(ol: OpLog) -> OpLogCheckpoint {
+    let na: u64 = ol.cg.agent_names.len()
+    let aseqs: Vec<u32> = Vec.with_capacity<u32>(na)
+    let aelens: Vec<u64> = Vec.with_capacity<u64>(na)
+    let allens: Vec<u32> = Vec.with_capacity<u32>(na)
+    for i: u64 in 0..na {
+        aseqs.push(ol.cg.agent_seqs[i])
+        let n: u64 = ol.cg.agent_entries[i].len()
+        aelens.push(n)
+        allens.push(if n > 0 { ol.cg.agent_entries[i][n - 1].len } else { 0 })
+    }
+    let ncg: u64 = ol.cg.entries.len()
+    let lcg: u32 = if ncg > 0 { ol.cg.entries[ncg - 1].span_len } else { 0 }
+    let nop: u64 = ol.ops.len()
+    let lop: Option<OpRun> = if nop > 0 { .Some(ol.ops[nop - 1]) } else { .None }
+    OpLogCheckpoint {
+        num_agents: na,
+        agent_seqs: aseqs,
+        agent_entry_lens: aelens,
+        agent_last_lens: allens,
+        num_cg: ncg,
+        last_cg_len: lcg,
+        parents_pool_len: ol.cg.parents_pool.len(),
+        next_lv: ol.cg.next_lv,
+        num_ops: nop,
+        last_op: lop,
+        ins_content_len: ol.ins_content.len(),
+        used_out_of_order: false,
+    }
+}
+
+/// Restores `ol` to `cp` (exact rollback for append-only additions, plus rebuilding any out-of-order agent spans).
+pub fn OpLog.restore(mut ol: OpLog, cp: OpLogCheckpoint) {
+    let cur_na: u64 = ol.cg.agent_names.len()
+    for i: u64 in cp.num_agents..cur_na {
+        let name: str = ol.cg.agent_names[i].clone()
+        let _ = ol.cg.agent_map.remove(name)
+    }
+    ol.cg.agent_names.truncate(cp.num_agents)
+    ol.cg.agent_seqs.truncate(cp.num_agents)
+    ol.cg.agent_entries.truncate(cp.num_agents)
+    for i: u64 in 0..cp.num_agents {
+        ol.cg.agent_seqs.set(i, cp.agent_seqs[i]) ?? ()
+        if !cp.used_out_of_order {
+            let old_len: u64 = cp.agent_entry_lens[i]
+            let ae: [Vec<AgentSpan>] = ol.cg.agent_entries.slice_mut(i, i + 1)
+            ae[0].truncate(old_len)
+            if old_len > 0 {
+                let last: AgentSpan = ae[0][old_len - 1]
+                ae[0].set(old_len - 1, AgentSpan {
+                    seq_start: last.seq_start,
+                    lv_start: last.lv_start,
+                    len: cp.agent_last_lens[i],
+                }) ?? ()
+            }
+        }
+    }
+    ol.cg.entries.truncate(cp.num_cg)
+    if cp.num_cg > 0 {
+        let es: [CgEntry] = ol.cg.entries.slice_mut(cp.num_cg - 1, cp.num_cg)
+        es[0].span_len = cp.last_cg_len
+    }
+    ol.cg.parents_pool.truncate(cp.parents_pool_len)
+    ol.cg.next_lv = cp.next_lv
+    ol.ops.truncate(cp.num_ops)
+    if cp.last_op is .Some(lop) {
+        if cp.num_ops > 0 {
+            ol.ops.set(cp.num_ops - 1, lop) ?? ()
+        }
+    }
+    ol.ins_content.truncate(cp.ins_content_len)
+    if cp.used_out_of_order {
+        for i: u64 in 0..cp.num_agents {
+            let ae: [Vec<AgentSpan>] = ol.cg.agent_entries.slice_mut(i, i + 1)
+            ae[0].clear()
+        }
+        for i: u64 in 0..ol.cg.entries.len() {
+            let e: CgEntry = ol.cg.entries[i]
+            let ai: u64 = e.agent.to_u64()
+            let ae: [Vec<AgentSpan>] = ol.cg.agent_entries.slice_mut(ai, ai + 1)
+            let lo: u64 = 0
+            let hi: u64 = ae[0].len()
+            while lo < hi {
+                let mid: u64 = lo + ((hi - lo) >> 1)
+                if ae[0][mid].seq_start < e.seq { lo = mid + 1 } else { hi = mid }
+            }
+            ae[0].insert(lo, AgentSpan { seq_start: e.seq, lv_start: e.span_start, len: e.span_len }) ?? ()
+        }
+    }
+}

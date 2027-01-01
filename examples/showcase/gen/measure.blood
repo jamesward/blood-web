@@ -1,0 +1,257 @@
+/// Reads what the benchmarks left behind and writes it down as `measured.json`.
+namespace showcase.gen
+
+pub struct BadArgument { pub what: str }
+
+/// One line of a benchmark's output: nanoseconds for each sample of one run.
+@derive(Eq, Show, std.Json)
+pub struct Run {
+    pub name: str
+    pub op: str
+    pub bytes: u64
+    pub samples: Vec<f64>
+}
+
+/// `(id, name, ours, where its version is pinned)`.
+priv const FRAMEWORKS: [(str, str, bool, str); 8] = [
+    ("slots", "blood-web · direct", true, ""), ("app", "blood-web · full app", true, ""),
+    ("react", "React", false, "\"react\": \""), ("vue", "Vue", false, "\"vue\": \""),
+    ("svelte", "Svelte", false, "\"svelte\": \""), ("solid-1", "Solid", false, "npm:solid-js@"),
+    ("solid-2", "Solid", false, "\"solid-js\": \""), ("leptos", "Leptos", false, "leptos = \"="),
+]
+priv const RIVALS: str = "examples/showcase/bench/rivals"
+
+priv fn flag(args: Vec<str>, name: str) -> str fails { BadArgument } {
+    for i in 1..args.len() { if args[i - 1u64] == name { return args[i].clone() } }
+    fail BadArgument { what: name.clone() }
+}
+
+/// What the browser downloads for one app: every file in its folder, compressed on its own the way
+/// a server would send it.
+priv fn bundle(dist: str, id: str, app: str) -> Option<showcase.site.Size>
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, BadArgument }
+{
+    let dir = "${dist}/client/${id}-${app}"
+    if !std.sys.Fs.exists(dir)? { return .None }
+    let sum = showcase.site.Size.zero()
+    let files = std.sys.Fs.list(dir)?
+    for i in 0..files.len() {
+        if files[i].name.ends_with(".js") || files[i].name.ends_with(".wasm") {
+            sum = sum.plus(weigh(std.sys.Fs.read("${dir}/${files[i].name}")?)?)
+        }
+    }
+    if sum.raw == 0u64 || sum.br == 0u64 { fail BadArgument { what: "non-empty .js or .wasm files in ${dir}" } }
+    .Some(sum)
+}
+
+/// The text between `from` and the next quote.
+priv fn quoted(text: str, from: str) -> str fails { BadArgument } {
+    let parts = text.split(from)
+    if from.is_empty() || parts.len() < 2u64 { fail BadArgument { what: "a pinned version after ${from}" } }
+    parts[1u64][0u64..(parts[1u64].find("\"") ?? 0u64)].clone()
+}
+
+/// Median, fastest, and 95th percentile.
+pub fn spread(move ns: Vec<f64>) -> showcase.site.Spread {
+    ns.sort_by_key { x => (x * 1000.0).to_u64() }
+    let n = ns.len()
+    if n == 0u64 { return showcase.site.Spread { median: 0.0, min: 0.0, p95: 0.0, samples: 0u64 } }
+    showcase.site.Spread { median: ns[n / 2u64], min: ns[0u64], p95: ns[(n * 95u64 + 99u64) / 100u64 - 1u64], samples: n }
+}
+
+/// Every sample of the same work, whichever run it came from, as one timing.
+pub fn pool(runs: Vec<Run>) -> Vec<showcase.site.Timing> {
+    let out: Vec<showcase.site.Timing> = []
+    for i in 0..runs.len() {
+        let all: Vec<f64> = []
+        let seen = for k in 0..runs.len() {
+            if runs[k].name != runs[i].name || runs[k].op != runs[i].op { continue }
+            if k < i { break true }
+            for j in 0..runs[k].samples.len() { all.push(runs[k].samples[j]) }
+        } else { false }
+        if seen { continue }
+        out.push(showcase.site.Timing {
+            name: runs[i].name.clone(), op: runs[i].op.clone(), bytes: runs[i].bytes, ns: spread(move all),
+        })
+    }
+    out
+}
+
+/// Each line is one run: ours, or a whole `blood bench --json` report.
+priv fn read_lines(text: str, mut out: Vec<Run>) fails { std.json.Bad, BadArgument } {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if lines[i].is_empty() { continue }
+        if lines[i].starts_with("{\"name\"") { out.push(std.json.decode<Run>(lines[i])?) } else { read_bench(lines[i], mut out)? }
+    }
+}
+
+priv fn number(v: std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) { return x.as_f64() ?? 0.0 }
+    0.0
+}
+
+/// The samples in one `blood bench --json` report. A run that failed has none, so it's refused.
+pub fn read_bench(text: str, mut out: Vec<Run>) fails { std.json.Bad, BadArgument } {
+    let doc = std.json.Value.parse(text)?
+    let ok = if doc.get_view("ok") is .Some(x) { x.as_bool() ?? false } else { false }
+    let .Some(list) = doc.get_view("benchmarks") else { fail BadArgument { what: "benchmarks in a bench report" } }
+    if !ok { fail BadArgument { what: "a bench report from a run that succeeded" } }
+    for i in 0..list.len() {
+        let .Some(row) = list.at_view(i) else { continue }
+        let .Some(stats) = row.get_view("stats") else { continue }
+        let .Some(batches) = row.get_view("batch_ns") else { continue }
+        let name = if row.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+        let samples: Vec<f64> = []
+        for k in 0..batches.len() {
+            if batches.at_view(k) is .Some(x) { samples.push((x.as_f64() ?? 0.0) / number(stats, "iters_per_sample")) }
+        }
+        out.push(Run {
+            name: "app", op: name.replace("showcase.bench.bench_", ""), bytes: number(row, "bytes_per_iter").to_u64(), samples,
+        })
+    }
+}
+
+/// `footprint.tsv` holds a line per framework: id, packages, and their bytes on disk.
+pub fn read_footprint(text: str, id: str) -> (u64, u64) fails { BadArgument } {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let cells = lines[i].split("\t")
+        if cells.is_empty() || cells[0u64] != id { continue }
+        if cells.len() != 3u64 { fail BadArgument { what: "three tab-separated fields for ${id} in footprint.tsv" } }
+        let packages = try { std.num.parse_u64(cells[1u64])? } catch {
+            std.Overflow { .. } | std.Malformed { .. } => fail BadArgument { what: "a package count for ${id} in footprint.tsv" },
+        }
+        let disk = try { std.num.parse_u64(cells[2u64])? } catch {
+            std.Overflow { .. } | std.Malformed { .. } => fail BadArgument { what: "a disk size in bytes for ${id} in footprint.tsv" },
+        }
+        return (packages, disk)
+    }
+    fail BadArgument { what: "a footprint.tsv row for ${id}" }
+}
+
+/// `(id, folder suffix, what's different)`.
+priv const SMALLER: [(str, str, str); 3] = [
+    ("slots", "oz", "`--strip-blame` and `wasm-opt -Oz`"), ("app", "oz", "`--strip-blame` and `wasm-opt -Oz`"),
+    ("leptos", "client", "client only, so it can’t take over server HTML"),
+]
+
+priv fn smaller(dist: str, id: str) -> Option<showcase.site.Smaller>
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, BadArgument }
+{
+    for i in 0..SMALLER.len() {
+        if SMALLER[i].0 != id { continue }
+        let from = "${id}-${SMALLER[i].1}"
+        let .Some(counter) = bundle(dist, from, "counter")? else { return .None }
+        let .Some(todo) = bundle(dist, from, "todo")? else { return .None }
+        return .Some(showcase.site.Smaller { how: SMALLER[i].2.clone(), counter, todo })
+    }
+    .None
+}
+
+/// One framework's downloads, and what its project needs.
+priv fn framework(dist: str, i: u64, version: str) -> showcase.site.Framework
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, BadArgument }
+{
+    let (id, name, ours, _pin) = FRAMEWORKS[i]
+    // `slots` has no separate build or footprint row; `app` records blood-web's project footprint.
+    let (packages, disk) = if id == "slots" {
+        (0u64, 0u64)
+    } else {
+        read_footprint(std.sys.Fs.read_text("${dist}/footprint.tsv")?, id)?
+    }
+    showcase.site.Framework {
+        id: id.clone(), name: name.clone(), ours, version: version.clone(),
+        counter: bundle(dist, id, "counter")?, todo: bundle(dist, id, "todo")?, table: bundle(dist, id, "table-app")?,
+        smaller: smaller(dist, id)?, packages, disk,
+    }
+}
+
+/// The version of Blood that builds this repository.
+pub fn toolchain() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadArgument } {
+    quoted(std.sys.Fs.read_text("workspace.blood")?, "toolchain: \"")?
+}
+
+priv fn source(args: Vec<str>) -> showcase.site.Source needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadArgument } {
+    showcase.site.Source { date: flag(args, "--date")?, blood: toolchain()?, commit: flag(args, "--commit")? }
+}
+
+/// Adds the sizes only blood-web has, and refuses to finish without a number the pages need.
+priv fn finish(dist: str, move m: showcase.site.Measured) -> showcase.site.Measured
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, BadArgument }
+{
+    m.everything = bundle(dist, "app-everything", "counter")? ?? showcase.site.Size.zero()
+    m.patches = []
+    let sizes = showcase.bench.patch_sizes()
+    for i in 0..sizes.len() {
+        m.patches.push(showcase.site.PatchSize { op: sizes[i].0.clone(), bytes: sizes[i].1, ops: sizes[i].2 })
+    }
+    let orders = bench_table.orders(100u64)
+    m.wire = weigh(web.encode(orders))?
+    m.json = weigh(std.bytes.of_str(std.json.encode(orders)))?
+    if m.gap() is .Some(what) { fail BadArgument { what } }
+    m
+}
+
+/// Weighs our own apps again. Every timing and every other framework stays as it was.
+pub fn reweigh(args: Vec<str>, move m: showcase.site.Measured) -> showcase.site.Measured
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, BadArgument }
+{
+    let dist = flag(args, "--dist")?
+    m.sizes = source(args)?
+    for i in 0..FRAMEWORKS.len() { if FRAMEWORKS[i].2 { m.frameworks[i] = framework(dist, i, m.sizes.blood)? } }
+    finish(dist, m)?
+}
+
+/// Weighs every framework and pools every timing in `runs/`.
+pub fn measure(args: Vec<str>) -> showcase.site.Measured
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, BadArgument }
+{
+    let dist = flag(args, "--dist")?
+    let now = source(args)?
+    let pins = "${std.sys.Fs.read_text("${RIVALS}/package.json")?}\n${std.sys.Fs.read_text("${RIVALS}/leptos/Cargo.toml")?}"
+    let frameworks: Vec<showcase.site.Framework> = []
+    for i in 0..FRAMEWORKS.len() {
+        let (_id, _name, ours, pin) = FRAMEWORKS[i]
+        frameworks.push(if ours { framework(dist, i, now.blood)? } else { framework(dist, i, quoted(pins, pin)?)? })
+    }
+    let runs: Vec<Run> = []
+    let files = std.sys.Fs.list("${dist}/runs")?
+    for i in 0..files.len() {
+        if files[i].name.ends_with(".jsonl") { read_lines(std.sys.Fs.read_text("${dist}/runs/${files[i].name}")?, mut runs)? }
+    }
+    finish(dist, showcase.site.Measured {
+        speeds: now.clone(), sizes: now.clone(), cpu: flag(args, "--cpu")?, os: flag(args, "--os")?,
+        node: flag(args, "--node")?, bun: flag(args, "--bun")?, rust: flag(args, "--rust")?, browser: flag(args, "--browser")?,
+        frameworks, everything: showcase.site.Size.zero(), timings: pool(runs), patches: [],
+        wire: showcase.site.Size.zero(), json: showcase.site.Size.zero(),
+    })?
+}
+
+test "samples from several runs become one timing" {
+    let runs: Vec<Run> = []
+    read_lines("{\"name\":\"a\",\"op\":\"x\",\"bytes\":7,\"samples\":[3.5,1]}\n{\"name\":\"b\",\"op\":\"x\",\"bytes\":7,\"samples\":[9]}\n{\"name\":\"a\",\"op\":\"x\",\"bytes\":7,\"samples\":[2]}\n", mut runs)?
+    let all = pool(runs)
+    assert all.len() == 2u64 && all[0u64].name == "a" && all[1u64].name == "b"
+    assert all[0u64].ns == showcase.site.Spread { median: 2.0, min: 1.0, p95: 3.5, samples: 3u64 }
+}
+
+test "blood bench output keeps every sample, and a failed run is refused" {
+    let good = "{\"ok\":true,\"benchmarks\":[{\"name\":\"showcase.bench.bench_mark\",\"stats\":{\"iters_per_sample\":10},\"bytes_per_iter\":null,\"batch_ns\":[40,20,30]}]}"
+    let runs: Vec<Run> = []
+    read_bench(good, mut runs)?
+    assert runs.len() == 1u64 && runs[0u64].op == "mark" && runs[0u64].samples == [4.0, 2.0, 3.0]
+    let failed: Option<()> = try { read_bench(good.replace("true", "false"), mut runs)? }
+    assert failed is .None && runs.len() == 1u64
+}
+
+test "a framework's footprint comes from its own line, and missing or bad rows fail" {
+    assert read_footprint("react\t19\t1000\nvue\t5\t10\n", "vue")? == (5u64, 10u64)
+    let missing: Option<(u64, u64)> = try { read_footprint("", "react")? }
+    let short: Option<(u64, u64)> = try { read_footprint("react\t19\n", "react")? }
+    let bad_num: Option<(u64, u64)> = try { read_footprint("react\tx\t1000\n", "react")? }
+    let bad_disk: Option<(u64, u64)> = try { read_footprint("react\t19\t?\n", "react")? }
+    assert missing is .None && short is .None && bad_num is .None && bad_disk is .None
+}

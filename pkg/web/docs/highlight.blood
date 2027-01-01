@@ -1,0 +1,367 @@
+/// Build-time syntax highlighting: the reader's browser gets plain spans and no JavaScript.
+namespace web.docs
+
+/// What a piece of code is. `class` gives its CSS class; `Plain` gets no span at all.
+@derive(Copy, Eq, Show)
+pub enum Ink { Plain, Keyword, Type, Func, Text, Number, Comment, Case, Attr, Label, Mark }
+
+pub fn Ink.class(k: Ink) -> str {
+    match k {
+        .Plain => "",
+        .Keyword => "k",
+        .Type => "t",
+        .Func => "f",
+        .Text => "s",
+        .Number => "n",
+        .Comment => "c",
+        .Case => "v",
+        .Attr => "a",
+        .Label => "l",
+        .Mark => "p",
+    }
+}
+
+/// A run of code in one colour.
+@derive(Eq, Show)
+pub struct Bit {
+    pub ink: Ink
+    pub text: str
+}
+
+/// Colours `code` line by line. Unknown languages come back as plain text.
+pub fn highlight(lang: str, code: str) -> Vec<Vec<Bit>> {
+    match lang {
+        "html" => highlight_html(code),
+        "sh" => highlight_shell(code),
+        "css" => highlight_css(code),
+        "blood" | "json" | "js" | "toml" => highlight_lexed(lang, code),
+        _ => {
+            let out: Vec<Vec<Bit>> = []
+            for line in code.lines() { out.push([Bit { ink: .Plain, text: line.clone() }]) }
+            out
+        },
+    }
+}
+
+/// Joins `text` onto the previous run when the colour matches, which keeps the HTML small.
+priv fn put(mut out: Vec<Bit>, ink: Ink, text: str) {
+    if text.is_empty() { return }
+    let n = out.len()
+    if n > 0 && (out[n - 1].ink == ink || text.trim().is_empty()) {
+        out[n - 1].text.push(text)
+        return
+    }
+    out.push(Bit { ink, text: "$text" })
+}
+
+priv fn highlight_lexed(lang: str, code: str) -> Vec<Vec<Bit>> {
+    let lexer = syntax.start(lang)
+    let out: Vec<Vec<Bit>> = []
+    for line in code.lines() {
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line, mut spans)
+        out.push(if lang == "blood" { paint_blood(line, spans) } else { paint_plain(line, spans) })
+    }
+    out
+}
+
+/// Commands, flags and comments. A line that starts with a space continues the one above.
+priv fn highlight_shell(code: str) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    for line in code.lines() {
+        let bits: Vec<Bit> = []
+        let first = !line.starts_with(" ")
+        let comment = false
+        let words = line.split(" ")
+        for i in 0..words.len() {
+            let word = words[i]
+            if i > 0 { put(mut bits, .Plain, " ") }
+            comment = comment || word.starts_with("#")
+            let ink: Ink = if comment { .Comment }
+                else if word.starts_with("-") { .Label }
+                else if first { .Func }
+                else { .Plain }
+            put(mut bits, ink, word)
+            first = first && (word.is_empty() || comment)
+        }
+        out.push(move bits)
+    }
+    out
+}
+
+test "shell colours the command, its flags and comments" {
+    let line = highlight("sh", "blood run app.main --dev # fast")[0].clone()
+    let inks = line.map({ b => b.ink })
+    assert inks == [.Func, .Plain, .Label, .Comment]
+    let next = ""
+    for b in highlight("sh", "  --dev x")[0] { next.push(b.text) }
+    assert next == "  --dev x"
+}
+
+priv fn base_ink(t: syntax.Tone) -> Ink {
+    match t {
+        .Keyword => .Keyword,
+        .Type => .Type,
+        .Function => .Func,
+        .StringLit => .Text,
+        .Number => .Number,
+        .Comment => .Comment,
+        .Constant => .Case,
+        .Operator | .Punctuation => .Mark,
+        _ => .Plain,
+    }
+}
+
+priv fn paint_plain(line: str, spans: [syntax.Span]) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    for s in spans { put(mut out, base_ink(s.tone), line[s.start..s.end]) }
+    out
+}
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Adds what the lexer leaves out: `.Variant`, `@derive`, `name:` labels and `${...}` inside text.
+priv fn paint_blood(line: str, spans: [syntax.Span]) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    for i in 0..spans.len() {
+        let s = spans[i]
+        let text = line[s.start..s.end]
+        if text.starts_with("@") {
+            put(mut out, .Attr, text)
+            continue
+        }
+        if s.tone is .StringLit {
+            paint_text(text, mut out)
+            continue
+        }
+        if s.tone is .Type && is_case(line, spans, i) {
+            put(mut out, .Case, text)
+            continue
+        }
+        if (s.tone is .Variable || s.tone is .Property || s.tone is .Keyword) && is_label(line, s.end) {
+            put(mut out, .Label, text)
+            continue
+        }
+        if s.tone is .Property && (opens_block(line, s.end) || opens_types(line, s.end)) {
+            put(mut out, .Func, text)
+            continue
+        }
+        if text == "." && i + 1 < spans.len() && spans[i + 1].tone is .Type && is_case(line, spans, i + 1) {
+            put(mut out, .Case, text)
+            continue
+        }
+        put(mut out, base_ink(s.tone), text)
+    }
+    out
+}
+
+/// `.Dec` and `Msg.Dec` name an enum case; `web.View` names a type.
+priv fn is_case(line: str, spans: [syntax.Span], at: u64) -> bool {
+    let start = spans[at].start
+    if start == 0 || line.byte(start - 1) != '.' { return false }
+    if start == 1 || !is_word(line.byte(start - 2)) { return true }
+    at >= 2 && spans[at - 2].tone is .Type
+}
+
+/// `name:` in a struct, a pattern or a named argument, but not `a::b`.
+priv fn is_label(line: str, end: u64) -> bool {
+    end < line.len() && line.byte(end) == ':' && (end + 1 == line.len() || line.byte(end + 1) == ' ')
+}
+
+/// The `{ v =>` after `v.p`: a call whose only argument is a block.
+priv fn opens_block(line: str, end: u64) -> bool {
+    if !line[end..].starts_with(" { ") { return false }
+    let params = match try line[end..].find(" =>") { .Ok(p) => line[(end + 3)..(end + p)], .Err(_) => return false }
+    for i in 0..params.len() {
+        let b = params.byte(i)
+        if !is_word(b) && b != ' ' && b != ',' { return false }
+    }
+    !params.is_empty()
+}
+
+/// The `<Task>(` after `.query_as`: a call that names its types.
+priv fn opens_types(line: str, end: u64) -> bool {
+    if end >= line.len() || line.byte(end) != '<' { return false }
+    let depth: u64 = 0
+    for i in end..line.len() {
+        let b = line.byte(i)
+        if b == '<' { depth += 1 }
+        if b == '>' {
+            depth -= 1
+            if depth == 0 { return i + 1 < line.len() && line.byte(i + 1) == '(' }
+        }
+        if b == '(' || b == '{' || b == '=' { return false }
+    }
+    false
+}
+
+/// Splits `"${n} left"` so the expression is coloured as code.
+priv fn paint_text(text: str, mut out: Vec<Bit>) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '$' || at + 1 >= text.len() { at += 1; continue }
+        let next = text.byte(at + 1)
+        if next == '{' {
+            let end = close_brace(text, at + 2)
+            put(mut out, .Text, text[from..at])
+            put(mut out, .Mark, "$${")
+            paint_inner(text[(at + 2)..end], mut out)
+            if end < text.len() { put(mut out, .Mark, "}") }
+            at = if end < text.len() { end + 1 } else { end }
+            from = at
+        } else if is_word(next) && !(next >= '0' && next <= '9') {
+            let end = at + 1
+            while end < text.len() && is_word(text.byte(end)) { end += 1 }
+            put(mut out, .Text, text[from..at])
+            put(mut out, .Plain, text[at..end])
+            at = end
+            from = end
+        } else {
+            at += 1
+        }
+    }
+    put(mut out, .Text, text[from..])
+}
+
+priv fn close_brace(text: str, from: u64) -> u64 {
+    let depth: u64 = 0
+    for i in from..text.len() {
+        let b = text.byte(i)
+        if b == '{' { depth += 1 }
+        if b == '}' {
+            if depth == 0 { return i }
+            depth -= 1
+        }
+    }
+    text.len()
+}
+
+priv fn paint_inner(code: str, mut out: Vec<Bit>) {
+    let lexer = syntax.start("blood")
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, code, mut spans)
+    for b in paint_blood(code, spans) { put(mut out, b.ink, b.text) }
+}
+
+/// Selectors, properties and values, for short one-rule-per-line examples.
+priv fn highlight_css(code: str) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    let inside = false
+    for line in code.lines() {
+        let bits: Vec<Bit> = []
+        let value = false
+        let from: u64 = 0
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            let stop = b == '{' || b == '}' || (inside && (b == ':' || b == ';'))
+            if !stop { continue }
+            put(mut bits, if !inside { .Keyword } else if value { .Text } else { .Label }, line[from..i])
+            put(mut bits, .Mark, line[i..(i + 1)])
+            if b == '{' { inside = true }
+            if b == '}' { inside = false }
+            value = b == ':'
+            from = i + 1
+        }
+        put(mut bits, if value { .Text } else { .Keyword }, line[from..])
+        out.push(move bits)
+    }
+    out
+}
+
+/// Small HTML painter: tags, attribute names, values, comments and entities.
+priv fn highlight_html(code: str) -> Vec<Vec<Bit>> {
+    let lines: Vec<Vec<Bit>> = []
+    let in_tag = false
+    let in_comment = false
+    for line in code.lines() {
+        let out: Vec<Bit> = []
+        let at: u64 = 0
+        while at < line.len() {
+            let rest = line[at..]
+            if in_comment || rest.starts_with("<!--") {
+                let stop = match try rest.find("-->") { .Ok(p) => p + 3, .Err(_) => rest.len() }
+                in_comment = stop == rest.len() && !rest.ends_with("-->")
+                put(mut out, .Comment, rest[..stop])
+                at += stop
+            } else if !in_tag {
+                let stop = match try rest.find("<") { .Ok(p) => p, .Err(_) => rest.len() }
+                if stop > 0 { put(mut out, .Plain, rest[..stop]); at += stop; continue }
+                let n: u64 = 1
+                while n < rest.len() && (is_word(rest.byte(n)) || rest.byte(n) == '/' || rest.byte(n) == '-' || rest.byte(n) == '!') { n += 1 }
+                put(mut out, .Keyword, rest[..n])
+                at += n
+                in_tag = true
+            } else {
+                at += paint_tag_part(rest, mut in_tag, mut out)
+            }
+        }
+        lines.push(move out)
+    }
+    lines
+}
+
+priv fn paint_tag_part(rest: str, mut in_tag: bool, mut out: Vec<Bit>) -> u64 {
+    let b = rest.byte(0)
+    if b == '>' || rest.starts_with("/>") {
+        let n: u64 = if b == '>' { 1 } else { 2 }
+        put(mut out, .Keyword, rest[..n])
+        in_tag = false
+        return n
+    }
+    if b == '"' {
+        let n = match try rest[1..].find("\"") { .Ok(p) => p + 2, .Err(_) => rest.len() }
+        put(mut out, .Text, rest[..n])
+        return n
+    }
+    if b == ' ' || b == '=' {
+        put(mut out, .Mark, rest[..1])
+        return 1
+    }
+    let n: u64 = 0
+    while n < rest.len() && rest.byte(n) != ' ' && rest.byte(n) != '=' && rest.byte(n) != '>' && rest.byte(n) != '"' { n += 1 }
+    put(mut out, .Label, rest[..n])
+    n
+}
+
+priv fn trace(lang: str, code: str) -> str {
+    let out = ""
+    for line in highlight(lang, code) {
+        for b in line { out.push("${b.ink.class()}<${b.text}>") }
+    }
+    out
+}
+
+test "highlight colours cases, labels and derives" {
+    assert trace("blood", "v.button(\"dec\", .Dec, class: \"b\")") == "<v>p<.>f<button>p<(>s<\"dec\">p<, >v<.Dec>p<, >l<class>p<: >s<\"b\">p<)>"
+    assert trace("blood", "@derive(Eq)").starts_with("a<@derive>")
+    assert trace("blood", "let a: web.View<Msg>").contains("t<View>")
+    assert trace("blood", "Msg.Add(1)") == "t<Msg>v<.Add>p<(>n<1>p<)>"
+    assert trace("blood", "v.show(from: 1)").contains("l<from>")
+}
+
+test "highlight colours a call that only takes a block" {
+    assert trace("blood", "v.p { v => v.text(s) }").starts_with("<v>p<.>f<p >")
+    assert trace("blood", "v.each { t, v =>").contains("f<each >")
+    assert !trace("blood", "if s.open { v.p { v => () } }").contains("f<open")
+}
+
+test "highlight colours a call that names its types" {
+    assert trace("blood", "tx.query_as<Vec<Task>>(q)").contains("f<query_as>")
+    assert !trace("blood", "s.count < 3 && s.max > (1)").contains("f<count")
+}
+
+test "highlight css" {
+    assert trace("css", ":root { --bg: #111; }") == "k<:root >p<{>l< --bg>p<:>s< #111>p<; }>"
+}
+
+test "highlight opens up interpolated text" {
+    assert trace("blood", r#""${s.count} left""#) == r#"s<">p<${><s>p<.><count>p<}>s< left">"#
+    assert trace("blood", r#""hi $name!""#) == r#"s<"hi ><$name>s<!">"#
+}
+
+test "highlight html" {
+    assert trace("html", "<b class=\"x\">hi</b>") == "k<<b >l<class>p<=>s<\"x\">k<>><hi>k<</b>>"
+}

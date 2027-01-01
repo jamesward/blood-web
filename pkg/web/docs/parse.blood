@@ -1,0 +1,270 @@
+/// Markdown to `Page`: front matter, blocks, callouts, figures and grouped code tabs.
+namespace web.docs
+
+/// Parses one expanded Markdown file (see `expand`) into a `Page`.
+pub fn parse(slug: str, source: str) -> Page fails { BadPage } {
+    let (meta, body) = split_front_matter(source)
+    let title = meta_value(meta, "title")
+    if title.is_empty() { fail BadPage { page: slug.clone(), why: "front matter needs a title" } }
+    let nav = meta_value(meta, "nav")
+    let page = Page {
+        slug: slug.clone(),
+        nav: if nav.is_empty() { title.clone() } else { move nav },
+        title: move title,
+        description: meta_value(meta, "description"),
+        markdown: "",
+    }
+
+    let ids: Vec<str> = []
+    let blocks: Vec<Block> = []
+    md.parse_events(body, .Gfm) { batch, mut inlines =>
+        let cur = Cursor {}
+        while cur.at < batch.events.len() {
+            if read_block(batch, mut cur, mut inlines, mut ids) is .Some(b) { push_block(mut blocks, move b) }
+        }
+    }
+    page.blocks = move blocks
+    page.markdown = "# ${page.title}\n\n> ${page.description}\n\n${body.trim()}\n"
+    page
+}
+
+priv fn split_front_matter(source: str) -> (str, str) {
+    let .Ok(rest) = try source.strip_prefix("---\n") else { return ("", source.clone()) }
+    let .Ok(end) = try rest.find("\n---\n") else { return ("", source.clone()) }
+    let meta = rest[..end].clone()
+    let body = rest[(end + 5)..].clone()
+    (meta, body)
+}
+
+priv fn meta_value(meta: str, name: str) -> str {
+    for line in meta.lines() {
+        if (try line.strip_prefix("${name}: ")) is .Ok(v) { return v.trim() }
+    }
+    ""
+}
+
+/// Position in a batch. `closing` counts lists an `EndList` still has to close.
+priv struct Cursor {
+    at: u64 = 0
+    closing: u64 = 0
+}
+
+priv fn read_block(batch: md.Batch, mut cur: Cursor, mut inl: md.Inlines, mut ids: Vec<str>) -> Option<Block> {
+    let ev = batch.events[cur.at]
+    cur.at += 1
+    match ev {
+        .Heading { level, text } => {
+            let spans = read_inlines(text.slice(batch.text), mut inl)
+            let id = unique_id(slug_of(plain(spans)), mut ids)
+            .Some(.Heading { level: level.to_u8(), id, text: move spans })
+        },
+        .Para { text, .. } => .Some(read_para(text.slice(batch.text), mut inl)),
+        .Code { info, text } => {
+            let one = read_listing(info.slice(batch.text), text.slice(batch.text))
+            one.id = unique_id("listing", mut ids)
+            .Some(.Code([move one]))
+        },
+        .Table { text, layout } => .Some(read_table(batch, text.slice(batch.text), layout, mut inl)),
+        .Rule => .Some(.Rule),
+        .Quote { .. } => .Some(read_quote(batch, mut cur, mut inl, mut ids)),
+        .Item { kind, .. } => {
+            cur.at -= 1
+            .Some(read_list(batch, mut cur, kind, mut inl, mut ids))
+        },
+        _ => .None,
+    }
+}
+
+priv fn read_para(raw: [u8], mut inl: md.Inlines) -> Block {
+    let text = std.text.from_utf8_lossy(raw)
+    if figure_name(text) is .Some(pair) {
+        let (name, alt) = pair
+        return .Figure { name, alt }
+    }
+    .Para(read_inlines(raw, mut inl))
+}
+
+/// `![alt](diagram:name)` or `![alt](demo:name)` alone in a paragraph.
+priv fn figure_name(text: str) -> Option<(str, str)> {
+    if !text.starts_with("![") || !text.ends_with(")") { return .None }
+    let .Ok(mid) = try text.find("](") else { return .None }
+    let name = text[(mid + 2)..(text.len() - 1)]
+    if !name.starts_with("diagram:") && !name.starts_with("demo:") { return .None }
+    .Some((name.clone(), text[2..mid].clone()))
+}
+
+priv fn read_quote(batch: md.Batch, mut cur: Cursor, mut inl: md.Inlines, mut ids: Vec<str>) -> Block {
+    let tone: Tone = .Note
+    let body: Vec<Block> = []
+    if cur.at < batch.events.len() && batch.events[cur.at] is .Para { text, .. } {
+        let raw = std.text.from_utf8_lossy(text.slice(batch.text))
+        if callout_tone(raw) is .Some(t) {
+            tone = t
+            cur.at += 1
+            let rest = match try raw.find("\n") { .Ok(nl) => raw[(nl + 1)..].clone(), .Err(_) => "" }
+            if !rest.is_empty() { body.push(.Para(read_inlines(std.bytes.of_str(rest), mut inl))) }
+        }
+    }
+    while cur.at < batch.events.len() {
+        if batch.events[cur.at] is .EndQuote { .. } { cur.at += 1; break }
+        if read_block(batch, mut cur, mut inl, mut ids) is .Some(b) { push_block(mut body, move b) }
+    }
+    .Callout { tone, body }
+}
+
+priv fn callout_tone(raw: str) -> Option<Tone> {
+    if raw.starts_with("[!NOTE]") { return .Some(.Note) }
+    if raw.starts_with("[!TIP]") { return .Some(.Tip) }
+    if raw.starts_with("[!WARNING]") { return .Some(.Warning) }
+    .None
+}
+
+priv fn read_list(batch: md.Batch, mut cur: Cursor, kind: md.ListKind, mut inl: md.Inlines, mut ids: Vec<str>) -> Block {
+    let start: Option<u64> = match kind { .Ordered { start } => .Some(start), .Bullet => .None }
+    let items: Vec<Vec<Block>> = []
+    while cur.at < batch.events.len() && batch.events[cur.at] is .Item { .. } {
+        cur.at += 1
+        let body: Vec<Block> = []
+        let ended = false
+        while cur.at < batch.events.len() {
+            if cur.closing > 0 { cur.closing -= 1; ended = true; break }
+            let ev = batch.events[cur.at]
+            if ev is .EndItem { cur.at += 1; break }
+            if ev is .EndList { count, .. } { cur.at += 1; cur.closing = count - 1; ended = true; break }
+            if read_block(batch, mut cur, mut inl, mut ids) is .Some(b) { push_block(mut body, move b) }
+        }
+        items.push(move body)
+        if ended { break }
+    }
+    .List { start, items }
+}
+
+priv fn read_listing(info: [u8], text: [u8]) -> Listing {
+    let f = FenceInfo.parse(std.text.from_utf8_lossy(info))
+    let marks: Vec<u64> = []
+    for part in f.get("hl").split(",") {
+        let n: Option<u64> = try std.text.parse_u64(part)
+        if n is .Some(line) { marks.push(line) }
+    }
+    Listing {
+        lang: f.lang.clone(),
+        title: f.get("title"),
+        tab: f.get("tab"),
+        marks,
+        text: std.text.from_utf8_lossy(text),
+    }
+}
+
+/// Appends `b`, joining neighbouring code blocks that carry a `tab` label.
+priv fn push_block(mut out: Vec<Block>, move b: Block) {
+    if b is .Code(next) && !next[0].tab.is_empty() && !out.is_empty() {
+        let last = out.len() - 1
+        if out[last] is .Code(prev) && !prev[0].tab.is_empty() {
+            let joined: Vec<Listing> = []
+            for l in prev { joined.push(l.clone()) }
+            for l in next { joined.push(l.clone()) }
+            out[last] = .Code(move joined)
+            return
+        }
+    }
+    out.push(move b)
+}
+
+priv fn read_table(batch: md.Batch, text: [u8], layout: md.TableLayout, mut inl: md.Inlines) -> Block {
+    let align: Vec<Align> = []
+    let head: Vec<Vec<Inline>> = []
+    for c in layout.start..layout.end {
+        let col = batch.columns[c]
+        align.push(match col.align { .Right => .End, .Center => .Center, _ => .Start })
+        head.push(read_cell(col.cell.slice(text), mut inl))
+    }
+    let rows: Vec<Vec<Vec<Inline>>> = []
+    let cells: Vec<md.Span> = []
+    let at = layout.body
+    while at < text.len() {
+        let nl = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..nl]
+        md.split_table_row(line, mut cells)
+        let row: Vec<Vec<Inline>> = []
+        for c in cells { row.push(read_cell(c.slice(line), mut inl)) }
+        rows.push(move row)
+        at = nl + 1
+    }
+    .Table { align, head, rows }
+}
+
+priv fn read_inlines(raw: [u8], mut inl: md.Inlines) -> Vec<Inline> {
+    let b = SpanBuilder.new()
+    inl.parse(raw, { ev => b.add(ev) })
+    b.finish()
+}
+
+priv fn read_cell(raw: [u8], mut inl: md.Inlines) -> Vec<Inline> {
+    let b = SpanBuilder.new()
+    inl.parse_cell(raw, { ev => b.add(ev) })
+    b.finish()
+}
+
+/// Turns flat open/close events into nested spans.
+priv struct SpanBuilder {
+    done: Vec<Vec<Inline>>
+    links: Vec<str> = []
+}
+
+priv fn SpanBuilder.new() -> SpanBuilder { SpanBuilder { done: [[]] } }
+
+priv fn SpanBuilder.put(mut b: SpanBuilder, move s: Inline) {
+    let top = b.done.len() - 1
+    b.done[top].push(move s)
+}
+
+priv fn SpanBuilder.close(mut b: SpanBuilder) -> Vec<Inline> { b.done.pop() ?? [] }
+
+priv fn SpanBuilder.add(mut b: SpanBuilder, ev: md.Inline) {
+    match ev {
+        .Text { text } => b.put(.Text(std.text.from_utf8_lossy(text))),
+        .Code { text } => b.put(.Code(std.text.from_utf8_lossy(text))),
+        .Html { text } => b.put(.Text(std.text.from_utf8_lossy(text))),
+        .Autolink { text, .. } => {
+            let url = std.text.from_utf8_lossy(text)
+            b.put(.Link { href: url.clone(), body: [.Text(move url)] })
+        },
+        .Break { .. } => b.put(.Break),
+        .Open { .. } => b.done.push([]),
+        .Close { tag } => {
+            let kids = b.close()
+            b.put(if tag is .Strong { .Strong(move kids) } else { .Em(move kids) })
+        },
+        .Link { dest, .. } => {
+            b.links.push(std.text.from_utf8_lossy(dest))
+            b.done.push([])
+        },
+        .EndLink => {
+            let kids = b.close()
+            b.put(.Link { href: b.links.pop() ?? "", body: move kids })
+        },
+        .Image { .. } | .EndImage => (),
+    }
+}
+
+priv fn SpanBuilder.finish(move b: SpanBuilder) -> Vec<Inline> { b.done.pop() ?? [] }
+
+priv fn unique_id(move base: str, mut ids: Vec<str>) -> str {
+    let id = base.clone()
+    let n: u64 = 2
+    while ids.any({ x => x == id }) {
+        id = "${base}-${n}"
+        n += 1
+    }
+    ids.push(id.clone())
+    id
+}
+
+/// Every `h2` and `h3` as `(level, id, text)`, in page order.
+pub fn Page.headings(p: Page) -> Vec<(u8, str, str)> {
+    let out: Vec<(u8, str, str)> = []
+    for b in p.blocks {
+        if b is .Heading { level, id, text } && level <= 3 { out.push((level, id.clone(), plain(text))) }
+    }
+    out
+}

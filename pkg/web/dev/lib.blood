@@ -21,23 +21,28 @@ pub struct DemoEdit {
 }
 
 pub struct Config {
-    pub port: u16
-    pub root_dir: str
-    pub blood_bin: str
+    pub port: u16 = 3000u16
+    pub root_dir: str = "."
+    pub blood_bin: str = "blood"
     pub wasm_entry: str
-    pub wasm_out: str
-    pub release_wasm_out: str
+    pub wasm_out: str = "target/app.wasm"
+    pub release_wasm_out: str = "target/app.release.wasm"
     pub server_entry: str
-    pub server_out_dir: str
-    pub db_path: str
-    pub client_db: str
-    pub server_db: str
-    pub obj_cache: str
-    pub js_dir: str
-    pub watch_dirs: Vec<str>
-    pub demo_edits_enabled: bool
-    pub demo_edits: Vec<DemoEdit>
-    pub use_x64_backend: bool
+    pub server_out_dir: str = "target/dev-server"
+    pub db_path: str = "target/dev.db"
+    pub client_db: str = "target/dev-client-db"
+    pub server_db: str = "target/dev-server-db"
+    /// Optional `BLOOD_OBJ_CACHE` override (must be outside the checkout; Blood 0.0.29 rejects
+    /// relative or in-checkout cache paths). When empty, inherits `BLOOD_OBJ_CACHE` from the
+    /// environment or leaves it unset so `blood` uses its default cache.
+    pub obj_cache: str = ""
+    pub js_dir: str = "js"
+    /// Directories to watch for source changes (relative paths resolve under `root_dir`).
+    /// When empty, watches `root_dir`.
+    pub watch_dirs: Vec<str> = []
+    pub demo_edits_enabled: bool = false
+    pub demo_edits: Vec<DemoEdit> = []
+    pub use_x64_backend: bool = false
     pub skip_initial_build: bool = false
 }
 
@@ -178,8 +183,8 @@ pub layer Context.Live(config: Config, state: Shared<Mutex<SharedState>>): Conte
             }
         }
     }
-    fn js_dir() -> str { config.js_dir.clone() }
-    fn wasm_out() -> str { config.wasm_out.clone() }
+    fn js_dir() -> str { resolve_under(config.root_dir, config.js_dir) }
+    fn wasm_out() -> str { resolve_under(config.root_dir, config.wasm_out) }
     fn root_dir() -> str { config.root_dir.clone() }
     fn demo_enabled() -> bool { config.demo_edits_enabled }
     fn demo_edits() -> Vec<DemoEdit> { config.demo_edits.clone() }
@@ -266,7 +271,7 @@ priv fn apply_demo_edit(id: str) -> DemoEditResult needs { Context, std.sys.Fs }
         let changed: u64 = 0u64
         for i in 0..edits.len() {
             let e = edits[i]
-            let full = "${root}/${e.rel_path}"
+            let full = resolve_under(root, e.rel_path)
             let cur = std.sys.Fs.read_text(full) ?? ""
             if !cur.is_empty() && cur.contains(e.alternate) {
                 let next = cur.replace(e.alternate, e.original)
@@ -289,7 +294,7 @@ priv fn apply_demo_edit(id: str) -> DemoEditResult needs { Context, std.sys.Fs }
     for i in 0..edits.len() {
         let e = edits[i]
         if e.id != id { continue }
-        let full = "${root}/${e.rel_path}"
+        let full = resolve_under(root, e.rel_path)
         let cur = std.sys.Fs.read_text(full) catch {
             std.sys.IoError { .. } | std.Malformed { .. } => return DemoEditResult { ok: false, id: id.clone(), state: "unchanged", message: "Could not read file" },
         }
@@ -309,15 +314,90 @@ priv fn apply_demo_edit(id: str) -> DemoEditResult needs { Context, std.sys.Fs }
     DemoEditResult { ok: false, id: id.clone(), state: "unchanged", message: "Unknown demo edit id" }
 }
 
-priv fn forward_header(move cr: http.ClientRequest, req: http.Request, name: str) -> http.ClientRequest {
-    if req.header(name) is .Some(val) {
-        let next: Result<http.ClientRequest, http.InvalidHeader> = try { cr.clone().with_header(name, val)? }
-        match move next {
-            .Ok(updated) => return updated,
-            .Err(_) => return cr,
-        }
+priv fn is_skipped_request_header(name: str, is_sse: bool, nominated: [str]) -> bool {
+    // Strip RFC 9110 hop-by-hop and framing headers (re-framed by `http.ClientRequest`),
+    // `Host` (emitted from the upstream URL by `http.Client`), and `X-Forwarded-Host` (set below).
+    if name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-authenticate")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("expect")
+        || name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("x-forwarded-host")
+    {
+        return true
     }
-    cr
+    if is_sse && name.eq_ignore_ascii_case("accept-encoding") {
+        return true
+    }
+    for i in 0..nominated.len() {
+        if name.eq_ignore_ascii_case(nominated[i]) { return true }
+    }
+    false
+}
+
+priv fn trim_ows(b: [u8]) -> [u8] from { b } {
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8) { lo += 1u64 }
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8) { hi -= 1u64 }
+    b[lo..hi]
+}
+
+priv fn forward_request_headers(mut out: http.ClientHeaders, req: http.Request, is_sse: bool) {
+    let rx = req.rx.view_of()
+    let start = req.head.headers.off.to_u64()
+    let end = start + req.head.headers.len.to_u64()
+    if end > rx.len() { return }
+
+    let nominated: Vec<str> = []
+    let pos = start
+    while pos < end {
+        let nl = pos
+        while nl < end && rx[nl] != 10u8 { nl += 1u64 }
+        let line_end = if nl > pos && rx[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let col = pos
+        while col < line_end && rx[col] != 58u8 { col += 1u64 }
+        if col < line_end {
+            let name = std.text.from_utf8_lossy(rx[pos..col])
+            if name.eq_ignore_ascii_case("connection") {
+                let val = std.text.from_utf8_lossy(trim_ows(rx[(col + 1u64)..line_end]))
+                for part in std.text.split(val, ",") {
+                    let tok = part.trim()
+                    if !tok.is_empty() { nominated.push(tok.clone()) }
+                }
+            }
+        }
+        pos = nl + 1u64
+    }
+
+    pos = start
+    while pos < end {
+        let nl = pos
+        while nl < end && rx[nl] != 10u8 { nl += 1u64 }
+        let line_end = if nl > pos && rx[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let col = pos
+        while col < line_end && rx[col] != 58u8 { col += 1u64 }
+        if col < line_end {
+            let name_res: Result<str, std.Malformed> = try { std.bytes.to_str(rx[pos..col])? }
+            if name_res is .Ok(name) && !is_skipped_request_header(name, is_sse, nominated.view_of()) {
+                let val = trim_ows(rx[(col + 1u64)..line_end])
+                let _added = try { out.append_bytes(name, val)?; true } catch {
+                    http.InvalidHeader.EmptyName
+                    | http.InvalidHeader.BadNameByte { .. }
+                    | http.InvalidHeader.BadValueByte { .. }
+                    | http.InvalidHeader.EmptyBearerToken => false,
+                }
+            }
+        }
+        pos = nl + 1u64
+    }
 }
 
 priv fn build_upstream(req: http.Request, port: u16, is_sse: bool) -> http.ClientRequest {
@@ -329,16 +409,21 @@ priv fn build_upstream(req: http.Request, port: u16, is_sse: bool) -> http.Clien
         "http://127.0.0.1:${port}${path}?${q}"
     }
     let cr = http.ClientRequest.new(req.method(), url)
-    cr = forward_header(move cr, req, "Accept")
-    if !is_sse { cr = forward_header(move cr, req, "Accept-Encoding") }
-    cr = forward_header(move cr, req, "Content-Type")
-    cr = forward_header(move cr, req, "Origin")
-    cr = forward_header(move cr, req, "Sec-Fetch-Site")
-    cr = forward_header(move cr, req, "Last-Event-ID")
-    let fwd_host = req.header("X-Forwarded-Host") ?? (req.header("Host") ?? "")
+    // Forward all end-to-end request headers (including Cookie, Authorization, Origin, Referer,
+    // and repeated values). Upstream response headers (including multiple Set-Cookie, Location,
+    // WWW-Authenticate, Cache-Control, Allow) are preserved by `http.PipeLane.Live` after
+    // stripping hop-by-hop headers.
+    forward_request_headers(mut cr.headers, req, is_sse)
+    // Always derive X-Forwarded-Host from Host (never trust an incoming client header or
+    // restore one nominated by Connection), matching web.http's trusted-proxy contract.
+    let fwd_host = req.header("Host") ?? ""
     if !fwd_host.is_empty() {
-        let next: Result<http.ClientRequest, http.InvalidHeader> = try { cr.clone().with_header("X-Forwarded-Host", fwd_host)? }
-        if next is .Ok(u) { cr = move u }
+        let _set = try { cr.headers.set("X-Forwarded-Host", fwd_host)?; true } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => false,
+        }
     }
     let body = req.body_bytes()
     if !body.is_empty() {
@@ -429,4 +514,72 @@ pub layer DevExchange: http.Exchange needs { Context, http.SseHub, std.sys.Fs } 
         let up = build_upstream(req, port, is_sse)
         .Pipe { upstream: move up, flight: http.FlightId.new(meta.request_id) }
     }
+}
+
+test "Config requires only wasm_entry and server_entry and populates defaults" {
+    let cfg = Config {
+        wasm_entry: "app.wasm.bw_call",
+        server_entry: "app.server.main",
+    }
+    assert cfg.port == 3000u16
+    assert cfg.root_dir == "."
+    assert cfg.blood_bin == "blood"
+    assert cfg.wasm_entry == "app.wasm.bw_call"
+    assert cfg.wasm_out == "target/app.wasm"
+    assert cfg.release_wasm_out == "target/app.release.wasm"
+    assert cfg.server_entry == "app.server.main"
+    assert cfg.server_out_dir == "target/dev-server"
+    assert cfg.db_path == "target/dev.db"
+    assert cfg.client_db == "target/dev-client-db"
+    assert cfg.server_db == "target/dev-server-db"
+    assert cfg.obj_cache == ""
+    assert cfg.js_dir == "js"
+    assert cfg.watch_dirs.is_empty()
+    assert effective_watch_dirs(cfg) == ["."]
+    assert !cfg.demo_edits_enabled
+    assert cfg.demo_edits.is_empty()
+    assert !cfg.use_x64_backend
+    assert !cfg.skip_initial_build
+}
+
+test "resolve_under and effective_watch_dirs honor custom root_dir" {
+    assert resolve_under(".", "target/app.wasm") == "target/app.wasm"
+    assert resolve_under("", "target/app.wasm") == "target/app.wasm"
+    assert resolve_under("/srv/app", "") == ""
+    assert resolve_under("/srv/app", "/tmp/out.wasm") == "/tmp/out.wasm"
+    assert resolve_under("/srv/app", "target/app.wasm") == "/srv/app/target/app.wasm"
+    assert resolve_under("/srv/app///", "target/app.wasm") == "/srv/app/target/app.wasm"
+    assert resolve_under("/", "target/app.wasm") == "/target/app.wasm"
+    assert resolve_under("apps/demo/", "js") == "apps/demo/js"
+    assert resolve_under("apps/demo/", ".") == "apps/demo"
+
+    let custom = Config {
+        root_dir: "/srv/app/",
+        wasm_entry: "app.wasm.bw_call",
+        server_entry: "app.server.main",
+    }
+    assert resolve_under(custom.root_dir, custom.wasm_out) == "/srv/app/target/app.wasm"
+    assert resolve_under(custom.root_dir, custom.release_wasm_out) == "/srv/app/target/app.release.wasm"
+    assert resolve_under(custom.root_dir, custom.server_out_dir) == "/srv/app/target/dev-server"
+    assert resolve_under(custom.root_dir, custom.db_path) == "/srv/app/target/dev.db"
+    assert resolve_under(custom.root_dir, custom.client_db) == "/srv/app/target/dev-client-db"
+    assert resolve_under(custom.root_dir, custom.server_db) == "/srv/app/target/dev-server-db"
+    assert resolve_under(custom.root_dir, custom.obj_cache) == ""
+    assert resolve_under(custom.root_dir, custom.js_dir) == "/srv/app/js"
+    assert effective_watch_dirs(custom) == ["/srv/app"]
+
+    let explicit = Config {
+        root_dir: "/srv/app",
+        wasm_entry: "app.wasm.bw_call",
+        server_entry: "app.server.main",
+        watch_dirs: ["ui", "/opt/shared"],
+    }
+    assert effective_watch_dirs(explicit) == ["/srv/app/ui", "/opt/shared"]
+
+    let empty_root = Config {
+        root_dir: "",
+        wasm_entry: "app.wasm.bw_call",
+        server_entry: "app.server.main",
+    }
+    assert effective_watch_dirs(empty_root) == ["."]
 }

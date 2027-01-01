@@ -1,0 +1,77 @@
+namespace slots_todo
+
+priv fn opened() -> (State, web.slots.Arena<Msg>) {
+    let a = web.slots.Arena.new<Msg>()
+    let none: [u8; 0] = []
+    let s = init(none)
+    mount(mut s, mut a)
+    (move s, move a)
+}
+
+/// Sends one message and returns how many DOM edits it made.
+priv fn send(mut s: State, mut a: web.slots.Arena<Msg>, move msg: Msg) -> u32 {
+    let none: [u8; 0] = []
+    a.begin()
+    on_event(mut s, move msg, 0u8, none, mut a)
+    a.ops.count
+}
+
+priv fn type_in(mut s: State, mut a: web.slots.Arena<Msg>, text: str) -> u32 {
+    let w = web.WireOut.new()
+    w.str(text)
+    a.begin()
+    on_event(mut s, .Draft, web.EV_INPUT, w.into_vec(), mut a)
+    a.ops.count
+}
+
+test "typing edits nothing on the page, and Add makes one row" {
+    let (s, a) = opened()
+    assert type_in(mut s, mut a, "  Write tests ") == 0u32
+    assert send(mut s, mut a, .Add) > 0u32
+    assert s.items.len() == 4u64 && s.items[3u64].title == "Write tests" && !s.items[3u64].done
+    assert s.draft.is_empty() && s.next_id == 5u64
+    // Nothing typed, nothing added.
+    assert type_in(mut s, mut a, "   ") == 0u32
+    assert send(mut s, mut a, .Add) == 0u32 && s.items.len() == 4u64
+}
+
+test "a toggle edits its own row and the count" {
+    let (s, a) = opened()
+    // The row's class, its checkbox, and "0 left".
+    assert send(mut s, mut a, .Toggle(3u64)) == 3u32
+    assert s.items[2u64].done
+    assert send(mut s, mut a, .Toggle(3u64)) == 3u32
+    assert !s.items[2u64].done
+}
+
+test "a filter hides rows without losing them, and removing one removes one" {
+    let (s, a) = opened()
+    // Three filter buttons, the count, and two rows gone.
+    assert send(mut s, mut a, .Show(.Active)) == 6u32
+    assert s.items.len() == 3u64
+    let _ = send(mut s, mut a, .Show(.All))
+    // The count and one row.
+    assert send(mut s, mut a, .Remove(2u64)) == 2u32
+    assert s.items.len() == 2u64 && s.items[1u64].id == 3u64
+    // A row that's already gone only refreshes the count.
+    assert send(mut s, mut a, .Remove(2u64)) == 1u32
+}
+
+test "the browser entry point takes over server HTML instead of clearing it" {
+    let none: [u8; 0] = []
+    let out = Vec.filled<u8>(16_384u64, 0u8)
+    let h = bw_call(web.internal.HOST_INIT, 0u64, 0u32, none, mut out)
+    let open = web.WireOut.new()
+    open.str("slots-todo")
+    open.u8(0u8)
+    open.bytes(none)
+    let _ = bw_call(web.internal.HOST_OPEN, h, 1u32, open.into_vec(), mut out)
+    let n = bw_call(web.internal.HOST_ADOPT, h, 1u32, none, mut out)
+    assert n > web.internal.BWOP_HEADER_LEN && n < out.len()
+    assert out[web.internal.BWOP_HEADER_LEN] != web.internal.OP_CLEAR_ROOT
+    // A page whose HTML doesn't match is rebuilt, and that starts by clearing it.
+    let again: [u8; 1] = [1u8]
+    let _ = bw_call(web.internal.HOST_COMMIT, h, 1u32, again, mut out)
+    assert out[web.internal.BWOP_HEADER_LEN] == web.internal.OP_CLEAR_ROOT
+    let _ = bw_call(web.internal.HOST_CLOSE, h, 1u32, none, mut out)
+}

@@ -1,0 +1,584 @@
+/// Real-crypto WebAuthn / passkey integration tests backed by `crypto.awslc.Live`
+/// (ES256, ES384, RS256, EdDSA), covering both `web.auth.PasskeyStore.Memory` and
+/// `web.auth.sql.PasskeyStore`, off-curve EC key rejection, and ceremony negative checks.
+namespace webauthn_tests
+
+priv fn entropy(seed: u8, len: u64 = 32u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0u64..len {
+        out.push(((seed.to_u64() * 17u64 + i * 31u64 + 7u64) & 255u64).to_u8())
+    }
+    out
+}
+
+priv fn copy32(src: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = src[i] }
+    out
+}
+
+priv fn copy48(src: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0u64..48u64 { out[i] = src[i] }
+    out
+}
+
+priv fn test_rp() -> web.auth.RelyingParty {
+    web.auth.RelyingParty {
+        id: "example.com",
+        name: "Example App",
+        origins: ["https://example.com", "https://app.example.com:8443"],
+    }
+}
+
+priv fn test_user(id: str) -> web.auth.PasskeyUser {
+    web.auth.PasskeyUser {
+        id: id.clone(),
+        name: "${id}@example.com",
+        display_name: id.clone(),
+    }
+}
+
+priv fn p256_pub_xy(seed: [u8]) -> [u8; 64] needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.p256.SecretKey.from_bytes(seed)?
+    let r: Result<crypto.p256.PublicKey, crypto.Error> = try sk.public_key()
+    sk.wipe()
+    r?.to_xy()
+}
+
+priv fn p256_sign_der(seed: [u8], msg: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.p256.SecretKey.from_bytes(seed)?
+    let r: Result<crypto.p256.Signature, crypto.Error> = try sk.sign(msg)
+    sk.wipe()
+    encode_der(r?.to_bytes(), 32u64)
+}
+
+priv fn p384_pub_xy(seed: [u8]) -> [u8; 96] needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.p384.SecretKey.from_bytes(seed)?
+    let r: Result<crypto.p384.PublicKey, crypto.Error> = try sk.public_key()
+    sk.wipe()
+    r?.to_xy()
+}
+
+priv fn p384_sign_der(seed: [u8], msg: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.p384.SecretKey.from_bytes(seed)?
+    let r: Result<crypto.p384.Signature, crypto.Error> = try sk.sign(msg)
+    sk.wipe()
+    encode_der(r?.to_bytes(), 48u64)
+}
+
+priv fn ed_pub(seed: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.ed25519.SecretKey.from_bytes(seed)?
+    let r: Result<crypto.ed25519.PublicKey, crypto.Error> = try sk.public_key()
+    sk.wipe()
+    r?.to_bytes()
+}
+
+priv fn ed_sign(seed: [u8], msg: [u8]) -> [u8; 64] needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.ed25519.SecretKey.from_bytes(seed)?
+    let r: Result<crypto.ed25519.Signature, crypto.Error> = try sk.sign(msg)
+    sk.wipe()
+    r?.to_bytes()
+}
+
+priv fn rsa_pub(der: [u8]) -> (Vec<u8>, Vec<u8>) needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.rsa.SecretKey.from_pkcs8_der(der)?
+    let r: Result<crypto.rsa.PublicKey, crypto.Error> = try sk.public_key()
+    sk.wipe()
+    let pk = r?
+    (pk.modulus().to_vec(), pk.exponent().to_vec())
+}
+
+priv fn rsa_sign(der: [u8], msg: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.rsa.SecretKey.from_pkcs8_der(der)?
+    let r: Result<Vec<u8>, crypto.Error> = try sk.sign(.Pkcs1v15, .Sha256, msg)
+    sk.wipe()
+    r?
+}
+
+priv fn push_der_uint(mut out: std.bytes.Bytes, raw: [u8]) {
+    let start: u64 = 0u64
+    while start + 1u64 < raw.len() && raw[start] == 0u8 {
+        start += 1u64
+    }
+    let pad = (raw[start] & 0x80u8) != 0u8
+    let vlen = raw.len() - start + (if pad { 1u64 } else { 0u64 })
+    out.push_byte(0x02u8)
+    out.push_byte(vlen.to_u8())
+    if pad { out.push_byte(0x00u8) }
+    out.push_bytes(raw[start..raw.len()])
+}
+
+priv fn encode_der(rs: [u8], coord_len: u64) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(coord_len * 2u64 + 6u64)
+    push_der_uint(mut body, rs[0u64..coord_len])
+    push_der_uint(mut body, rs[coord_len..coord_len * 2u64])
+    let out = std.bytes.Bytes.with_capacity(body.len() + 2u64)
+    out.push_byte(0x30u8)
+    out.push_byte(body.len().to_u8())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn auth_data_reg(
+    rp_id: str,
+    flags: u8,
+    sign_count: u32,
+    aaguid: [u8; 16],
+    cred_id: [u8],
+    cose_key: [u8],
+    ext_cbor: [u8] = b"",
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(55u64 + cred_id.len() + cose_key.len() + ext_cbor.len())
+    let h: [u8; 32] = std.crypto.sha256(rp_id)
+    b.push_bytes(h)
+    b.push_byte(flags)
+    b.push_u32_be(sign_count)
+    b.push_bytes(aaguid)
+    b.push_u16_be(cred_id.len().to_u16())
+    b.push_bytes(cred_id)
+    b.push_bytes(cose_key)
+    if !ext_cbor.is_empty() { b.push_bytes(ext_cbor) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn auth_data_auth(rp_id: str, flags: u8, sign_count: u32, ext_cbor: [u8] = b"") -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(37u64 + ext_cbor.len())
+    let h: [u8; 32] = std.crypto.sha256(rp_id)
+    b.push_bytes(h)
+    b.push_byte(flags)
+    b.push_u32_be(sign_count)
+    if !ext_cbor.is_empty() { b.push_bytes(ext_cbor) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn att_none(auth_data: [u8]) -> Vec<u8> {
+    let enc = cbor.Encoder.with_capacity(auth_data.len() + 32u64)
+    enc.map(3u64)
+    enc.text("fmt"); enc.text("none")
+    enc.text("attStmt"); enc.map(0u64)
+    enc.text("authData"); enc.bytes(auth_data)
+    enc.finish()
+}
+
+priv fn cd_str(data_type: str, challenge_b64: str, origin: str, extra: str = "") -> str {
+    "{\"type\":\"${data_type}\",\"challenge\":\"${challenge_b64}\",\"origin\":\"${origin}\"${extra}}"
+}
+
+priv fn signed_payload(auth_data: [u8], cd_raw: [u8]) -> Vec<u8> {
+    let h: [u8; 32] = std.crypto.sha256(cd_raw)
+    let b = std.bytes.Bytes.with_capacity(auth_data.len() + 32u64)
+    b.push_bytes(auth_data)
+    b.push_bytes(h)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn reg_resp(cred_id: [u8], cd_json: str, att_obj: [u8], transports: Vec<str> = []) -> web.auth.RegistrationResponse {
+    let id = web.auth.base64url_encode(cred_id)
+    web.auth.RegistrationResponse {
+        id: id.clone(),
+        raw_id: .Some(id),
+        cred_type: "public-key",
+        response: web.auth.AuthenticatorAttestationResponse {
+            client_data_json: web.auth.base64url_encode(cd_json),
+            attestation_object: web.auth.base64url_encode(att_obj),
+            transports: transports.clone(),
+        },
+    }
+}
+
+priv fn auth_resp(
+    cred_id: [u8],
+    cd_json: str,
+    auth_data: [u8],
+    sig: [u8],
+    user_handle: Option<str> = .None,
+) -> web.auth.AuthenticationResponse {
+    let id = web.auth.base64url_encode(cred_id)
+    web.auth.AuthenticationResponse {
+        id: id.clone(),
+        raw_id: .Some(id),
+        cred_type: "public-key",
+        response: web.auth.AuthenticatorAssertionResponse {
+            client_data_json: web.auth.base64url_encode(cd_json),
+            authenticator_data: web.auth.base64url_encode(auth_data),
+            signature: web.auth.base64url_encode(sig),
+            user_handle: user_handle.clone(),
+        },
+    }
+}
+
+/// Public RSA-2048 PKCS#8 DER test-only fixture (matches `crypto.awslc` test vector).
+priv fn rsa2048_pkcs8_der() -> Vec<u8> fails { std.Malformed } {
+    let parts = [
+        "308204bd020100300d06092a864886f70d0101010500048204a7308204a30201000282010100d67a",
+        "a8b4e4e888c43654d7c24f7ba9de429264c6e5f47e26670fe911fbf439dae5f01376dc2dac6e3c04",
+        "e73fe4f2ab936c85a859ecf7942eb32c3a73d467c1363472a35c69d4b2e130e89b9333870728a683",
+        "44e10b68796f38ed1d610d6960a863805d5dcea212fc05a808c3b49e6f68ae498c7380c9a2652664",
+        "97825b5834e96742b85fe62fb7c3feb23853fa8df56b5788917a89cef617e71435a30b17d9f48440",
+        "b724ee34da3f069caa45c849566a240848be697453ab243d597e261b130ab40f76ecbee02da6b3b7",
+        "c5456ce3420832c158684905c955713fea2a10615243021d407a129cd8ca95ea6680d81b3b54042d",
+        "fc41300084b112fc2ac6f1d5d52d0203010001028201000accba5a017cc4063d462067246171b843",
+        "59e3c1302b137f1389758ef644e1f4e7c722f3c53a7788457569bf89e3be47fa1af0d3365f7112b8",
+        "eaed368fe7798f252cf094e2af572287b7eebd86c6b1d19630ddf3070407b956007a8e3c82a5df54",
+        "c34df03f4b61f156c79349677ae2d93e8d6d89135f13d24c109ca06fc10d48ebc0e0d4eca4c47718",
+        "9616be6173d5b180493a0fd89dd9dfa38c7aa03d284aa98ba8ffebf72cce6fa4334ec6b3c5b3bf89",
+        "8a00649a14316901e8f4d47f8b3ca1bed9ea767816deba5016e8f5b45b8c9ca14565bb4a4e3a5de0",
+        "aeb6877eeb0a1d50b13d62b76f843831497a5bf18bfe0aad6f67fd9b7f7d3cab0c1511f875de8102",
+        "818100fe470a7c147f971a6fa6879c6bc9abd9b086d100c7b9d410f7e18d823a361b9187b3160b77",
+        "cf15a78518819e9e77a65a5dafc58bc335e44d98b8b3d02840a9681032de2377109cee6dd8360c3d",
+        "055113770d11dc0f77092684f687bceec7709b0ab6e0210e5bd4a7f38897110259cbe553c24b9f4f",
+        "4b95528bd800e6aff5b6e902818100d7ee99e403d36a8669b7a670cb1a9e2d94cc32957a4558d5cb",
+        "d06eaa9b77f1c123743785849c910bf9af5eccd297b2c219633924cde6a8ada7e9e759ded7eaa529",
+        "a0eaad27bee694fd7a51bc57cc7d32f5436713839a2e05b9f8c44f8a496ed104dae39bfa761acf5b",
+        "316e33a4bb924a1d2ce5ed02c14a469ccde3e608cac9a5028180785dcaa1c7d64a01f29e430d919c",
+        "8aa3e6c33ac682c4fd94f6b2279960d2e223f6b79894df27011a268fde33e6d1bec68218c58b8e61",
+        "c16bd60280e3e55a0e973b2bc929c29ff3998e17ce25e6f0d05b457cc35a875b92d250189f529939",
+        "819d72e9f498d142391d33d411a6b4952b46a86a8dffa0baa7b9c686fe8e34f73c99028180487fc0",
+        "03a295354af3ebc9624d8f1e54c784d7e7002a906d18055f62c0d840bf4c1c15182b323631032032",
+        "802aa4ec4be7223d69720863d20a72aa4eae57685d13e1076a23d220b11d7a183f586b3c0e03f321",
+        "8497c70874bbc01e896630c9983c3d11f6a8dd469b204f3464fa864fd3ba7ffca2db2df2b64aa786",
+        "4111eaa45102818100ba818838cc2591fbce6f023e3c3ab22e77b4a4228edee7aefacf758acca881",
+        "432db1f88fd237f12146039ca5123d834c2738677d35f3c4fcd74ead3a40c6d819d10099eea795bd",
+        "a0f7c5ebb6e0f851ee104db9efb930cc514576206439b002c77a261deaf06f28b642d5e05b53edc9",
+        "24f00ecf495c9943063b0b9dd979bf7658",
+    ]
+    let joined: str = ""
+    for p in parts { joined.push(p) }
+    std.enc.hex_decode_vec(joined)?
+}
+
+/// Runs the full ES256/ES384/RS256/EdDSA E2E lifecycle against whichever `PasskeyStore`
+/// layer is active (exercised against both `PasskeyStore.Memory` and `web.auth.sql.PasskeyStore`).
+priv fn run_all_algs_e2e() needs { crypto.Crypto, web.auth.PasskeyStore } fails {
+    web.auth.WebAuthnError,
+    crypto.Error,
+    cbor.Error,
+    std.json.Bad,
+    std.Malformed,
+} {
+    let rp = test_rp()
+    let alice = test_user("alice")
+    let bob = test_user("bob")
+    let aaguid: [u8; 16] = [0x11u8; 16]
+
+    // 1. ES256 (P-256, -7) with ED=1 extensions, JSON round-trip, replay, dup, BS flip, CRUD.
+    let s256 = entropy(11u8, 32u64)
+    let xy256 = p256_pub_xy(s256)?
+    let cose256 = web.auth.CoseKey.Es256 { x: copy32(xy256[0u64..32u64]), y: copy32(xy256[32u64..64u64]) }
+    let cose256_b = cose256.encode_cbor()
+    let _ = cbor.Doc.parse_deterministic(cose256_b)?
+    assert web.auth.CoseKey.decode_cbor(cose256_b)? == cose256
+
+    let ext_enc = cbor.Encoder.new()
+    ext_enc.map(1u64); ext_enc.text("credProtect"); ext_enc.u64(1u64)
+    let ext_b = ext_enc.finish()
+
+    let cred256 = b"es256-cred-id-0001"
+    let (ro, rch) = web.auth.begin_registration(rp, alice, entropy(12u8), 10_000i64)?
+    web.auth.PasskeyStore.put_challenge(rch.to_stored())?
+    let rcd = cd_str("webauthn.create", ro.challenge, "https://example.com")
+    // UP|UV|BE|AT|ED = 0xcd
+    let ratt = att_none(auth_data_reg("example.com", 0xcdu8, 1u32, aaguid, cred256, cose256_b, ext_b))
+    let rr = reg_resp(cred256, rcd, ratt, ["internal", "hybrid"])
+    let rr_json = std.json.encode(rr)
+    assert rr_json.contains("\"clientDataJSON\"") && rr_json.contains("\"attestationObject\"")
+    let saved = web.auth.finish_registration(rp, std.json.decode<web.auth.RegistrationResponse>(rr_json)?, 11_000i64, web.auth.VerifyRegistrationOptions {
+        require_uv: true,
+        label: "Laptop",
+        expected_user_id: .Some("alice"),
+    })?
+    assert saved.user_id == "alice" && saved.alg == .Es256 && saved.sign_count == 1u32
+    assert saved.backup_eligible && !saved.backup_state
+    assert saved.aaguid_hex == "11111111111111111111111111111111"
+    assert saved.last_used_at_ms is .None
+
+    // Replay rejected.
+    assert (try web.auth.finish_registration(rp, rr, 11_500i64)) == .Err(.ChallengeNotFound)
+
+    // Duplicate credential ID across users rejected without overwriting Alice.
+    let (bo, bch) = web.auth.begin_registration(rp, bob, entropy(13u8), 12_000i64)?
+    web.auth.PasskeyStore.put_challenge(bch.to_stored())?
+    let brr = reg_resp(cred256, cd_str("webauthn.create", bo.challenge, "https://example.com"), ratt)
+    assert (try web.auth.finish_registration(rp, brr, 12_500i64)) == .Err(.DuplicateCredential)
+    assert web.auth.PasskeyStore.get_passkey(saved.id)? == .Some(saved.clone())
+
+    // Discoverable auth with extra whitespace + unknown JSON key + BS flip 0->1 + ED=1.
+    let (ao, ach) = web.auth.begin_authentication(rp, entropy(14u8), 20_000i64)?
+    web.auth.PasskeyStore.put_challenge(ach.to_stored())?
+    let acd = "{ \"type\": \"webauthn.get\", \"challenge\": \"${ao.challenge}\", \"origin\": \"https://app.example.com:8443\", \"other_keys_can_be_added_here\": \"ok\" }"
+    let aad = auth_data_auth("example.com", 0x9du8, 2u32, ext_b) // UP|UV|BE|BS|ED
+    let asig = p256_sign_der(s256, signed_payload(aad, acd))?
+    let ar = auth_resp(cred256, acd, aad, asig, .Some(web.auth.base64url_encode("alice")))
+    let ar_json = std.json.encode(ar)
+    assert ar_json.contains("\"clientDataJSON\"") && ar_json.contains("\"authenticatorData\"") && ar_json.contains("\"userHandle\"")
+    let v1 = web.auth.finish_authentication(rp, std.json.decode<web.auth.AuthenticationResponse>(ar_json)?, 21_000i64, web.auth.VerifyAuthenticationOptions { require_uv: true })?
+    assert v1.user_id == "alice" && v1.sign_count == 2u32 && v1.user_verified && v1.backup_state
+    assert (try web.auth.finish_authentication(rp, ar, 21_500i64)) == .Err(.ChallengeNotFound)
+
+    // Non-discoverable auth (allow_credentials set, userHandle omitted, UV=0).
+    let (ao2, ach2) = web.auth.begin_authentication(rp, entropy(15u8), 30_000i64, web.auth.BeginAuthenticationOptions {
+        user_id: .Some("alice"),
+        allow_credentials: [saved.to_descriptor()],
+    })?
+    web.auth.PasskeyStore.put_challenge(ach2.to_stored())?
+    let acd2 = cd_str("webauthn.get", ao2.challenge, "https://example.com")
+    let aad2 = auth_data_auth("example.com", 0x19u8, 5u32)
+    let asig2 = p256_sign_der(s256, signed_payload(aad2, acd2))?
+    let v2 = web.auth.finish_authentication(rp, auth_resp(cred256, acd2, aad2, asig2), 31_000i64, web.auth.VerifyAuthenticationOptions {
+        allow_credentials: [saved.id.clone()],
+    })?
+    assert v2.sign_count == 5u32 && !v2.user_verified
+
+    // Sign-count regression rejected against store.
+    let (ao3, ach3) = web.auth.begin_authentication(rp, entropy(16u8), 32_000i64)?
+    web.auth.PasskeyStore.put_challenge(ach3.to_stored())?
+    let acd3 = cd_str("webauthn.get", ao3.challenge, "https://example.com")
+    let aad3 = auth_data_auth("example.com", 0x19u8, 5u32)
+    let asig3 = p256_sign_der(s256, signed_payload(aad3, acd3))?
+    assert (try web.auth.finish_authentication(rp, auth_resp(cred256, acd3, aad3, asig3, .Some(web.auth.base64url_encode("alice"))), 32_500i64)) == .Err(.SignCountRegressed)
+
+    // 2. ES384 (P-384, -35) with 0 -> 0 synced counter.
+    let s384 = entropy(21u8, 48u64)
+    let xy384 = p384_pub_xy(s384)?
+    let cose384_b = web.auth.CoseKey.Es384 { x: copy48(xy384[0u64..48u64]), y: copy48(xy384[48u64..96u64]) }.encode_cbor()
+    let _ = cbor.Doc.parse_deterministic(cose384_b)?
+    let (r384, c384) = web.auth.begin_registration(rp, alice, entropy(22u8), 40_000i64)?
+    web.auth.PasskeyStore.put_challenge(c384.to_stored())?
+    let p384 = web.auth.finish_registration(rp, reg_resp(b"cred-384", cd_str("webauthn.create", r384.challenge, "https://example.com"), att_none(auth_data_reg("example.com", 0x45u8, 0u32, aaguid, b"cred-384", cose384_b))), 40_100i64)?
+    assert p384.alg == .Es384
+    let (a384, ac384) = web.auth.begin_authentication(rp, entropy(23u8), 40_200i64)?
+    web.auth.PasskeyStore.put_challenge(ac384.to_stored())?
+    let cd384 = cd_str("webauthn.get", a384.challenge, "https://example.com")
+    let ad384 = auth_data_auth("example.com", 0x05u8, 0u32)
+    let v384 = web.auth.finish_authentication(rp, auth_resp(b"cred-384", cd384, ad384, p384_sign_der(s384, signed_payload(ad384, cd384))?, .Some(web.auth.base64url_encode("alice"))), 40_300i64)?
+    assert v384.sign_count == 0u32
+
+    // 3. RS256 (RSA-2048 PKCS#1 v1.5 SHA-256, -257).
+    let rsa_der = rsa2048_pkcs8_der()?
+    let (rn, re) = rsa_pub(rsa_der)?
+    let cose_rsa_b = web.auth.CoseKey.Rs256 { n: move rn, e: move re }.encode_cbor()
+    let _ = cbor.Doc.parse_deterministic(cose_rsa_b)?
+    let (rrsa, crsa) = web.auth.begin_registration(rp, alice, entropy(24u8), 50_000i64)?
+    web.auth.PasskeyStore.put_challenge(crsa.to_stored())?
+    let prsa = web.auth.finish_registration(rp, reg_resp(b"cred-rsa", cd_str("webauthn.create", rrsa.challenge, "https://example.com"), att_none(auth_data_reg("example.com", 0x41u8, 10u32, aaguid, b"cred-rsa", cose_rsa_b))), 50_100i64)?
+    assert prsa.alg == .Rs256
+    let (arsa, acrsa) = web.auth.begin_authentication(rp, entropy(25u8), 50_200i64)?
+    web.auth.PasskeyStore.put_challenge(acrsa.to_stored())?
+    let cdrsa = cd_str("webauthn.get", arsa.challenge, "https://example.com")
+    let adrsa = auth_data_auth("example.com", 0x01u8, 11u32)
+    let vrsa = web.auth.finish_authentication(rp, auth_resp(b"cred-rsa", cdrsa, adrsa, rsa_sign(rsa_der, signed_payload(adrsa, cdrsa))?, .Some(web.auth.base64url_encode("alice"))), 50_300i64)?
+    assert vrsa.sign_count == 11u32
+
+    // 4. EdDSA (Ed25519, -8).
+    let sed = entropy(26u8, 32u64)
+    let cose_ed_b = web.auth.CoseKey.Ed25519 { x: ed_pub(sed)? }.encode_cbor()
+    let _ = cbor.Doc.parse_deterministic(cose_ed_b)?
+    let (red, ced) = web.auth.begin_registration(rp, alice, entropy(27u8), 60_000i64)?
+    web.auth.PasskeyStore.put_challenge(ced.to_stored())?
+    let ped = web.auth.finish_registration(rp, reg_resp(b"cred-ed", cd_str("webauthn.create", red.challenge, "https://example.com"), att_none(auth_data_reg("example.com", 0x5du8, 0u32, aaguid, b"cred-ed", cose_ed_b))), 60_100i64)?
+    assert ped.alg == .EdDsa && ped.backup_eligible && ped.backup_state
+    let (aed, aced) = web.auth.begin_authentication(rp, entropy(28u8), 60_200i64)?
+    web.auth.PasskeyStore.put_challenge(aced.to_stored())?
+    let cded = cd_str("webauthn.get", aed.challenge, "https://example.com")
+    let aded = auth_data_auth("example.com", 0x1du8, 0u32)
+    let ved = web.auth.finish_authentication(rp, auth_resp(b"cred-ed", cded, aded, ed_sign(sed, signed_payload(aded, cded))?, .Some(web.auth.base64url_encode("alice"))), 60_300i64)?
+    assert ved.sign_count == 0u32
+
+    // Cross-user isolation on list/rename/delete.
+    assert web.auth.PasskeyStore.list_user_passkeys("alice")?.len() == 4u64
+    assert web.auth.PasskeyStore.list_user_passkeys("bob")?.is_empty()
+    assert !web.auth.PasskeyStore.rename_passkey("bob", saved.id, "hijacked")?
+    assert !web.auth.PasskeyStore.delete_passkey("bob", saved.id)?
+    assert web.auth.PasskeyStore.rename_passkey("alice", saved.id, "Work Laptop")?
+    let .Some(after) = web.auth.PasskeyStore.get_passkey(saved.id)? else { fail web.auth.WebAuthnError.CredentialNotFound }
+    assert after.label == "Work Laptop" && after.sign_count == 5u32 && after.backup_state && after.last_used_at_ms == .Some(31_000i64)
+    assert web.auth.PasskeyStore.delete_passkey("alice", saved.id)?
+    assert web.auth.PasskeyStore.get_passkey(saved.id)? is .None
+}
+
+/// Verifies begin-time challenge bindings (`require_uv`, `algorithms`, `allow_credentials`)
+/// survive persistence and are enforced when `finish_*` is called with default options.
+priv fn run_challenge_binding_e2e() needs { crypto.Crypto, web.auth.PasskeyStore } fails { web.auth.WebAuthnError, crypto.Error } {
+    let rp = test_rp()
+    let carol = test_user("carol")
+    let aaguid: [u8; 16] = [0u8; 16]
+    let s256 = entropy(70u8, 32u64)
+    let xy256 = p256_pub_xy(s256)?
+    let cose256 = web.auth.CoseKey.Es256 { x: copy32(xy256[0u64..32u64]), y: copy32(xy256[32u64..64u64]) }.encode_cbor()
+    let cid = b"cred-bind-256"
+    let att_uv0 = att_none(auth_data_reg("example.com", 0x41u8, 0u32, aaguid, cid, cose256))
+    let att_uv1 = att_none(auth_data_reg("example.com", 0x45u8, 0u32, aaguid, cid, cose256))
+
+    // Restricted algorithms at begin_registration rejects unlisted ES256.
+    let (ra, rca) = web.auth.begin_registration(rp, carol, entropy(71u8), 70_000i64, web.auth.BeginRegistrationOptions {
+        algorithms: .Some([.EdDsa]),
+    })?
+    web.auth.PasskeyStore.put_challenge(rca.to_stored())?
+    assert (try web.auth.finish_registration(rp, reg_resp(cid, cd_str("webauthn.create", ra.challenge, "https://example.com"), att_uv1), 70_100i64)) == .Err(.AlgorithmNotAllowed)
+
+    // user_verification: .Required at begin_registration rejects UV=0 and accepts UV=1.
+    let (r0, rc0) = web.auth.begin_registration(rp, carol, entropy(72u8), 70_000i64, web.auth.BeginRegistrationOptions {
+        user_verification: .Required,
+    })?
+    web.auth.PasskeyStore.put_challenge(rc0.to_stored())?
+    assert (try web.auth.finish_registration(rp, reg_resp(cid, cd_str("webauthn.create", r0.challenge, "https://example.com"), att_uv0), 70_100i64)) == .Err(.UserNotVerified)
+
+    let (r1, rc1) = web.auth.begin_registration(rp, carol, entropy(73u8), 70_000i64, web.auth.BeginRegistrationOptions {
+        user_verification: .Required,
+        algorithms: .Some([.Es256]),
+    })?
+    web.auth.PasskeyStore.put_challenge(rc1.to_stored())?
+    let saved = web.auth.finish_registration(rp, reg_resp(cid, cd_str("webauthn.create", r1.challenge, "https://example.com"), att_uv1), 70_100i64)?
+
+    // user_verification: .Required at begin_authentication rejects UV=0 and accepts UV=1.
+    let uh: Option<str> = .Some(web.auth.base64url_encode("carol"))
+    let (a0, ac0) = web.auth.begin_authentication(rp, entropy(74u8), 71_000i64, web.auth.BeginAuthenticationOptions {
+        user_verification: .Required,
+    })?
+    web.auth.PasskeyStore.put_challenge(ac0.to_stored())?
+    let cd0 = cd_str("webauthn.get", a0.challenge, "https://example.com")
+    let ad0 = auth_data_auth("example.com", 0x01u8, 1u32)
+    assert (try web.auth.finish_authentication(rp, auth_resp(cid, cd0, ad0, p256_sign_der(s256, signed_payload(ad0, cd0))?, uh), 71_100i64)) == .Err(.UserNotVerified)
+
+    let (a1, ac1) = web.auth.begin_authentication(rp, entropy(75u8), 71_000i64, web.auth.BeginAuthenticationOptions {
+        user_verification: .Required,
+        allow_credentials: [saved.to_descriptor()],
+    })?
+    web.auth.PasskeyStore.put_challenge(ac1.to_stored())?
+    let cd1 = cd_str("webauthn.get", a1.challenge, "https://example.com")
+    let ad1 = auth_data_auth("example.com", 0x05u8, 1u32)
+    let v1 = web.auth.finish_authentication(rp, auth_resp(cid, cd1, ad1, p256_sign_der(s256, signed_payload(ad1, cd1))?), 71_100i64)?
+    assert v1.user_verified && v1.sign_count == 1u32
+
+    // Restricted allow_credentials at begin_authentication rejects unlisted credential.
+    let (a2, ac2) = web.auth.begin_authentication(rp, entropy(76u8), 72_000i64, web.auth.BeginAuthenticationOptions {
+        allow_credentials: [web.auth.CredentialDescriptor { id: web.auth.base64url_encode(b"other-id") }],
+    })?
+    web.auth.PasskeyStore.put_challenge(ac2.to_stored())?
+    let cd2 = cd_str("webauthn.get", a2.challenge, "https://example.com")
+    let ad2 = auth_data_auth("example.com", 0x05u8, 2u32)
+    assert (try web.auth.finish_authentication(rp, auth_resp(cid, cd2, ad2, p256_sign_der(s256, signed_payload(ad2, cd2))?, uh), 72_100i64)) == .Err(.CredentialNotAllowed)
+}
+
+test "awslc: ES256, ES384, RS256, EdDSA E2E over PasskeyStore.Memory" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live, web.auth.PasskeyStore.Memory } {
+        run_all_algs_e2e()?
+        run_challenge_binding_e2e()?
+    }
+}
+
+test "awslc: ES256, ES384, RS256, EdDSA E2E over web.auth.sql.PasskeyStore" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, web.auth.sql.PasskeyStore, crypto.awslc.Sys, crypto.awslc.Live } {
+        web.auth.sql.migrate()?
+        run_all_algs_e2e()?
+        run_challenge_binding_e2e()?
+    }
+}
+
+test "awslc: off-curve P-256 and P-384 keys and ceremony negative checks" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live, web.auth.PasskeyStore.Memory } {
+        let rp = test_rp()
+        let alice = test_user("alice")
+        let s256 = entropy(60u8, 32u64)
+        let xy = p256_pub_xy(s256)?
+        let x = copy32(xy[0u64..32u64])
+        let y = copy32(xy[32u64..64u64])
+        let cose_b = web.auth.CoseKey.Es256 { x, y }.encode_cbor()
+        let aaguid: [u8; 16] = [0u8; 16]
+        let cred_id = b"neg-cred-1"
+        let good_ad = auth_data_reg("example.com", 0x41u8, 5u32, aaguid, cred_id, cose_b)
+        let good_att = att_none(good_ad)
+
+        // Off-curve P-256 and P-384 rejected.
+        let bad_y = y
+        bad_y[31u64] = bad_y[31u64] ^ 0x01u8
+        let off256 = web.auth.CoseKey.Es256 { x, y: bad_y }
+        assert (try web.auth.validate_cose_key(off256)) == .Err(.InvalidPublicKey)
+
+        let xy384 = p384_pub_xy(entropy(61u8, 48u64))?
+        let bad_y384 = copy48(xy384[48u64..96u64])
+        bad_y384[47u64] = bad_y384[47u64] ^ 0x01u8
+        let off384 = web.auth.CoseKey.Es384 { x: copy48(xy384[0u64..48u64]), y: bad_y384 }
+        assert (try web.auth.validate_cose_key(off384)) == .Err(.InvalidPublicKey)
+
+        // Registration negative checks.
+        let (ro, rch) = web.auth.begin_registration(rp, alice, entropy(62u8), 1000i64)?
+        let good_rcd = cd_str("webauthn.create", ro.challenge, "https://example.com")
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, cd_str("webauthn.get", ro.challenge, "https://example.com"), good_att), 1100i64)) == .Err(.InvalidClientDataType)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, cd_str("webauthn.create", web.auth.base64url_encode(entropy(99u8)), "https://example.com"), good_att), 1100i64)) == .Err(.ChallengeMismatch)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, good_rcd, good_att), 301_000i64)) == .Err(.ChallengeExpired)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, cd_str("webauthn.create", ro.challenge, "https://evil.example.com"), good_att), 1100i64)) == .Err(.OriginMismatch)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, cd_str("webauthn.create", ro.challenge, "https://example.com/"), good_att), 1100i64)) == .Err(.OriginMismatch)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, cd_str("webauthn.create", ro.challenge, "https://example.com.evil"), good_att), 1100i64)) == .Err(.OriginMismatch)
+        let co_cd = cd_str("webauthn.create", ro.challenge, "https://example.com", ",\"crossOrigin\":true")
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, co_cd, good_att), 1100i64)) == .Err(.CrossOriginRejected)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, co_cd, good_att), 1100i64, web.auth.VerifyRegistrationOptions { allow_cross_origin: true, allowed_top_origins: ["https://parent.example"] })) == .Err(.CrossOriginRejected)
+        let co_top = cd_str("webauthn.create", ro.challenge, "https://example.com", ",\"crossOrigin\":true,\"topOrigin\":\"https://parent.example\"")
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, co_top, good_att), 1100i64, web.auth.VerifyRegistrationOptions { allow_cross_origin: true })) == .Err(.CrossOriginRejected)
+        let _ = web.auth.verify_registration(rp, rch, reg_resp(cred_id, co_top, good_att), 1100i64, web.auth.VerifyRegistrationOptions { allow_cross_origin: true, allowed_top_origins: ["https://parent.example"] })?
+
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, good_rcd, att_none(auth_data_reg("other.com", 0x41u8, 0u32, aaguid, cred_id, cose_b))), 1100i64)) == .Err(.RpIdMismatch)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, good_rcd, att_none(auth_data_reg("example.com", 0x40u8, 0u32, aaguid, cred_id, cose_b))), 1100i64)) == .Err(.UserNotPresent)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, good_rcd, good_att), 1100i64, web.auth.VerifyRegistrationOptions { require_uv: true })) == .Err(.UserNotVerified)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, good_rcd, att_none(auth_data_reg("example.com", 0x51u8, 0u32, aaguid, cred_id, cose_b))), 1100i64)) == .Err(.InvalidBackupFlags)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, good_rcd, good_att), 1100i64, web.auth.VerifyRegistrationOptions { allowed_algorithms: .Some([.EdDsa]) })) == .Err(.AlgorithmNotAllowed)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(b"different-id", good_rcd, good_att), 1100i64)) == .Err(.CredentialIdMismatch)
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, good_rcd, att_none(auth_data_reg("example.com", 0x41u8, 0u32, aaguid, cred_id, off256.encode_cbor()))), 1100i64)) == .Err(.InvalidPublicKey)
+
+        // Authentication negative checks (stored sign_count = 5, BE = false).
+        let pk_rec = web.auth.verify_registration(rp, rch, reg_resp(cred_id, good_rcd, good_att), 1100i64)?
+        let (ao, ach) = web.auth.begin_authentication(rp, entropy(63u8), 2000i64)?
+        let acd = cd_str("webauthn.get", ao.challenge, "https://example.com")
+        let aad = auth_data_auth("example.com", 0x01u8, 6u32)
+        let asig = p256_sign_der(s256, signed_payload(aad, acd))?
+        let uh_alice: Option<str> = .Some(web.auth.base64url_encode("alice"))
+
+        assert (try web.auth.verify_authentication(rp, rch, pk_rec, auth_resp(cred_id, acd, aad, asig, uh_alice), 2100i64)) == .Err(.ChallengeMismatch)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, aad, asig, uh_alice), 302_000i64)) == .Err(.ChallengeExpired)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, aad, asig, .None), 2100i64)) == .Err(.UserHandleMismatch)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, aad, asig, .Some("")), 2100i64)) == .Err(.UserHandleMismatch)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, aad, asig, .Some(web.auth.base64url_encode("bob"))), 2100i64)) == .Err(.UserHandleMismatch)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, aad, asig), 2100i64, web.auth.VerifyAuthenticationOptions { allow_credentials: [web.auth.base64url_encode(b"other")] })) == .Err(.CredentialNotAllowed)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, aad, asig, .Some(web.auth.base64url_encode("bob"))), 2100i64, web.auth.VerifyAuthenticationOptions { allow_credentials: [pk_rec.id.clone()] })) == .Err(.UserHandleMismatch)
+
+        let (bo, bch) = web.auth.begin_authentication(rp, entropy(64u8), 2000i64, web.auth.BeginAuthenticationOptions { user_id: .Some("bob") })?
+        let bcd = cd_str("webauthn.get", bo.challenge, "https://example.com")
+        let bsig = p256_sign_der(s256, signed_payload(aad, bcd))?
+        assert (try web.auth.verify_authentication(rp, bch, pk_rec, auth_resp(cred_id, bcd, aad, bsig, uh_alice), 2100i64)) == .Err(.UserHandleMismatch)
+
+        // Bad signature, tampered clientDataJSON (single trailing space), tampered authData.
+        let bad_sig = asig.clone()
+        let last = bad_sig.len() - 1u64
+        bad_sig[last] = bad_sig[last] ^ 0x01u8
+        let bsr: Result<web.auth.VerifiedAuthentication, web.auth.WebAuthnError> =
+            try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, aad, bad_sig, uh_alice), 2100i64)
+        assert bsr == .Err(.SignatureMismatch) || bsr == .Err(.InvalidSignature)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, "${acd} ", aad, asig, uh_alice), 2100i64)) == .Err(.SignatureMismatch)
+        let tampered_ad = auth_data_auth("example.com", 0x01u8, 7u32)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, tampered_ad, asig, uh_alice), 2100i64)) == .Err(.SignatureMismatch)
+
+        // BE flip (0 -> 1), missing UP/UV, disallowed alg, wrong rpIdHash, AT=1 on auth.
+        let be_ad = auth_data_auth("example.com", 0x09u8, 6u32)
+        let be_sig = p256_sign_der(s256, signed_payload(be_ad, acd))?
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, be_ad, be_sig, uh_alice), 2100i64)) == .Err(.BackupEligibilityChanged)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, auth_data_auth("example.com", 0x00u8, 6u32), asig, uh_alice), 2100i64)) == .Err(.UserNotPresent)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, aad, asig, uh_alice), 2100i64, web.auth.VerifyAuthenticationOptions { require_uv: true })) == .Err(.UserNotVerified)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, aad, asig, uh_alice), 2100i64, web.auth.VerifyAuthenticationOptions { allowed_algorithms: .Some([.Rs256]) })) == .Err(.AlgorithmNotAllowed)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, auth_data_auth("other.com", 0x01u8, 6u32), asig, uh_alice), 2100i64)) == .Err(.RpIdMismatch)
+        assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, good_ad, asig, uh_alice), 2100i64)) == .Err(.UnexpectedAttestedCredentialData)
+
+        // signCount regression (5 -> 4), equality (5 -> 5), and drop to 0 (5 -> 0).
+        for cnt in [4u32, 5u32, 0u32] {
+            let cad = auth_data_auth("example.com", 0x01u8, cnt)
+            let csig = p256_sign_der(s256, signed_payload(cad, acd))?
+            assert (try web.auth.verify_authentication(rp, ach, pk_rec, auth_resp(cred_id, acd, cad, csig, uh_alice), 2100i64)) == .Err(.SignCountRegressed)
+        }
+
+        // Single-use challenge is consumed even when finish_authentication fails.
+        web.auth.PasskeyStore.put_passkey(pk_rec)?
+        web.auth.PasskeyStore.put_challenge(ach.to_stored())?
+        assert (try web.auth.finish_authentication(rp, auth_resp(cred_id, acd, tampered_ad, asig, uh_alice), 2100i64)) == .Err(.SignatureMismatch)
+        assert (try web.auth.finish_authentication(rp, auth_resp(cred_id, acd, aad, asig, uh_alice), 2100i64)) == .Err(.ChallengeNotFound)
+    }
+}

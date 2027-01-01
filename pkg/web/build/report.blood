@@ -39,7 +39,7 @@ pub struct PageReport {
     pub js_bytes: u64
     /// Eager framework runtime JS injected on this page (`blood-tap` and/or `blood-boot`).
     pub runtime_js: ByteSize
-    /// Lazy framework runtime JS chunks reachable from this page (`blood-motion`, `blood-net`).
+    /// Lazy framework runtime JS chunks reachable from this page (`blood-motion`, `blood-net`, `blood-host`).
     pub lazy_js: ByteSize
     /// User-supplied JS/MJS files referenced by this page.
     pub user_js: ByteSize
@@ -65,7 +65,7 @@ pub struct Report {
     pub boot_bytes: u64
     /// Eager framework runtime JS emitted (`blood-tap` + `blood-boot`).
     pub runtime_js: ByteSize
-    /// Lazy framework runtime JS chunks emitted (`blood-motion` + `blood-net`).
+    /// Lazy framework runtime JS chunks emitted (`blood-motion` + `blood-net` + `blood-host`).
     pub lazy_js: ByteSize
     /// User-supplied JS/MJS files emitted (from `add_asset*`, `add_raw*`, and `public_dir`).
     pub user_js: ByteSize
@@ -273,6 +273,7 @@ pub fn render_headers(include_defaults: bool, rules: [HeaderRule]) -> str {
         add_header_to_blocks(mut blocks, "/*", "Referrer-Policy", "strict-origin-when-cross-origin")
         add_header_to_blocks(mut blocks, "/*", "X-Frame-Options", "DENY")
         add_header_to_blocks(mut blocks, "/assets/*", "Cache-Control", "public, max-age=31536000, immutable")
+        // Only `/*.wasm` to avoid duplicate comma-joined Content-Type on Cloudflare; single-segment hosts can override via `Site.header`.
         add_header_to_blocks(mut blocks, "/*.wasm", "Content-Type", "application/wasm")
     }
     for i in 0..rules.len() {
@@ -364,6 +365,35 @@ priv fn render_sitemap(s: Site) -> str {
     }
     out.push_str("</urlset>\n")
     std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Renders a `Speculation-Rules` JSON document (`application/speculationrules+json`) for
+/// same-origin document prefetch at `eagerness: "moderate"`.
+priv fn render_speculation_rules(exclude: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"prefetch\":[{\"source\":\"document\",\"where\":{\"and\":[{\"href_matches\":\"/*\"},{\"not\":{\"href_matches\":[\"/api/*\",\"/auth/*\",\"/logout*\"")
+    for i in 0..exclude.len() {
+        if exclude[i].is_empty() { continue }
+        out.push_byte(',')
+        std.json.push_str(mut out, exclude[i])
+    }
+    out.push_str("]}},{\"not\":{\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch]\"}}]},\"eagerness\":\"moderate\"}]}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Builds the `_headers` rules for `Site.prefetch` (placed before `Site.headers` so callers can
+/// override them). Uses an exact-path rule for `speculation-rules.json` so `Content-Type` and
+/// `Cache-Control` never collide with `/assets/*` or other JSON files.
+priv fn prefetch_header_rules(s: Site) -> Vec<HeaderRule> {
+    let rules_url = s.url("/speculation-rules.json")
+    let quoted = std.bytes.Bytes.new()
+    std.json.push_str(mut quoted, rules_url)
+    let header_val = std.text.from_utf8_lossy(quoted.view_of())
+    [
+        HeaderRule { pattern: s.url("/*"), name: "Speculation-Rules", value: header_val },
+        HeaderRule { pattern: rules_url.clone(), name: "Content-Type", value: "application/speculationrules+json" },
+        HeaderRule { pattern: rules_url, name: "Cache-Control", value: "public, max-age=60, stale-while-revalidate=300" },
+    ]
 }
 
 priv fn render_robots(s: Site) -> str {

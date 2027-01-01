@@ -1,0 +1,160 @@
+# The fork's (jamesward/blood-web) CI: upstream's Linux job on GitHub's runners, on every push to
+# dev and every pull request. Upstream's `ci.yml` runs on a schedule on Blacksmith runners, and
+# GitHub doesn't run scheduled workflows in a fork. Keep the job in step with `ci.yml`'s `linux`.
+name: fork
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux x64 (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      BLOOD_VERSION: "0.0.30"
+      BLOOD_SHA256: "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
+      BLOOD_TOOLCHAIN: "local"
+      SOURCE_DATE_EPOCH: "1700000000"
+    steps:
+      - name: Configure Git LF line endings
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Static hygiene and shell syntax checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904 HEAD
+          while IFS= read -r s; do
+            [ -n "$s" ] || continue
+            sh -n "$s"
+          done < <(git ls-files '*.sh')
+          over=0
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 800 ]; then
+              echo "error: $f has $lines lines (limit 800)" >&2
+              over=1
+            fi
+          done < <(git ls-files '*.blood')
+          [ "$over" -eq 0 ]
+
+      - name: Install Clang and lld (wasm-ld)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 \
+              -o Acquire::https::Timeout=30 \
+              update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 \
+              -o Acquire::https::Timeout=30 \
+              install -y -qq --no-install-recommends clang lld
+          fi
+          clang --version
+          wasm-ld --version
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Cache Blood archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/blood-web-dl/blood-0.0.30-linux-x86_64.tar.gz
+          key: blood-0.0.30-linux-x86_64-634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+
+      - name: Install and verify Blood 0.0.30
+        shell: bash
+        run: |
+          set -euo pipefail
+          dl_dir="$RUNNER_TEMP/blood-web-dl"
+          tc_dir="$RUNNER_TEMP/blood-$BLOOD_VERSION"
+          name="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          archive="$dl_dir/$name"
+          url="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$name"
+          mkdir -p "$dl_dir"
+          if [ -f "$archive" ] && ! printf '%s  %s\n' "$BLOOD_SHA256" "$archive" | sha256sum -c - >/dev/null 2>&1; then
+            rm -f "$archive"
+          fi
+          if [ ! -f "$archive" ]; then
+            tmp="$archive.part"
+            rm -f "$tmp"
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$tmp" "$url"
+            mv "$tmp" "$archive"
+          fi
+          printf '%s  %s\n' "$BLOOD_SHA256" "$archive" | sha256sum -c -
+          rm -rf "$tc_dir"
+          mkdir -p "$tc_dir"
+          tar -xzf "$archive" -C "$tc_dir"
+          chmod +x "$tc_dir/blood"
+          test -x "$tc_dir/blood"
+          test -s "$tc_dir/std-store/sysroot.k2"
+          "$tc_dir/blood" --version
+          cache_dir="$RUNNER_TEMP/blood-web-cache"
+          db_dir="$RUNNER_TEMP/blood-web-store"
+          mkdir -p "$cache_dir"
+          {
+            printf 'BLOOD_BIN=%s\n' "$tc_dir/blood"
+            printf 'BLOOD_CC=%s\n' "$(command -v clang)"
+            printf 'BLOOD_CACHE_DIR=%s\n' "$cache_dir"
+            printf 'BLOOD_DB=%s\n' "$db_dir"
+          } >> "$GITHUB_ENV"
+
+      - name: Check, lint, and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$BLOOD_BIN" --db "$BLOOD_DB" check --all-errors
+          "$BLOOD_BIN" --db "$BLOOD_DB" lint
+          "$BLOOD_BIN" --db "$BLOOD_DB" test --engine native
+
+      - name: Build WASM islands, landing site, and run JS E2E
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          "$BLOOD_BIN" --db "$BLOOD_DB" build slots_counter.bw_call -o target/slots-counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+          "$BLOOD_BIN" --db "$BLOOD_DB" build counter.bw_call -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+          "$BLOOD_BIN" --db "$BLOOD_DB" build todo_mini.bw_call -o target/todo-mini.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+          "$BLOOD_BIN" --db "$BLOOD_DB" build crud.bw_call -o target/crud.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+          "$BLOOD_BIN" --db "$BLOOD_DB" build todo.wasm.bw_call -o target/todo.release.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+          "$BLOOD_BIN" --db "$BLOOD_DB" build landing.main -o target/landing-build
+          ./target/landing-build
+          bun js/test-v4.mjs
+          bun js/test-worker.mjs
+          bun js/test.mjs
+          bun js/test-fork.mjs
+
+      - name: Cross-target IR check (aarch64-apple-darwin)
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$BLOOD_BIN" --db "$BLOOD_DB" build landing.main --emit ir --target aarch64-apple-darwin -o "$RUNNER_TEMP/ir-landing-darwin"

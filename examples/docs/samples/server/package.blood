@@ -1,0 +1,25 @@
+/// Every server-side example in the docs. Compiled with the rest of the workspace, so an example
+/// can't fall behind the framework.
+Package {
+    name: "samples.server"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "samples" }
+        Dep { name: "web" }
+        Dep { name: "web.runtime" }
+        Dep { name: "sync" }
+        Dep { name: "sync.sql", caps: [.Clock] }
+        Dep { name: "web.ui" }
+        // docs:start auth
+        Dep { name: "web.auth" }
+        Dep { name: "web.auth.sql", caps: [.Clock] }
+        Dep { name: "crypto", source: .Blood }
+        // docs:end auth
+        Dep { name: "web.build", caps: [.Fs, .Stdio] }
+        Dep { name: "web.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

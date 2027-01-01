@@ -77,14 +77,22 @@ pub fn highlight_source(lang: str, src: str) -> (str, u64) {
     (std.text.from_utf8_lossy(out.view_of()), count)
 }
 
-priv fn load_tab(id: str, label: str, path_label: str, lang: str, full_path: str) -> SourceTab needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(full_path) ?? "// file unavailable"
-    let (html, lines) = highlight_source(lang, raw)
+priv struct TabSpec {
+    pub id: str
+    pub label: str
+    pub path_label: str
+    pub lang: str
+    pub full_path: str
+}
+
+priv fn load_tab(spec: TabSpec) -> SourceTab needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(spec.full_path) ?? "// file unavailable"
+    let (html, lines) = highlight_source(spec.lang, raw)
     SourceTab {
-        id: id.clone(),
-        label: label.clone(),
-        path_label: path_label.clone(),
-        lang: lang.clone(),
+        id: spec.id.clone(),
+        label: spec.label.clone(),
+        path_label: spec.path_label.clone(),
+        lang: spec.lang.clone(),
         raw,
         html,
         lines,
@@ -94,11 +102,11 @@ priv fn load_tab(id: str, label: str, path_label: str, lang: str, full_path: str
 pub fn load_source_tabs(root_dir: str) -> Vec<SourceTab> needs { std.sys.Fs } {
     let base = "${root_dir}/examples/fullstack-todo"
     [
-        load_tab("ui", "ui/todo_app.blood", "examples/fullstack-todo/ui/todo_app.blood", "blood", "${base}/ui/todo_app.blood"),
-        load_tab("contract", "contract/todos.blood", "examples/fullstack-todo/contract/todos.blood", "blood", "${base}/contract/todos.blood"),
-        load_tab("api", "contract/api.blood", "examples/fullstack-todo/contract/api.blood", "blood", "${base}/contract/api.blood"),
-        load_tab("server", "server/todos.blood", "examples/fullstack-todo/server/todos.blood", "blood", "${base}/server/todos.blood"),
-        load_tab("main", "server/main.blood", "examples/fullstack-todo/server/main.blood", "blood", "${base}/server/main.blood"),
+        load_tab(.{ id: "ui", label: "ui/todo_app.blood", path_label: "examples/fullstack-todo/ui/todo_app.blood", lang: "blood", full_path: "${base}/ui/todo_app.blood" }),
+        load_tab(.{ id: "contract", label: "contract/todos.blood", path_label: "examples/fullstack-todo/contract/todos.blood", lang: "blood", full_path: "${base}/contract/todos.blood" }),
+        load_tab(.{ id: "api", label: "contract/api.blood", path_label: "examples/fullstack-todo/contract/api.blood", lang: "blood", full_path: "${base}/contract/api.blood" }),
+        load_tab(.{ id: "server", label: "server/todos.blood", path_label: "examples/fullstack-todo/server/todos.blood", lang: "blood", full_path: "${base}/server/todos.blood" }),
+        load_tab(.{ id: "main", label: "server/main.blood", path_label: "examples/fullstack-todo/server/main.blood", lang: "blood", full_path: "${base}/server/main.blood" }),
     ]
 }
 
@@ -142,17 +150,26 @@ priv fn measure_cached(
     .Some(move measured)
 }
 
+/// Asset directories and WASM paths inspected by `collect_bundle_sizes_cached`.
+pub struct BundlePaths {
+    pub root_dir: str
+    pub wasm: str
+    pub rel_wasm: str
+    pub js: str
+    pub pub_dir: str
+}
+
 /// Lazily computes raw/gzip/brotli bundle sizes, cached in `target/bundle-sizes.json`
 /// keyed by `(path, len, mtime_ns)` so server child boot stays ~20 ms.
 pub fn collect_bundle_sizes_cached(
-    root_dir: str,
-    wasm: str,
-    rel_wasm: str,
-    js: str,
-    pub_dir: str,
+    paths: BundlePaths,
     dev_mode: bool,
 ) -> Vec<web.http.AssetSize> needs { std.sys.Fs } {
-    let cache_path = "${root_dir}/target/bundle-sizes.json"
+    let wasm = paths.wasm
+    let rel_wasm = paths.rel_wasm
+    let js = paths.js
+    let pub_dir = paths.pub_dir
+    let cache_path = "${paths.root_dir}/target/bundle-sizes.json"
     let cached_txt = std.sys.Fs.read_text(cache_path) ?? ""
     let prev: Vec<CachedAsset> = if cached_txt.is_empty() {
         []
@@ -225,6 +242,7 @@ priv fn draw_source_panels(mut v: web.View<()>, tabs: [SourceTab], active_id: st
 pub struct ShowcaseOptions {
     pub nojs: bool = false
     pub active_src: str = "ui"
+    pub gen: u64 = 0u64
     pub seq: u64 = 0u64
     pub gzip: bool = false
 }
@@ -233,27 +251,30 @@ pub fn render_showcase(
     todos: Vec<todo.Todo>,
     filter: todo.Filter,
     options: ShowcaseOptions = .{},
-) -> http.Response needs { std.sys.Fs, AppCfg } {
+) -> http.Response needs { std.sys.Fs, AppConfig } {
     let nojs = options.nojs
     let active_src = options.active_src
     let gzip = options.gzip
-    let root_dir = AppCfg.root_dir()
-    let dev_mode = AppCfg.dev_mode()
-    let demo_edits = AppCfg.demo_edits()
-    let contract_hash = AppCfg.contract_hash()
+    let root_dir = AppConfig.root_dir()
+    let dev_mode = AppConfig.dev_mode()
+    let demo_edits = AppConfig.demo_edits()
+    let contract_hash = AppConfig.contract_hash()
     let tabs = load_source_tabs(root_dir)
     let sizes = collect_bundle_sizes_cached(
-        root_dir,
-        AppCfg.wasm_path(),
-        AppCfg.release_wasm_path(),
-        AppCfg.js_dir(),
-        AppCfg.public_dir(),
+        .{
+            root_dir: root_dir.clone(),
+            wasm: AppConfig.wasm_path(),
+            rel_wasm: AppConfig.release_wasm_path(),
+            js: AppConfig.js_dir(),
+            pub_dir: AppConfig.public_dir(),
+        },
         dev_mode,
     )
 
     let props = todo.InitialProps {
         todos: todos.clone(),
         seq: options.seq,
+        gen: options.gen,
         filter,
         greeting: SERVER_GREETING,
         nojs,

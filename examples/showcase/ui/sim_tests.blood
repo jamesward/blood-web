@@ -1,0 +1,159 @@
+namespace showcase.ui
+
+priv fn settle(mut s: Sim) -> u32 {
+    let turns: u32 = 0u32
+    while s.busy() && turns < 4000u32 {
+        let _ = s.advance(16.0)
+        turns += 1u32
+    }
+    turns
+}
+
+/// The words on every packet a reader can see.
+priv fn words(s: Sim) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.packets.len() { if s.packets[i].tag.note != .Quiet { out.push(s.packets[i].tag.text.clone()) } }
+    out
+}
+
+test "the demo opens settled, with both people agreeing" {
+    let s = Sim.new()
+    assert s.settled() && !s.busy()
+    assert s.server.state().seats == [ANA, FREE, BEN, FREE, FREE, FREE]
+    assert s.log.len() == 2 && s.log[1].seq == .Some(2) && s.log[1].op.by() == BEN
+}
+
+test "a booking shows on its own screen before any packet lands" {
+    let s = Sim.new()
+    s.tap(0, 4)
+    assert s.clients[0].room.get().holder(4) == ANA && s.is_waiting(0, 4)
+    assert words(s) == ["Book #5"]
+    assert s.server.state().holder(4) == FREE && s.clients[1].room.get().holder(4) == FREE
+    let _ = settle(mut s)
+    assert s.settled() && s.server.state().holder(4) == ANA
+}
+
+test "a booking counts as saved when the answer lands, and only then does the other person hear" {
+    let s = Sim.new()
+    s.tap(0, 4)
+    let _ = s.advance(HOP_MS)
+    assert words(s) == ["Saved"] && s.is_waiting(0, 4)
+    let _ = s.advance(HOP_MS / 2.0)
+    assert words(s) == ["Saved", "Ana has #5"] && s.clients[1].room.get().holder(4) == FREE
+    let _ = s.advance(HOP_MS / 2.0)
+    assert !s.is_waiting(0, 4) && words(s) == ["Ana has #5"]
+    let _ = settle(mut s)
+    assert s.settled() && s.clients[1].room.get().holder(4) == ANA
+}
+
+test "two people booking one seat have one winner, and the other rolls back with a reason" {
+    for first in 0..2u64 {
+        let s = Sim.new()
+        s.tap(first, 4)
+        s.tap(1u64 - first, 4)
+        assert s.clients[0].room.get().holder(4) == ANA && s.clients[1].room.get().holder(4) == BEN
+        let _ = settle(mut s)
+        assert s.settled()
+        assert s.server.state().holder(4).to_u64() == first + 1u64
+        let .Some(no) = s.clients[1u64 - first].refused else { assert false; return }
+        assert no.op.seat == 4 && no.reason == "${person(first.to_u8() + 1u8)} already has seat 5"
+        assert s.clients[first].refused is .None
+        let last = s.log[s.log.len() - 1]
+        assert last.seq is .None && last.op == no.op
+    }
+}
+
+test "offline edits wait, then replay against newer state" {
+    let s = Sim.new()
+    s.set_online(1, false)
+    s.tap(1, 4)
+    s.tap(1, 5)
+    s.tap(0, 4)
+    let _ = settle(mut s)
+    assert s.clients[1].waiting.len() == 2 && s.clients[0].waiting.is_empty()
+    assert s.clients[1].room.get().holder(4) == BEN && s.server.state().holder(4) == ANA
+    s.set_online(1, true)
+    assert words(s) == ["2 edits"]
+    let _ = settle(mut s)
+    assert s.settled()
+    assert s.clients[1].room.get().holder(4) == ANA && s.clients[1].room.get().holder(5) == BEN
+    assert s.clients[1].refused is .Some(_)
+}
+
+test "a refused seat changes hands in one step, without looking free in between" {
+    let s = Sim.new()
+    s.set_online(1, false)
+    s.tap(1, 4)
+    s.tap(0, 4)
+    let _ = settle(mut s)
+    s.set_online(1, true)
+    let seen: Vec<u8> = []
+    while s.busy() {
+        let _ = s.advance(16.0)
+        let holder = s.clients[1].room.get().holder(4)
+        if seen.is_empty() || seen[seen.len() - 1] != holder { seen.push(holder) }
+    }
+    assert seen == [BEN, ANA]
+}
+
+test "losing the connection mid-flight loses the packet but not the edit" {
+    let s = Sim.new()
+    s.tap(0, 4)
+    let _ = s.advance(100.0)
+    let at = s.packets[0].progress(s.now)
+    s.set_online(0, false)
+    // The packet stops where the cut caught it and fades instead of vanishing.
+    let _ = s.advance(110.0)
+    assert s.packets[0].progress(s.now) == at
+    assert s.packets[0].opacity(s.now) > 0.4 && s.packets[0].opacity(s.now) < 0.6
+    let _ = settle(mut s)
+    assert !s.busy() && s.is_waiting(0, 4)
+    s.set_online(0, true)
+    let _ = settle(mut s)
+    assert s.settled() && s.server.state().holder(4) == ANA
+}
+
+test "a lost answer doesn't log an edit twice" {
+    let s = Sim.new()
+    s.tap(0, 4)
+    let _ = s.advance(HOP_MS + 100.0)
+    s.set_online(0, false)
+    assert s.log.len() == 3 && s.is_waiting(0, 4)
+    s.set_online(0, true)
+    let _ = settle(mut s)
+    assert s.settled() && s.log.len() == 3
+}
+
+test "the server turns away a forged edit" {
+    let b = Board.empty()
+    b.give(2, BEN)
+    let ana = sync.UserId.new(ANA.to_u64())
+    let forged: [SeatOp; 3] = [
+        SeatOp { seat: 2, from: BEN, to: ANA }, SeatOp { seat: 2, from: BEN, to: FREE }, SeatOp { seat: 9, from: FREE, to: ANA },
+    ]
+    for i in 0..3u64 { assert sync.ServerPolicy.execute(SeatPolicy {}, ana, b, forged[i], 1) is .Err(_) }
+    assert sync.ServerPolicy.execute(SeatPolicy {}, ana, b, SeatOp { seat: 4, from: FREE, to: ANA }, 1) is .Ok(_)
+}
+
+test "many interleavings of edits and disconnects converge" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15u64
+    for _run in 0..40u64 {
+        let s = Sim.new()
+        for _step in 0..60u64 {
+            seed = seed ^ (seed << 13u64)
+            seed = seed ^ (seed >> 7u64)
+            seed = seed ^ (seed << 17u64)
+            let c = (seed >> 3u64) % 2u64
+            match (seed >> 8u64) % 8u64 {
+                0u64 => s.set_online(c, false),
+                1u64 | 2u64 => s.set_online(c, true),
+                _ => s.tap(c, ((seed >> 16u64) % SEAT_COUNT).to_u8()),
+            }
+            let _ = s.advance(((seed >> 32u64) % 1000u64).to_f64())
+        }
+        s.set_online(0, true)
+        s.set_online(1, true)
+        let _ = settle(mut s)
+        assert s.settled() && s.log.len() <= LOG_LINES + 1u64
+    }
+}

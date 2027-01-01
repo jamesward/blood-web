@@ -1,0 +1,32 @@
+/// One realistic API response, used to compare encodings and to render a table.
+/// `rivals/model.js` and `rivals/leptos/table.rs` build the same rows.
+namespace bench_table
+
+@derive(Eq, Hash, Show, web.Wire, std.Json)
+pub struct Order {
+    pub id: u64
+    pub customer: str
+    pub show: str
+    pub seat: u32
+    pub cents: u64
+    pub paid: bool
+}
+
+priv const FIRST: [str; 8] = ["Ada", "Grace", "Edsger", "Barbara", "Alan", "Radia", "Donald", "Frances"]
+priv const LAST: [str; 8] = ["Lovelace", "Hopper", "Dijkstra", "Liskov", "Turing", "Perlman", "Knuth", "Allen"]
+priv const SHOWS: [str; 4] = ["Evening tour", "Matinee", "Closing night", "Workshop"]
+
+pub fn orders(n: u64) -> Vec<Order> {
+    let out = Vec.with_capacity<Order>(n)
+    for i in 0..n {
+        out.push(Order {
+            id: 10_000u64 + i * 7u64,
+            customer: "${FIRST[i % 8u64]} ${LAST[(i / 8u64 + i) % 8u64]}",
+            show: SHOWS[i % 4u64].clone(),
+            seat: (i % 240u64).to_u32() + 1u32,
+            cents: 1_800u64 + (i % 5u64) * 450u64,
+            paid: i % 6u64 != 0u64,
+        })
+    }
+    out
+}

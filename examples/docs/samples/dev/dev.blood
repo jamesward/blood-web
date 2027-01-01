@@ -1,0 +1,21 @@
+// Runs `samples.hot` with hot reload.
+// docs:start dev
+namespace samples.dev
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        web.dev.run(.{
+            wasm_entry: "samples.dev.bw_call",
+            server_entry: "samples.hot.main",
+            // The default is a relative path, and the compiler refuses those.
+            obj_cache: "",
+        })?
+    }
+}
+
+/// `dispatch` can hand the state over to a new build.
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch(samples.state.app(), op, h, arg, input, mut out)
+}
+// docs:end dev

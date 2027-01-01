@@ -1,6 +1,8 @@
 /// Browser Web Workers (not the edge `web.worker` contract): an island starts one with
 /// `Cmds.worker_start`, posts it messages with `Cmds.worker_post`, and hears its messages back
-/// through `Subs.worker` in `App.listen`. `js/blood-net.js` runs them.
+/// through `Subs.worker` in `App.listen`. They go over `OP_CMD_HOST` and `IN_HOST`, and
+/// `js/blood-host.js` runs them. The fork's (`jamesward/blood-web`): its host commands and replies
+/// are numbered from 64, above upstream's.
 ///
 /// A message to a worker is a JSON object, with bytes as an `ArrayBuffer` in one of its fields.
 /// A message from one is its JSON, in which each `ArrayBuffer` or typed array became
@@ -9,71 +11,50 @@
 /// that fails sends `{"error": "…"}`.
 namespace web
 
-priv const HOST_CMD_WORKER_START: u8 = 8u8
-priv const HOST_CMD_WORKER_POST: u8 = 9u8
-priv const HOST_CMD_WORKER_STOP: u8 = 10u8
-priv const HOST_CMD_REVOKE_URL: u8 = 11u8
+priv const HC_WORKER_START: u8 = 64u8
+priv const HC_WORKER_POST: u8 = 65u8
+priv const HC_WORKER_STOP: u8 = 66u8
+priv const HC_REVOKE_URL: u8 = 67u8
+priv const HK_WORKER: u8 = 64u8
 
 /// Starts a worker at `url` (same origin) and returns the id that its messages come with.
-/// Worker ids share the `RequestId` counter with `Cmds.fetch`. Workers outlive an HMR swap that
-/// keeps the state; the island's close, or a swap that resets the state, stops them all.
+/// Worker ids share the `RequestId` counter with `Cmds.fetch`. An HMR swap, or the island's close,
+/// stops them all.
 pub fn Cmds.worker_start<M>(mut c: Cmds<M>, url: str) -> RequestId {
     let raw = if c.next_req == 0u64 { 1u64 } else { c.next_req }
     let nxt = raw.wrapping_add(1u64)
     c.next_req = if nxt == 0u64 { 1u64 } else { nxt }
-    c.host.push(HostCmd {
-        kind: HOST_CMD_WORKER_START, key: "", method: "", url: url.clone(), content_type: "", body: [], id: raw, flag: false,
-    })
+    let w = WireOut.with_capacity(12u64 + url.len())
+    w.u64(raw)
+    w.str(url)
+    push_host_cmd(mut c, HC_WORKER_START, w.into_vec())
     RequestId { raw }
 }
 
 /// Posts the JSON object `json` to worker `id`, with `bytes` as an `ArrayBuffer` in its field
 /// `field` (none when `field` is empty).
 pub fn Cmds.worker_post<M>(mut c: Cmds<M>, id: RequestId, json: str, field: str = "", bytes: [u8] = []) {
-    // `key` holds the field and `url` the JSON.
-    c.host.push(HostCmd {
-        kind: HOST_CMD_WORKER_POST, key: field.clone(), method: "", url: json.clone(), content_type: "", body: bytes.to_vec(), id: id.raw, flag: false,
-    })
+    let w = WireOut.with_capacity(20u64 + field.len() + json.len() + bytes.len())
+    w.u64(id.raw)
+    w.str(field)
+    w.str(json)
+    w.bytes(bytes)
+    push_host_cmd(mut c, HC_WORKER_POST, w.into_vec())
 }
 
 /// Stops worker `id`.
 pub fn Cmds.worker_stop<M>(mut c: Cmds<M>, id: RequestId) {
-    c.host.push(HostCmd {
-        kind: HOST_CMD_WORKER_STOP, key: "", method: "", url: "", content_type: "", body: [], id: id.raw, flag: false,
-    })
+    let w = WireOut.with_capacity(8u64)
+    w.u64(id.raw)
+    push_host_cmd(mut c, HC_WORKER_STOP, w.into_vec())
 }
 
 /// Lets go of an object URL that a worker's message gave.
 pub fn Cmds.revoke_url<M>(mut c: Cmds<M>, url: str) {
-    c.host.push(HostCmd {
-        kind: HOST_CMD_REVOKE_URL, key: "", method: "", url: url.clone(), content_type: "", body: [], id: 0u64, flag: false,
-    })
+    let w = WireOut.with_capacity(4u64 + url.len())
+    w.str(url)
+    push_host_cmd(mut c, HC_REVOKE_URL, w.into_vec())
 }
-
-priv fn emit_worker_cmd(mut ops: OpBuffer, c: HostCmd) {
-    if c.kind == HOST_CMD_WORKER_START {
-        ops.body.push_byte(web.internal.OP_CMD_WORKER_START)
-        ops.body.push_u64_le(c.id)
-        ops.push_str(c.url)
-    } else if c.kind == HOST_CMD_WORKER_POST {
-        ops.body.push_byte(web.internal.OP_CMD_WORKER_POST)
-        ops.body.push_u64_le(c.id)
-        ops.push_str(c.key)
-        ops.push_str(c.url)
-        ops.push_bin(c.body)
-    } else if c.kind == HOST_CMD_WORKER_STOP {
-        ops.body.push_byte(web.internal.OP_CMD_WORKER_STOP)
-        ops.body.push_u64_le(c.id)
-    } else if c.kind == HOST_CMD_REVOKE_URL {
-        ops.body.push_byte(web.internal.OP_CMD_REVOKE_URL)
-        ops.push_str(c.url)
-    } else {
-        return
-    }
-    ops.count += 1u32
-}
-
-priv fn is_worker_cmd(kind: u8) -> bool { kind >= HOST_CMD_WORKER_START && kind <= HOST_CMD_REVOKE_URL }
 
 /// A message from a worker: its JSON, and the bytes that its `{"at", "len"}` places are in.
 @derive(Eq, Show)
@@ -110,13 +91,16 @@ priv fn decode_worker_payload(payload: [u8]) -> WorkerMessage {
     WorkerMessage { json, bytes }
 }
 
+/// The key that worker `id`'s messages come with.
+priv fn worker_key(id: RequestId) -> str { "${id.raw}" }
+
 /// Receives the messages of the worker that `Cmds.worker_start` returned `id` for.
 pub fn Subs.worker<M>(mut sub: Subs<M>, id: RequestId, f: (move WorkerMessage) -> M) {
     if sub.core.is_route {
-        if sub.core.target is .Worker { id: got } && got == id {
+        if host_hit(sub.core.target, HK_WORKER, worker_key(id)) {
             sub.routed.push(f(decode_worker_payload(sub.core.payload)))
         }
         return
     }
-    sub.core.wants_net = true
+    sub.core.wants_host = true
 }

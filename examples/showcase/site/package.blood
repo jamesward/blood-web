@@ -1,0 +1,12 @@
+/// The showcase's pages as pure functions of `Facts`. Reading files and measuring them is the
+/// generator's job.
+Package {
+    name: "showcase.site"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "showcase.ui" }
+    ]
+}

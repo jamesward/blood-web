@@ -1,0 +1,121 @@
+/// The server side of the sync page's extras.
+namespace samples.server.sync_notes
+
+pub const SCHEMA: u32 = 1
+
+pub fn create_tables() needs { sql.Db } fails { sql.Error } {
+    sync.sql.migrate()?
+    let _ = sql"CREATE TABLE IF NOT EXISTS notes (
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL, saved_at INTEGER NOT NULL
+    )".exec()?
+}
+
+// docs:start push
+pub fn push(
+    user: web.auth.Principal, req: sync.PushRequest<samples.sync.Change>,
+) -> sync.PushOutcome
+    needs { sql.Db, std.sys.Clock }
+    fails {
+        sql.Error, sync.ServerError, sync.sql.BatchTooLarge,
+        std.Malformed, std.Overflow,
+    }
+{
+    let room = "notes:${user.user_id}" //!hl
+    let who = sync.UserId.new(std.num.parse_u64(user.user_id)?) //!hl
+    sync.sql.apply_push_events<samples.sync.Change, samples.sync.Event>(
+        room, who, req, SCHEMA,
+    ) { mut tx, change =>
+        let event = decide(change)
+        save(tx, user.user_id, event)?
+        .Ok([event])
+    }?
+}
+// docs:end push
+
+// docs:start decide
+priv fn decide(change: samples.sync.Change) -> samples.sync.Event
+    needs { std.sys.Clock }
+{
+    match change {
+        .Add { id, text } => .Added(samples.sync.Note {
+            id: id.clone(),
+            text: text.trim().clone(),
+            saved_at: std.sys.Clock.wall().ns / 1_000_000,
+        }),
+        .Remove { id } => .Removed { id: id.clone() },
+    }
+}
+// docs:end decide
+
+priv fn save(tx: sql.Tx, owner: str, event: samples.sync.Event)
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let _ = match event {
+        .Added(note) => tx.exec(sql"INSERT INTO notes (id, owner, body, saved_at)
+            VALUES (${note.id}, ${owner}, ${note.text}, ${note.saved_at})")?,
+        .Removed { id } => tx.exec(sql"DELETE FROM notes WHERE id = ${id} AND owner = ${owner}")?,
+    }
+}
+
+// docs:start first
+/// The list and its place in the room's history, read together.
+pub fn first_props(user: web.auth.Principal) -> samples.sync.Props
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    sql.tx_write { mut tx =>
+        let (gen, seq) = sync.sql.ensure_room_tx(tx, "notes:${user.user_id}")?
+        let notes = read_notes(tx, user.user_id)?
+        samples.sync.Props { notes, seq, gen }
+    }?
+}
+// docs:end first
+
+@derive(sql.Row)
+priv struct NoteRow { pub id: str, pub body: str, pub saved_at: i64 }
+
+priv fn read_notes(tx: sql.Tx, owner: str) -> Vec<samples.sync.Note>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let rows = tx.query_as<NoteRow>(
+        sql"SELECT id, body, saved_at FROM notes WHERE owner = ${owner} ORDER BY rowid",
+    )?
+    let out: Vec<samples.sync.Note> = []
+    for r in rows {
+        out.push(samples.sync.Note { id: r.id.clone(), text: r.body.clone(), saved_at: r.saved_at })
+    }
+    out
+}
+
+// docs:start restore
+/// Run this once after you put back an older copy of the database.
+pub fn after_restore(room: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let _ = sync.sql.bump_gen(room, 0, now)?
+}
+// docs:end restore
+
+test "each person has a room of their own, stamped with the server's time" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        create_tables()?
+        let ada = web.auth.Principal { user_id: "7" }
+        let client = sync.ClientId.new(1, 2)
+        let req = sync.PushRequest<samples.sync.Change> {
+            client, schema: SCHEMA, ops: [sync.PushOp { id: 1, op: .Add { id: "a", text: " Milk " } }],
+        }
+        assert push(ada, req)?.response.through == 1
+        let rows = sql"SELECT body FROM notes WHERE owner = '7' AND saved_at > 0".scalar<str>()?
+        assert rows == "Milk"
+
+        let first = first_props(ada)?
+        assert first.notes.len() == 1
+        assert first.seq > 0
+
+        let (before, _) = sync.sql.ensure_room("notes:7")?
+        after_restore("notes:7")?
+        let (after, _) = sync.sql.ensure_room("notes:7")?
+        assert after > before + 1_000_000
+    }
+}

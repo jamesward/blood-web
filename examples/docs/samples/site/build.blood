@@ -1,0 +1,49 @@
+// The program on the deploy page that writes a static site.
+// docs:start build
+namespace samples.site
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        std.sys.Stdio.eprintln(build("target/site")?)
+    }
+}
+
+priv fn build(out_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let site = web.build.Site.new(out_dir)
+    site.origin = "https://example.com"
+    site.public_dir = "public"
+
+    let css = site.add_asset("styles.css", "styles.css")?
+    let wasm = site.add_asset("counter.wasm", "target/counter.wasm")?
+
+    let head = web.Head { title: "Hello", styles: [css.clone()] }
+    site.add_page("/", head) { v =>
+        v.h1 { v => v.text("Hello") }
+        v.mount(demo.app.app(), src: wasm)
+    }
+    site.add_page("/about", web.Head { title: "About", styles: [css] }) { v =>
+        v.p { v => v.text("This page has no script at all.") }
+    }
+    site.build()?.format_table()
+}
+// docs:end build
+
+test "each page loads only what it needs" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("styles.css", "body{margin:0}")?
+        std.sys.Fs.make_dir_all("target")?
+        std.sys.write_text("target/counter.wasm", "wasm")?
+        std.sys.Fs.make_dir_all("public")?
+        std.sys.write_text("public/favicon.svg", "<svg/>")?
+        let table = build("dist")?
+        let home = std.sys.Fs.read_text("dist/index.html")?
+        let about = std.sys.Fs.read_text("dist/about/index.html")?
+        assert home.contains("<script")
+        assert !about.contains("<script")
+        for file in ["robots.txt", "sitemap.xml", "_headers", "build-manifest.json", "favicon.svg"] {
+            let found: Option<str> = try std.sys.Fs.read_text("dist/${file}")
+            assert found is .Some(_)
+        }
+        assert table.contains("/about")
+    }
+}

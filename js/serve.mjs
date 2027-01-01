@@ -27,6 +27,10 @@ const MIME = {
   ".md": "text/markdown; charset=utf-8",
 };
 
+const FOREVER = "public, max-age=31536000, immutable";
+const FONT_RE = /\.(?:woff2?|ttf|otf)$/i;
+const HASHED_ASSET_RE = /\/assets\/[^/]+\.[0-9a-f]{8,64}\.(?:min\.)?[^/.]+$/;
+
 const DEV_EVENTS_PATH = "/__bw_dev/events";
 const DEV_SCRIPT = `<script>(()=>{const es=new EventSource("${DEV_EVENTS_PATH}");es.addEventListener("css",e=>{const rel="/"+String(e.data||"").replace(/^\\/+/, "");const t=String(Date.now());for(const el of document.querySelectorAll('link[rel~="stylesheet"][href]')){const u=new URL(el.getAttribute("href"),location.href);if(u.origin===location.origin&&u.pathname===rel){u.searchParams.set("t",t);el.setAttribute("href",u.pathname+u.search+u.hash);}}});es.addEventListener("reload",()=>location.reload());})();</script>`;
 const encoder = new TextEncoder();
@@ -130,6 +134,13 @@ function tryRealFile(candidate, realRoot) {
 function injectDevScript(html) {
   const idx = html.toLowerCase().lastIndexOf("</body>");
   return idx === -1 ? html + DEV_SCRIPT : html.slice(0, idx) + DEV_SCRIPT + html.slice(idx);
+}
+
+/** A page is checked on every visit. Fonts and assets with a hash in their name never change. */
+function cacheHeaders(pathname, contentType) {
+  if (contentType.startsWith("text/html")) return { "Cache-Control": "no-cache" };
+  if (FONT_RE.test(pathname) || HASHED_ASSET_RE.test(pathname)) return { "Cache-Control": FOREVER };
+  return {};
 }
 
 async function notFoundResponse(realRoot, extraHeaders, dev) {
@@ -282,6 +293,7 @@ export function startServer(dir = "target/landing-dist", port = 4173, opts = {})
         headers: {
           "Content-Type": ct,
           "X-Content-Type-Options": "nosniff",
+          ...(dev ? {} : cacheHeaders(extractRawPath(req.url), ct)),
           ...extraHeaders,
         },
       });

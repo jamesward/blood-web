@@ -84,6 +84,7 @@ function createGpuState(canvas, gl, onContextEvent) {
     textures: new Map(),
     textures3d: new Map(),
     fbos: new Map(),
+    attribs: new Map(), // enabled attribute location -> WebGLBuffer
     currentProgram: null,
     currentFbo: 0,
     emptyVAO: null,
@@ -96,6 +97,7 @@ function createGpuState(canvas, gl, onContextEvent) {
     st.textures.clear();
     st.textures3d.clear();
     st.fbos.clear();
+    st.attribs.clear();
     st.currentProgram = null;
     st.currentFbo = 0;
     st.emptyVAO = null;
@@ -116,6 +118,7 @@ function resetObjects(st) {
   st.textures.clear();
   st.textures3d.clear();
   st.fbos.clear();
+  st.attribs.clear();
   st.currentProgram = null;
   st.currentFbo = 0;
   st.emptyVAO = st.gl ? st.gl.createVertexArray() : null;
@@ -169,7 +172,7 @@ function uniformLoc(progEntry, name) {
 }
 
 function currentEntry(st) {
-  return st.currentProgram ? st.programs.get(st.currentProgram) || null : null;
+  return st.currentProgram !== null ? st.programs.get(st.currentProgram) || null : null;
 }
 
 function setBlend(gl, mode) {
@@ -182,6 +185,14 @@ function setBlend(gl, mode) {
   } else if (mode === BLEND_PREMUL) {
     gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
+}
+
+// Runs upload() with tex bound, then puts back what the active unit had, so uploads never change bindings.
+function withTexture(gl, target, tex, upload) {
+  const prev = gl.getParameter(target === gl.TEXTURE_3D ? gl.TEXTURE_BINDING_3D : gl.TEXTURE_BINDING_2D);
+  gl.bindTexture(target, tex);
+  upload();
+  gl.bindTexture(target, prev);
 }
 
 export function applyGpu(canvas, bytes, onContextEvent) {
@@ -230,6 +241,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
   let count = 0;
   while (p < opsEnd) {
     const op = bytes[p++];
+    count++;
     if (op === OP_RESIZE) {
       const cssW = f(), cssH = f(), dpr = f();
       const w = Math.max(1, Math.round(cssW * dpr));
@@ -249,7 +261,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
         if (st.currentProgram === id) gl.useProgram(prog);
       } else {
         st.programs.delete(id);
-        if (st.currentProgram === id) st.currentProgram = null;
+        if (st.currentProgram === id) { st.currentProgram = null; gl.useProgram(null); }
       }
     } else if (op === OP_USE_PROGRAM) {
       const id = u();
@@ -259,14 +271,14 @@ export function applyGpu(canvas, bytes, onContextEvent) {
         gl.useProgram(entry.prog);
       } else {
         st.currentProgram = null;
+        gl.useProgram(null);
       }
     } else if (op === OP_CREATE_BUFFER) {
       const id = u();
       const dataBytes = blobRef();
       const dynamic = bytes[p++] === 1;
-      const old = st.buffers.get(id);
-      if (old) gl.deleteBuffer(old.buf);
-      const buf = gl.createBuffer();
+      // Re-creating an id respecifies its buffer in place, so attributes that read from it stay attached.
+      const buf = st.buffers.get(id)?.buf ?? gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.bufferData(gl.ARRAY_BUFFER, dataBytes, dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
       st.buffers.set(id, { buf, dynamic, size: dataBytes.byteLength });
@@ -284,34 +296,33 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       const rgba = blobRef();
       const linear = bytes[p++] === 1;
       const repeat = bytes[p++] === 1;
-      const old = st.textures.get(id);
-      if (old) gl.deleteTexture(old.tex);
-      const tex = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba.byteLength === 0 ? null : rgba);
-      const filt = linear ? gl.LINEAR : gl.NEAREST;
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
-      const wrap = repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE;
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+      // Re-creating an id respecifies its texture in place, so units and FBOs that use it stay attached.
+      const tex = st.textures.get(id)?.tex ?? gl.createTexture();
+      withTexture(gl, gl.TEXTURE_2D, tex, () => {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba.byteLength === 0 ? null : rgba);
+        const filt = linear ? gl.LINEAR : gl.NEAREST;
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
+        const wrap = repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+      });
       st.textures.set(id, { tex, w, h });
     } else if (op === OP_CREATE_TEXTURE_3D_R8) {
       const id = u(), w = u(), h = u(), d = u();
       const dataBytes = blobRef();
       const linear = bytes[p++] === 1;
-      const old = st.textures3d.get(id);
-      if (old) gl.deleteTexture(old.tex);
-      const tex = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_3D, tex);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      const filt = linear ? gl.LINEAR : gl.NEAREST;
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, filt);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, filt);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.REPEAT);
-      gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, w, h, d, 0, gl.RED, gl.UNSIGNED_BYTE, dataBytes.byteLength === 0 ? null : dataBytes);
+      const tex = st.textures3d.get(id)?.tex ?? gl.createTexture();
+      withTexture(gl, gl.TEXTURE_3D, tex, () => {
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        const filt = linear ? gl.LINEAR : gl.NEAREST;
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, filt);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, filt);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.REPEAT);
+        gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, w, h, d, 0, gl.RED, gl.UNSIGNED_BYTE, dataBytes.byteLength === 0 ? null : dataBytes);
+      });
       st.textures3d.set(id, { tex, w, h, d });
     } else if (op === OP_BIND_TEXTURE_3D) {
       const unit = u(), texId = u();
@@ -328,8 +339,9 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       const rgba = blobRef();
       const entry = st.textures.get(id);
       if (entry) {
-        gl.bindTexture(gl.TEXTURE_2D, entry.tex);
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+        withTexture(gl, gl.TEXTURE_2D, entry.tex, () => {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+        });
       }
     } else if (op === OP_CREATE_FBO) {
       const id = u(), texId = u();
@@ -409,6 +421,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
         gl.bindVertexArray(null);
         gl.bindBuffer(gl.ARRAY_BUFFER, entry.buf);
         gl.enableVertexAttribArray(loc);
+        st.attribs.set(loc, entry.buf);
         gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
         gl.vertexAttribDivisor(loc, 0);
       }
@@ -419,20 +432,24 @@ export function applyGpu(canvas, bytes, onContextEvent) {
         gl.bindVertexArray(null);
         gl.bindBuffer(gl.ARRAY_BUFFER, entry.buf);
         gl.enableVertexAttribArray(loc);
+        st.attribs.set(loc, entry.buf);
         gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
         gl.vertexAttribDivisor(loc, divisor);
       }
     } else if (op === OP_DRAW_ARRAYS) {
       const mode = MODES[bytes[p++]] ?? gl.TRIANGLES;
       const first = u(), cnt = u();
+      if (st.currentProgram === null) continue;
       gl.bindVertexArray(null);
       gl.drawArrays(mode, first, cnt);
     } else if (op === OP_DRAW_ARRAYS_INSTANCED) {
       const mode = MODES[bytes[p++]] ?? gl.TRIANGLES;
       const first = u(), cnt = u(), instances = u();
+      if (st.currentProgram === null) continue;
       gl.bindVertexArray(null);
       gl.drawArraysInstanced(mode, first, cnt, instances);
     } else if (op === OP_DRAW_FULLSCREEN) {
+      if (st.currentProgram === null) continue;
       gl.bindVertexArray(st.emptyVAO);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.bindVertexArray(null);
@@ -447,7 +464,14 @@ export function applyGpu(canvas, bytes, onContextEvent) {
     } else if (op === OP_DELETE_BUFFER) {
       const id = u();
       const entry = st.buffers.get(id);
-      if (entry) { gl.deleteBuffer(entry.buf); st.buffers.delete(id); }
+      if (entry) {
+        // WebGL rejects every draw while an enabled attribute has no buffer, even if the program does not read it.
+        for (const [loc, buf] of st.attribs) {
+          if (buf === entry.buf) { gl.disableVertexAttribArray(loc); st.attribs.delete(loc); }
+        }
+        gl.deleteBuffer(entry.buf);
+        st.buffers.delete(id);
+      }
     } else if (op === OP_DELETE_TEXTURE) {
       const id = u();
       const entry = st.textures.get(id);
@@ -502,7 +526,6 @@ export function applyGpu(canvas, bytes, onContextEvent) {
     } else {
       throw new Error("blood-gpu: unknown BWGL op " + op);
     }
-    count++;
   }
   return count;
 }

@@ -1,0 +1,413 @@
+/// `blood-web build`: compiles islands, edge workers, native servers, and static sites.
+namespace web.cli
+
+/// Flags for `blood-web build`.
+@derive(cli.Command, Eq, Show)
+pub struct BuildArgs {
+    @cli.Command(long: "island", value_name: "PKG", help: "Island package to compile to Wasm (repeatable)")
+    pub islands: Vec<str>
+    @cli.Command(long: "site", value_name: "ENTRY", default: "", help: "Static site entry to build and run (e.g. landing.main)")
+    pub site: str
+    @cli.Command(long: "server", value_name: "ENTRY", default: "", help: "Native server entry to build (e.g. todo.server.main)")
+    pub server: str
+    @cli.Command(long: "worker", value_name: "PKG", default: "", help: "Edge worker package to compile to Wasm and emit worker.js")
+    pub worker: str
+    @cli.Command(short: "o", long: "out", value_name: "DIR", default: "target", help: "Output directory for built artifacts")
+    pub out: str
+    @cli.Command(long: "site-out", value_name: "DIR", default: "", help: "Output directory passed to --site (default: <out>/dist)")
+    pub site_out: str
+    @cli.Command(long: "dev", help: "Build with --dev and the development HMR entry profile")
+    pub dev: bool
+    @cli.Command(long: "bare", help: "Use web.host.dispatch_bare for generated prod app() entries")
+    pub bare: bool
+    @cli.Command(long: "motion", help: "Enable App.tick and motion callbacks on generated prod entries")
+    pub motion: bool
+    @cli.Command(long: "blood", value_name: "BIN", default: "blood", help: "Path to the blood compiler binary")
+    pub blood: str
+    @cli.Command(long: "root", value_name: "DIR", default: ".", help: "Workspace or package root directory")
+    pub root: str
+}
+
+/// Builds the exact `blood` argv for a freestanding `wasm32-unknown-unknown` cdylib build.
+pub fn wasm_build_argv(entry_sym: str, out_path: str, dev: bool, db_dir: str) -> Vec<str> {
+    let args: Vec<str> = []
+    if !db_dir.is_empty() {
+        args.push("--db")
+        args.push(db_dir.clone())
+    }
+    args.push("build")
+    args.push(entry_sym.clone())
+    args.push("-o")
+    args.push(out_path.clone())
+    args.push("--emit")
+    args.push("cdylib")
+    args.push("--target")
+    args.push("wasm32-unknown-unknown")
+    if dev {
+        args.push("--dev")
+    } else {
+        args.push("--opt")
+        args.push("z")
+        args.push("--lto")
+        args.push("full")
+    }
+    args
+}
+
+/// Builds the exact `blood` argv for a native executable build.
+pub fn native_build_argv(entry_sym: str, out_path: str, dev: bool) -> Vec<str> {
+    let args: Vec<str> = ["build", entry_sym.clone(), "-o", out_path.clone()]
+    if dev {
+        args.push("--dev")
+    } else {
+        args.push("--release")
+    }
+    args
+}
+
+priv fn join_csv(items: [str]) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(items[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn record_artifact(
+    mut seen_names: Vec<str>,
+    mut seen_labels: Vec<str>,
+    artifact: str,
+    label: str,
+) fails { Error } {
+    for i in 0u64..seen_names.len() {
+        if seen_names[i] == artifact {
+            fail Error {
+                message: "output artifact collision on '${artifact}': ${seen_labels[i]} and ${label} produce the same filename",
+            }
+        }
+    }
+    seen_names.push(artifact.clone())
+    seen_labels.push(label.clone())
+}
+
+/// Validates selected build targets before compiling so targets cannot silently overwrite each
+/// other's `.wasm`, `worker.js`, native binary, or `--site-out` directory.
+pub fn validate_build_targets(
+    islands: [str],
+    workers: [str],
+    servers: [str],
+    sites: [str],
+    explicit: bool,
+) fails { Error } {
+    let seen_names: Vec<str> = []
+    let seen_labels: Vec<str> = []
+    for i in 0u64..islands.len() {
+        let p = islands[i]
+        validate_pkg_name(p)?
+        record_artifact(mut seen_names, mut seen_labels, "${artifact_stem(p)}.wasm", "island '${p}'")?
+    }
+    for i in 0u64..workers.len() {
+        let p = workers[i]
+        validate_pkg_name(p)?
+        record_artifact(mut seen_names, mut seen_labels, "${artifact_stem(p)}.wasm", "worker '${p}'")?
+    }
+    for i in 0u64..servers.len() {
+        let e = servers[i]
+        validate_entry_path(e)?
+        record_artifact(mut seen_names, mut seen_labels, entry_stem(e), "server '${e}'")?
+    }
+    for i in 0u64..sites.len() {
+        let e = sites[i]
+        validate_entry_path(e)?
+        record_artifact(mut seen_names, mut seen_labels, "${entry_stem(e)}-build", "site '${e}'")?
+    }
+    if !explicit && workers.len() > 1u64 {
+        fail Error {
+            message: "found ${workers.len()} worker packages (${join_csv(workers)}); pass --worker <pkg> to choose one",
+        }
+    }
+    if !explicit && sites.len() > 1u64 {
+        fail Error {
+            message: "found ${sites.len()} site packages (${join_csv(sites)}); pass --site <entry> to choose one",
+        }
+    }
+}
+
+/// Builds the child environment for a site builder, inheriting the current environment and
+/// setting `BW_ISLANDS_DIR=<abs_out>` so starters honor `--out` without adding a positional arg.
+pub fn site_builder_env(abs_out: str) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity<str>(vars.len() + 1u64)
+    for i in 0u64..vars.len() {
+        let k = vars[i].0
+        let v = vars[i].1
+        if k != "BW_ISLANDS_DIR" {
+            out.push("${k}=${v}")
+        }
+    }
+    out.push("BW_ISLANDS_DIR=${abs_out}")
+    out
+}
+
+priv fn run_cmd(program: str, argv: [str], cwd: str) -> str
+    needs { std.sys.Process }
+    fails { Error }
+{
+    run_cmd_env(program, argv, cwd, .None)?
+}
+
+priv fn run_cmd_env(program: str, argv: [str], cwd: str, move env: Option<Vec<str>>) -> str
+    needs { std.sys.Process }
+    fails { Error }
+{
+    let cmd = std.sys.command(program)
+    std.sys.in_dir(mut cmd, cwd)
+    for i in 0u64..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    cmd.env = move env
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail Error { message: "failed to run '${program}': ${e}" },
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok {
+        let detail = if !out.stderr.trim().is_empty() {
+            out.stderr.trim().clone()
+        } else {
+            out.stdout.trim().clone()
+        }
+        if detail.is_empty() {
+            fail Error { message: "'${program}' exited with a non-zero status" }
+        }
+        fail Error { message: "'${program}' failed:\n${detail}" }
+    }
+    out.stdout
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    st.len
+}
+
+priv fn build_one_island(
+    args: BuildArgs,
+    blood_bin: str,
+    abs_root: str,
+    abs_out: str,
+    ws: WorkspaceInfo,
+    pkg_name: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    validate_pkg_name(pkg_name)?
+    let .Some(pkg) = find_package(ws, pkg_name) else {
+        fail Error { message: "package '${pkg_name}' was not found in '${args.root}'" }
+    }
+    let .Some(kind) = pkg.island else {
+        fail Error {
+            message: "package '${pkg_name}' does not export `pub fn bw_call`, `pub fn app`, or `pub fn mounts`",
+        }
+    }
+    let gen = EntryGenOptions {
+        profile: if args.dev { .Dev } else { .Prod },
+        motion: args.motion,
+        bare: args.bare,
+    }
+    let prep = prepare_island_entry(abs_root, ws, pkg, kind, gen)?
+    let stem = artifact_stem(pkg_name)
+    let wasm_abs = join_path(abs_out, "${stem}.wasm")
+    let wasm_disp = join_path(args.out, "${stem}.wasm")
+    let argv = wasm_build_argv(prep.entry_sym, wasm_abs, args.dev, prep.db_dir)
+    let _ = run_cmd(blood_bin, argv.view_of(), prep.build_dir)?
+    let sz = format_bytes(file_size(wasm_abs)?)
+    let note = if prep.staged {
+        " [generated entry, staged]"
+    } else if prep.generated {
+        " [generated entry]"
+    } else {
+        ""
+    }
+    std.sys.Stdio.write_out("built island  ${wasm_disp} (${sz})${note}\n")?
+}
+
+priv fn build_one_worker(
+    args: BuildArgs,
+    blood_bin: str,
+    abs_root: str,
+    abs_out: str,
+    ws: WorkspaceInfo,
+    pkg_name: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    validate_pkg_name(pkg_name)?
+    let .Some(pkg) = find_package(ws, pkg_name) else {
+        fail Error { message: "worker package '${pkg_name}' was not found in '${args.root}'" }
+    }
+    let .Some(kind) = pkg.worker else {
+        fail Error {
+            message: "package '${pkg_name}' does not export `pub fn bw_worker_call` or `pub fn worker`",
+        }
+    }
+    let prep = prepare_worker_entry(abs_root, ws, pkg, kind)?
+    let stem = artifact_stem(pkg_name)
+    let wasm_abs = join_path(abs_out, "${stem}.wasm")
+    let wasm_disp = join_path(args.out, "${stem}.wasm")
+    let argv = wasm_build_argv(prep.entry_sym, wasm_abs, args.dev, prep.db_dir)
+    let _ = run_cmd(blood_bin, argv.view_of(), prep.build_dir)?
+    let sz = format_bytes(file_size(wasm_abs)?)
+    let note = if prep.generated { " [generated entry]" } else { "" }
+    std.sys.Stdio.write_out("built worker  ${wasm_disp} (${sz})${note}\n")?
+
+    let shim = render_worker_js(stem)?
+    let shim_abs = join_path(abs_out, "worker.js")
+    let shim_disp = join_path(args.out, "worker.js")
+    std.sys.write_text(shim_abs, shim)?
+    std.sys.Stdio.write_out("wrote shim    ${shim_disp} (${format_bytes(shim.len())})\n")?
+
+    let runtime_src = join_path(abs_root, "js/blood-worker.min.js")
+    let runtime_dst = join_path(abs_out, "blood-worker.min.js")
+    let runtime_disp = join_path(args.out, "blood-worker.min.js")
+    if std.sys.Fs.exists(runtime_src)? {
+        let copied = std.sys.Fs.copy_file(runtime_src, runtime_dst)?
+        std.sys.Stdio.write_out("copied        ${runtime_disp} (${format_bytes(copied)})\n")?
+    } else {
+        std.sys.Stdio.write_out("note: copy js/blood-worker.min.js from blood-web to ${runtime_disp}\n")?
+    }
+}
+
+priv fn build_one_server(
+    args: BuildArgs,
+    blood_bin: str,
+    abs_root: str,
+    abs_out: str,
+    entry: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    validate_entry_path(entry)?
+    let stem = entry_stem(entry)
+    let bin_abs = join_path(abs_out, stem)
+    let bin_disp = join_path(args.out, stem)
+    let argv = native_build_argv(entry, bin_abs, args.dev)
+    let _ = run_cmd(blood_bin, argv.view_of(), abs_root)?
+    let sz = format_bytes(file_size(bin_abs)?)
+    std.sys.Stdio.write_out("built server  ${bin_disp} (${sz})\n")?
+}
+
+priv fn build_one_site(
+    args: BuildArgs,
+    blood_bin: str,
+    abs_root: str,
+    abs_out: str,
+    site_out_disp: str,
+    site_out_abs: str,
+    entry: str,
+) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    validate_entry_path(entry)?
+    let stem = entry_stem(entry)
+    let bin_abs = join_path(abs_out, "${stem}-build")
+    let argv = native_build_argv(entry, bin_abs, args.dev)
+    let _ = run_cmd(blood_bin, argv.view_of(), abs_root)?
+
+    let run_argv: Vec<str> = [site_out_abs.clone()]
+    let env = site_builder_env(abs_out)
+    let report = run_cmd_env(bin_abs, run_argv.view_of(), abs_root, .Some(move env))?
+    if !report.trim().is_empty() {
+        std.sys.Stdio.write_out(report)?
+        if !report.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
+    }
+    std.sys.Stdio.write_out("built site    ${site_out_disp} (via ${entry})\n")?
+}
+
+/// Runs `blood-web build`.
+pub fn run_build(args: BuildArgs)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Error, std.sys.IoError }
+{
+    validate_path_arg("--root", args.root)?
+    validate_path_arg("--out", args.out)?
+    validate_path_arg("--blood", args.blood)?
+    if !args.site_out.is_empty() {
+        validate_path_arg("--site-out", args.site_out)?
+    }
+
+    let abs_cwd = std.sys.Fs.resolve(".") catch {
+        _ => fail Error { message: "failed to resolve current working directory" },
+    }
+    let blood_bin = resolve_blood_bin(args.blood, abs_cwd)
+    let abs_root = std.sys.Fs.resolve(args.root) catch {
+        _ => fail Error { message: "root directory '${args.root}' does not exist" },
+    }
+    let out_dir = resolve_under(abs_root, args.out)
+    let abs_out_check = validate_out_dir(abs_root, out_dir, args.out)?
+
+    let ws = discover_workspace(abs_root)?
+    let explicit = !args.islands.is_empty()
+        || !args.worker.is_empty()
+        || !args.server.is_empty()
+        || !args.site.is_empty()
+
+    let islands: Vec<str> = []
+    let workers: Vec<str> = []
+    let servers: Vec<str> = []
+    let sites: Vec<str> = []
+
+    if explicit {
+        for i in 0u64..args.islands.len() { islands.push(args.islands[i].clone()) }
+        if !args.worker.is_empty() { workers.push(args.worker.clone()) }
+        if !args.server.is_empty() { servers.push(args.server.clone()) }
+        if !args.site.is_empty() { sites.push(args.site.clone()) }
+    } else {
+        let found_i = auto_select_islands(ws)
+        for i in 0u64..found_i.len() { islands.push(found_i[i].name.clone()) }
+        let found_w = auto_select_workers(ws)
+        for i in 0u64..found_w.len() { workers.push(found_w[i].name.clone()) }
+        let found_sv = auto_select_servers(ws)
+        for i in 0u64..found_sv.len() { servers.push("${found_sv[i].name}.main") }
+        let found_st = auto_select_sites(ws)
+        for i in 0u64..found_st.len() { sites.push("${found_st[i].name}.main") }
+        if islands.is_empty() && workers.is_empty() && servers.is_empty() && sites.is_empty() {
+            fail Error {
+                message: "nothing to build in '${args.root}'; pass --island, --worker, --server, or --site",
+            }
+        }
+    }
+
+    validate_build_targets(
+        islands.view_of(),
+        workers.view_of(),
+        servers.view_of(),
+        sites.view_of(),
+        explicit,
+    )?
+
+    let site_out_disp = if !args.site_out.is_empty() {
+        args.site_out.clone()
+    } else {
+        join_path(args.out, "dist")
+    }
+    let site_out_abs = if !sites.is_empty() || !args.site_out.is_empty() {
+        let pkg_dirs: Vec<str> = []
+        for i in 0u64..ws.packages.len() {
+            pkg_dirs.push(ws.packages[i].rel_dir.clone())
+        }
+        validate_site_out(site_out_disp, abs_root, abs_cwd, abs_out_check, pkg_dirs.view_of())?
+    } else {
+        ""
+    }
+
+    std.sys.Fs.make_dir_all(out_dir)?
+    let abs_out = std.sys.Fs.resolve(out_dir) ?? abs_out_check
+
+    for i in 0u64..islands.len() {
+        build_one_island(args, blood_bin, abs_root, abs_out, ws, islands[i])?
+    }
+    for i in 0u64..workers.len() {
+        build_one_worker(args, blood_bin, abs_root, abs_out, ws, workers[i])?
+    }
+    for i in 0u64..servers.len() {
+        build_one_server(args, blood_bin, abs_root, abs_out, servers[i])?
+    }
+    for i in 0u64..sites.len() {
+        build_one_site(args, blood_bin, abs_root, abs_out, site_out_disp, site_out_abs, sites[i])?
+    }
+}

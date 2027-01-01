@@ -7,6 +7,7 @@ namespace web.slots
 // ── List ────────────────────────────────────────────────────────────────
 
 /// One live keyed entry inside a `List<Item>`.
+@derive(Copy)
 pub struct List.Entry<Item> {
     pub key: u64
     pub base_node_id: u32
@@ -154,13 +155,9 @@ priv fn slot_list_permute_in_place<Item>(mut entries: Vec<List.Entry<Item>>, s: 
     if pm < 2u64 { return }
     let last = pm - 1u64
     if matched[0u64] == s + last && matched[last] == s {
-        let only_ends = true
-        for k in 1u64..last {
-            if matched[k] != s + k {
-                only_ends = false
-                break
-            }
-        }
+        let only_ends = for k in 1u64..last {
+            if matched[k] != s + k { break false }
+        } else { true }
         if only_ends {
             entries.swap(s, s + last)
             return

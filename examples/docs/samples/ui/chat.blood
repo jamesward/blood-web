@@ -1,0 +1,70 @@
+/// The browser half of the WebSocket page. The handshake is `samples/server/chat.blood`.
+namespace samples.chat
+
+// docs:start state
+pub struct State {
+    pub lines: Vec<str>
+    pub draft: str
+    pub online: bool
+}
+
+pub enum Msg {
+    Type(str)
+    Send(str)
+    Leave
+    Socket(web.SocketEvent) //!hl
+}
+// docs:end state
+
+// docs:start listen
+pub fn listen(_s: State, mut sub: web.Subs<Msg>) {
+    sub.socket("chat", "/chat", reconnect: true) { move e => .Socket(e) }
+}
+// docs:end listen
+
+pub fn init(move _p: ()) -> State { State { lines: [], draft: "", online: false } }
+
+// docs:start on
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Type(text) => s.draft = move text,
+        .Send(line) => {
+            c.socket_send("chat", line)
+            s.draft = ""
+        },
+        .Leave => c.socket_close("chat"),
+        .Socket(event) => match move event {
+            .Open { .. } => s.online = true,
+            .Text(line) => s.lines.push(move line),
+            .Closed { .. } => s.online = false,
+            .Binary(_) | .Error(_) => {},
+        },
+    }
+}
+// docs:end on
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.p { v => v.text(if s.online { "Connected" } else { "Connecting" }) }
+    v.ul { v =>
+        for line in s.lines { v.li { v => v.text(line) } }
+    }
+    v.form("say", "", { move form => .Send(form.get("line") ?? "") }) { v =>
+        v.field("line", "Message", s.draft) { move t => .Type(t) }
+        v.submit("Send")
+    }
+    v.button("leave", "Leave", .Leave)
+}
+
+pub fn app() -> web.App<State, Msg> {
+    web.App.from("chat", init, draw, on).listen(listen)
+}
+
+// docs:start test
+test "a line from the server shows up" {
+    let t = web.TestApp.new(app(), ())?
+    t.send(.Socket(.Open { protocol: "" }))
+    t.send(.Socket(.Text("Hello from Ada")))
+    assert t.state().online
+    assert t.render_html().contains("Hello from Ada")
+}
+// docs:end test

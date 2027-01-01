@@ -1,0 +1,51 @@
+/// The home page's three live demos. One WebAssembly file runs all of them.
+namespace showcase.site
+
+priv fn demo(title: str, facts: [str], hint: str, mut v: web.View<()>, body: (mut web.View<()>) -> ()) {
+    v.cls("article", "demo") { v =>
+        v.cls("header", "demo__head") { v =>
+            v.tag("h3") { v => v.text(title) }
+            if !facts.is_empty() {
+                v.cls("ul", "chips") { v => for i in 0..facts.len() { v.tag("li") { v => v.text(facts[i]) } } }
+            }
+            v.cls("p", "try") { v =>
+                v.tag("strong") { v => v.text("Try this") }
+                v.text(hint)
+            }
+        }
+        body(mut v)
+    }
+}
+
+pub fn demos(f: Facts, mut v: web.View<()>) {
+    v.section(id: "demos", class: "band") { v =>
+        section_head(
+            "See it run.",
+            "All three demos run in this tab, from one ${kb(f.home.wasm.br)} WebAssembly file written in Blood. Nobody wrote any JavaScript for them.",
+            mut v,
+        )
+        let local: [str; 3] = ["Wasm → DOM", "inside this tab", "0 network requests"]
+        demo(
+            "Runs in your browser. Updates one node at a time.", local,
+            "Click a square, or drag across a few. Turn off your Wi-Fi first if you like.", mut v,
+        ) { v =>
+            v.mount(showcase.ui.rows_app(), src: f.wasm_url, boot: .Visible, class: "stage")
+            v.cls_text("p", "demo__note", "Each square is an element on this page. The number is the patch for the squares alone; the panel beside them updates too.")
+        }
+        demo(
+            "Multiplayer sync that works offline.", [],
+            "Press the red button to walk through it. Or go your own way: every seat and both switches work.", mut v,
+        ) { v =>
+            v.mount(showcase.ui.lab_app(), src: f.wasm_url, boot: .Visible, class: "stage")
+            v.cls_text("p", "demo__note", "Both browsers and the server are the real sync package, running in this tab over a pretend network that’s slow enough to watch. It only draws the messages about bookings. In your app, the server is yours.")
+        }
+        demo(
+            "Physics-driven motion, loaded only when used.", [],
+            "Grab the red puck and throw it. Then pick another spring.", mut v,
+        ) { v =>
+            v.mount(showcase.ui.throw_app(), src: f.wasm_url, boot: .Visible, class: "stage")
+            let note = "The curve is the flight your hand started, speed included. A ${kb(f.motion.br)} script moves the puck each frame, and pages without motion never download it."
+            v.cls_text("p", "demo__note", note)
+        }
+    }
+}

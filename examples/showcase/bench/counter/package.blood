@@ -1,0 +1,12 @@
+/// The counter example with the whole runtime in it, to show what the rest of the runtime weighs.
+Package {
+    name: "bench_counter"
+    src: "."
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "counter" }
+    ]
+}

@@ -1,0 +1,96 @@
+namespace bench_table
+
+@derive(Copy)
+pub enum Msg { Create, Update, Mark, Swap, Clear }
+
+/// The five changes the benchmarks time, by name.
+pub const OPS: [(str, str, Msg); 5] = [
+    ("create", "Create", .Create), ("update", "Update", .Update), ("mark", "Mark", .Mark), ("swap", "Swap", .Swap),
+    ("clear", "Clear", .Clear),
+]
+
+@derive(web.Wire)
+pub struct State { pub rows: Vec<Order> }
+
+/// `Update` gives every tenth row a longer name, `Mark` changes the class of one row in the middle,
+/// and `Swap` trades the second row with the second to last.
+pub fn change(mut rows: Vec<Order>, msg: Msg) {
+    match msg {
+        .Create => rows = orders(1000u64),
+        .Clear => rows = [],
+        .Update => {
+            let i: u64 = 0u64
+            while i < rows.len() {
+                rows[i].customer.push(" !")
+                i += 10u64
+            }
+        },
+        .Mark => { if rows.len() > 500u64 { rows[500u64].paid = !rows[500u64].paid } },
+        .Swap => { if rows.len() > 998u64 { rows.swap(1u64, 998u64) } },
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _c: web.Cmds<Msg>) { change(mut s.rows, msg) }
+
+/// The table on its own, which is what the server benchmark renders.
+pub fn draw_table(rows: Vec<Order>, mut v: web.View<()>) {
+    v.cls("table", "orders") { v =>
+        v.tag("tbody") { v =>
+            for i in 0..rows.len() {
+                let o = rows[i]
+                let id = "${o.id}"
+                v.el("tr", key: id, class: if o.paid { "" } else { "is-open" }) { v =>
+                    v.cls_text("td", "", id)
+                    v.cls_text("td", "", o.customer)
+                    v.cls_text("td", "", o.show)
+                    v.cls_text("td", "", "${o.seat}")
+                    v.cls_text("td", "", "${o.cents}")
+                }
+            }
+        }
+    }
+}
+
+/// The same table under the five buttons. `memo` skips a row that hasn't changed, as `memo` does in
+/// the React version and `v-memo` in the Vue one. A view helper that is generic over the message
+/// can't borrow a list yet, so the row is written out again.
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.cls("div", "bench") { v =>
+        v.cls("div", "bench__bar") { v =>
+            for i in 0..OPS.len() {
+                v.el("button", key: OPS[i].0) { v =>
+                    v.attr("type", "button")
+                    v.attr("data-op", OPS[i].0)
+                    v.on_click(OPS[i].2)
+                    v.text(OPS[i].1)
+                }
+            }
+        }
+        v.cls("table", "orders") { v =>
+            v.tag("tbody") { v =>
+                for i in 0..s.rows.len() {
+                    let o = s.rows[i]
+                    v.memo(o.id, o.hash()) { v =>
+                        v.cls("tr", if o.paid { "" } else { "is-open" }) { v =>
+                            v.cls_text("td", "", "${o.id}")
+                            v.cls_text("td", "", o.customer)
+                            v.cls_text("td", "", o.show)
+                            v.cls_text("td", "", "${o.seat}")
+                            v.cls_text("td", "", "${o.cents}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn init(move _p: ()) -> State { State { rows: [] } }
+
+/// The name matches the page that `bench_server` writes for it.
+pub fn app() -> web.App<State, Msg> { web.App.from("app-table-app", init, draw, on) }
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_prod(app(), op, h, arg, input, mut out)
+}

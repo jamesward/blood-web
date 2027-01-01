@@ -1,0 +1,168 @@
+/// The home page from top to bottom, and its first sections: what blood-web is and how it runs.
+namespace showcase.site
+
+priv fn hero(f: Facts, mut v: web.View<()>) {
+    v.cls("section", "hero") { v =>
+        v.tag("h1") { v =>
+            v.text("Full-stack web apps, written in ")
+            v.tag("em") { v => v.text("Blood") }
+            v.text(".")
+        }
+        v.cls("div", "hero__row") { v =>
+            v.tag("div") { v =>
+                v.cls_text("p", "lede", "Think Next.js and React, in one compiled language, with no Node or npm. Your app runs in the browser as WebAssembly, so a click never waits for a server. Ship it as static files, or add a server when you need one.")
+                v.cls("p", "row") { v =>
+                    v.link("#demos", class: "btn btn--light") { v => v.text("See it run") }
+                    v.link("#speed", class: "btn") { v => v.text("See the numbers") }
+                }
+            }
+            v.cls("dl", "kin") { v =>
+                let rows: [(str, str, str); 3] = [
+                    ("Like", "Next.js, SvelteKit, Astro, Leptos", "Pages arrive as HTML, then your own code runs in the browser."),
+                    ("Unlike", "HTMX, LiveView", "The server doesn’t send new HTML for every click, and the app keeps working when the connection drops."),
+                    ("Built in", "What tRPC, Zod, Auth.js, and Replicache do", "Typed requests, sign-in, live updates, and offline sync."),
+                ]
+                for i in 0..3u64 {
+                    v.tag("div") { v =>
+                        v.tag("dt") { v => v.text(rows[i].0) }
+                        v.tag("dd") { v =>
+                            v.tag("strong") { v => v.text(rows[i].1) }
+                            v.text(rows[i].2)
+                        }
+                    }
+                }
+            }
+        }
+        proof(f, mut v)
+    }
+}
+
+/// Four comparisons that carry the pitch on their own.
+priv fn proof(f: Facts, mut v: web.View<()>) {
+    let m = f.measured
+    let ours = m.median("app", "ssr-1000")
+    let react = m.median("react", "ssr-1000")
+    let widget = f.size_of("slots", .Counter).br
+    let react_size = f.size_of("react", .Counter).br
+    let leptos_size = f.size_of("leptos", .Counter).br
+    let react_npm = m.framework("react")
+    v.cls("div", "tiles") { v =>
+        tile(times(m.lead("react", "app", "ssr-1000")), "faster than React at turning 1,000 rows into HTML", mut v) { v =>
+            duel((duration(ours), ours), ("React", duration(react), react), mut v)
+        }
+        tile(times(react_size.to_f64() / widget.to_f64()), "smaller than React for the same live widget", mut v) { v =>
+            duel((kb(widget), widget.to_f64()), ("React", kb(react_size), react_size.to_f64()), mut v)
+        }
+        tile(times(leptos_size.to_f64() / widget.to_f64()), "smaller than Leptos, which also compiles to WebAssembly", mut v) { v =>
+            duel((kb(widget), widget.to_f64()), ("Leptos", kb(leptos_size), leptos_size.to_f64()), mut v)
+        }
+        tile("0", "npm packages, and no Node, Vite, or TypeScript", mut v) { v =>
+            duel(("0 packages", 0.0), ("React", "${react_npm.packages} packages", react_npm.packages.to_f64()), mut v)
+        }
+    }
+}
+
+priv fn tile(n: str, text: str, mut v: web.View<()>, body: (mut web.View<()>) -> ()) {
+    v.cls("div", "tile") { v =>
+        v.cls_text("p", "tile__n", n)
+        v.cls_text("p", "tile__say", text)
+        body(mut v)
+    }
+}
+
+/// The same boxes in every step: a server, the network, and a browser tab with the app and the page
+/// inside it. Each step lights the parts it uses.
+priv fn map(step: u64, note: str, mut v: web.View<()>) {
+    let class = "map map--${step}"
+    v.div(class: class, decorative: true) { v =>
+        v.cls_text("span", "map__box map__server", if step == 1u64 { "Server or CDN" } else { "Server" })
+        v.cls("span", "map__net") { v => v.cls_text("span", "map__tag", match step { 1u64 => "HTML", 2u64 => "0 requests", _ => "data" }) }
+        v.cls("span", "map__tab") { v =>
+            v.cls_text("span", "map__title", "Browser tab")
+            v.cls_text("span", "map__box map__app", "Your app")
+            v.cls("span", "map__bus") { v =>
+                if step == 2u64 {
+                    v.cls_text("span", "map__tag", "click")
+                    v.cls_text("span", "map__tag is-back", note)
+                }
+            }
+            v.cls_text("span", "map__box map__page", "Page")
+        }
+    }
+}
+
+priv fn how(f: Facts, mut v: web.View<()>) {
+    let bytes = "${f.measured.patch("mark").bytes} bytes"
+    let steps: [(str, str); 3] = [
+        ("The first load is HTML.", "A server or a static build has already drawn the page, so it’s readable before any code runs. Next.js and Astro do the same. Then the WebAssembly module loads and takes over the HTML that’s already there."),
+        ("Every click runs in the tab.", "Your Blood code handles it on the spot, with no request to a server. WebAssembly can’t touch the page by itself, so it hands the browser a short note inside the same tab: ${bytes} to change one row of 1,000."),
+        ("The server is for data.", "Ask for it with typed requests or a WebSocket, or leave it to the sync engine, which updates the screen at once and talks to the server in the background."),
+    ]
+    v.section(id: "how", class: "band") { v =>
+        section_head(
+            "Your app runs in the browser.",
+            "The server never sends new HTML because someone clicked. It helps with the first page and with shared data, and you can leave it out.",
+            mut v,
+        )
+        v.cls("ol", "how") { v =>
+            for i in 0..3u64 {
+                v.cls("li", "how__step") { v =>
+                    map(i + 1u64, bytes, mut v)
+                    v.tag("h3") { v => v.text(steps[i].0) }
+                    v.tag("p") { v => v.text(steps[i].1) }
+                }
+            }
+        }
+        // The generator refuses to build if the module imports anything.
+        v.cls("p", "aside") { v =>
+            v.tag("strong") { v => v.text("Sandboxed by default.") }
+            v.tag("span") { v =>
+                rich("blood-web has no `unsafe` code, and your app compiles to a WebAssembly module that imports nothing. It can’t reach the network or the disk on its own: every effect is a command your code returns.", mut v)
+            }
+        }
+    }
+}
+
+priv fn ship(f: Facts, mut v: web.View<()>) {
+    let ways: [(str, str); 3] = [
+        ("Static files", "Build once and put the folder on any CDN. There’s no server at all. This site ships that way."),
+        ("A Blood server", "One native binary renders pages, answers requests, and keeps data in SQLite or Postgres."),
+        ("Cloudflare Workers", "The same app and types at the edge, with D1, R2, and scheduled jobs."),
+    ]
+    v.cls("section", "band") { v =>
+        section_head(
+            "One app, three ways to ship it.",
+            "This is a complete app. The same `draw` makes the HTML on a server and updates the page in a browser, so nothing is written twice and no types are generated.",
+            mut v,
+        )
+        v.cls("div", "ship") { v =>
+            code_block("counter.blood", .Blood, f.sample("app").text, mut v)
+            v.cls("ol", "ship__ways") { v =>
+                for i in 0..3u64 {
+                    v.tag("li") { v =>
+                        v.tag("h3") { v => v.text(ways[i].0) }
+                        v.tag("p") { v => v.text(ways[i].1) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn home(f: Facts, mut v: web.View<()>) {
+    v.cls("div", "page") { v =>
+        site_header(.Home, mut v)
+        v.tag("main") { v =>
+            hero(f, mut v)
+            how(f, mut v)
+            speed(f, mut v)
+            ship(f, mut v)
+            demos(f, mut v)
+            size(f, mut v)
+            batteries(f, mut v)
+            why(f, mut v)
+            ask(f, mut v)
+        }
+        site_footer(f.home, mut v)
+    }
+}

@@ -1,0 +1,184 @@
+/// A shopping list made of `web.ui` parts. It runs live on the Components page.
+namespace demo.kit
+
+// docs:start state
+pub struct Item { pub id: u64, pub name: str, pub got: bool }
+
+@derive(Default)
+pub struct State {
+    pub items: Vec<Item>
+    pub last_id: u64
+    pub show: u64
+    pub add: web.ui.Combobox
+    pub order: web.ui.Sortable
+    pub rename: web.ui.InlineEdit<u64>
+    pub more: web.ui.Popover
+    pub empty: web.ui.Dialog
+    pub toasts: web.ui.ToastQueue
+}
+
+pub enum Msg {
+    Show(web.ui.SegmentedEvent)
+    Add(web.ui.Combobox.Event)
+    Sort(web.ui.Sortable.Event)
+    Rename(web.ui.InlineEdit.Event<u64>)
+    More(web.ui.Popover.Event)
+    Dialog(web.ui.Dialog.Event)
+    Got(u64, bool)
+    GotAll
+    AskToEmpty
+    Empty
+    Keep
+    Dismiss(u64)
+}
+// docs:end state
+
+priv fn foods() -> Vec<web.ui.Combobox.Item> {
+    let out: Vec<web.ui.Combobox.Item> = []
+    for name in ["Apples", "Bread", "Butter", "Cheese", "Coffee", "Eggs", "Milk", "Olive oil", "Rice"] {
+        out.push(web.ui.Combobox.Item { value: name.clone(), label: name.clone() })
+    }
+    out
+}
+
+priv fn filters() -> Vec<web.ui.SegmentedItem> {
+    [
+        web.ui.SegmentedItem { value: "all", label: "All" },
+        web.ui.SegmentedItem { value: "left", label: "Still to buy" },
+    ]
+}
+
+priv fn dialog_id() -> web.Id { web.Id.root().child("empty") }
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Show(ev) => {
+            if web.ui.segmented_step(filters(), move ev, mut c) is .Some(i) { s.show = i }
+        },
+        .Add(ev) => {
+            if s.add.step(move ev, foods(), mut c) is .Some(.Select(name)) {
+                add(mut s, name)
+                let _ = s.toasts.push("${name} added", 0, tone: .Success)
+            }
+        },
+        .Sort(ev) => {
+            if s.order.step(move ev, mut c) is .Some(.Reorder { from, to, .. }) {
+                let _ = web.ui.reorder(mut s.items, from, to)
+            }
+        },
+        .Rename(ev) => {
+            if s.rename.step(move ev, mut c) is .Some(.Commit { key, value, rev }) {
+                for i in 0..s.items.len() {
+                    if s.items[i].id == key { s.items[i].name = value.clone() }
+                }
+                let _ = s.rename.accept(key, rev, mut c)
+            }
+        },
+        .Got(id, got) => {
+            for i in 0..s.items.len() {
+                if s.items[i].id == id { s.items[i].got = got }
+            }
+        },
+        .GotAll => {
+            for i in 0..s.items.len() { s.items[i].got = true }
+            s.more.hide(mut c)
+        },
+        .More(ev) => s.more.step(ev, mut c),
+        .AskToEmpty => s.empty.show_modal(dialog_id(), mut c),
+        .Dialog(ev) => { let _ = s.empty.step(move ev, mut c) },
+        .Keep => s.empty.close(mut c),
+        .Empty => {
+            s.items.clear()
+            s.empty.close(mut c)
+            let _ = s.toasts.push("List emptied", 0)
+        },
+        .Dismiss(id) => { let _ = s.toasts.dismiss(id) },
+    }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.cls("div", "list-bar") { v =>
+        s.add.draw(mut v, "add", foods(), label: "Add an item", placeholder: "Add an item") {
+            move ev => .Add(ev)
+        }
+        web.ui.segmented(mut v, "show", filters(), s.show, label: "Show") { move ev => .Show(ev) }
+        let _ = s.more.draw(
+            mut v, "more", { ev => .More(ev) },
+            web.ui.Popover.Options { label: "List actions", align: .End },
+            { v => v.text("More") },
+        ) { v =>
+            v.button("all", "Mark all as bought", .GotAll)
+            v.button("clear", "Empty the list", .AskToEmpty)
+        }
+    }
+    v.ul { v =>
+        for i in 0..s.items.len() {
+            if s.show == 0 || !s.items[i].got { draw_item(s, i, mut v) }
+        }
+    }
+    if s.items.is_empty() { v.p { v => v.text("Nothing to buy.") } }
+    s.order.draw_live(mut v)
+    let _ = s.empty.draw(
+        mut v, "empty", { move ev => .Dialog(ev) }, title: "Empty the list?",
+    ) { v =>
+        v.button("keep", "Keep it", .Keep)
+        v.button("yes", "Empty it", .Empty)
+    }
+    s.toasts.draw(mut v, "toasts") { id => .Dismiss(id) }
+}
+
+priv fn draw_item(s: State, i: u64, mut v: web.View<Msg>) {
+    let item = s.items[i]
+    let key = "${item.id}"
+    let count = s.items.len()
+    v.li(key: key) { v =>
+        s.order.row_attrs(mut v, item.id, 0, i, count) { move ev => .Sort(ev) }
+        s.order.draw_handle(
+            mut v, "sort", item.id, i, count, item_label: item.name, disabled: s.show == 1,
+        ) { move ev => .Sort(ev) }
+        v.checkbox("got", item.name, item.got) { got => .Got(item.id, got) }
+        s.rename.draw(mut v, "name", item.id, item.name, label: "Name") { move ev => .Rename(ev) }
+    }
+}
+
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    for t in s.toasts.items() {
+        sub.after("toast-${t.id}", std.time.seconds(4), .Dismiss(t.id))
+    }
+}
+
+priv fn add(mut s: State, name: str) {
+    s.last_id += 1
+    s.items.push(Item { id: s.last_id, name: name.clone(), got: false })
+    s.add = web.ui.Combobox.new()
+}
+
+priv fn start(move _props: ()) -> State {
+    let s = State.default()
+    for name in ["Coffee", "Bread", "Apples"] { add(mut s, name) }
+    s
+}
+
+pub fn app() -> web.App<State, Msg> { web.App.from("shopping", start, draw, on).listen(listen) }
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_prod(app(), op, h, arg, input, mut out)
+}
+
+test "choosing a food adds it and shows a toast" {
+    let t = web.TestApp.new(app(), ())?
+    t.send(.Add(.Select("Milk")))
+    assert t.state().items.len() == 4
+    assert t.render_html().contains("Milk added")
+
+    t.send(.GotAll)
+    t.send(.Show(.Select { index: 1, value: "left", target: web.Id.none() }))
+    assert !t.render_html().contains("aria-label=\"Coffee\"")
+
+    t.send(.AskToEmpty)
+    assert t.state().empty.is_open()
+    t.send(.Empty)
+    assert t.state().items.is_empty()
+    assert !t.state().empty.is_open()
+}

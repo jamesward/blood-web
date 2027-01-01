@@ -1,0 +1,69 @@
+/// The keyed list on the Slots page.
+namespace samples.rows
+
+pub struct Task { pub id: u64, pub title: str, pub rev: u64 }
+
+pub enum Msg { Remove(u64) }
+
+// docs:start list
+/// What each row remembers between updates.
+pub struct Row { pub rev: u64, pub click: u32 }
+
+pub struct Table {
+    pub list: web.slots.List<Row>
+    pub row: web.slots.Template
+    pub title: web.slots.TextSlot
+    pub remove: web.slots.ElementSlot
+}
+
+pub fn Table.show(mut t: Table, tasks: [Task], mut arena: web.slots.Arena<Msg>) {
+    let (title, remove) = (t.title, t.remove)
+    t.list.sync_spawn(tasks, t.row, { task => task.id },
+        // A new task: clone the row, fill it in, attach its click.
+        { task, parent, tpl, a =>
+            let click = a.binding(remove, web.EV_CLICK, Msg.Remove(task.id))
+            let row = tpl.spawn(parent, [title], [task.title.clone()], [click], mut a)
+            (row, Row { rev: task.rev, click: click.handler })
+        },
+        // A known task: write only what changed.
+        { task, at, row, a =>
+            if row.rev != task.rev {
+                row.rev = task.rev
+                at.set_text(title, task.title, mut a.ops)
+            }
+        },
+        // A task that is gone: give its click handler back.
+        { move row, a => a.release_slot(row.click) },
+        mut arena,
+    )
+}
+// docs:end list
+
+pub struct Badge { pub seen: u64, pub row: web.slots.Instance, pub count: web.slots.TextSlot }
+
+// docs:start sync
+/// Writes the text only when `unread` differs from the last value, and remembers it.
+pub fn show_unread(mut b: Badge, unread: u64, mut arena: web.slots.Arena<Msg>) {
+    web.slots.sync_text_u64(mut b.seen, unread, b.row, b.count, mut arena.ops)
+}
+// docs:end sync
+
+pub fn Table.new(parent: u32, mut arena: web.slots.Arena<Msg>) -> Table {
+    let b = web.slots.Template.Builder.new(arena.alloc_template_id())
+    b.open("li")
+    let title = b.text_slot()
+    b.open("button")
+    let remove = b.element_slot()
+    b.text("Remove")
+    let row = b.finish()
+    Table { list: web.slots.List.new(parent), row, title, remove }
+}
+
+test "a known row writes one text" {
+    let arena = web.slots.Arena.new<Msg>()
+    let t = Table.new(web.ROOT_ID, mut arena)
+    t.show([Task { id: 1, title: "Milk", rev: 1 }, Task { id: 2, title: "Bread", rev: 1 }], mut arena)
+    arena.begin()
+    t.show([Task { id: 1, title: "Oat milk", rev: 2 }, Task { id: 2, title: "Bread", rev: 1 }], mut arena)
+    assert arena.ops.count == 1
+}

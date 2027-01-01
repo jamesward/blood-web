@@ -1,0 +1,123 @@
+/// The sync page's extras. Its main example is step 6 of the tutorial.
+namespace samples.sync
+
+@derive(Eq, Show, std.Json, web.Wire)
+pub struct Note { pub id: str, pub text: str, pub saved_at: i64 }
+
+// docs:start event
+/// What the browser asks for.
+@derive(std.Json, web.Wire)
+pub enum Change {
+    Add { id: str, text: str }
+    Remove { id: str }
+}
+
+/// What the server decided, with the time on its own clock.
+@derive(std.Json, web.Wire)
+pub enum Event {
+    Added(Note)
+    Removed { id: str }
+}
+// docs:end event
+
+impl sync.Apply<Vec<Note>> for Change {
+    fn apply(change: Self, mut notes: Vec<Note>) {
+        match change {
+            .Add { id, text } => {
+                notes.push(Note { id: id.clone(), text: text.clone(), saved_at: 0 })
+            },
+            .Remove { id } => notes.retain({ n => n.id != id }),
+        }
+    }
+}
+
+impl sync.Apply<Vec<Note>> for Event {
+    fn apply(event: Self, mut notes: Vec<Note>) {
+        match event {
+            .Added(note) => notes.push(note.clone()),
+            .Removed { id } => notes.retain({ n => n.id != id }),
+        }
+    }
+}
+
+// docs:start seeded
+pub struct Props { pub notes: Vec<Note>, pub seq: u64, pub gen: u64 }
+
+pub struct State {
+    pub room: web.sync.Room<Vec<Note>, Change, Event>
+}
+
+pub fn init(move p: Props) -> State {
+    State { room: web.sync.Room.seeded("/sync/notes", move p.notes, p.seq, p.gen) }
+}
+// docs:end seeded
+
+pub enum Msg {
+    Sync(web.sync.Msg)
+    Remove(str)
+    Retry
+    SignIn
+    SignedIn(str)
+}
+
+pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
+    let _ = s.room.mount(env, mut c)
+}
+
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    s.room.listen(mut sub) { move m => .Sync(m) }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Sync(m) => { let _ = s.room.step(move m, mut c) },
+        .Remove(id) => { let _ = s.room.submit(.Remove { id: move id }, mut c) },
+        .Retry => { let _ = s.room.retry_now(mut c) },
+        .SignIn => c.navigate("/sign-in"),
+        // docs:start resume
+        .SignedIn(token) => {
+            s.room.set_headers([("Authorization", "Bearer ${token}")])
+            let _ = s.room.resume(mut c)
+        },
+        // docs:end resume
+    }
+}
+
+// docs:start status
+priv fn draw_status(s: State, mut v: web.View<Msg>) {
+    match s.room.status() {
+        .Idle => v.text("Saved"),
+        .Syncing => v.text("Saving"),
+        .Retrying { .. } => v.text("Offline. Your changes will be sent later."),
+        .Stalled { .. } => v.button("retry", "Try again", .Retry),
+        .AuthPaused { .. } => v.button("sign-in", "Sign in to save", .SignIn),
+        .SchemaMismatch { .. } => v.text("This page is out of date. Reload it."),
+    }
+}
+// docs:end status
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    draw_status(s, mut v)
+    v.ul { v =>
+        v.each(s.room.get()[..], { n => n.id.clone() }) { n, v =>
+            v.li { v => v.text(n.text) }
+        }
+    }
+}
+
+pub fn app() -> web.App<State, Msg, Props> {
+    web.App.from("notes", init, draw, on).on_mount(on_mount).listen(listen)
+}
+
+// docs:start undo
+test "a refused change is undone and later ones stay" {
+    let notes = sync.Overlay.new<Vec<Note>, Change>([])
+    let milk = notes.push(.Add { id: "a", text: "Milk" })
+    let _ = notes.push(.Add { id: "b", text: "Eggs" })
+    assert notes.get().len() == 2
+
+    let _ = notes.reject(milk)
+    assert notes.get().len() == 1
+    assert notes.get()[0].text == "Eggs"
+}
+// docs:end undo

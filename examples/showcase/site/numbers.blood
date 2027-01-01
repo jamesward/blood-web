@@ -1,0 +1,86 @@
+/// The home page's two benchmark sections: speed and size.
+namespace showcase.site
+
+pub fn speed(f: Facts, mut v: web.View<()>) {
+    let m = f.measured
+    v.section(id: "speed", class: "band") { v =>
+        section_head(
+            "Draws pages ${times(m.lead("react", "app", "ssr-1000"))} faster than React.",
+            "And ${times(m.lead("leptos", "app", "ssr-1000"))} faster than Leptos, a Rust framework that also compiles to native code. Every framework turns the same rows into the same HTML.",
+            mut v,
+        )
+        let sizes: [(str, str); 3] = [("ssr-100", "100"), ("ssr-1000", "1,000"), ("ssr-10000", "10,000")]
+        let pages: Vec<Tab> = []
+        for i in 0..3u64 {
+            let about = "Time for a server to turn ${sizes[i].1} orders into HTML. Shorter is better."
+            pages.push(Tab { id: sizes[i].0.clone(), label: "${sizes[i].1} rows", about })
+        }
+        chart(Chart {
+            id: "pages", title: "Drawing a page on the server", choice: "Page size", tabs: move pages, start: 1u64,
+            bars: page_bars(m, ["ssr-100", "ssr-1000", "ssr-10000"]),
+        }, mut v)
+
+        let clicks: [(str, str, str); 5] = [
+            ("mark", "1 row", "change one row of 1,000"), ("update", "100 rows", "change 100 rows of 1,000"),
+            ("swap", "Swap", "swap two rows of 1,000"), ("create", "Add", "add 1,000 rows"), ("clear", "Clear", "remove 1,000 rows"),
+        ]
+        let changes: Vec<Tab> = []
+        for i in 0..5u64 {
+            changes.push(Tab { id: clicks[i].0.clone(), label: clicks[i].1.clone(), about: "Time to ${clicks[i].2}. Shorter is better." })
+        }
+        chart(Chart {
+            id: "clicks", title: "Handling a click in the browser", choice: "Change", tabs: move changes, start: 0u64,
+            bars: click_bars(m, ["mark", "update", "swap", "create", "clear"]),
+        }, mut v)
+        v.cls("p", "note") { v =>
+            v.text("Medians of many runs, taken in turns on an ${m.cpu}. Ours used Blood ${m.speeds.blood}, JavaScript ran on Node ${m.node}, and clicks in ${m.browser.replace(" ", "\u{a0}")}. ")
+            v.link("/method/") { v => v.text("Versions, commands, and every number") }
+        }
+    }
+}
+
+/// The four things a page can be, drawn to scale.
+priv fn levels(f: Facts, mut v: web.View<()>) {
+    let app = f.size_of("app", .Counter).br
+    let rows: [(str, str, str, u64); 4] = [
+        ("Plain pages", "HTML and CSS, with no script tag.", "", 0u64),
+        ("Simple interactions", "Tabs, copy buttons, toggles, and themes. No WebAssembly.", "", f.tap.br),
+        ("Live widgets", "A fixed shape with values that change, like a counter or a live list.", "blood-web · direct", f.size_of("slots", .Counter).br),
+        ("Full apps", "State, forms, and lists, like a React component. Requests, timers, links, and motion bring it to ${kb(f.measured.everything.br)}.", "blood-web · full app", app),
+    ]
+    v.cls("ol", "levels") { v =>
+        for i in 0..4u64 {
+            v.cls("li", "level") { v =>
+                v.attr("style", "--n:${tenths(rows[i].3.to_f64() / app.to_f64() * 100.0)}%")
+                v.cls("span", "level__bar") { v => v.cls("span", "level__fill") { _v => } }
+                v.cls_text("p", "level__n", kb(rows[i].3))
+                v.tag("h3") { v => v.text(rows[i].0) }
+                v.tag("p") { v => v.text(rows[i].1) }
+                if !rows[i].2.is_empty() { v.cls_text("p", if i == 3u64 { "level__mode mode" } else { "level__mode mode is-direct" }, rows[i].2) }
+            }
+        }
+    }
+}
+
+pub fn size(f: Facts, mut v: web.View<()>) {
+    v.section(id: "size", class: "band") { v =>
+        section_head(
+            "Small pages stay small.",
+            "The builder gives each page only the scripts it needs. These are complete downloads after compression, with the runtime and a working counter included.",
+            mut v,
+        )
+        levels(f, mut v)
+        let apps: [(str, str, str); 3] = [
+            ("counter", "Counter", "counter"), ("todo", "To-do list", "to-do list"), ("table", "Data table", "table of 1,000 rows"),
+        ]
+        let tabs: Vec<Tab> = []
+        for i in 0..3u64 {
+            let about = "External JavaScript and WebAssembly bundles for a ${apps[i].2}, compressed. Shorter is better."
+            tabs.push(Tab { id: apps[i].0.clone(), label: apps[i].1.clone(), about })
+        }
+        chart(Chart {
+            id: "app", title: "Downloading the same app", choice: "App", tabs: move tabs, start: 0u64,
+            bars: size_bars(f.measured, [.Counter, .Todo, .Table]),
+        }, mut v)
+    }
+}

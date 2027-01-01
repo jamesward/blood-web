@@ -1,0 +1,451 @@
+/// Regression tests for `crdt` codec validation, rollback, bounds, and `fork()`.
+namespace crdt
+
+priv fn push_varint_u64(mut out: Vec<u8>, v: u64) {
+    let x: u64 = v
+    while x >= 0x80 {
+        out.push(((x & 0x7f) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+priv fn bcrd_begin() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(0x42); out.push(0x43); out.push(0x52); out.push(0x44); out.push(1); out.push(0)
+    out
+}
+
+priv fn bcrd_finish(mut out: Vec<u8>) {
+    out.push(0); out.push(0); out.push(0); out.push(0)
+    fix_crc(mut out)
+}
+
+test "p1_1_codec_rejects_conflicting_overlap_and_preserves_doc" {
+    let a: Doc = Doc.new()
+    let aa: u32 = a.get_or_create_agent("alice")
+    assert(a.insert(aa, 0, "hello") is .Ok(()))
+    let f_before: Vec<u32> = a.frontier()
+
+    // Full overlap with different text ("hxllo").
+    let bad_txt: Doc = Doc.new()
+    let ba: u32 = bad_txt.get_or_create_agent("alice")
+    assert(bad_txt.insert(ba, 0, "hxllo") is .Ok(()))
+    let _: u32 = bad_txt.get_or_create_agent("intruder")
+    assert(a.merge_bytes(bad_txt.encode().view_of()) is .Err(.ConflictingOp))
+    assert(a.to_string() == "hello")
+    assert(a.oplog_len() == 5)
+    assert(a.agent_count() == 1)
+    assert(frontier_eq(a.frontier_view(), f_before.view_of()))
+
+    // Partial overlap where prefix matches ("he") and later conflicts ("Z"), plus extra suffix ("!").
+    let bad_part: Doc = Doc.new()
+    let pa: u32 = bad_part.get_or_create_agent("alice")
+    assert(bad_part.insert(pa, 0, "heZlo!") is .Ok(()))
+    assert(a.merge_bytes(bad_part.encode().view_of()) is .Err(.ConflictingOp))
+    assert(a.to_string() == "hello" && a.oplog_len() == 5)
+
+    // Matching partial overlap extending with new suffix succeeds.
+    let good_ext: Doc = Doc.new()
+    let ga: u32 = good_ext.get_or_create_agent("alice")
+    assert(good_ext.insert(ga, 0, "hello!") is .Ok(()))
+    assert(a.merge_bytes(good_ext.encode().view_of()) is .Ok(()))
+    assert(a.to_string() == "hello!" && a.oplog_len() == 6)
+
+    // Overlap with different kind (insert vs delete at seq 5).
+    let d_base: Doc = Doc.new()
+    let dba: u32 = d_base.get_or_create_agent("alice")
+    assert(d_base.insert(dba, 0, "hello") is .Ok(()))
+    assert(d_base.delete(dba, 0, 1) is .Ok(()))
+    assert(a.merge_bytes(d_base.encode().view_of()) is .Err(.ConflictingOp))
+    assert(a.to_string() == "hello!" && a.oplog_len() == 6)
+
+    // Overlap with different pos (seq 6: insert "y" at pos 0 vs pos 6).
+    let p_doc1: Doc = a.fork()
+    assert(p_doc1.insert(aa, 0, "y") is .Ok(()))
+    let p_doc2: Doc = a.fork()
+    assert(p_doc2.insert(aa, 6, "y") is .Ok(()))
+    assert(p_doc1.merge_bytes(p_doc2.encode().view_of()) is .Err(.ConflictingOp))
+    assert(p_doc1.to_string() == "yhello!" && p_doc1.oplog_len() == 7)
+
+    // Overlap with conflicting parents (seq 1: parent [0] vs parent []).
+    let c1: Doc = Doc.new()
+    let c1a: u32 = c1.get_or_create_agent("alice")
+    let _: u32 = match c1.add_insert_at(c1a, [], 0, "a", 0, 1, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    let _: u32 = match c1.add_insert_at(c1a, [0], 1, "b", 0, 1, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    let c2: Doc = Doc.new()
+    let c2a: u32 = c2.get_or_create_agent("alice")
+    let _: u32 = match c2.add_insert_at(c2a, [], 0, "a", 0, 1, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    let _: u32 = match c2.add_insert_at(c2a, [], 0, "b", 0, 1, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    assert(c1.merge_bytes(c2.encode().view_of()) is .Err(.ConflictingOp))
+    assert(c2.merge_bytes(c1.encode().view_of()) is .Err(.ConflictingOp))
+
+    // Interior parent conflict: existing has two root CgEntries coalesced into one AgentSpan [0..2),
+    // incoming claims a single sequential CgEntry [0..2) with implicit parent [0] for seq 1.
+    let c_root: Doc = Doc.new()
+    let cra: u32 = c_root.get_or_create_agent("alice")
+    let _: u32 = match c_root.add_insert_at(cra, [], 0, "a", 0, 1, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    let _: u32 = match c_root.add_insert_at(cra, [], 0, "b", 0, 1, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    let c_seq: Vec<u8> = bcrd_begin()
+    push_varint_u32(mut c_seq, 1); push_varint_u32(mut c_seq, 5); c_seq.push_bytes("alice")
+    push_varint_u32(mut c_seq, 0)
+    push_varint_u32(mut c_seq, 1)
+    push_varint_u32(mut c_seq, 0); push_varint_u32(mut c_seq, 0); push_varint_u32(mut c_seq, 2); push_varint_u32(mut c_seq, 0)
+    push_varint_u32(mut c_seq, 2)
+    push_varint_u32(mut c_seq, 4); push_varint_u32(mut c_seq, 0) // ins 1 @ 0
+    push_varint_u32(mut c_seq, 4); push_varint_u32(mut c_seq, 1) // ins 1 @ 0 (delta -1 -> zigzag 1)
+    push_varint_u32(mut c_seq, 2); c_seq.push_bytes("ab")
+    bcrd_finish(mut c_seq)
+    assert(c_root.merge_bytes(c_seq.view_of()) is .Err(.ConflictingOp))
+
+    // Valid coalesced backspace overlap: peer has 1-char OP_DEL_FWD at pos 2, sender coalesced into OP_DEL_BACK [1..3).
+    let bs_a: Doc = Doc.new()
+    let bs_aa: u32 = bs_a.get_or_create_agent("alice")
+    assert(bs_a.insert(bs_aa, 0, "abc") is .Ok(()))
+    assert(bs_a.delete(bs_aa, 2, 1) is .Ok(()))
+    let bs_b: Doc = Doc.new()
+    assert(bs_b.merge_bytes(bs_a.encode().view_of()) is .Ok(()))
+    assert(bs_a.delete(bs_aa, 1, 1) is .Ok(()))
+    assert(bs_b.merge_bytes(bs_a.encode().view_of()) is .Ok(()))
+    assert(bs_b.to_string() == "a")
+
+    // Multi-char OP_DEL_FWD vs OP_DEL_BACK over same 2 seqs must be rejected as ConflictingOp.
+    let df: Doc = Doc.new()
+    let dfa: u32 = df.get_or_create_agent("alice")
+    assert(df.insert(dfa, 0, "abcd") is .Ok(()))
+    assert(df.delete(dfa, 1, 1) is .Ok(()))
+    assert(df.delete(dfa, 1, 1) is .Ok(())) // OP_DEL_FWD pos=1 len=2
+    let db: Doc = Doc.new()
+    let dba2: u32 = db.get_or_create_agent("alice")
+    assert(db.insert(dba2, 0, "abcd") is .Ok(()))
+    assert(db.delete(dba2, 2, 1) is .Ok(()))
+    assert(db.delete(dba2, 1, 1) is .Ok(())) // OP_DEL_BACK pos=1 len=2
+    assert(df.merge_bytes(db.encode().view_of()) is .Err(.ConflictingOp))
+    assert(db.merge_bytes(df.encode().view_of()) is .Err(.ConflictingOp))
+}
+
+test "p1_2_codec_fresh_decode_splits_cross_entry_oprun" {
+    // 2 independent root CgEntries (alice [0..1), bob [1..2)) with 1 cross-entry OpRun: ins len=2 pos=0 "ab".
+    // Bob's LV 1 has pos=1 on empty root [], so both fresh and non-empty decode must reject it.
+    let bad: Vec<u8> = bcrd_begin()
+    push_varint_u32(mut bad, 2)
+    push_varint_u32(mut bad, 1); bad.push(0x61) // "a"
+    push_varint_u32(mut bad, 1); bad.push(0x62) // "b"
+    push_varint_u32(mut bad, 0) // 0 ext
+    push_varint_u32(mut bad, 2) // 2 cg
+    push_varint_u32(mut bad, 0); push_varint_u32(mut bad, 0); push_varint_u32(mut bad, 1); push_varint_u32(mut bad, 1) // a, root
+    push_varint_u32(mut bad, 1); push_varint_u32(mut bad, 0); push_varint_u32(mut bad, 1); push_varint_u32(mut bad, 1) // b, root
+    push_varint_u32(mut bad, 1) // 1 op spanning both CgEntries
+    push_varint_u32(mut bad, 8); push_varint_u32(mut bad, 0) // ins len=2 pos=0
+    push_varint_u32(mut bad, 2); bad.push_bytes("ab")
+    bcrd_finish(mut bad)
+
+    let fresh: Doc = Doc.new()
+    assert(fresh.merge_bytes(bad.view_of()) is .Err(.InvalidPosition))
+    assert(fresh.oplog_len() == 0 && fresh.to_string() == "")
+
+    let nonempty: Doc = Doc.new()
+    let na: u32 = nonempty.get_or_create_agent("z")
+    assert(nonempty.insert(na, 0, "Z") is .Ok(()))
+    assert(nonempty.merge_bytes(bad.view_of()) is .Err(.InvalidPosition))
+    assert(nonempty.to_string() == "Z" && nonempty.oplog_len() == 1)
+
+    // Same 2 CgEntries, but bob depends on alice (tag=0): valid when split at CgEntry boundary.
+    let ok_buf: Vec<u8> = bcrd_begin()
+    push_varint_u32(mut ok_buf, 2)
+    push_varint_u32(mut ok_buf, 1); ok_buf.push(0x61)
+    push_varint_u32(mut ok_buf, 1); ok_buf.push(0x62)
+    push_varint_u32(mut ok_buf, 0)
+    push_varint_u32(mut ok_buf, 2)
+    push_varint_u32(mut ok_buf, 0); push_varint_u32(mut ok_buf, 0); push_varint_u32(mut ok_buf, 1); push_varint_u32(mut ok_buf, 0)
+    push_varint_u32(mut ok_buf, 1); push_varint_u32(mut ok_buf, 0); push_varint_u32(mut ok_buf, 1); push_varint_u32(mut ok_buf, 0)
+    push_varint_u32(mut ok_buf, 1)
+    push_varint_u32(mut ok_buf, 8); push_varint_u32(mut ok_buf, 0) // ins len=2 pos=0
+    push_varint_u32(mut ok_buf, 2); ok_buf.push_bytes("ab")
+    bcrd_finish(mut ok_buf)
+
+    let fresh_ok: Doc = Doc.new()
+    assert(fresh_ok.merge_bytes(ok_buf.view_of()) is .Ok(()))
+    assert(fresh_ok.to_string() == "ab")
+    assert(fresh_ok.cg_entry_count() == 2)
+    assert(fresh_ok.op_run_count() == 2)
+
+    let ne_ok: Doc = Doc.new()
+    let nea: u32 = ne_ok.get_or_create_agent("z")
+    assert(ne_ok.insert(nea, 0, "Z") is .Ok(()))
+    assert(ne_ok.merge_bytes(ok_buf.view_of()) is .Ok(()))
+    assert(ne_ok.to_string() == "abZ")
+    assert(ne_ok.op_run_count() == 3)
+}
+
+test "p1_3_codec_zigzag_and_delta_overflow_no_trap" {
+    assert(zigzag_dec(0) == 0)
+    assert(zigzag_dec(1) == -1)
+    assert(zigzag_dec(2) == 1)
+    assert(zigzag_dec(0xffff_ffff_ffff_fffe) == 0x7fff_ffff_ffff_ffffi64)
+    assert(zigzag_dec(0xffff_ffff_ffff_ffff) == -0x7fff_ffff_ffff_ffffi64 - 1)
+
+    let t: Doc = Doc.new()
+    let seq_vals: [u64; 2] = [0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_fffe]
+    for i: u64 in 0..2 {
+        let buf: Vec<u8> = bcrd_begin()
+        push_varint_u32(mut buf, 1); push_varint_u32(mut buf, 1); buf.push(0x61)
+        push_varint_u32(mut buf, 0)
+        push_varint_u32(mut buf, 1)
+        push_varint_u32(mut buf, 0)
+        push_varint_u64(mut buf, seq_vals[i]) // i64::MIN or i64::MAX
+        push_varint_u32(mut buf, 1); push_varint_u32(mut buf, 0)
+        bcrd_finish(mut buf)
+        assert(t.merge_bytes(buf.view_of()) is .Err(.Overflow))
+    }
+
+    for i: u64 in 0..2 {
+        let buf: Vec<u8> = bcrd_begin()
+        push_varint_u32(mut buf, 1); push_varint_u32(mut buf, 1); buf.push(0x61)
+        push_varint_u32(mut buf, 0)
+        push_varint_u32(mut buf, 1)
+        push_varint_u32(mut buf, 0); push_varint_u32(mut buf, 0); push_varint_u32(mut buf, 1); push_varint_u32(mut buf, 0)
+        push_varint_u32(mut buf, 1)
+        push_varint_u32(mut buf, 4) // ins len=1
+        push_varint_u64(mut buf, seq_vals[i]) // pos delta i64::MIN or i64::MAX
+        push_varint_u32(mut buf, 1); buf.push(0x78)
+        bcrd_finish(mut buf)
+        assert(t.merge_bytes(buf.view_of()) is .Err(.InvalidPosition))
+    }
+
+    // Two ops where first op pushes `prev_pos` above `MAX_LV` (`MAX_LV + 1`), then second op adds `i64::MAX`.
+    let buf2: Vec<u8> = bcrd_begin()
+    push_varint_u32(mut buf2, 1); push_varint_u32(mut buf2, 1); buf2.push(0x61)
+    push_varint_u32(mut buf2, 0)
+    push_varint_u32(mut buf2, 1)
+    push_varint_u32(mut buf2, 0); push_varint_u32(mut buf2, 0); push_varint_u32(mut buf2, 2); push_varint_u32(mut buf2, 0)
+    push_varint_u32(mut buf2, 2)
+    push_varint_u32(mut buf2, 4); push_varint_u64(mut buf2, MAX_LV.to_u64() << 1) // ins 1 @ MAX_LV -> prev_pos = MAX_LV + 1
+    push_varint_u32(mut buf2, 4); push_varint_u64(mut buf2, 0xffff_ffff_ffff_fffe) // delta = i64::MAX
+    push_varint_u32(mut buf2, 2); buf2.push_bytes("ab")
+    bcrd_finish(mut buf2)
+    assert(t.merge_bytes(buf2.view_of()) is .Err(.InvalidPosition))
+}
+
+test "p1_4_add_insert_delete_at_rollback_on_error" {
+    let d: Doc = Doc.new()
+    let a: u32 = d.get_or_create_agent("alice")
+    let b: u32 = d.get_or_create_agent("bob")
+    let lv0: u32 = match d.add_insert_at(a, [], 0, "abc", 0, 3, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    // Delete "bc" -> doc is "a" at LV 4.
+    let lv_del: u32 = match d.add_delete_at(a, [lv0], 1, 2, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    assert(d.to_string() == "a")
+    // Fork so `prep_active` becomes true and `base` is `Some(lv_del)` (`base_len = 1`).
+    let lva: u32 = match d.add_insert_at(a, [lv_del], 1, "A", 0, 1, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    let lvb: u32 = match d.add_insert_at(b, [lv_del], 1, "B", 0, 1, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    assert(d.to_string() == "aAB")
+    assert(d.oplog_len() == 7)
+    let f_snap: Vec<u32> = d.frontier()
+
+    // Invalid insert on forked parent [lvb] (doc length at [lvb] is 2, pos 3 is <= max_parent+1 so hits prep_try_inc_insert!).
+    assert(d.add_insert_at(b, [lvb], 3, "X", 0, 1, true) is .Err(.InvalidPosition))
+    assert(d.to_string() == "aAB")
+    assert(d.oplog_len() == 7)
+    assert(frontier_eq(d.frontier_view(), f_snap.view_of()))
+
+    // Invalid delete spanning past end of [lvb] (pos 1, len 2 on len-2 "aB") — must NOT partially delete "B"!
+    assert(d.add_delete_at(b, [lvb], 1, 2, true) is .Err(.InvalidPosition))
+    assert(d.to_string() == "aAB")
+    assert(d.oplog_len() == 7)
+    assert(frontier_eq(d.frontier_view(), f_snap.view_of()))
+
+    // Overflowing pos + del_len must not trap or mutate.
+    assert(d.add_delete_at(a, [lva], 0xffff_ffff, 5, true) is .Err(.InvalidPosition))
+    assert(d.to_string() == "aAB" && d.oplog_len() == 7)
+
+    // Invalid `add_insert_at` with `merge_now = false` (bad agent / bad parent / bad pos) leaves doc unchanged.
+    assert(d.add_insert_at(99, [lva], 0, "x", 0, 1, false) is .Err(.InvalidAgent))
+    assert(d.add_insert_at(a, [99], 0, "x", 0, 1, false) is .Err(.InvalidParent))
+    assert(d.add_insert_at(a, [], 1, "x", 0, 1, false) is .Err(.InvalidPosition))
+    assert(d.add_delete_at(a, [], 0, 1, false) is .Err(.InvalidPosition))
+    assert(d.oplog_len() == 7 && d.to_string() == "aAB")
+
+    // Base-anchored fork (`base = Some`) hitting `prep_try_inc_delete` directly while `prep_active == true`.
+    let db2: Doc = d.fork()
+    assert(db2.temp_crdt_nodes() == 0)
+    let _: u32 = match db2.add_insert_at(a, [lva], 2, "!", 0, 1, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    let db2_before: str = db2.to_string()
+    let db2_lvs: u32 = db2.oplog_len()
+    assert(db2.add_delete_at(b, [lvb], 1, 2, true) is .Err(.InvalidPosition))
+    assert(db2.to_string() == db2_before && db2.oplog_len() == db2_lvs)
+
+    // Root-based fork (`base = None`) partial-delete rollback via `prep_try_inc_delete`.
+    let r: Doc = Doc.new()
+    let ra: u32 = r.get_or_create_agent("alice")
+    let rb: u32 = r.get_or_create_agent("bob")
+    let r0: u32 = match r.add_insert_at(ra, [], 0, "xy", 0, 2, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    let r1: u32 = match r.add_insert_at(rb, [], 0, "z", 0, 1, true) { .Ok(v) => v, .Err(_) => { assert(false); 0 } }
+    let rf: Vec<u32> = r.frontier()
+    assert(r.add_delete_at(ra, [r0], 1, 2, true) is .Err(.InvalidPosition))
+    assert(r.to_string() == "xyz" && r.oplog_len() == 3)
+    assert(frontier_eq(r.frontier_view(), rf.view_of()))
+    let _ = r1
+}
+
+test "p1_5_insert_at_max_lv_past_base_sentinel_rejected" {
+    let d: Doc = Doc.new()
+    let a: u32 = d.get_or_create_agent("alice")
+    assert(d.insert(a, 0, "ab") is .Ok(())) // LV 0 = 'a', LV 1 = 'b'
+
+    // Craft delta: bob inserts 'X' at pos = MAX_LV with external parent alice:0 (base = Some(0), base_len = 1).
+    let delta: Vec<u8> = bcrd_begin()
+    push_varint_u32(mut delta, 2)
+    push_varint_u32(mut delta, 5); delta.push_bytes("alice")
+    push_varint_u32(mut delta, 3); delta.push_bytes("bob")
+    push_varint_u32(mut delta, 1) // 1 ext parent
+    push_varint_u32(mut delta, 0); push_varint_u32(mut delta, 0) // alice:0
+    push_varint_u32(mut delta, 1) // 1 cg
+    push_varint_u32(mut delta, 1); push_varint_u32(mut delta, 0); push_varint_u32(mut delta, 1) // bob seq=0 len=1
+    push_varint_u32(mut delta, 2); push_varint_u32(mut delta, 0) // 1 explicit ext parent idx=0
+    push_varint_u32(mut delta, 1) // 1 op
+    push_varint_u32(mut delta, 4); push_varint_u64(mut delta, MAX_LV.to_u64() << 1) // ins len=1 pos=MAX_LV
+    push_varint_u32(mut delta, 1); delta.push(0x58) // "X"
+    bcrd_finish(mut delta)
+
+    assert(d.merge_bytes(delta.view_of()) is .Err(.InvalidPosition))
+    assert(d.to_string() == "ab" && d.oplog_len() == 2 && d.agent_count() == 1)
+    assert(d.frontier_view().len() == 1 && d.frontier_view()[0] == 1)
+
+    // Same attack via delete at MAX_LV - 1 on base alice:0.
+    let del_delta: Vec<u8> = bcrd_begin()
+    push_varint_u32(mut del_delta, 2)
+    push_varint_u32(mut del_delta, 5); del_delta.push_bytes("alice")
+    push_varint_u32(mut del_delta, 3); del_delta.push_bytes("bob")
+    push_varint_u32(mut del_delta, 1)
+    push_varint_u32(mut del_delta, 0); push_varint_u32(mut del_delta, 0)
+    push_varint_u32(mut del_delta, 1)
+    push_varint_u32(mut del_delta, 1); push_varint_u32(mut del_delta, 0); push_varint_u32(mut del_delta, 1)
+    push_varint_u32(mut del_delta, 2); push_varint_u32(mut del_delta, 0)
+    push_varint_u32(mut del_delta, 1)
+    push_varint_u32(mut del_delta, 5); push_varint_u64(mut del_delta, (MAX_LV - 1).to_u64() << 1) // del_fwd len=1 pos=MAX_LV-1
+    push_varint_u32(mut del_delta, 0)
+    bcrd_finish(mut del_delta)
+    assert(d.merge_bytes(del_delta.view_of()) is .Err(.InvalidPosition))
+    assert(d.to_string() == "ab" && d.oplog_len() == 2)
+
+    // Direct `add_insert_at` with pos = MAX_LV.
+    assert(d.add_insert_at(a, [0], MAX_LV, "X", 0, 1, true) is .Err(.InvalidPosition))
+    assert(d.to_string() == "ab" && d.oplog_len() == 2)
+}
+
+test "p1_6_causal_graph_add_span_validation" {
+    let cg: CausalGraph = CausalGraph.new()
+    let a: u32 = cg.get_or_create_agent("a")
+    assert(cg.add_span(99, 0, 1, []) is .Err(.InvalidAgent))
+    assert(cg.add_span(a, 0, 0, []) is .Err(.InvalidOp))
+    assert(cg.add_span(a, 0xffff_ffff, 1, []) is .Err(.Overflow))
+    assert(cg.add_span(a, MAX_LV, 1, []) is .Err(.Overflow))
+    assert(cg.add_span(a, 0, 1, [0]) is .Err(.InvalidParent))
+    assert(cg.add_span(a, 0, 1, [0xffff_ffff]) is .Err(.InvalidParent))
+    assert(cg.len() == 0)
+
+    assert(cg.add_span(a, 5, 3, []) is .Ok(0)) // seq [5..8) -> lv [0..3)
+    assert(cg.add_span(a, 0, 2, [3]) is .Err(.InvalidParent)) // forward parent == next_lv
+    assert(cg.add_span(a, 0, 2, [99]) is .Err(.InvalidParent))
+    // Overlapping ranges (exact, left, right, interior).
+    assert(cg.add_span(a, 5, 3, []) is .Err(.ConflictingOp))
+    assert(cg.add_span(a, 4, 2, []) is .Err(.ConflictingOp))
+    assert(cg.add_span(a, 7, 2, []) is .Err(.ConflictingOp))
+    assert(cg.add_span(a, 6, 1, []) is .Err(.ConflictingOp))
+    assert(cg.len() == 3)
+    // Non-overlapping out-of-order fill succeeds.
+    assert(cg.add_span(a, 0, 3, []) is .Ok(3))
+    assert(cg.add_span(a, 3, 2, []) is .Ok(6))
+    assert(cg.add_span(a, 8, 2, []) is .Ok(8))
+    assert(cg.len() == 10)
+}
+
+test "p1_7_doc_unchecked_src_ranges" {
+    let d: Doc = Doc.new()
+    let a: u32 = d.get_or_create_agent("a")
+    let src: [u8; 3] = [0x61, 0x62, 0x63]
+    assert(d.insert_bytes(a, 0, src, 4, 0) is .Err(.InvalidPosition))
+    assert(d.insert_bytes(a, 0, src, 0, 4) is .Err(.InvalidPosition))
+    assert(d.insert_bytes(a, 0, src, 2, 2) is .Err(.InvalidPosition))
+    assert(d.insert_bytes(a, 0, src, 1, 0xffff_ffff_ffff_ffff) is .Err(.InvalidPosition))
+    assert(d.insert_bytes(a, 0, src, 0xffff_ffff_ffff_ffff, 1) is .Err(.InvalidPosition))
+    assert(d.add_insert_at(a, [], 0, src, 4, 0, true) is .Err(.InvalidPosition))
+    assert(d.add_insert_at(a, [], 0, src, 2, 2, true) is .Err(.InvalidPosition))
+    assert(d.add_insert_at(a, [], 0, src, 1, 0xffff_ffff_ffff_ffff, false) is .Err(.InvalidPosition))
+    assert(d.insert_bytes(a, 0, src, 3, 0) is .Ok(()))
+    assert(d.add_insert_at(a, [], 0, src, 3, 0, true) is .Ok(NONE_U32))
+    assert(d.oplog_len() == 0 && d.to_string() == "")
+
+    let ol: OpLog = OpLog.new()
+    let oa: u32 = ol.cg.get_or_create_agent("a")
+    assert(ol.push_insert(oa, 0, [], 0, src, 2, 2, 1) is .Err(.InvalidPosition))
+}
+
+test "p1_8_byte_total_overflow_guard" {
+    assert(fits_max_bytes(0, MAX_BYTES))
+    assert(!fits_max_bytes(1, MAX_BYTES))
+    assert(!fits_max_bytes(MAX_BYTES, 1))
+    assert(!fits_max_bytes(MAX_BYTES + 1, 0))
+    assert(fits_max_bytes(MAX_BYTES - 4, 4))
+    assert(!fits_max_bytes(MAX_BYTES - 3, 4))
+
+    // Verify `pend_rem_cap` decrements by UTF-8 byte count (4 for "🚀"), not char count (1).
+    let d: Doc = Doc.new()
+    let a: u32 = d.get_or_create_agent("a")
+    assert(d.insert(a, 0, "a") is .Ok(()))
+    let cap0: u32 = d.pend_rem_cap
+    assert(d.insert(a, 1, "🚀") is .Ok(()))
+    assert(d.pend_rem_cap == cap0 - 4)
+    d.flush()
+    assert(d.pend_rem_cap == MAX_LV - 2)
+    assert(d.to_string() == "a🚀")
+}
+
+test "p2_fork_preserves_empty_doc_agents_and_unflushed_tail" {
+    let empty: Doc = Doc.new()
+    let a: u32 = empty.get_or_create_agent("alice")
+    let b: u32 = empty.get_or_create_agent("bob")
+    assert(a == 0 && b == 1)
+
+    let forked: Doc = empty.fork()
+    assert(forked.agent_count() == 2)
+    assert(forked.find_agent("alice") is .Some(0))
+    assert(forked.find_agent("bob") is .Some(1))
+    assert(forked.insert(0, 0, "hi") is .Ok(()))
+    assert(empty.to_string() == "" && forked.to_string() == "hi")
+
+    // Snapshot round-trip of empty doc also preserves agent table.
+    let decoded: Doc = Doc.new()
+    assert(decoded.merge_bytes(empty.encode().view_of()) is .Ok(()))
+    assert(decoded.agent_count() == 2)
+    assert(decoded.find_agent("alice") is .Some(0))
+    assert(decoded.find_agent("bob") is .Some(1))
+
+    // Unflushed pending tail is visible via `oplog()`, `frontier()`, `frontier_view()`, and `fork()`.
+    let live: Doc = Doc.new()
+    let la: u32 = live.get_or_create_agent("alice")
+    assert(live.insert(la, 0, "a") is .Ok(()))
+    assert(live.insert(la, 1, "b") is .Ok(()))
+    let f_live: Doc = live.fork()
+    assert(f_live.to_string() == "ab" && f_live.oplog_len() == 2)
+    let br: Branch = match Branch.checkout_at(live.oplog(), live.frontier_view()) {
+        .Ok(v) => move v
+        .Err(_) => { assert(false); Branch.new() }
+    }
+    assert(br.to_string() == "ab")
+
+    // Unmerged ops (`merge_now = false`) stay unmerged across `fork()`.
+    let staged: Doc = Doc.new()
+    let sa: u32 = staged.get_or_create_agent("alice")
+    assert(staged.add_insert_at(sa, [], 0, "unmerged", 0, 8, false) is .Ok(7))
+    let sf: Doc = staged.fork()
+    assert(sf.to_string() == "" && sf.oplog_len() == 8 && sf.frontier_view().len() == 0)
+    assert(sf.merge_frontier([7]) is .Ok(()))
+    assert(sf.to_string() == "unmerged" && staged.to_string() == "")
+
+    // Mutating fork's rope and agent table must not affect the original doc.
+    assert(f_live.insert(la, 2, "cd") is .Ok(()))
+    let _: u32 = f_live.get_or_create_agent("carol")
+    assert(live.to_string() == "ab" && live.agent_count() == 1)
+    assert(f_live.to_string() == "abcd" && f_live.agent_count() == 2)
+}

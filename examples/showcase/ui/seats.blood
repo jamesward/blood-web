@@ -1,0 +1,65 @@
+/// Seat booking: the shared state two people edit in the sync demo. A booking is easy to predict in
+/// the browser and easy for the server to refuse.
+namespace showcase.ui
+
+pub const SEAT_COUNT: u64 = 6u64
+
+pub const FREE: u8 = 0u8
+pub const ANA: u8 = 1u8
+pub const BEN: u8 = 2u8
+
+pub fn person(who: u8) -> str {
+    match who { 1u8 => "Ana", 2u8 => "Ben", _ => "Nobody" }
+}
+
+@derive(Eq, Show)
+pub struct Board {
+    /// Who holds each seat: `FREE`, `ANA`, or `BEN`.
+    pub seats: Vec<u8>
+}
+
+pub fn Board.empty() -> Board { Board { seats: Vec.filled<u8>(SEAT_COUNT, FREE) } }
+
+pub fn Board.holder(b: Board, seat: u8) -> u8 {
+    if seat.to_u64() < b.seats.len() { b.seats[seat.to_u64()] } else { FREE }
+}
+
+pub fn Board.give(mut b: Board, seat: u8, to: u8) {
+    if seat.to_u64() < b.seats.len() { b.seats[seat.to_u64()] = to }
+}
+
+/// Passes a seat on. A booking takes it from `FREE`, and giving it back goes the other way.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SeatOp { pub seat: u8, pub from: u8, pub to: u8 }
+
+/// Who is doing it.
+pub fn SeatOp.by(op: SeatOp) -> u8 { if op.to == FREE { op.from } else { op.to } }
+
+// The browser runs this rule at once, even offline…
+pub fn check(b: Board, op: SeatOp) -> Result<(), str> {
+    let holder = b.holder(op.seat)
+    if holder == op.from { return .Ok(()) }
+    .Err("${person(holder)} already has seat ${op.seat + 1}")
+}
+
+impl sync.Apply<Board> for SeatOp {
+    fn apply(op: Self, mut b: Board) {
+        if check(b, op) is .Ok(_) { b.give(op.seat, op.to) }
+    }
+}
+// end
+
+@derive(Copy, Eq, Show)
+pub struct SeatPolicy {}
+
+impl sync.ServerPolicy<Board, SeatOp, SeatOp> for SeatPolicy {
+    fn execute(_p: Self, user: sync.UserId, b: Board, op: SeatOp, _seq: u64) -> Result<Vec<SeatOp>, str> {
+        if op.seat.to_u64() >= b.seats.len() { return .Err("There is no such seat") }
+        let own = op.by().to_u64() == user.raw && (op.from == FREE || op.to == FREE)
+        if !own { return .Err("People act in their own name") }
+        if check(b, op) is .Err(why) { return .Err(why.clone()) }
+        .Ok([op])
+    }
+    fn visible(_p: Self, _user: sync.UserId, _ev: SeatOp) -> bool { true }
+    fn project(_p: Self, _user: sync.UserId, b: Board) -> Board { b.clone() }
+}

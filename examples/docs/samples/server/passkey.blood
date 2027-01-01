@@ -1,0 +1,180 @@
+/// Passkeys, the server half. The browser asks for a challenge and brings it back signed.
+/// The browser half is `samples/ui/sign_in.blood`.
+namespace samples.server.passkey
+
+// docs:start site
+priv fn site() -> web.auth.RelyingParty {
+    web.auth.RelyingParty {
+        id: "app.example",
+        name: "Notes",
+        origins: ["https://app.example"],
+    }
+}
+// docs:end site
+
+// docs:start sign-in
+/// POST /passkey/ask
+priv fn ask() -> http.Response
+    needs { web.auth.PasskeyStore, std.sys.Clock, std.sys.Random }
+    fails { web.auth.Error }
+{
+    let (seed, now) = (samples.server.auth.random(32)?, samples.server.auth.now_ms())
+    try {
+        let (options, challenge) = web.auth.begin_authentication(site(), seed, now)?
+        web.auth.PasskeyStore.put_challenge(challenge.to_stored())?
+        http.Response.json(200, options)
+    } catch { e => refuse(e) }
+}
+
+/// POST /passkey/sign-in
+priv fn sign_in(req: http.Request) -> http.Response
+    needs {
+        web.auth.Store, web.auth.PasskeyStore,
+        crypto.Crypto, std.sys.Clock, std.sys.Random,
+    }
+    fails { web.auth.Error }
+{
+    let got = web.http.decode_json_req<web.auth.AuthenticationResponse>(req)
+    let answer = match move got {
+        .Ok(answer) => answer,
+        .Err(refused) => return refused,
+    }
+    let now = samples.server.auth.now_ms()
+    let who = web.auth.finish_authentication(site(), answer, now) catch {
+        e => return refuse(e),
+    }
+    samples.server.auth.start_session(who.user_id)?
+}
+
+priv fn refuse(e: web.auth.WebAuthnError) -> http.Response {
+    http.Response.text(e.http_status(), e.code())
+}
+// docs:end sign-in
+
+// docs:start add
+@derive(sql.Row)
+priv struct Email { pub email: str }
+
+/// POST /passkey/new
+priv fn ask_new(req: http.Request) -> http.Response
+    needs {
+        sql.Db, web.auth.Store, web.auth.PasskeyStore, std.sys.Clock, std.sys.Random,
+    }
+    fails { web.auth.Error }
+{
+    let user = web.http.require(req)?
+    let find = sql"SELECT email FROM users WHERE id = ${user.user_id}"
+    let row = find.query_one<Email>() catch {
+        e => fail samples.server.auth.broken("${e}"),
+    }
+    let person = web.auth.PasskeyUser {
+        id: user.user_id.clone(),
+        name: row.email.clone(),
+        display_name: row.email.clone(),
+    }
+    let (seed, now) = (samples.server.auth.random(32)?, samples.server.auth.now_ms())
+    try {
+        let (options, challenge) =
+            web.auth.begin_registration(site(), person, seed, now)?
+        web.auth.PasskeyStore.put_challenge(challenge.to_stored())?
+        http.Response.json(200, options)
+    } catch { e => refuse(e) }
+}
+
+/// POST /passkey/add
+priv fn add(req: http.Request) -> http.Response
+    needs { web.auth.Store, web.auth.PasskeyStore, crypto.Crypto, std.sys.Clock }
+    fails { web.auth.Error }
+{
+    let user = web.http.require(req)?
+    let answer = match web.http.decode_json_req<web.auth.RegistrationResponse>(req) {
+        .Ok(answer) => answer,
+        .Err(refused) => return refused,
+    }
+    let now = samples.server.auth.now_ms()
+    let _ = web.auth.finish_registration(
+        site(), answer, now, expected_user_id: .Some(user.user_id.clone()),
+    ) catch { e => return refuse(e) }
+    http.Response.status(204)
+}
+// docs:end add
+
+priv const PASSWORD: u32 = 1
+priv const ASK: u32 = 2
+priv const SIGN_IN: u32 = 3
+priv const ASK_NEW: u32 = 4
+priv const ADD: u32 = 5
+
+pub layer PasskeyApi: http.App
+    needs {
+        sql.Db, web.auth.Store, web.auth.PasskeyStore, crypto.Crypto, std.sys.Clock, std.sys.Random,
+    }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/sign-in", PASSWORD)?
+        b.add(.Post, "/passkey/ask", ASK)?
+        b.add(.Post, "/passkey/sign-in", SIGN_IN)?
+        b.add(.Post, "/passkey/new", ASK_NEW)?
+        b.add(.Post, "/passkey/add", ADD)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        try {
+            match req.route_id() {
+                ASK => ask()?,
+                SIGN_IN => sign_in(req)?,
+                ASK_NEW => ask_new(req)?,
+                ADD => add(req)?,
+                _ => samples.server.auth.sign_in(req)?,
+            }
+        } catch { e => web.http.auth_error_response(e) }
+    }
+}
+
+test "a passkey needs a challenge we handed out, and a new one needs a session" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, web.auth.sql.Store,
+        web.auth.sql.PasskeyStore, crypto.Unaudited, PasskeyApi, http.Call.Loopback,
+    } {
+        samples.server.auth.create_tables()?
+        samples.server.auth.add_user("ada@app.test", "correct horse")?
+
+        let asked = post("/passkey/ask", "", "")?
+        assert asked.status == 200
+        assert asked.text()?.contains("\"rpId\":\"app.example\"")
+        let made_up = post("/passkey/sign-in", "", std.json.encode(answer_to("nobody asked for this one")))?
+        assert made_up.status == 401
+        assert made_up.text()? == "challenge_not_found"
+
+        assert post("/passkey/new", "", "")?.status == 401
+        let form = samples.server.auth.SignIn { email: "ada@app.test", password: "correct horse" }
+        let set = post("/sign-in", "", std.json.encode(form))?.header("Set-Cookie") ?? ""
+        let cookie = set[0..(set.find(";") ?? 0)].clone()
+        let new = post("/passkey/new", cookie, "")?
+        assert new.status == 200
+        assert new.text()?.contains("\"name\":\"ada@app.test\"")
+    }
+}
+
+priv fn answer_to(challenge: str) -> web.auth.AuthenticationResponse {
+    let sent = web.auth.base64url_encode(challenge)
+    let client = "{\"type\":\"webauthn.get\",\"challenge\":\"${sent}\",\"origin\":\"https://app.example\"}"
+    web.auth.AuthenticationResponse {
+        id: web.auth.base64url_encode("key"),
+        response: web.auth.AuthenticatorAssertionResponse {
+            client_data_json: web.auth.base64url_encode(client), authenticator_data: "", signature: "",
+        },
+    }
+}
+
+priv fn post(path: str, cookie: str, body: str) -> http.ClientResponse
+    needs { http.Call }
+    fails { http.ClientError, http.InvalidHeader }
+{
+    http.Call.execute(http.ClientRequest.post("http://app.test${path}")
+        .with_text_body(body)
+        .with_header("Content-Type", "application/json")?
+        .with_header("Cookie", cookie)?
+        .with_header("Origin", "http://app.test")?)?
+}

@@ -8,5 +8,6 @@ Package {
     test_caps: [.Fs, .Env]
     deps: [
         Dep { name: "web" }
+        Dep { name: "web.runtime" }
     ]
 }

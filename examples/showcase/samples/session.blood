@@ -1,0 +1,78 @@
+/// Finding out who sent a request, and signing people in.
+namespace showcase.samples.session
+
+// People send a cookie, and agents send a token.
+pub fn cancel(req: http.Request) -> http.Response
+    needs { std.sys.Clock, web.auth.Store }
+    fails { web.auth.Error }
+{
+    let user = web.http.require(req, "shows:write")?
+    http.Response.text(200, "Canceled by ${user.user_id}")
+}
+
+// Passwords use Argon2id. Scripts can’t read the cookie.
+pub fn sign_in(who: Account, password: str, now: i64) -> str
+    needs { crypto.Crypto, std.sys.Random, web.auth.Store }
+    fails { web.auth.Error, std.os.Errno }
+{
+    let ok = web.auth.verify_password(password, who.hash)?
+    if !ok { fail .InvalidPassword }
+    let key = web.auth.mint_token(std.sys.Random.bytes(32)?)?
+    web.auth.Store.put_session(session(who, key, now))?
+    let cookie = web.http.session_cookie_header(key.raw)
+    cookie ?? fail .InvalidToken
+}
+// end
+
+pub struct Account { pub id: str, pub hash: str }
+
+/// Only the token's SHA-256 hash is stored.
+priv fn session(who: Account, key: web.auth.MintedToken, now: i64) -> web.auth.Session {
+    web.auth.Session {
+        id: "s:${who.id}:${now}", user_id: who.id.clone(), token_hash: key.hash_hex.clone(),
+        scopes: ["shows:write"], created_at_ms: now, expires_at_ms: now + web.auth.SessionPolicy {}.ttl_ms,
+    }
+}
+
+/// Who a request with these headers is, or why it's refused.
+priv fn asks(head: str) -> Result<str, web.auth.Error> needs { std.sys.Clock, web.auth.Store } {
+    let .Some(req) = showcase.samples.request(head) else { return .Err(.InvalidToken) }
+    try { showcase.samples.said(cancel(req)?).1 }
+}
+
+test "signing in stores a hash, and the cookie then says who it is" {
+    provide { crypto.Unaudited, web.auth.Store.Memory, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let fast = web.auth.PasswordOptions { memory_kib: 64, iterations: 1 }
+        let hash = web.auth.hash_password("correct-horse", Vec.filled<u8>(16, 7), fast)?
+        let user = Account { id: "ada", hash: move hash }
+
+        let refused = try { let _ = sign_in(user, "wrong-horse", 0)?; false } catch {
+            web.auth.Error.InvalidPassword => true,
+            _ => ?,
+        }
+        assert refused
+
+        let cookie = sign_in(user, "correct-horse", 0)?
+        assert cookie.starts_with("__Host-bw_session=sess_")
+        assert cookie.contains("HttpOnly") && cookie.contains("Secure")
+
+        let pair = cookie.split(";")[0].clone()
+        assert asks("POST /cancel HTTP/1.1\r\nCookie: ${pair}") == .Ok("Canceled by ada")
+        assert asks("POST /cancel HTTP/1.1\r\nCookie: ${pair}x") is .Err(_)
+    }
+}
+
+test "an agent’s token needs the right scope" {
+    provide { web.auth.Store.Memory, std.sys.Clock.Fixed } {
+        for (id, scope, byte) in [("t1", "shows:write", 9u8), ("t2", "shows:read", 8u8)] {
+            let pat = web.auth.mint_token(Vec.filled<u8>(32, byte), prefix: "pat_")?
+            web.auth.Store.put_token(web.auth.ApiToken {
+                id: id.clone(), user_id: "ada", name: "ci", preview: pat.preview.clone(), token_hash: pat.hash_hex.clone(),
+                scopes: [scope.clone()], created_at_ms: 0,
+            })?
+            let got = asks("POST /cancel HTTP/1.1\r\nAuthorization: Bearer ${pat.raw}")
+            assert if id == "t1" { got == .Ok("Canceled by ada") } else { got is .Err(.Forbidden) }
+        }
+        assert asks("POST /cancel HTTP/1.1") is .Err(.Unauthenticated)
+    }
+}

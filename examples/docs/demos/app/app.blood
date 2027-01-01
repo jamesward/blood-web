@@ -1,0 +1,30 @@
+/// The counter on the Slots page, written with `web.App`.
+namespace demo.app
+
+// docs:start counter
+@derive(Default)
+pub struct State { count: i64 }
+
+pub enum Msg { Add(i64) }
+
+pub fn on(mut s: State, move msg: Msg, mut _c: web.Cmds<Msg>) {
+    match msg { .Add(n) => s.count += n }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.cls("div", "counter") { v =>
+        v.button("minus", "-", .Add(-1))
+        v.cls_text("output", "", "${s.count}")
+        v.button("plus", "+", .Add(1))
+    }
+}
+
+pub fn app() -> web.App<State, Msg> { web.App.new("demo-app", draw, on) }
+// docs:end counter
+
+// docs:start export
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_bare(app(), op, h, arg, input, mut out)
+}
+// docs:end export

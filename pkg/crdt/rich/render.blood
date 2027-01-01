@@ -1,0 +1,250 @@
+/// Sweep-line materialization of `RichDoc` into merged `StyledSpan`s and `Block`s.
+namespace crdt.rich
+
+@derive(Copy, Eq)
+priv struct ResolvedMark {
+    start: u32
+    end: u32
+    idx: u64
+}
+
+/// Resolves all marks with known anchors and `start < end`, sorted by `OpId` ascending
+/// so applying overlapping marks in order implements deterministic LWW precedence.
+priv fn resolve_marks_sorted(doc: crdt.Doc, ids: crdt.IdMap, marks: [Mark]) -> Vec<ResolvedMark> {
+    let out: Vec<ResolvedMark> = Vec.with_capacity<ResolvedMark>(marks.len())
+    for i: u64 in 0..marks.len() {
+        let sa: crdt.Anchor = marks[i].start
+        let ea: crdt.Anchor = marks[i].end
+        if ids.anchor_to_pos(doc, sa) is .Some(s) {
+            if ids.anchor_to_pos(doc, ea) is .Some(e) {
+                if s < e {
+                    out.push(ResolvedMark { start: s, end: e, idx: i })
+                }
+            }
+        }
+    }
+    // Insertion sort by canonical `OpId` ascending (no capturing closure needed).
+    let n: u64 = out.len()
+    for i: u64 in 1..n {
+        let cur: ResolvedMark = out[i]
+        let cur_id: OpId = marks[cur.idx].id
+        let j: u64 = i
+        while j > 0 {
+            let prev: ResolvedMark = out[j - 1]
+            if cmp_op_id(doc, marks[prev.idx].id, cur_id) is .Greater {
+                out.set(j, prev) ?? ()
+                j -= 1
+            } else {
+                break
+            }
+        }
+        out.set(j, cur) ?? ()
+    }
+    out
+}
+
+priv fn upsert_comment(mut cs: Vec<CommentMark>, key: str, val: str) {
+    for i: u64 in 0..cs.len() {
+        let c: Ordering = std.text.cmp(cs[i].key, key)
+        if c is .Equal {
+            cs.set(i, CommentMark { key: key.clone(), value: val.clone() }) ?? ()
+            return
+        }
+        if c is .Greater {
+            cs.insert(i, CommentMark { key: key.clone(), value: val.clone() }) ?? ()
+            return
+        }
+    }
+    cs.push(CommentMark { key: key.clone(), value: val.clone() })
+}
+
+priv fn remove_comment(mut cs: Vec<CommentMark>, key: str) {
+    for i: u64 in 0..cs.len() {
+        if cs[i].key == key {
+            let _ = cs.remove(i) catch { std.NotFound { .. } => CommentMark { key: "", value: "" } }
+            return
+        }
+    }
+}
+
+priv fn apply_mark_to_style(mut s: Style, m: Mark) {
+    match m.kind {
+        .Bold => match m.value {
+            .Bool(b) => s.bold = b,
+            .Clear => s.bold = false,
+            .Str(_) => {}
+        }
+        .Italic => match m.value {
+            .Bool(b) => s.italic = b,
+            .Clear => s.italic = false,
+            .Str(_) => {}
+        }
+        .Underline => match m.value {
+            .Bool(b) => s.underline = b,
+            .Clear => s.underline = false,
+            .Str(_) => {}
+        }
+        .Strike => match m.value {
+            .Bool(b) => s.strike = b,
+            .Clear => s.strike = false,
+            .Str(_) => {}
+        }
+        .Code => match m.value {
+            .Bool(b) => s.code = b,
+            .Clear => s.code = false,
+            .Str(_) => {}
+        }
+        .Link => match m.value {
+            .Str(u) => s.link = .Some(u.clone()),
+            .Clear => s.link = .None,
+            .Bool(b) => if !b { s.link = .None },
+        }
+        .Color => match m.value {
+            .Str(c) => s.color = .Some(c.clone()),
+            .Clear => s.color = .None,
+            .Bool(b) => if !b { s.color = .None },
+        }
+        .Comment => match m.value {
+            .Str(v) => upsert_comment(mut s.comments, m.key, v),
+            .Clear => remove_comment(mut s.comments, m.key),
+            .Bool(b) => if !b { remove_comment(mut s.comments, m.key) },
+        }
+    }
+}
+
+priv fn materialize_range(
+    marks: [Mark],
+    bs: [u8],
+    r_start: u32,
+    r_end: u32,
+    byte_start: u64,
+    resolved: [ResolvedMark],
+) -> Vec<StyledSpan> {
+    let out: Vec<StyledSpan> = Vec.new<StyledSpan>()
+    if r_start >= r_end { return out }
+
+    let cuts: Vec<u32> = Vec.with_capacity<u32>(resolved.len() * 2 + 2)
+    cuts.push(r_start)
+    cuts.push(r_end)
+    let active: Vec<ResolvedMark> = Vec.new<ResolvedMark>()
+    for i: u64 in 0..resolved.len() {
+        let rm: ResolvedMark = resolved[i]
+        if rm.start < r_end && rm.end > r_start {
+            active.push(rm)
+            let cs: u32 = crdt.max_u32(rm.start, r_start)
+            let ce: u32 = crdt.min_u32(rm.end, r_end)
+            cuts.push(cs)
+            cuts.push(ce)
+        }
+    }
+    cuts.sort()
+
+    let cur_byte: u64 = byte_start
+    let prev_cut: u32 = cuts[0]
+    let run_open: bool = false
+    let run_start: u32 = r_start
+    let run_end: u32 = r_start
+    let run_b0: u64 = byte_start
+    let run_b1: u64 = byte_start
+    let run_style: Style = Style.plain()
+
+    for i: u64 in 1..cuts.len() {
+        let c1: u32 = cuts[i]
+        if c1 == prev_cut { continue }
+        let c0: u32 = prev_cut
+        prev_cut = c1
+        let next_byte: u64 = crdt.utf8_advance_chars(bs, cur_byte, (c1 - c0).to_u64())
+
+        let st: Style = Style.plain()
+        for j: u64 in 0..active.len() {
+            let rm: ResolvedMark = active[j]
+            if rm.start <= c0 && rm.end >= c1 {
+                apply_mark_to_style(mut st, marks[rm.idx])
+            }
+        }
+        if run_open && run_style == st {
+            run_end = c1
+            run_b1 = next_byte
+        } else {
+            if run_open {
+                let txt: str = std.text.from_utf8_slice(bs[run_b0..run_b1]) ?? ""
+                out.push(StyledSpan { start: run_start, end: run_end, text: move txt, style: move run_style })
+            }
+            run_open = true
+            run_start = c0
+            run_end = c1
+            run_b0 = cur_byte
+            run_b1 = next_byte
+            run_style = move st
+        }
+        cur_byte = next_byte
+    }
+    if run_open {
+        let txt: str = std.text.from_utf8_slice(bs[run_b0..run_b1]) ?? ""
+        out.push(StyledSpan { start: run_start, end: run_end, text: move txt, style: move run_style })
+    }
+    out
+}
+
+/// Materializes the entire document as merged, contiguous `StyledSpan`s.
+pub fn render_spans(doc: crdt.Doc, ids: crdt.IdMap, marks: [Mark]) -> Vec<StyledSpan> {
+    let total: u32 = doc.len_chars()
+    if total == 0 { return Vec.new<StyledSpan>() }
+    let bytes: Vec<u8> = doc.to_bytes()
+    let resolved: Vec<ResolvedMark> = resolve_marks_sorted(doc, ids, marks)
+    materialize_range(marks, bytes.view_of(), 0, total, 0, resolved.view_of())
+}
+
+priv fn resolve_block_kind(doc: crdt.Doc, blocks: [BlockOp], anchor: crdt.Anchor) -> BlockKind {
+    let found: bool = false
+    let best_id: OpId = OpId { lamport: 0, agent: 0, seq: 0 }
+    let best_kind: BlockKind = .Paragraph
+    for i: u64 in 0..blocks.len() {
+        let bo: BlockOp = blocks[i]
+        if bo.anchor == anchor {
+            if !found || cmp_op_id(doc, bo.id, best_id) is .Greater {
+                found = true
+                best_id = bo.id
+                best_kind = bo.kind
+            }
+        }
+    }
+    best_kind
+}
+
+/// Materializes the document as `\n`-delimited `Block`s, each containing merged `StyledSpan`s.
+/// An empty document yields a single empty block anchored at `Anchor.start()`.
+pub fn render_blocks(doc: crdt.Doc, ids: crdt.IdMap, marks: [Mark], blocks: [BlockOp]) -> Vec<Block> {
+    let bytes: Vec<u8> = doc.to_bytes()
+    let bs: [u8] = bytes.view_of()
+    let resolved: Vec<ResolvedMark> = resolve_marks_sorted(doc, ids, marks)
+    let rv: [ResolvedMark] = resolved.view_of()
+    let out: Vec<Block> = Vec.new<Block>()
+
+    let b_start: u32 = 0
+    let b_byte: u64 = 0
+    let cur_anchor: crdt.Anchor = crdt.Anchor.start()
+    let cur_c: u32 = 0
+    let i: u64 = 0
+    let n: u64 = bs.len()
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 0x0a {
+            let kind: BlockKind = resolve_block_kind(doc, blocks, cur_anchor)
+            let spans: Vec<StyledSpan> = materialize_range(marks, bs, b_start, cur_c, b_byte, rv)
+            out.push(Block { start: b_start, end: cur_c, anchor: cur_anchor, kind, spans: move spans })
+            cur_anchor = if ids.lv_at_pos(cur_c) is .Some(lv) { crdt.Anchor.after(doc.lv_to_raw(lv)) } else { crdt.Anchor.start() }
+            i += 1
+            cur_c += 1
+            b_start = cur_c
+            b_byte = i
+        } else {
+            i += if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+            cur_c += 1
+        }
+    }
+    let kind: BlockKind = resolve_block_kind(doc, blocks, cur_anchor)
+    let spans: Vec<StyledSpan> = materialize_range(marks, bs, b_start, cur_c, b_byte, rv)
+    out.push(Block { start: b_start, end: cur_c, anchor: cur_anchor, kind, spans: move spans })
+    out
+}

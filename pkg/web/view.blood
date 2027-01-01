@@ -18,6 +18,25 @@ priv fn view_from_core<M>(move core: ViewCore) -> View<M> {
 pub fn View.scope_id<M>(v: View<M>) -> Id { ViewCore.scope_id(v.core) }
 pub fn View.child_id<M>(v: View<M>, key: str) -> Id { ViewCore.scope_id(v.core).child(key) }
 
+/// Draws a child part with its own message type under an isolated `key` scope and lifts
+/// any routed child messages into `M` (matching `Subs.scope`).
+pub fn View.scope<M, C>(
+    mut v: View<M>,
+    key: str,
+    lift: (move C) -> M,
+    body: (mut View<C>) -> (),
+) {
+    if v.route_done() { return }
+    let core = std.mem.replace(mut v.core, ViewCore.empty())
+    let _ = ViewCore.push_scope(mut core, key)
+    let child = view_from_core<C>(move core)
+    body(mut child)
+    let View { core: next, routed } = child
+    ViewCore.pop_scope(mut next)
+    v.core = move next
+    for m in move routed { v.routed.push(lift(move m)) }
+}
+
 /// True during a `Route` pass once a handler has matched (or mutated `v.local`),
 /// allowing subsequent subtrees to exit immediately without walking their closures.
 pub fn View.route_done<M>(v: View<M>) -> bool {
@@ -56,6 +75,9 @@ pub fn View.code<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> 
 pub fn View.label<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("label", a, body) }
 
 pub fn View.text<M>(mut v: View<M>, s: str) { ViewCore.push_text(mut v.core, s) }
+/// Inserts trusted markup. Inside an island it is wrapped in a `<span>`, except in server HTML under
+/// `<svg>`, `<math>`, tables, `<select>`, `<option>`, and raw-text elements, where a `<span>` would
+/// break parsing. Element markup in those places is not adopted, so the island remounts on hydration.
 pub fn View.html<M>(mut v: View<M>, h: Html) { ViewCore.push_raw_html(mut v.core, h.text) }
 pub fn View.class<M>(mut v: View<M>, name: str) { ViewCore.add_class(mut v.core, name) }
 pub fn View.attr<M>(mut v: View<M>, name: str, value: str) { ViewCore.set_attr(mut v.core, name, value) }
@@ -63,18 +85,18 @@ pub fn View.value<M>(mut v: View<M>, val: str) { ViewCore.set_str_prop(mut v.cor
 
 pub fn View.aria<M>(mut v: View<M>, a: Aria) {
     match a {
-        .Label(s) => ViewCore.set_attr(mut v.core, "aria-label", s),
-        .Selected(b) => ViewCore.set_attr(mut v.core, "aria-selected", if b { "true" } else { "false" }),
-        .Checked(b) => ViewCore.set_attr(mut v.core, "aria-checked", if b { "true" } else { "false" }),
-        .Expanded(b) => ViewCore.set_attr(mut v.core, "aria-expanded", if b { "true" } else { "false" }),
-        .Pressed(b) => ViewCore.set_attr(mut v.core, "aria-pressed", if b { "true" } else { "false" }),
-        .Busy(b) => ViewCore.set_attr(mut v.core, "aria-busy", if b { "true" } else { "false" }),
-        .Invalid(b) => ViewCore.set_attr(mut v.core, "aria-invalid", if b { "true" } else { "false" }),
-        .Current(s) => ViewCore.set_attr(mut v.core, "aria-current", s),
-        .Controls(id) => ViewCore.set_attr(mut v.core, "aria-controls", "bw-${id.raw()}"),
-        .LabelledBy(id) => ViewCore.set_attr(mut v.core, "aria-labelledby", "bw-${id.raw()}"),
-        .DescribedBy(id) => ViewCore.set_attr(mut v.core, "aria-describedby", "bw-${id.raw()}"),
-        .Live(u) => ViewCore.set_attr(mut v.core, "aria-live", if u is .Assertive { "assertive" } else { "polite" }),
+        .Label(s) => ViewCore.set_attr_known(mut v.core, "aria-label", s),
+        .Selected(b) => ViewCore.set_attr_known(mut v.core, "aria-selected", if b { "true" } else { "false" }),
+        .Checked(b) => ViewCore.set_attr_known(mut v.core, "aria-checked", if b { "true" } else { "false" }),
+        .Expanded(b) => ViewCore.set_attr_known(mut v.core, "aria-expanded", if b { "true" } else { "false" }),
+        .Pressed(b) => ViewCore.set_attr_known(mut v.core, "aria-pressed", if b { "true" } else { "false" }),
+        .Busy(b) => ViewCore.set_attr_known(mut v.core, "aria-busy", if b { "true" } else { "false" }),
+        .Invalid(b) => ViewCore.set_attr_known(mut v.core, "aria-invalid", if b { "true" } else { "false" }),
+        .Current(s) => ViewCore.set_attr_known(mut v.core, "aria-current", s),
+        .Controls(id) => ViewCore.set_attr_known(mut v.core, "aria-controls", id.dom_id()),
+        .LabelledBy(id) => ViewCore.set_attr_known(mut v.core, "aria-labelledby", id.dom_id()),
+        .DescribedBy(id) => ViewCore.set_attr_known(mut v.core, "aria-describedby", id.dom_id()),
+        .Live(u) => ViewCore.set_attr_known(mut v.core, "aria-live", if u is .Assertive { "assertive" } else { "polite" }),
         .Other(k, val) => ViewCore.set_attr(mut v.core, "aria-${k}", val),
     }
 }
@@ -82,7 +104,7 @@ pub fn View.aria<M>(mut v: View<M>, a: Aria) {
 pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
     if v.route_done() { return }
     let had_key = ViewCore.open_el(mut v.core, "a", a)
-    ViewCore.set_attr(mut v.core, "href", href)
+    ViewCore.set_url_attr_known(mut v.core, "href", href)
     body(mut v)
     ViewCore.close_el(mut v.core, had_key)
 }
@@ -129,6 +151,7 @@ pub fn View.field<M>(
             let ty = match o.kind {
                 .Text | .Area => "text",
                 .Email => "email",
+                .Password => "password",
                 .Number => "number",
                 .Search => "search",
                 .Tel => "tel",
@@ -138,12 +161,13 @@ pub fn View.field<M>(
             ViewCore.set_attr_known(mut v.core, "type", ty)
         }
         ViewCore.set_attr_known(mut v.core, "name", name)
-        if !o.placeholder.is_empty() { ViewCore.set_attr(mut v.core, "placeholder", o.placeholder.to_owned()) }
-        if !o.autocomplete.is_empty() { ViewCore.set_attr(mut v.core, "autocomplete", o.autocomplete.to_owned()) }
+        if !o.placeholder.is_empty() { ViewCore.set_attr_known(mut v.core, "placeholder", o.placeholder) }
+        if !o.autocomplete.is_empty() { ViewCore.set_attr_known(mut v.core, "autocomplete", o.autocomplete) }
+        if !o.inputmode.is_empty() { ViewCore.set_attr_known(mut v.core, "inputmode", o.inputmode) }
         if o.required { ViewCore.set_attr_known(mut v.core, "required", "") }
         if o.readonly { ViewCore.set_attr_known(mut v.core, "readonly", "") }
         if !o.error.is_empty() { ViewCore.set_attr_known(mut v.core, "aria-invalid", "true") }
-        if !o.hint.is_none() { ViewCore.set_attr_known(mut v.core, "aria-describedby", "bw-${o.hint.raw()}") }
+        if !o.hint.is_none() { ViewCore.set_attr_known(mut v.core, "aria-describedby", o.hint.dom_id()) }
         for i in 0..o.attrs.len() {
             ViewCore.set_attr(mut v.core, o.attrs[i].0, o.attrs[i].1)
         }
@@ -161,7 +185,8 @@ pub fn View.field<M>(
 pub fn View.checkbox<M>(mut v: View<M>, key: str, label: str, on: bool, send: bool -> M) {
     if v.route_done() { return }
     let had_key = ViewCore.open_el(mut v.core, "input", Attrs { key, label })
-    ViewCore.set_attr(mut v.core, "type", "checkbox")
+    ViewCore.set_attr_known(mut v.core, "type", "checkbox")
+    if !key.is_empty() { ViewCore.set_attr_known(mut v.core, "name", key) }
     ViewCore.set_bool_prop(mut v.core, "checked", on)
     if ViewCore.register_handler(mut v.core, EV_CHANGE, 0u8) {
         let ev = decode_raw<InputEvent>(v.core.payload) ?? InputEvent { checked: !on }
@@ -181,7 +206,7 @@ pub fn View.form<M>(
     if v.route_done() { return }
     let had_key = ViewCore.open_el(mut v.core, "form", Attrs { key })
     ViewCore.set_attr_known(mut v.core, "method", "post")
-    ViewCore.set_attr(mut v.core, "action", action)
+    ViewCore.set_url_attr_known(mut v.core, "action", action)
     if ViewCore.register_handler(mut v.core, EV_SUBMIT, 1u8) {
         let raw = std.text.from_utf8_lossy(v.core.payload)
         let f = Form.from_urlencoded(raw)
@@ -217,27 +242,29 @@ pub fn View.tap<M>(mut v: View<M>, move t: Tap) {
     v.core.has_tap = true
     match move t {
         .Copy { text, done } => {
-            ViewCore.set_attr(mut v.core, "data-bw-tap", "copy")
-            ViewCore.set_attr(mut v.core, "data-bw-copy", text)
-            ViewCore.set_attr(mut v.core, "data-bw-done", done)
+            ViewCore.set_attr_known(mut v.core, "data-bw-tap", "copy")
+            ViewCore.set_attr_known(mut v.core, "data-bw-copy", text)
+            ViewCore.set_attr_known(mut v.core, "data-bw-done", done)
         },
         .Tab { group, panel, selected, query } => {
-            ViewCore.set_attr(mut v.core, "data-bw-tap", "tab")
-            ViewCore.set_attr(mut v.core, "data-bw-group", group)
-            ViewCore.set_attr(mut v.core, "data-bw-panel", panel)
-            ViewCore.set_attr(mut v.core, "role", "tab")
-            ViewCore.set_attr(mut v.core, "aria-selected", if selected { "true" } else { "false" })
-            if !query.is_empty() { ViewCore.set_attr(mut v.core, "data-bw-query", query) }
+            ViewCore.set_attr_known(mut v.core, "data-bw-tap", "tab")
+            ViewCore.set_attr_known(mut v.core, "data-bw-group", group)
+            ViewCore.set_attr_known(mut v.core, "data-bw-panel", panel)
+            ViewCore.set_attr_known(mut v.core, "role", "tab")
+            ViewCore.set_attr_known(mut v.core, "aria-selected", if selected { "true" } else { "false" })
+            if !query.is_empty() { ViewCore.set_attr_known(mut v.core, "data-bw-query", query) }
         },
         .Toggle { target } => {
-            ViewCore.set_attr(mut v.core, "data-bw-tap", "toggle")
-            ViewCore.set_attr(mut v.core, "data-bw-target", target)
+            ViewCore.set_attr_known(mut v.core, "data-bw-tap", "toggle")
+            ViewCore.set_attr_known(mut v.core, "data-bw-target", target)
+            ViewCore.set_attr_default(mut v.core, "aria-expanded", "false")
         },
         .DocAttr { name, value, remember } => {
-            ViewCore.set_attr(mut v.core, "data-bw-tap", "doc-attr")
-            ViewCore.set_attr(mut v.core, "data-bw-name", name)
-            ViewCore.set_attr(mut v.core, "data-bw-value", value)
-            if remember { ViewCore.set_attr(mut v.core, "data-bw-remember", "1") }
+            ViewCore.set_attr_known(mut v.core, "data-bw-tap", "doc-attr")
+            ViewCore.set_attr_known(mut v.core, "data-bw-name", name)
+            ViewCore.set_attr_known(mut v.core, "data-bw-value", value)
+            if remember { ViewCore.set_attr_known(mut v.core, "data-bw-remember", "1") }
+            ViewCore.set_attr_default(mut v.core, "aria-pressed", "false")
         },
     }
 }
@@ -323,7 +350,7 @@ pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOptions = MoveOp
     let id = ViewCore.scope_id(v.core).child("spring:${key}").raw()
     let delay_s: f32 = if o.delay.ns <= 0i64 { 0.0 } else { (o.delay.ns.to_f64() / 1_000_000_000.0).to_f32() }
     let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
-    Store.touch_spring(mut v.core.store, id, to, sp, o.lane, o.from, false, delay_s, false)
+    Store.touch_spring(mut v.core.store, id, to, sp, o.lane, o.from, delay_s: delay_s)
     Num.spring(id)
 }
 
@@ -331,7 +358,7 @@ pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveO
     if ViewCore.is_ssr(v.core) { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION; return Num.of(0.0) }
     if ViewCore.is_route(v.core) { return Num.of(0.0) }
     let id = ViewCore.scope_id(v.core).child("follow:${key}").raw()
-    Store.touch_spring(mut v.core.store, id, 0.0, o.token.enter, o.lane, o.from, true)
+    Store.touch_spring(mut v.core.store, id, 0.0, o.token.enter, o.lane, o.from, is_follow: true)
     Store.set_follow_token(mut v.core.store, id, o.token)
     v.core.aims.push(AimReq {
         spring_id: id,
@@ -367,7 +394,7 @@ pub fn View.bind_text<M>(mut v: View<M>, cell: TextCell, initial: str = "", lane
 /// Unsafe attribute names record a `Fault`; URL attributes are checked on each write.
 pub fn View.bind_attr<M>(mut v: View<M>, name: str, cell: TextCell, lane: Lane = .Essential) {
     if cell.is_none() || ViewCore.is_route(v.core) { return }
-    if !is_safe_attr_name(name) {
+    if !is_safe_attr_name(name) || eq_ci(name, "sandbox") {
         v.core.faults.push(Fault { what: "unsafe attr: ${name}", path: "", part: "" })
         return
     }
@@ -429,7 +456,7 @@ pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptio
     if o.when is .Always {
         if ViewCore.is_route(v.core) { return }
         let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
-        Store.touch_spring(mut v.core.store, sid, to, sp, o.lane, o.from, false, 0.0, false)
+        Store.touch_spring(mut v.core.store, sid, to, sp, o.lane, o.from)
         v.bind(move prop, Num.spring(sid))
         return
     }
@@ -449,7 +476,7 @@ pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptio
     let rest = o.from ?? prop_rest_value(prop)
     let target = if loc.value { to } else { rest }
     let sp = if loc.value { o.token.enter } else { o.token.exit }
-    Store.touch_spring(mut v.core.store, sid, target, sp, o.lane, .Some(rest), false, 0.0, false)
+    Store.touch_spring(mut v.core.store, sid, target, sp, o.lane, .Some(rest))
     v.bind(move prop, Num.spring(sid))
 }
 
@@ -478,7 +505,7 @@ pub fn View.show<M>(
     if !ViewCore.is_route(v.core) {
         let start: f32 = if on && animate_in { 0.0 } else { target }
         let sp = if on { o.token.enter } else { o.token.exit }
-        Store.touch_spring(mut v.core.store, sid, target, sp, .Fade, .Some(start), false, 0.0, true)
+        Store.touch_spring(mut v.core.store, sid, target, sp, .Fade, .Some(start), is_presence: true)
     }
     let p = Num.spring(sid)
     let cur = Store.spring_value(v.core.store, p) ?? target
@@ -625,7 +652,7 @@ pub fn View.presence<M, T: Wire + Storable>(
             0.0
         }
         let start: f32 = if it.alive && animate_in { 0.0 } else { target }
-        Store.touch_spring(mut v.core.store, sid, target, sp, .Fade, .Some(start), false, delay, true)
+        Store.touch_spring(mut v.core.store, sid, target, sp, .Fade, .Some(start), delay_s: delay, is_presence: true)
         let p = Num.spring(sid)
         let cur = Store.spring_value(v.core.store, p) ?? target
         if !it.alive && cur <= 0.002 {

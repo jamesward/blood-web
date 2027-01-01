@@ -1,0 +1,124 @@
+/// `blood-web dev`: starts the `web.dev` hot-reload supervisor.
+namespace web.cli
+
+/// Flags for `blood-web dev`.
+@derive(cli.Command, Eq, Show)
+pub struct DevArgs {
+    @cli.Command(long: "server", value_name: "ENTRY", default: "", help: "Server entry function (e.g. todo.server.main)")
+    pub server: str
+    @cli.Command(long: "island", value_name: "PKG", default: "", help: "Island package name (e.g. todo.wasm or todo.ui)")
+    pub island: str
+    @cli.Command(short: "p", long: "port", value_name: "PORT", default: "3000", help: "Port to listen on (127.0.0.1)")
+    pub port: u16
+    @cli.Command(long: "root", value_name: "DIR", default: ".", help: "Workspace or package root directory")
+    pub root: str
+    @cli.Command(long: "blood", value_name: "BIN", default: "blood", help: "Path to the blood compiler binary")
+    pub blood: str
+    @cli.Command(long: "db", value_name: "PATH", default: "target/dev.db", help: "SQLite database path passed to the server")
+    pub db: str
+    @cli.Command(long: "js-dir", value_name: "DIR", default: "js", help: "Directory containing blood-dev.js")
+    pub js_dir: str
+    @cli.Command(long: "x64", help: "Use the x64 dev backend for server builds")
+    pub x64: bool
+}
+
+/// Resolves `DevArgs` into a validated `web.dev.Config`, generating a `Dev`-profile `bw_call`
+/// entry package when the chosen island does not export `bw_call`.
+pub fn resolve_dev_config(args: DevArgs) -> web.dev.Config
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    validate_path_arg("--root", args.root)?
+    validate_path_arg("--blood", args.blood)?
+    validate_path_arg("--db", args.db)?
+    validate_path_arg("--js-dir", args.js_dir)?
+    if args.port == 0u16 {
+        fail Error { message: "--port must be between 1 and 65535" }
+    }
+
+    let abs_cwd = std.sys.Fs.resolve(".") catch {
+        _ => fail Error { message: "failed to resolve current working directory" },
+    }
+    let blood_bin = resolve_blood_bin(args.blood, abs_cwd)
+    let abs_root = std.sys.Fs.resolve(args.root) catch {
+        _ => fail Error { message: "root directory '${args.root}' does not exist" },
+    }
+    let ws = discover_workspace(abs_root)?
+
+    let island_pkg = if !args.island.is_empty() {
+        validate_pkg_name(args.island)?
+        let .Some(p) = find_package(ws, args.island) else {
+            fail Error { message: "island package '${args.island}' was not found in '${args.root}'" }
+        }
+        p
+    } else {
+        let found = auto_select_islands(ws)
+        if found.len() != 1u64 {
+            fail Error {
+                message: "found ${found.len()} island packages in '${args.root}'; pass --island <pkg>",
+            }
+        }
+        found[0u64].clone()
+    }
+
+    let .Some(kind) = island_pkg.island else {
+        fail Error {
+            message: "package '${island_pkg.name}' does not export `pub fn bw_call`, `pub fn app`, or `pub fn mounts`",
+        }
+    }
+
+    let server_entry = if !args.server.is_empty() {
+        validate_entry_path(args.server)?
+        args.server.clone()
+    } else {
+        let found = auto_select_servers(ws)
+        if found.len() != 1u64 {
+            fail Error {
+                message: "found ${found.len()} server packages in '${args.root}'; pass --server <entry>",
+            }
+        }
+        "${found[0u64].name}.main"
+    }
+
+    let stem = artifact_stem(island_pkg.name)
+    let wasm_entry = if kind is .Exported {
+        "${island_pkg.name}.bw_call"
+    } else {
+        let (entry_stem_name, ns, _dir) = write_island_entry(abs_root, ws, island_pkg, kind, EntryGenOptions { profile: .Dev, motion: true })?
+        if !ws.has_workspace || !workspace_includes_entry(ws.members.view_of(), entry_stem_name) {
+            fail Error {
+                message: "generated target/bw-entries/${entry_stem_name}/, but workspace.blood does not list \"target/bw-entries/*\" in members; add it for live `blood-web dev` rebuilds (or use `blood-web build`, which stages automatically)",
+            }
+        }
+        "${ns}.bw_call"
+    }
+
+    web.dev.Config {
+        port: args.port,
+        root_dir: abs_root,
+        blood_bin,
+        wasm_entry,
+        wasm_out: "target/${stem}.wasm",
+        release_wasm_out: "target/${stem}.release.wasm",
+        server_entry,
+        server_out_dir: "target/dev-server",
+        db_path: args.db.clone(),
+        client_db: "target/dev-client-db",
+        server_db: "target/dev-server-db",
+        js_dir: args.js_dir.clone(),
+        use_x64_backend: args.x64,
+    }
+}
+
+/// Runs `blood-web dev`.
+pub fn run_dev(args: DevArgs)
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+        std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+        std.sys.Signals, std.os.Libc, std.tasks.Tasks
+    }
+    fails { Error, std.sys.IoError }
+{
+    let config = resolve_dev_config(args)?
+    web.dev.run(config)?
+}

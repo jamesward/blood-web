@@ -1,0 +1,200 @@
+/* The home page's sections. */
+.hero { padding-top: clamp(40px, 7.4vw, 104px); }
+.hero h1 { max-width: 12.4em; font-size: clamp(42px, 8.5vw, 106px); line-height: 0.98; letter-spacing: -0.022em; }
+.hero h1 em { font-style: normal; color: var(--name); }
+.hero__row { display: grid; grid-template-columns: 7fr 6fr; gap: 40px 72px; align-items: start; padding-top: 48px; }
+.hero .lede { max-width: 54ch; color: var(--ink); }
+.hero .row { padding-top: 32px; }
+.hero .btn { height: 44px; padding-inline: 20px; border-radius: 11px; font-size: 16px; }
+.kin > div { display: grid; grid-template-columns: 76px 1fr; padding-block: 14px; box-shadow: inset 0 1px var(--line); }
+.kin > div:first-child { padding-top: 0; box-shadow: none; }
+.kin dt { color: var(--faint); }
+.kin dd { font-size: 13px; line-height: 20px; color: var(--quiet); }
+.kin strong { display: block; font-size: 16px; line-height: 24px; color: var(--ink); }
+
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 72px; border-radius: 16px; background: var(--raised); box-shadow: var(--edge); }
+.tile { display: grid; grid-template-rows: subgrid; grid-row: span 3; gap: 0; padding: 26px 28px 28px; }
+.tile + .tile { box-shadow: inset 1px 0 var(--line); }
+.tile__n { font-size: 52px; line-height: 56px; font-weight: 600; letter-spacing: -0.022em; font-variant-numeric: tabular-nums; }
+.tile__say { padding-block: 8px 24px; font-size: 13px; line-height: 20px; color: var(--quiet); }
+.duel { display: grid; gap: 12px; align-self: end; font-size: 13px; line-height: 20px; font-variant-numeric: tabular-nums; }
+.duel > div { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; color: var(--faint); }
+.duel > div::after { content: ""; grid-column: 1 / -1; width: var(--n); min-width: 2px; height: 6px; border-radius: 2px; background: var(--t3); }
+.duel > .is-ours { color: var(--ink); }
+.duel > .is-ours::after { background: linear-gradient(90deg, var(--brand), var(--brand-hi)); }
+
+.how { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
+.how__step { padding: 12px 12px 28px; border-radius: 20px; background: var(--raised); box-shadow: var(--edge); }
+.how__step h3 { padding: 24px 16px 0; font-size: 20px; line-height: 28px; letter-spacing: -0.016em; }
+.how__step p { padding: 8px 16px 0; color: var(--quiet); }
+.aside { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 24px; margin-top: 24px; padding: 18px 28px; border-radius: 16px; box-shadow: var(--edge); color: var(--quiet); }
+.aside strong { color: var(--ink); white-space: nowrap; }
+/* The network line meets the middle of the box it feeds: the app on the left or the page on the right. */
+.map { --app: calc(25% - 13px); --page: calc(75% + 13px); --on: var(--quiet); display: grid; grid-template-rows: 44px 76px auto; padding: 20px; border-radius: 10px; background: var(--well); font-size: 13px; line-height: 20px; }
+.map__box { display: grid; place-items: center; height: 44px; border-radius: 8px; background: var(--t1); box-shadow: inset 0 0 0 1px var(--line); color: var(--faint); white-space: nowrap; }
+.map__net { position: relative; }
+.map__net::before { content: ""; position: absolute; left: var(--x); top: 6px; bottom: -12px; width: 2px; margin-left: -1px; background: var(--on); }
+.map__net::after, .map--3 .map__net .map__tag::before { content: ""; position: absolute; left: var(--x); bottom: -16px; width: 11px; height: 8px; margin-left: -5.5px; background: var(--on); clip-path: polygon(0 0, 100% 0, 50% 100%); }
+.map__tag { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.map__net .map__tag { position: absolute; top: 50%; left: calc(var(--x) + 14px); translate: 0 -50%; font-weight: 600; color: var(--ink); }
+.map__tab { position: relative; display: grid; grid-template: 56px / 1fr 84px 1fr; align-items: center; padding: 12px 16px 38px; border-radius: 10px; box-shadow: inset 0 0 0 1px var(--t3); }
+.map__title { position: absolute; left: 16px; right: 16px; bottom: 10px; text-align: center; color: var(--faint); }
+.map__bus { position: relative; display: grid; gap: 2px; text-align: center; }
+.map__bus .map__tag { position: relative; padding-bottom: 7px; color: var(--quiet); }
+.map__bus .map__tag::before { content: ""; position: absolute; left: 8px; right: 6px; bottom: 3px; height: 2px; background: currentColor; }
+.map__bus .map__tag::after { content: ""; position: absolute; left: 4px; bottom: -1.5px; width: 8px; height: 11px; background: currentColor; clip-path: polygon(100% 0, 100% 100%, 0 50%); }
+.map__bus .is-back { font-weight: 600; color: var(--name); }
+.map__bus .is-back::after { left: auto; right: 4px; clip-path: polygon(0 0, 100% 50%, 0 100%); }
+.map__bus .is-back::before { left: 6px; right: 8px; }
+.map--1 { --x: var(--page); }
+.map--1 .map__net .map__tag { left: auto; right: calc(100% - var(--x) + 14px); }
+.map--2 { --x: 50%; }
+.map--2 .map__net::before { bottom: 6px; width: 0; border-left: 2px dashed var(--t3); background: none; }
+.map--2 .map__net::after { display: none; }
+.map--2 .map__net .map__tag { color: var(--faint); font-weight: 400; }
+.map--3 { --x: var(--app); }
+.map--3 .map__net .map__tag::before { left: -14px; bottom: auto; top: -21px; rotate: 180deg; }
+.map--1 .map__server, .map--1 .map__page, .map--2 .map__app, .map--2 .map__page, .map--3 .map__server, .map--3 .map__app {
+  background: var(--lifted); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px oklch(0 0 0 / 0.25), inset 0 0 0 1px var(--t3);
+}
+
+/* A chart has one row per framework. Each row carries its place (--y) and length (--w) for every
+   tab, the open tab decides which pair applies, and the rows slide there. */
+.bars { --pitch: 48px; position: relative; height: calc(var(--rows) * var(--pitch)); font-size: 13px; line-height: 18px; font-variant-numeric: tabular-nums; }
+.bar { position: absolute; inset: 0 0 auto; display: grid; grid-template-columns: 236px minmax(0, 1fr); align-items: center; height: var(--pitch); transform: translateY(calc(var(--y) * var(--pitch))); transition: transform var(--move); }
+.bar.is-ours { z-index: 1; }
+.bar__who { display: grid; white-space: nowrap; }
+.bar__name { color: var(--quiet); font-weight: 500; }
+.bar__how { color: var(--faint); }
+/* The margin leaves room for the number after the longest bar. */
+.bar__track { position: relative; height: 28px; margin-right: 72px; }
+.bar__clip { position: absolute; inset: 0; overflow: hidden; border-radius: 6px; }
+.bar__fill { position: absolute; inset: 0; border-radius: 6px; background: color-mix(in oklab, var(--ink) 12%, transparent); }
+.bar__fill, .bar__tip { transform: translateX(calc(var(--w) - 100%)); transition: transform var(--move); }
+.bar__tip { position: absolute; inset: 0; pointer-events: none; }
+.is-react .bar__fill { background: color-mix(in oklab, var(--ink) 24%, transparent); }
+.is-ours .bar__name, .is-react .bar__name { color: var(--ink); }
+.is-ours .bar__name { font-weight: 600; }
+/* Our main mode is solid and the opt-in one is hatched, in the bars and in the line under them. */
+.is-ours .bar__fill, .mode::before { background: linear-gradient(90deg, var(--brand), var(--brand-hi)); box-shadow: inset 0 1px 0 oklch(1 0 0 / 0.16); }
+.is-direct .bar__fill, .is-direct.mode::before { background: repeating-linear-gradient(-45deg, color-mix(in oklab, var(--brand) 56%, var(--raised)) 0 4px, color-mix(in oklab, var(--brand) 39%, var(--raised)) 4px 8px); box-shadow: none; }
+.bar__read { position: absolute; top: 0; left: 100%; display: flex; align-items: center; gap: 10px; height: 100%; padding-left: 10px; white-space: nowrap; }
+/* A number is a row of wheels with ten digits each. --d0 is the digit a wheel turns to in the first
+   tab, and -1 folds it away. The bar's end, the wheels, and the row all move together. A wheel shows
+   4px more than its line on both sides, where the digits fade. Units don't turn, so they're always
+   whole. A badge on its way out waits, and keeps its number until it's gone. */
+.num { display: inline-flex; font-weight: 600; line-height: 18px; }
+.num i { --on: clamp(0, var(--d) + 1, 1); --wait: calc((1 - var(--o, 1)) * 200ms); flex: none; height: 26px; margin-block: -4px; padding-top: 4px; font-style: normal; overflow: hidden; }
+.num__d, .num__p { width: calc(var(--on) * 1ch); opacity: var(--on); transition: width var(--move) var(--wait), opacity var(--move) var(--wait); }
+.num__d { mask: linear-gradient(transparent, #000 7px, #000 19px, transparent); }
+.num__d::before { content: "0\a 1\a 2\a 3\a 4\a 5\a 6\a 7\a 8\a 9"; display: block; text-align: center; white-space: pre; transition: transform var(--move) var(--wait); }
+.num__d::before, .num__u b { transform: translateY(calc(var(--d) * -18px)); }
+.num__p { width: calc(var(--on) * 0.33em); }
+.num__p::before { content: "."; }
+.num i.num__u { height: 18px; margin: 0 0 0 3px; padding: 0; }
+.num__u b { display: block; font-weight: inherit; }
+.lead { display: inline-flex; align-items: center; height: 22px; padding-inline: 8px; border-radius: 6px; background: color-mix(in oklab, var(--brand) 24%, transparent); color: var(--red); font-weight: 600; white-space: pre; opacity: var(--o); transition: opacity 120ms; }
+.lead.is-in { position: absolute; top: 3px; right: 3px; background: oklch(0 0 0 / 0.26); color: oklch(0.985 0 0); }
+.is-direct .lead.is-in { background: oklch(0.2 0.04 22 / 0.82); }
+.cells > * { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; visibility: hidden; }
+.race:has(.seg > :nth-child(1)[aria-selected="true"]) :is(.bar, .num i, .lead) { --y: var(--y0); --w: var(--w0); --d: var(--d0); --o: var(--o0); }
+.race:has(.seg > :nth-child(2)[aria-selected="true"]) :is(.bar, .num i, .lead) { --y: var(--y1); --w: var(--w1); --d: var(--d1); --o: var(--o1); }
+.race:has(.seg > :nth-child(3)[aria-selected="true"]) :is(.bar, .num i, .lead) { --y: var(--y2); --w: var(--w2); --d: var(--d2); --o: var(--o2); }
+.race:has(.seg > :nth-child(4)[aria-selected="true"]) :is(.bar, .num i, .lead) { --y: var(--y3); --w: var(--w3); --d: var(--d3); --o: var(--o3); }
+.race:has(.seg > :nth-child(5)[aria-selected="true"]) :is(.bar, .num i, .lead) { --y: var(--y4); --w: var(--w4); --d: var(--d4); --o: var(--o4); }
+.race:has(.seg > :nth-child(1)[aria-selected="true"]) .cells > :nth-child(1),
+.race:has(.seg > :nth-child(2)[aria-selected="true"]) .cells > :nth-child(2),
+.race:has(.seg > :nth-child(3)[aria-selected="true"]) .cells > :nth-child(3),
+.race:has(.seg > :nth-child(4)[aria-selected="true"]) .cells > :nth-child(4),
+.race:has(.seg > :nth-child(5)[aria-selected="true"]) .cells > :nth-child(5) { visibility: visible; }
+.modes { margin-top: 20px; padding-top: 20px; box-shadow: inset 0 1px var(--line); font-size: 13px; line-height: 20px; color: var(--quiet); }
+.mode { color: var(--ink); white-space: nowrap; }
+.mode::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 6px; border-radius: 3px; vertical-align: -1px; }
+
+.ship { display: grid; grid-template-columns: 8fr 5fr; gap: 24px 48px; align-items: center; }
+.ship__ways li { padding-block: 22px; box-shadow: inset 0 1px var(--line); }
+.ship__ways li:first-child { padding-top: 0; box-shadow: none; }
+.ship__ways h3 { font-size: 20px; line-height: 28px; letter-spacing: -0.016em; }
+.ship__ways p { padding-top: 6px; color: var(--quiet); }
+
+.levels { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px; margin-bottom: 72px; }
+.level { display: grid; justify-items: start; align-content: start; }
+.level__bar { display: flex; align-items: end; width: 100%; height: 168px; box-shadow: inset 0 -1px var(--t3); }
+.level__fill { width: 100%; height: var(--n); border-radius: 8px 8px 0 0; background: linear-gradient(0deg, color-mix(in oklab, var(--brand) 38%, var(--base)), var(--brand-hi)); }
+.level__n { padding-top: 20px; font-size: 28px; line-height: 32px; font-weight: 600; letter-spacing: -0.016em; font-variant-numeric: tabular-nums; }
+.level h3 { padding-top: 8px; }
+.level p:not(.level__n) { padding-top: 2px; font-size: 13px; line-height: 20px; color: var(--quiet); }
+.level .level__mode { margin-top: 12px; padding: 1px 8px; border-radius: 5px; background: var(--t2); color: var(--ink); }
+
+.kit { display: grid; grid-template-columns: 5fr 8fr; gap: 24px; }
+.kit__list { display: grid; grid-auto-rows: 1fr; gap: 4px; }
+.kit__list::before {
+  inset: 0 0 auto; height: calc((100% - 12px) / 4); border-radius: 14px; background: var(--t1); box-shadow: inset 0 0 0 1px var(--line);
+  transform: translateY(calc(var(--at) * (100% + 4px)));
+}
+.kit__tab { display: grid; align-content: center; gap: 4px; padding: 16px 24px; border-radius: 14px; text-align: left; font-size: 13px; line-height: 20px; color: var(--faint); }
+.kit__tab strong { font-size: 20px; line-height: 28px; letter-spacing: -0.016em; color: var(--quiet); transition: color var(--fade); }
+.kit__tab:hover strong, .kit__tab[aria-selected="true"] strong { color: var(--ink); }
+.kit__about { color: var(--quiet); }
+/* One window for all four, with a line under its title. The code inside it changes. */
+.kit__code { border-radius: 14px; background: linear-gradient(var(--line), var(--line)) 0 43px / 100% 1px no-repeat, var(--well); box-shadow: var(--edge); }
+.kit__code .code { background: none; box-shadow: none; }
+.kit__code .code__head { box-shadow: none; }
+.kit__code .code__body { padding-block: 22px 26px; }
+.extras__title { padding: 64px 0 20px; font-size: 20px; line-height: 28px; letter-spacing: -0.016em; }
+.extras { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 48px; }
+.extras li { padding-block: 20px; box-shadow: inset 0 1px var(--line); }
+.extras p { padding-top: 4px; font-size: 13px; line-height: 20px; color: var(--quiet); }
+
+/* The gaps show the line color between the cells. */
+.why { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; border-radius: 16px; background: var(--line); box-shadow: 0 0 0 1px var(--line); overflow: hidden; }
+.why li { padding: 30px 28px 34px; background: var(--raised); }
+.why__n { font-size: 52px; line-height: 56px; font-weight: 600; letter-spacing: -0.022em; font-variant-numeric: tabular-nums; }
+.why h3 { padding-top: 8px; }
+.why h3 + p { padding-top: 4px; font-size: 13px; line-height: 20px; color: var(--quiet); }
+
+.ask { display: grid; justify-items: start; }
+.ask .command { width: 100%; margin-top: 32px; padding: 12px 12px 12px 24px; border-radius: 16px; background: var(--raised); }
+.ask .command code { font-size: 16px; line-height: 24px; }
+.ask .code__copy { height: 34px; padding-inline: 14px; background: var(--ink); color: var(--base); }
+.ask .code__copy:hover { background: color-mix(in oklab, var(--ink), var(--base) 12%); }
+.ask p { padding-top: 16px; color: var(--quiet); }
+
+@media (max-width: 1000px) {
+  .hero__row, .ship, .kit { grid-template-columns: minmax(0, 1fr); }
+  .why, .extras { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tile:nth-child(3) { box-shadow: inset 0 1px var(--line); }
+  .tile:nth-child(4) { box-shadow: inset 1px 1px var(--line); }
+  .how { grid-template-columns: minmax(0, 1fr); }
+  .how__step { display: grid; grid-template-columns: minmax(0, 380px) minmax(0, 1fr); grid-template-rows: auto 1fr; column-gap: 12px; padding: 12px; }
+  .how__step .map { grid-row: 1 / 3; }
+}
+@media (max-width: 720px) {
+  .how__step { display: block; padding-bottom: 24px; }
+  .aside { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  /* The badges say "3.8× smaller" and leave out "than React". */
+  .lead .wide { display: none; }
+  .levels { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px 16px; }
+  .level__bar { height: 120px; }
+}
+@media (max-width: 620px) {
+  .hero__row { padding-top: 32px; }
+  .tiles { margin-top: 48px; }
+  .tile { padding: 18px 16px 20px; }
+  .tile__n { font-size: 40px; line-height: 44px; }
+  .bars { --pitch: 76px; }
+  .bar { grid-template-columns: minmax(0, 1fr); align-content: center; gap: 5px; }
+  .bar__track { height: 22px; margin-right: 62px; }
+  .bar__read { gap: 8px; padding-left: 8px; }
+  .lead { height: 18px; }
+  .lead.is-in { top: 2px; right: 2px; }
+  .card__head .seg { display: grid; width: 100%; }
+  .card__head .seg__btn { padding-inline: 0; }
+  .kit__tab { padding: 12px 20px; }
+  .kit__about { display: none; }
+  .why, .extras { grid-template-columns: minmax(0, 1fr); }
+  .why__n { font-size: 40px; line-height: 44px; }
+  .kin > div { grid-template-columns: 64px 1fr; }
+  .ask .command { grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 16px; }
+}

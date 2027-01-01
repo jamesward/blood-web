@@ -1,0 +1,52 @@
+/// Examples for the State page.
+namespace samples.state
+
+// docs:start timer
+@derive(Eq, Show, Default, web.Wire)
+pub struct State { pub seconds: u64, pub running: bool }
+
+pub enum Msg { Toggle, Tick, Reset }
+
+/// The only place state changes.
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match msg {
+        .Toggle => s.running = !s.running,
+        .Tick => s.seconds += 1,
+        .Reset => {
+            s.seconds = 0
+            c.focus(web.Id.root().child("toggle"))
+        },
+    }
+}
+
+/// HTML for the current state.
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.p { v => v.text("${s.seconds} s") }
+    v.button("toggle", if s.running { "Pause" } else { "Start" }, .Toggle)
+    v.button("reset", "Reset", .Reset, disabled: s.seconds == 0)
+}
+// docs:end timer
+
+// docs:start listen
+/// What to listen for in the current state.
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    if s.running { sub.every("tick", std.time.seconds(1), .Tick) }
+}
+
+pub fn app() -> web.App<State, Msg> {
+    web.App.new("timer", draw, on).listen(listen)
+}
+// docs:end listen
+
+// docs:start test
+test "the timer only runs while started" {
+    let t = web.TestApp.new(app(), ())?
+    t.tick("tick")
+    assert t.state().seconds == 0
+
+    assert t.click("toggle")
+    t.tick("tick")
+    assert t.state().seconds == 1
+    assert t.render_html().contains("1 s")
+}
+// docs:end test

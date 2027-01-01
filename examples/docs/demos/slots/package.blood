@@ -1,0 +1,11 @@
+/// Live counter island built on `web.slots`.
+Package {
+    name: "demo.slots"
+    src: "."
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "web.slots" }
+    ]
+}

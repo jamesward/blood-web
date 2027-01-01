@@ -10,14 +10,15 @@
 //   js/blood-boot-prod.min.js        Production boot + core (no HMR swap, TRAP_NAMES, or emitTrace)
 //   js/blood-boot-slots-pure.min.js  Pure web.slots boot (prod minus VDOM ops, net/motion/cap glue & interact replay)
 // With --all, also rebuilds blood-{worker,canvas2d,gpu,audio,worklet}.min.js.
-import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 
 const all = process.argv.includes("--all");
 const lazyPlugin = {
   name: "bw-lazy-chunks",
   setup(build) {
-    build.onResolve({ filter: /^\.\/blood-(motion|net)\.js$/ }, (args) => ({
+    build.onResolve({ filter: /^\.\/blood-(motion|net|host)\.js$/ }, (args) => ({
       path: args.path.replace(/\.js$/, ".min.js"),
       external: true,
     }));
@@ -69,11 +70,11 @@ async function buildOne(entry, outfile, keepLazy = false, flags = undefined, boo
     throw new Error(`build-js failed for ${entry}`);
   }
   let code = await res.outputs[0].text();
-  if (keepLazy && (!code.includes("./blood-motion.min.js") || !code.includes("./blood-net.min.js"))) {
-    throw new Error(`${outfile}: expected external lazy imports for blood-motion.min.js and blood-net.min.js`);
+  if (keepLazy && (!code.includes("./blood-motion.min.js") || !code.includes("./blood-net.min.js") || !code.includes("./blood-host.min.js"))) {
+    throw new Error(`${outfile}: expected external lazy imports for blood-motion.min.js, blood-net.min.js, and blood-host.min.js`);
   }
-  if (!keepLazy && flags?.BW_EXT === false && (code.includes("blood-motion") || code.includes("blood-net"))) {
-    throw new Error(`${outfile}: unexpected lazy motion/net import retained`);
+  if (!keepLazy && flags?.BW_EXT === false && (code.includes("blood-motion") || code.includes("blood-net") || code.includes("blood-host"))) {
+    throw new Error(`${outfile}: unexpected lazy motion/net/host import retained`);
   }
   if (bootFlags?.BW_REPLAY === false && code.includes("__bwReplayed")) {
     throw new Error(`${outfile}: unexpected interact replay helper retained`);
@@ -93,6 +94,7 @@ const SLOTS_PURE = { BW_DEV: false, BW_VDOM: false, BW_EXT: false };
 await buildOne("js/blood-tap.js", "js/blood-tap.min.js");
 await buildOne("js/blood-motion.js", "js/blood-motion.min.js");
 await buildOne("js/blood-net.js", "js/blood-net.min.js");
+await buildOne("js/blood-host.js", "js/blood-host.min.js");
 await buildOne("js/blood-core.js", "js/blood-core.min.js", true, FULL);
 await buildOne("js/blood-boot.js", "js/blood-boot.min.js", true, FULL, { BW_REPLAY: true });
 await buildOne("js/blood-boot.js", "js/blood-boot-prod.min.js", true, PROD, { BW_REPLAY: true });
@@ -103,3 +105,109 @@ if (all) {
     await buildOne(`js/blood-${name}.js`, `js/blood-${name}.min.js`);
   }
 }
+
+function sha256Short(text) {
+  return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 12);
+}
+
+function bloodRawString(text) {
+  if (text.includes("\r")) {
+    throw new Error("writeRuntimeAssets: unexpected CR (\\r) in minified JS bundle");
+  }
+  let k = 1;
+  while (text.includes(`"${"#".repeat(k)}`)) k += 1;
+  const hashes = "#".repeat(k);
+  return `r${hashes}"${text}"${hashes}`;
+}
+
+function writeRuntimeAssets() {
+  const read = (slug) => readFileSync(`js/blood-${slug}.min.js`, "utf8");
+  const leaves = [
+    ["TAP", "tap"],
+    ["MOTION", "motion"],
+    ["NET", "net"],
+    ["HOST", "host"],
+    ["BOOT_SLOTS_PURE", "boot-slots-pure"],
+  ].map(([id, slug]) => {
+    const body = read(slug);
+    const hash = sha256Short(body);
+    return {
+      id,
+      slug,
+      name: `blood-${slug}.min.js`,
+      hashedName: `blood-${slug}.${hash}.js`,
+      hash,
+      len: Buffer.byteLength(body, "utf8"),
+      body,
+    };
+  });
+  const bySlug = new Map(leaves.map((x) => [x.slug, x]));
+  const lazyRewrites = ["motion", "net", "host"].map((slug) => ({
+    from: `./blood-${slug}.min.js`,
+    to: `./${bySlug.get(slug).hashedName}`,
+  }));
+
+  const boots = [
+    ["BOOT", "boot"],
+    ["BOOT_PROD", "boot-prod"],
+  ].map(([id, slug]) => {
+    const body = read(slug);
+    const rawHash = sha256Short(body);
+    let hashedBody = body;
+    for (const { from, to } of lazyRewrites) {
+      if (!hashedBody.includes(from)) {
+        throw new Error(`writeRuntimeAssets: expected ${from} in js/blood-${slug}.min.js`);
+      }
+      hashedBody = hashedBody.replaceAll(from, to);
+      if (hashedBody.includes(from) || !hashedBody.includes(to)) {
+        throw new Error(`writeRuntimeAssets: failed to rewrite ${from} -> ${to} in js/blood-${slug}.min.js`);
+      }
+    }
+    const hash = sha256Short(hashedBody);
+    return {
+      id,
+      slug,
+      name: `blood-${slug}.min.js`,
+      hashedName: `blood-${slug}.${hash}.js`,
+      rawHash,
+      rawLen: Buffer.byteLength(body, "utf8"),
+      hash,
+      hashedLen: Buffer.byteLength(hashedBody, "utf8"),
+      body,
+      hashedBody,
+    };
+  });
+
+  const lines = [
+    "// Generated by scripts/build-js.mjs — do not edit by hand.",
+    "/// Embedded minified `blood-web` JS runtime bundles and 12-char SHA-256 content hashes.",
+    "namespace web.runtime",
+    "",
+  ];
+
+  for (const a of leaves) {
+    lines.push(`pub const ${a.id}_NAME: str = "${a.name}"`);
+    lines.push(`pub const ${a.id}_HASH: str = "${a.hash}"`);
+    lines.push(`pub const ${a.id}_HASHED_NAME: str = "${a.hashedName}"`);
+    lines.push(`pub const ${a.id}_LEN: u64 = ${a.len}u64`);
+    lines.push(`pub const ${a.id}_JS: str = ${bloodRawString(a.body)}`);
+    lines.push("");
+  }
+
+  for (const b of boots) {
+    lines.push(`pub const ${b.id}_NAME: str = "${b.name}"`);
+    lines.push(`pub const ${b.id}_RAW_HASH: str = "${b.rawHash}"`);
+    lines.push(`pub const ${b.id}_RAW_LEN: u64 = ${b.rawLen}u64`);
+    lines.push(`pub const ${b.id}_HASH: str = "${b.hash}"`);
+    lines.push(`pub const ${b.id}_HASHED_LEN: u64 = ${b.hashedLen}u64`);
+    lines.push(`pub const ${b.id}_HASHED_NAME: str = "${b.hashedName}"`);
+    lines.push(`pub const ${b.id}_JS: str = ${bloodRawString(b.body)}`);
+    lines.push(`pub const ${b.id}_HASHED_JS: str = ${bloodRawString(b.hashedBody)}`);
+    lines.push("");
+  }
+
+  mkdirSync("pkg/web/runtime", { recursive: true });
+  writeFileSync("pkg/web/runtime/assets.blood", lines.join("\n"), "utf8");
+}
+
+writeRuntimeAssets();

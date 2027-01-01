@@ -150,7 +150,7 @@
     color: var(--muted);
     cursor: pointer;
   }
-  .tab[data-active="true"] {
+  .tab[aria-selected="true"] {
     color: var(--ink);
     border-bottom-color: var(--accent);
     background: var(--surface-2);
@@ -183,7 +183,7 @@
     font-size: 12px;
     cursor: pointer;
   }
-  .command__copy[data-copied="true"] {
+  .command__copy[data-bw-copied="1"] {
     background: var(--accent);
     border-color: var(--accent);
     color: var(--accent-ink);

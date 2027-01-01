@@ -1,0 +1,408 @@
+/// Arbitrary-parent edits, merging, checkout, encoding, and forking for `Doc`.
+namespace crdt
+
+priv fn prepare_norm_parents(mut d: Doc, parents: [u32]) -> Result<(), Error> {
+    normalize_parents(parents, d.oplog.cg.next_lv, mut d.tmp_parents)?
+    if d.tmp_parents.len() > 1 {
+        minimize_frontier_scratch(d.oplog.cg, mut d.tmp_parents, mut d.tmp_heap)
+    }
+    .Ok(())
+}
+
+@inline
+priv fn parent_len_upper_bound(d: Doc) -> u32 {
+    let pn: u64 = d.tmp_parents.len()
+    if pn == 0 { return 0 }
+    if frontier_eq(d.tmp_parents.view_of(), d.frontier.view_of()) {
+        return d.content.len_chars()
+    }
+    d.tmp_parents[pn - 1] + 1
+}
+
+priv fn rollback_add_at(mut d: Doc, cp: TailCheckpoint, old_all_merged: bool, restore_content: bool) {
+    restore_tail_checkpoint(mut d.oplog, cp)
+    let f_changed: bool = restore_content && !frontier_eq(d.frontier.view_of(), d.tmp_frontier.view_of())
+    if restore_content {
+        copy_u32_vec(d.tmp_frontier.view_of(), mut d.frontier)
+    }
+    if restore_content && (!old_all_merged || f_changed) {
+        if checkout_at_frontier(d.oplog, d.frontier.view_of()) is .Ok(restored) {
+            d.content = move restored
+        }
+    }
+    discard_prep(mut d)
+    d.all_merged = old_all_merged
+}
+
+/// Inserts validated UTF-8 bytes `src[from .. from + count]` at an explicit causal parent frontier.
+/// When `merge_now` is `true`, validates `pos` against the exact parent frontier and rolls back all
+/// state on error. When `merge_now` is `false`, validates agent, parents, UTF-8, byte/LV bounds, and
+/// trivial position bounds immediately (exact position is validated when `merge_frontier` runs).
+/// Returns the last added LV or `NONE_U32`.
+pub fn Doc.add_insert_at(mut d: Doc, agent: u32, parents: [u32], pos: u32, src: [u8], from: u64, count: u64, merge_now: bool) -> Result<u32, Error> {
+    let slen: u64 = src.len()
+    if count > slen || from > slen - count { return .Err(.InvalidPosition) }
+    if count == 0 { return .Ok(NONE_U32) }
+    if count > MAX_BYTES { return .Err(.Overflow) }
+    let cc: u32 = if count == 1 {
+        if src[from] >= 0x80 { return .Err(.InvalidUtf8) }
+        1
+    } else {
+        let sub: [u8] = src[from..(from + count)]
+        if std.bytes.is_ascii(sub) {
+            count.to_u32()
+        } else {
+            if !std.bytes.is_valid_utf8(sub) { return .Err(.InvalidUtf8) }
+            utf8_char_len(sub)
+        }
+    }
+    if merge_now && frontier_eq(parents, d.frontier_view()) {
+        insert_local_checked(mut d, agent, pos, src, from, count, cc)?
+        return .Ok(d.oplog_len() - 1)
+    }
+    if !fits_max_bytes(d.content.len_bytes().to_u64(), count) { return .Err(.Overflow) }
+    disarm_pend(mut d)
+    if agent.to_u64() >= d.oplog.cg.agent_names.len() { return .Err(.InvalidAgent) }
+    prepare_norm_parents(mut d, parents)?
+    if pos > parent_len_upper_bound(d) { return .Err(.InvalidPosition) }
+    let old_all_merged: bool = d.all_merged
+    let cp: TailCheckpoint = save_tail_checkpoint(d.oplog, agent)
+    let seq: u32 = d.oplog.cg.agent_seqs[agent.to_u64()]
+    let lv_start: u32 = d.oplog.push_insert(agent, seq, d.tmp_parents.view_of(), pos, src, from, count, cc)?
+    let last_lv: u32 = d.oplog.cg.next_lv - 1
+    if !merge_now {
+        d.all_merged = false
+        discard_prep(mut d)
+        return .Ok(last_lv)
+    }
+    if d.prep_active && d.all_merged {
+        match prep_try_inc_insert(
+            mut d.active_prep,
+            d.oplog,
+            mut d.content,
+            mut d.prep_frontier,
+            d.prep_base,
+            d.prep_base_len,
+            d.tmp_parents.view_of(),
+            pos,
+            lv_start,
+            cc,
+            src,
+            from,
+            count,
+        ) {
+            .Ok(true) => {
+                advance_frontier(mut d.frontier, last_lv, d.tmp_parents.view_of())
+                if d.frontier.len() <= 1 {
+                    discard_prep(mut d)
+                }
+                return .Ok(last_lv)
+            }
+            .Ok(false) => {
+                discard_prep(mut d)
+            }
+            .Err(e) => {
+                rollback_add_at(mut d, cp, old_all_merged, false)
+                return .Err(e)
+            }
+        }
+    }
+    copy_u32_vec(d.frontier.view_of(), mut d.tmp_frontier)
+    let tip: [u32; 1] = [last_lv]
+    let ret: RetainedPrep = match merge_into_branch_retain(
+        mut d.active_prep,
+        mut d.prep_frontier,
+        mut d.content,
+        mut d.frontier,
+        d.oplog,
+        tip,
+        d.all_merged,
+    ) {
+        .Ok(r) => r
+        .Err(e) => {
+            rollback_add_at(mut d, cp, old_all_merged, true)
+            return .Err(e)
+        }
+    }
+    d.prep_active = ret.active
+    d.prep_base = ret.base
+    d.prep_base_len = ret.base_len
+    if !ret.active {
+        d.active_prep = prep_new()
+        d.prep_frontier = Vec.new<u32>()
+    }
+    .Ok(last_lv)
+}
+
+/// Deletes `del_len` characters at `pos` at an explicit causal parent frontier.
+/// When `merge_now` is `true`, validates `[pos .. pos + del_len)` against the exact parent frontier
+/// and rolls back all state on error.
+/// Returns the last added LV or `NONE_U32`.
+pub fn Doc.add_delete_at(mut d: Doc, agent: u32, parents: [u32], pos: u32, del_len: u32, merge_now: bool) -> Result<u32, Error> {
+    if del_len == 0 { return .Ok(NONE_U32) }
+    if merge_now && frontier_eq(parents, d.frontier_view()) {
+        d.delete(agent, pos, del_len)?
+        return .Ok(d.oplog_len() - 1)
+    }
+    disarm_pend(mut d)
+    if agent.to_u64() >= d.oplog.cg.agent_names.len() { return .Err(.InvalidAgent) }
+    prepare_norm_parents(mut d, parents)?
+    let cap: u32 = parent_len_upper_bound(d)
+    if pos > cap || del_len > cap - pos { return .Err(.InvalidPosition) }
+    let old_all_merged: bool = d.all_merged
+    let cp: TailCheckpoint = save_tail_checkpoint(d.oplog, agent)
+    let seq: u32 = d.oplog.cg.agent_seqs[agent.to_u64()]
+    let lv_start: u32 = d.oplog.push_delete(agent, seq, d.tmp_parents.view_of(), OP_DEL_FWD, pos, del_len)?
+    let last_lv: u32 = d.oplog.cg.next_lv - 1
+    if !merge_now {
+        d.all_merged = false
+        discard_prep(mut d)
+        return .Ok(last_lv)
+    }
+    if d.prep_active && d.all_merged {
+        match prep_try_inc_delete(
+            mut d.active_prep,
+            d.oplog,
+            mut d.content,
+            mut d.prep_frontier,
+            d.prep_base,
+            d.prep_base_len,
+            d.tmp_parents.view_of(),
+            pos,
+            lv_start,
+            del_len,
+        ) {
+            .Ok(true) => {
+                advance_frontier(mut d.frontier, last_lv, d.tmp_parents.view_of())
+                if d.frontier.len() <= 1 {
+                    discard_prep(mut d)
+                }
+                return .Ok(last_lv)
+            }
+            .Ok(false) => {
+                discard_prep(mut d)
+            }
+            .Err(e) => {
+                rollback_add_at(mut d, cp, old_all_merged, false)
+                return .Err(e)
+            }
+        }
+    }
+    copy_u32_vec(d.frontier.view_of(), mut d.tmp_frontier)
+    let tip: [u32; 1] = [last_lv]
+    let ret: RetainedPrep = match merge_into_branch_retain(
+        mut d.active_prep,
+        mut d.prep_frontier,
+        mut d.content,
+        mut d.frontier,
+        d.oplog,
+        tip,
+        d.all_merged,
+    ) {
+        .Ok(r) => r
+        .Err(e) => {
+            rollback_add_at(mut d, cp, old_all_merged, true)
+            return .Err(e)
+        }
+    }
+    d.prep_active = ret.active
+    d.prep_base = ret.base
+    d.prep_base_len = ret.base_len
+    if !ret.active {
+        d.active_prep = prep_new()
+        d.prep_frontier = Vec.new<u32>()
+    }
+    .Ok(last_lv)
+}
+
+/// Merges `target_frontier` from `d.oplog` into `d`'s live `content` and `frontier`.
+pub fn Doc.merge_frontier(mut d: Doc, target_frontier: [u32]) -> Result<(), Error> {
+    disarm_pend(mut d)
+    discard_prep(mut d)
+    prepare_norm_parents(mut d, target_frontier)?
+    copy_u32_vec(d.frontier.view_of(), mut d.tmp_frontier)
+    if merge_into_branch(mut d.content, mut d.frontier, d.oplog, d.tmp_parents.view_of()) is .Err(e) {
+        copy_u32_vec(d.tmp_frontier.view_of(), mut d.frontier)
+        if checkout_at_frontier(d.oplog, d.frontier.view_of()) is .Ok(restored) {
+            d.content = move restored
+        }
+        return .Err(e)
+    }
+    .Ok(())
+}
+
+/// Materializes the current document text as UTF-8 bytes.
+pub fn Doc.to_bytes(d: Doc) -> Vec<u8> {
+    d.content.to_bytes()
+}
+
+/// Materializes the current document text as an owned `str`.
+pub fn Doc.to_string(d: Doc) -> str {
+    d.content.to_string()
+}
+
+/// Reconstructs the exact document text at any historical causal frontier.
+pub fn Doc.checkout_at(d: Doc, frontier: [u32]) -> Result<str, Error> {
+    if d.pend_extra_len == 0 {
+        let rope: TextRope = checkout_at_frontier(d.oplog, frontier)?
+        return .Ok(rope.to_string())
+    }
+    let tmp: Doc = d.fork()
+    let rope: TextRope = checkout_at_frontier(tmp.oplog, frontier)?
+    .Ok(rope.to_string())
+}
+
+/// Encodes all operations not yet in `frontier` as a compact `BCRD` v1 binary delta.
+pub fn Doc.encode_since(d: Doc, frontier: [u32]) -> Result<Vec<u8>, Error> {
+    if d.pend_extra_len == 0 {
+        return encode_delta_since(d.oplog, frontier, d.frontier.view_of())
+    }
+    if frontier.len() == 0 {
+        return .Ok(d.encode())
+    }
+    let tmp: Doc = d.fork()
+    encode_delta_since(tmp.oplog, frontier, tmp.frontier.view_of())
+}
+
+/// Encodes the entire document history as a compact `BCRD` v1 binary snapshot.
+pub fn Doc.encode(d: Doc) -> Vec<u8> {
+    if d.pend_extra_len == 0 {
+        return encode_full_oplog(d.oplog)
+    }
+    encode_full_oplog_tail(d.oplog, d.pend_kind, d.pend_pos, d.pend_extra_len, d.pend_extra_bytes)
+}
+
+/// Decodes and atomically merges a `BCRD` v1 binary delta/snapshot into `d`.
+pub fn Doc.merge_bytes(mut d: Doc, bytes: [u8]) -> Result<(), Error> {
+    disarm_pend(mut d)
+    discard_prep(mut d)
+    decode_and_merge_bytes(mut d.oplog, mut d.content, mut d.frontier, bytes)
+}
+
+/// Decodes and atomically merges a `BCRD` v1 binary delta/snapshot into `d`,
+/// returning the exact sequence of visible `MergePatch`es applied.
+/// On corrupt or invalid input, `d` is rolled back cleanly and no patches are returned.
+pub fn Doc.merge_bytes_with_patches(mut d: Doc, bytes: [u8]) -> Result<Vec<MergePatch>, Error> {
+    disarm_pend(mut d)
+    discard_prep(mut d)
+    let sink: PatchSink = patch_sink_new()
+    decode_and_merge_bytes_sink(mut d.oplog, mut d.content, mut d.frontier, bytes, mut sink)?
+    .Ok(move sink.items)
+}
+
+/// Decodes and atomically merges a `BCRD` v1 binary delta/snapshot into `d` and updates `ids`
+/// in lockstep, preserving exact FugueMax tombstone order (rebuilding `ids` only when a
+/// concurrent merge touches a deleted base item or a remote-deleted insert).
+/// On error, neither `d` nor `ids` is modified.
+pub fn Doc.merge_bytes_tracked(mut d: Doc, mut ids: IdMap, bytes: [u8]) -> Result<Vec<MergePatch>, Error> {
+    disarm_pend(mut d)
+    discard_prep(mut d)
+    let sink: PatchSink = patch_sink_new()
+    decode_and_merge_bytes_sink(mut d.oplog, mut d.content, mut d.frontier, bytes, mut sink)?
+    if sink.needs_resync {
+        let spans: Vec<IdSpan> = build_id_spans(d.oplog, d.frontier.view_of())?
+        ids = IdMap.from_spans(move spans)
+    } else {
+        ids.apply_patches(sink.items.view_of())
+    }
+    .Ok(move sink.items)
+}
+
+/// Reconstructs the canonical RLE `IdSpan` list (alive and dead) for `d`'s current frontier.
+pub fn Doc.id_spans(d: Doc) -> Result<Vec<IdSpan>, Error> {
+    if d.pend_extra_len == 0 {
+        return build_id_spans(d.oplog, d.frontier.view_of())
+    }
+    let tmp: Doc = d.fork()
+    build_id_spans(tmp.oplog, tmp.frontier.view_of())
+}
+
+/// Resolves a portable `RawFrontier` into a sorted, minimized local-version frontier.
+/// Unknown agents and sequence numbers not yet present in `d` are skipped without error.
+pub fn Doc.resolve_raw_frontier(d: Doc, remote: RawFrontier) -> Vec<u32> {
+    let raw: Vec<u32> = Vec.with_capacity<u32>(remote.entries.len())
+    for i: u64 in 0..remote.entries.len() {
+        let e: NamedVersion = remote.entries[i].clone()
+        if d.find_agent(e.agent) is .Some(aid) {
+            if d.raw_to_lv(aid, e.seq) is .Some(lv) {
+                raw.push(lv)
+            }
+        }
+    }
+    if raw.len() <= 1 {
+        return raw
+    }
+    let norm: Vec<u32> = Vec.with_capacity<u32>(raw.len())
+    let _ = normalize_parents(raw.view_of(), d.oplog_len(), mut norm)
+    if norm.len() <= 1 {
+        return norm
+    }
+    if d.pend_extra_len == 0 {
+        minimize_frontier(d.oplog.cg, mut norm)
+    } else {
+        let tmp: Doc = d.fork()
+        minimize_frontier(tmp.oplog.cg, mut norm)
+    }
+    norm
+}
+
+/// Returns a sorted `RawFrontier` containing the highest contiguous `seq` (starting from `0`)
+/// known for each agent in `d`. Useful as a version vector when a peer is ahead on its own agent.
+pub fn Doc.raw_version_vector(d: Doc) -> RawFrontier {
+    let n: u64 = d.oplog.cg.agent_names.len()
+    let entries: Vec<NamedVersion> = Vec.new<NamedVersion>()
+    for ai: u64 in 0..n {
+        let spans: [AgentSpan] = d.oplog.cg.agent_entries[ai].view_of()
+        let contig: u32 = 0
+        for si: u64 in 0..spans.len() {
+            let sp: AgentSpan = spans[si]
+            if sp.seq_start == contig {
+                contig = sp.seq_start + sp.len
+            } else {
+                break
+            }
+        }
+        if d.pend_extra_len > 0 && d.pend_agent.to_u64() == ai && d.pend_base_seq == contig {
+            contig += d.pend_extra_len
+        }
+        if contig > 0 {
+            entries.push(NamedVersion {
+                agent: d.oplog.cg.agent_names[ai].clone(),
+                seq: contig - 1,
+            })
+        }
+    }
+    entries.sort()
+    RawFrontier { entries: move entries }
+}
+
+/// Returns a full deep copy of `d` (independent `OpLog`, `TextRope`, `frontier`, and agent table).
+pub fn Doc.fork(d: Doc) -> Doc {
+    let out: Doc = Doc {
+        oplog: d.oplog.clone(),
+        content: d.content.clone(),
+        frontier: d.frontier.clone(),
+        pend_armed: d.pend_armed,
+        pend_agent: d.pend_agent,
+        pend_kind: d.pend_kind,
+        pend_pos: d.pend_pos,
+        pend_base_len: d.pend_base_len,
+        pend_base_seq: d.pend_base_seq,
+        pend_extra_len: d.pend_extra_len,
+        pend_extra_bytes: d.pend_extra_bytes,
+        pend_end_pos: d.pend_end_pos,
+        pend_rem_cap: d.pend_rem_cap,
+        pend_tip: d.pend_tip,
+        prep_active: false,
+        prep_base: .None,
+        prep_base_len: 0,
+        prep_frontier: Vec.new<u32>(),
+        active_prep: prep_new(),
+        all_merged: d.all_merged,
+        tmp_parents: Vec.new<u32>(),
+        tmp_heap: Vec.new<u64>(),
+        tmp_frontier: Vec.new<u32>(),
+    }
+    out.flush()
+    out
+}

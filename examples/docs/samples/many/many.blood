@@ -1,0 +1,14 @@
+/// Two islands in one WebAssembly file, for the Islands page.
+namespace samples.many
+
+// docs:start many
+priv fn mounts(mut m: web.Mounts) {
+    m.mount(samples.state.app())
+    m.mount(samples.parts.app())
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_all_prod(mounts, op, h, arg, input, mut out)
+}
+// docs:end many
