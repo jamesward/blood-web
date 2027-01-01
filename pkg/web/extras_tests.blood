@@ -132,3 +132,49 @@ test "WorkerMessage.part is empty out of range, and never overflows" {
     assert m.part(WorkerBytes { at: 4, len: 0 }).is_empty()
     assert m.part(WorkerBytes { at: std.u64.MAX, len: 2 }).is_empty()
 }
+
+@derive(Eq, Show, Default, Wire)
+priv struct HostState {
+    pub heard: Vec<str> = []
+}
+
+priv enum HostMsg { Heard(str) }
+
+priv fn host_mount(mut _s: HostState, _env: Env, mut c: Cmds<HostMsg>) {
+    c.request_frame("paint")
+    c.measure("panel", .Id(Id.root().child("panel")))
+    c.storage_get("kept")
+    c.storage_set("kept", "x")
+    c.measure_viewport("window")
+}
+
+priv fn host_on(mut s: HostState, move m: HostMsg, mut _c: Cmds<HostMsg>) { match move m { .Heard(w) => s.heard.push(w) } }
+
+priv fn host_listen(_s: HostState, mut sub: Subs<HostMsg>) {
+    sub.media("(max-width: 720px)") { on => .Heard("narrow:$on") }
+    sub.resize("view", .Id(Id.root().child("view"))) { r => .Heard("view:${r.width}x${r.height}@${r.dpr}") }
+    sub.window_resize { r => .Heard("window:${r.width}") }
+    sub.measured("panel") { r => .Heard(if r is .Some(x) { "panel:${x.left}" } else { "panel:none" }) }
+    sub.viewport("window") { v => .Heard("viewport:${v.width}x${v.height}") }
+    sub.frame("paint") { f => .Heard("frame:${f.vw}") }
+    sub.storage("kept") { move v => .Heard("kept:${v ?? "none"}") }
+    sub.gpu_context { move e => .Heard("gpu:${e.selector}:${e.lost}") }
+}
+
+priv fn host_draw(_s: HostState, mut v: View<HostMsg>) { v.div { _v => () } }
+
+test "TestApp tells what an app asks of blood-host.js, and delivers its answers" {
+    let t = TestApp.new(App.new("host", host_draw, host_on).on_mount(host_mount).listen(host_listen), (), Env {})?
+    assert t.frames_asked() == ["paint"] && t.measures_asked() == ["panel"] && t.storage_asked() == ["kept"]
+    assert t.storage_sets() == [("kept", "x")] && t.media_queries() == ["(max-width: 720px)"]
+    t.emit_media("(max-width: 720px)", true)
+    t.emit_resize("view", ResizeEvent { width: 3.0, height: 2.0, dpr: 2.0 })
+    t.emit_window_resize(ResizeEvent { width: 9.0 })
+    t.emit_measured("panel", .Some(Rect { left: 4.0 }))
+    t.emit_measured("panel", .None)
+    t.emit_viewport("window", Viewport { width: 5.0, height: 6.0 })
+    t.emit_frame("paint", FrameEvent { vw: 7.0 })
+    t.emit_storage("kept", .None)
+    t.emit_gpu_context("#view", true)
+    assert t.state().heard == ["narrow:true", "view:3.0x2.0@2.0", "window:9.0", "panel:4.0", "panel:none", "viewport:5.0x6.0", "frame:7.0", "kept:none", "gpu:#view:true"]
+}

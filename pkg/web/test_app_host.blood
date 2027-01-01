@@ -154,3 +154,10 @@ pub fn TestApp.emit_storage<S: Storable, M: Storable>(mut t: TestApp<S, M>, key:
 pub fn TestApp.emit_gpu_context<S: Storable, M: Storable>(mut t: TestApp<S, M>, selector: str, lost: bool) {
     test_app_route(mut t, .Host { kind: HK_GPU_CONTEXT, key: selector.clone() }, [if lost { 1u8 } else { 0u8 }])
 }
+
+/// Answers `Cmds.measure_viewport(key)` (`Subs.viewport`).
+pub fn TestApp.emit_viewport<S: Storable, M: Storable>(mut t: TestApp<S, M>, key: str, v: Viewport) {
+    let o = WireOut.new()
+    o.f32(v.width); o.f32(v.height); o.f32(v.scroll_x); o.f32(v.scroll_y); o.f32(v.scroll_h); o.f32(v.dpr)
+    test_app_route(mut t, .Host { kind: HK_VIEWPORT, key: key.clone() }, o.into_vec())
+}
