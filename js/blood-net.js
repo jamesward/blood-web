@@ -1,6 +1,12 @@
 // blood-net.js — fetch, SSE (EventSource), timers, and client-side routing for blood-web v4.
 const te = new TextEncoder();
 const CACHE_MODES = ["no-store", "default", "reload", "no-cache", "force-cache", "only-if-cached"];
+const MAX_TIMEOUT_MS = 0x7fffffff;
+
+function armTimeout(ms, store, fn) {
+  const wait = ms > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : ms;
+  store(setTimeout(() => (ms > MAX_TIMEOUT_MS ? armTimeout(ms - MAX_TIMEOUT_MS, store, fn) : fn()), wait));
+}
 
 export function createNet(host, emitTrace) {
   const MAX_RESP_HEADERS = 64;
@@ -170,11 +176,11 @@ export function createNet(host, emitTrace) {
     if (!entry) return;
     clearFetchEntry(entry);
     if (!(ms > 0)) return;
-    entry.timer = setTimeout(() => {
+    armTimeout(ms, (id) => { entry.timer = id; }, () => {
       entry.timer = null;
       entry.timedOut = true;
       entry.ac.abort();
-    }, ms);
+    });
   }
 
   function collectHeaders(resp) {
@@ -337,11 +343,10 @@ export function createNet(host, emitTrace) {
 
   function setTimer(key, ms, gen) {
     cancelTimer(key);
-    const id = setTimeout(() => {
+    armTimeout(ms, (id) => timers.set(key, id), () => {
       timers.delete(key);
       if (host.isCurrentGen(gen)) host.sendTimer(key);
-    }, ms);
-    timers.set(key, id);
+    });
   }
 
   function cancelTimer(key) {

@@ -12067,6 +12067,61 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       globalThis.location = { origin: "null", pathname: "/", search: "" };
       assert.doesNotThrow(() => net.navigate("javascript:alert(1)", false));
       assert.equal(routes.length, 1);
+
+      // setTimer and setFetchTimeout never pass > 0x7fffffff to setTimeout and re-arm for the remainder.
+      const MAX_MS = 0x7fffffff;
+      const firedTimers = [];
+      const net2 = createNet({
+        root: { contains: () => true },
+        isCurrentGen: (g) => g === 2,
+        sendFetch: (...a) => fetches.push(a),
+        sendSse() {},
+        sendRoute() {},
+        sendTimer: (k) => firedTimers.push(k),
+      }, () => {});
+      net2.setTimer("long", MAX_MS + 500, 2);
+      assert.equal(activeTimers.size, 1);
+      let [ltId, lt] = [...activeTimers.entries()][0];
+      assert.equal(lt.ms, MAX_MS, "first hop clamped to 0x7fffffff");
+      activeTimers.delete(ltId);
+      lt.fn();
+      assert.deepEqual(firedTimers, [], "must not fire before remainder elapses");
+      assert.equal(activeTimers.size, 1);
+      [ltId, lt] = [...activeTimers.entries()][0];
+      assert.equal(lt.ms, 500, "second hop arms exact remainder");
+      activeTimers.delete(ltId);
+      lt.fn();
+      assert.deepEqual(firedTimers, ["long"]);
+      assert.equal(activeTimers.size, 0);
+
+      // Cancelling mid-way through a multi-hop timer clears the re-armed handle.
+      net2.setTimer("u32max", 0xffffffff, 2);
+      [ltId, lt] = [...activeTimers.entries()][0];
+      assert.equal(lt.ms, MAX_MS);
+      activeTimers.delete(ltId);
+      lt.fn();
+      assert.equal(activeTimers.size, 1);
+      assert.equal([...activeTimers.values()][0].ms, MAX_MS);
+      net2.cancelTimer("u32max");
+      assert.equal(activeTimers.size, 0);
+
+      // setFetchTimeout also clamps and re-arms without overflowing 32-bit signed delay.
+      const fp2 = net2.runFetch(10n, "GET", "/very-slow", "", new Uint8Array(0), [], MAX_MS + 250);
+      assert.equal(activeTimers.size, 1);
+      [ltId, lt] = [...activeTimers.entries()][0];
+      assert.equal(lt.ms, MAX_MS);
+      activeTimers.delete(ltId);
+      lt.fn();
+      assert.equal(fetches.length, 1, "fetch must not time out after first hop");
+      [ltId, lt] = [...activeTimers.entries()][0];
+      assert.equal(lt.ms, 250);
+      activeTimers.delete(ltId);
+      lt.fn();
+      await fp2;
+      assert.equal(fetches.length, 2);
+      assert.equal(fetches[1][1], 3, "fetch times out (ok=3) once remainder elapses");
+      assert.equal(activeTimers.size, 0);
+      net2.stopAll();
       net.stopAll();
     } finally {
       globalThis.fetch = origFetch;

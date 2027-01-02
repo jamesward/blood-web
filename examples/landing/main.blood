@@ -237,7 +237,6 @@ priv fn add_demo_page(mut site: web.build.Site, page: DemoPage) {
                         v.attr("data-bw-build", "1")
                         v.attr("data-bw-src", todo_wasm)
                         v.attr("data-bw-boot", "visible")
-                        v.p(class: "demo-card__meta") { v => v.text("Loading todo-mini.wasm...") }
                     }
                 }
             }
@@ -326,6 +325,7 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
     let site = web.build.Site.new(out_dir)
     site.clean = true
     site.check_html = true
+    site.emit_csp = true
     site.origin = "https://anoma.ly"
     site.public_dir = "examples/landing/public"
     site.tap_file = "js/blood-tap.min.js"
