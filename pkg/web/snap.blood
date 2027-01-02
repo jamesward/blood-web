@@ -341,23 +341,63 @@ priv fn write_tree_snap(t: Tree, next_dom_id: u32, mut out: WireOut) {
     }
 }
 
+priv fn read_snap_span(mut src: WireIn, arena_len: u64) -> StrSpan fails { WireError } {
+    let off = src.u32()?
+    let len = src.u32()?
+    let o = off.to_u64()
+    let l = len.to_u64()
+    if o > arena_len || l > arena_len - o { fail WireError.BadData }
+    StrSpan { off, len }
+}
+
+priv fn check_snap_chain(
+    nodes: [Node],
+    first: u32,
+    last: u32,
+    count: u32,
+    mut seen: Vec<bool>,
+    mut queue: Vec<u32>,
+) fails { WireError } {
+    if count == 0u32 {
+        if first != NO_NODE || last != NO_NODE { fail WireError.BadData }
+        return
+    }
+    let nn = nodes.len()
+    let want = count.to_u64()
+    if want > nn { fail WireError.BadData }
+    let cur = first
+    let prev = NO_NODE
+    for _i in 0..want {
+        if cur == NO_NODE || cur.to_u64() >= nn { fail WireError.BadData }
+        let ci = cur.to_u64()
+        if seen[ci] { fail WireError.BadData }
+        seen[ci] = true
+        queue.push(cur)
+        prev = cur
+        cur = nodes[ci].next_sib
+    }
+    if cur != NO_NODE || prev != last { fail WireError.BadData }
+}
+
 @inline(never)
 priv fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
     let r: Result<(Tree, u32), WireError> = try {
         let ver = src.u32()?
         if ver != TREE_WIRE_VERSION { fail WireError.BadData }
         let next_dom_id = src.u32()?
+        if next_dom_id == 0u32 { fail WireError.BadData }
         let first_root = src.u32()?
         let last_root = src.u32()?
         let root_count = src.u32()?
         let raw_strs = src.bytes()?
+        let str_len = raw_strs.len()
         let strs = std.bytes.Bytes.from_vec(move raw_strs)
         let na = read_snap_count(mut src, 16u64)?
         let attrs = Vec.with_capacity<AttrRec>(na)
         for _i in 0..na {
             attrs.push(AttrRec {
-                name: StrSpan { off: src.u32()?, len: src.u32()? },
-                val: StrSpan { off: src.u32()?, len: src.u32()? },
+                name: read_snap_span(mut src, str_len)?,
+                val: read_snap_span(mut src, str_len)?,
             })
         }
         let nh = read_snap_count(mut src, 10u64)?
@@ -372,15 +412,15 @@ priv fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
             let str_props = Vec.with_capacity<AttrRec>(nsp)
             for _j in 0..nsp {
                 str_props.push(AttrRec {
-                    name: StrSpan { off: src.u32()?, len: src.u32()? },
-                    val: StrSpan { off: src.u32()?, len: src.u32()? },
+                    name: read_snap_span(mut src, str_len)?,
+                    val: read_snap_span(mut src, str_len)?,
                 })
             }
             let nbp = read_snap_count(mut src, 9u64)?
             let bool_props = Vec.with_capacity<BoolPropRec>(nbp)
             for _j in 0..nbp {
                 bool_props.push(BoolPropRec {
-                    name: StrSpan { off: src.u32()?, len: src.u32()? },
+                    name: read_snap_span(mut src, str_len)?,
                     val: src.bool()?,
                 })
             }
@@ -390,24 +430,57 @@ priv fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
         let nodes = Vec.with_capacity<Node>(nn)
         for _i in 0..nn {
             let kb = src.u8()?
-            let kind: NodeKind = if kb == 0u8 { .Elem } else if kb == 1u8 { .Text } else { .RawHtml }
+            let kind: NodeKind = match kb {
+                0u8 => .Elem,
+                1u8 => .Text,
+                2u8 => .RawHtml,
+                _ => fail WireError.BadData,
+            }
+            let key_id = src.u64()?
+            let text = read_snap_span(mut src, str_len)?
+            let dom_id = src.u32()?
+            let first_child = src.u32()?
+            let last_child = src.u32()?
+            let next_sib = src.u32()?
+            let child_count = src.u32()?
+            let attr_off = src.u32()?
+            let handler_off = src.u32()?
+            let extra_idx = src.u32()?
+            let attr_len = src.u16()?
+            let handler_len = src.u16()?
+            if !(kind is .Elem) && (child_count != 0u32 || first_child != NO_NODE || last_child != NO_NODE) {
+                fail WireError.BadData
+            }
+            if next_sib != NO_NODE && next_sib.to_u64() >= nn { fail WireError.BadData }
+            if extra_idx != NO_NODE && extra_idx.to_u64() >= ne { fail WireError.BadData }
+            if kind is .Text {
+                if attr_len != 0u16 || (attr_off != 0u32 && attr_off != TEXT_BOUND) {
+                    fail WireError.BadData
+                }
+            } else {
+                let ao = attr_off.to_u64()
+                let al = attr_len.to_u64()
+                if ao > na || al > na - ao { fail WireError.BadData }
+            }
+            let ho = handler_off.to_u64()
+            let hl = handler_len.to_u64()
+            if ho > nh || hl > nh - ho { fail WireError.BadData }
             nodes.push(Node {
-                key_id: src.u64()?,
-                text: StrSpan { off: src.u32()?, len: src.u32()? },
-                dom_id: src.u32()?,
-                first_child: src.u32()?,
-                last_child: src.u32()?,
-                next_sib: src.u32()?,
-                child_count: src.u32()?,
-                attr_off: src.u32()?,
-                handler_off: src.u32()?,
-                extra_idx: src.u32()?,
-                attr_len: src.u16()?,
-                handler_len: src.u16()?,
-                kind,
-                bindings_dirty: false,
+                key_id, text, dom_id, first_child, last_child, next_sib, child_count,
+                attr_off, handler_off, extra_idx, attr_len, handler_len,
+                kind, bindings_dirty: false,
             })
         }
+        let seen = Vec.filled<bool>(nn, false)
+        let queue = Vec.with_capacity<u32>(nn)
+        check_snap_chain(nodes.view_of(), first_root, last_root, root_count, mut seen, mut queue)?
+        let qi: u64 = 0
+        while qi < queue.len() {
+            let n = nodes[queue[qi].to_u64()]
+            check_snap_chain(nodes.view_of(), n.first_child, n.last_child, n.child_count, mut seen, mut queue)?
+            qi += 1
+        }
+        if queue.len() != nn { fail WireError.BadData }
         let tree = Tree {
             nodes, strs, attrs, handlers, extras, bound_nodes: [],
             first_root, last_root, root_count, has_memo: false,

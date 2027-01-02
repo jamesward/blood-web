@@ -10,6 +10,7 @@ pub struct RequestId {
     priv raw: u64
 }
 
+/// Returns the underlying monotonic `u64` identifier.
 pub fn RequestId.raw(id: RequestId) -> u64 { id.raw }
 
 priv fn show_redacted_headers(headers: [(str, str)], mut s: str) {
@@ -32,6 +33,7 @@ impl Default for CacheMode {
     fn default() -> Self { .NoStore }
 }
 
+/// Encodes a `CacheMode` as its wire tag byte.
 pub fn CacheMode.code(m: CacheMode) -> u8 {
     match m {
         .NoStore => 0u8,
@@ -43,6 +45,7 @@ pub fn CacheMode.code(m: CacheMode) -> u8 {
     }
 }
 
+/// Returns the Fetch API `cache` mode string (for example `"no-store"`).
 pub fn CacheMode.as_str(m: CacheMode) -> str {
     match m {
         .NoStore => "no-store",
@@ -87,30 +90,37 @@ impl std.Show for Request {
     }
 }
 
+/// Builds a `GET` request for `url`.
 pub fn Request.get(url: str) -> Request {
     Request { method: .Get, url: url.clone() }
 }
 
+/// Builds a `POST` request for `url` with an optional `Body`.
 pub fn Request.post(url: str, move body: Body = .None) -> Request {
     Request { method: .Post, url: url.clone(), body: move body }
 }
 
+/// Builds a `POST` request with `value` encoded as JSON.
 pub fn Request.post_json<T: std.Json>(url: str, value: T) -> Request {
     Request { method: .Post, url: url.clone(), body: .Json(std.json.encode(value)) }
 }
 
+/// Builds a `PUT` request with `value` encoded as JSON.
 pub fn Request.put_json<T: std.Json>(url: str, value: T) -> Request {
     Request { method: .Put, url: url.clone(), body: .Json(std.json.encode(value)) }
 }
 
+/// Builds a `PATCH` request with `value` encoded as JSON.
 pub fn Request.patch_json<T: std.Json>(url: str, value: T) -> Request {
     Request { method: .Patch, url: url.clone(), body: .Json(std.json.encode(value)) }
 }
 
+/// Builds a `DELETE` request for `url`.
 pub fn Request.delete(url: str) -> Request {
     Request { method: .Delete, url: url.clone() }
 }
 
+/// Returns `r` with the `(name, value)` header appended.
 pub fn Request.with_header(move r: Request, name: str, value: str) -> Request {
     r.headers.push((name.clone(), value.clone()))
     r
@@ -138,6 +148,7 @@ pub struct Cmds<M> {
     priv skip: bool
 }
 
+/// Creates an empty command buffer.
 pub fn Cmds.new<M>() -> Cmds<M> {
     Cmds { queued: [], host: [], next_req: 1u64, skip: false }
 }
@@ -147,10 +158,12 @@ priv fn cmds_with_next_req<M>(next_req: u64) -> Cmds<M> {
     Cmds { queued: [], host: [], next_req: seed, skip: false }
 }
 
+/// Queues a follow-up message `msg` to dispatch in the current turn.
 pub fn Cmds.send<M>(mut c: Cmds<M>, move msg: M) {
     c.queued.push(move msg)
 }
 
+/// Requests DOM focus on the keyed element identified by `id`.
 pub fn Cmds.focus<M>(mut c: Cmds<M>, id: Id) {
     c.host.push(HostCmd {
         kind: 3u8, key: "", method: "", url: "", content_type: "", body: [], id: id.raw(), flag: false,
@@ -263,28 +276,33 @@ priv fn emit_page_nav_cmd(mut ops: OpBuffer, c: HostCmd) {
     }
 }
 
+/// Submits an encoded `Canvas2d` command buffer to the element matching `selector`.
 pub fn Cmds.canvas2d<M>(mut c: Cmds<M>, selector: str, move payload: Vec<u8>) {
     c.host.push(HostCmd {
         kind: 5u8, key: selector.clone(), method: "", url: "", content_type: "", body: move payload, id: web.internal.CAP_CANVAS2D.to_u64(), flag: false,
     })
 }
 
+/// Submits an encoded `GpuBuffer` command buffer to the element matching `selector`.
 pub fn Cmds.gpu<M>(mut c: Cmds<M>, selector: str, move payload: Vec<u8>) {
     c.host.push(HostCmd {
         kind: 5u8, key: selector.clone(), method: "", url: "", content_type: "", body: move payload, id: web.internal.CAP_GPU.to_u64(), flag: false,
     })
 }
 
+/// Submits an encoded `AudioBuffer` command buffer to the audio host.
 pub fn Cmds.audio<M>(mut c: Cmds<M>, move payload: Vec<u8>) {
     c.host.push(HostCmd {
         kind: 5u8, key: "", method: "", url: "", content_type: "", body: move payload, id: web.internal.CAP_AUDIO.to_u64(), flag: false,
     })
 }
 
+/// Skips re-rendering and diffing the view after the current update.
 pub fn Cmds.skip_draw<M>(mut c: Cmds<M>) {
     c.skip = true
 }
 
+/// Returns `true` if `Cmds.skip_draw` was called on this buffer.
 pub fn Cmds.is_skip_draw<M>(c: Cmds<M>) -> bool { c.skip }
 
 /// Calls `event.preventDefault()` synchronously on the DOM or `window_key` event being dispatched.

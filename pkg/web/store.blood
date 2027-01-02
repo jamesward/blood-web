@@ -114,12 +114,14 @@ priv struct Store {
 
 priv const MAX_STORE_FAULTS: u64 = 64u64
 
+/// Records a non-fatal `Fault` up to the bounded store fault cap.
 pub fn Store.push_fault(mut s: Store, what: str, part: str) {
     if s.faults.len() < MAX_STORE_FAULTS {
         s.faults.push(Fault { what: what.clone(), path: "", part: part.clone() })
     }
 }
 
+/// Creates an empty `Store` with default request counter `1`.
 pub fn Store.new() -> Store {
     Store {
         locals: [],
@@ -145,6 +147,7 @@ pub fn Store.new() -> Store {
     }
 }
 
+/// Rebuilds the `local_idx` lookup table from `s.locals`.
 pub fn Store.rebuild_local_idx(mut s: Store) {
     s.local_idx.clear()
     for i in 0..s.locals.len() {
@@ -152,6 +155,7 @@ pub fn Store.rebuild_local_idx(mut s: Store) {
     }
 }
 
+/// Rebuilds the `spring_idx` lookup table from `s.springs`.
 pub fn Store.rebuild_spring_idx(mut s: Store) {
     s.spring_idx.clear()
     s.dirty_ids.clear()
@@ -164,6 +168,7 @@ pub fn Store.rebuild_spring_idx(mut s: Store) {
     }
 }
 
+/// Marks the spring at slot `idx` dirty for the next style flush.
 pub fn Store.mark_spring_dirty(mut s: Store, idx: u64) {
     if !s.springs[idx].dirty {
         s.springs[idx].dirty = true
@@ -171,6 +176,7 @@ pub fn Store.mark_spring_dirty(mut s: Store, idx: u64) {
     }
 }
 
+/// Clears all dirty spring flags and the dirty-index list.
 pub fn Store.clear_dirty_springs(mut s: Store) {
     if s.dirty_ids.is_empty() { return }
     for i in 0..s.dirty_ids.len() {
@@ -181,6 +187,7 @@ pub fn Store.clear_dirty_springs(mut s: Store) {
     s.dirty_ids.clear()
 }
 
+/// Returns `true` if the spring with `id` is currently marked dirty.
 pub fn Store.is_spring_dirty(s: Store, id: u64) -> bool {
     if id == 0u64 || s.dirty_ids.is_empty() { return false }
     if s.dirty_ids.len() <= 4u64 {
@@ -195,6 +202,7 @@ pub fn Store.is_spring_dirty(s: Store, id: u64) -> bool {
     }
 }
 
+/// Returns `true` if any spring referenced by `n` is marked dirty.
 pub fn Store.num_is_dirty(s: Store, n: Num) -> bool {
     if s.dirty_ids.is_empty() { return false }
     if n.spring_id != 0u64 && s.is_spring_dirty(n.spring_id) { return true }
@@ -204,6 +212,7 @@ pub fn Store.num_is_dirty(s: Store, n: Num) -> bool {
     false
 }
 
+/// Clears per-render `seen` marks before a fresh view pass.
 pub fn Store.begin_render(mut s: Store) {
     for i in 0..s.locals.len() { s.locals[i].seen = false }
     for i in 0..s.springs.len() { s.springs[i].seen = false }
@@ -228,6 +237,7 @@ pub fn Store.sweep(mut s: Store) {
     }
 }
 
+/// Marks local slot `id` seen and returns its bytes when `schema` matches.
 pub fn Store.get_local_bytes(mut s: Store, id: u64, schema: u64) -> Option<Vec<u8>> {
     let .Some(i) = s.local_idx.lookup(id) else { return .None }
     s.locals[i].seen = true
@@ -237,6 +247,7 @@ pub fn Store.get_local_bytes(mut s: Store, id: u64, schema: u64) -> Option<Vec<u
     .None
 }
 
+/// Inserts or replaces the encoded bytes and schema for local slot `id`.
 pub fn Store.set_local_bytes(mut s: Store, id: u64, schema: u64, move bytes: Vec<u8>) {
     if s.local_idx.lookup(id) is .Some(i) {
         s.locals[i].schema = schema
@@ -249,10 +260,12 @@ pub fn Store.set_local_bytes(mut s: Store, id: u64, schema: u64, move bytes: Vec
     let _ = s.local_idx.put(id, idx)
 }
 
+/// Records `id` as an in-flight fetch request if not already tracked.
 pub fn Store.track_fetch(mut s: Store, id: u64) {
     if !s.in_flight.contains(id) { s.in_flight.push(id) }
 }
 
+/// Removes `id` from the in-flight fetch request list.
 pub fn Store.finish_fetch(mut s: Store, id: u64) {
     s.in_flight.retain({ x => x != id })
 }
@@ -265,6 +278,7 @@ pub struct SpringTouchOptions {
     pub is_presence: bool = false
 }
 
+/// Creates or retargets spring `id` toward `to` and marks it seen.
 pub fn Store.touch_spring(
     mut s: Store,
     id: u64,
@@ -349,6 +363,7 @@ priv fn lookup_spring_x(s: Store, id: u64) -> Option<f32> {
     .Some(s.springs[i].val.x)
 }
 
+/// Evaluates `n` against initialized springs, returning `.None` if any is missing.
 pub fn Store.spring_value(s: Store, n: Num) -> Option<f32> {
     let acc = n.offset
     if n.spring_id != 0u64 {
@@ -363,6 +378,7 @@ pub fn Store.spring_value(s: Store, n: Num) -> Option<f32> {
     .Some(acc)
 }
 
+/// Returns `true` if any initialized spring is delayed or still moving.
 pub fn Store.any_moving(s: Store) -> bool {
     for i in 0..s.springs.len() {
         if s.springs[i].initialized && (s.springs[i].delay_s > 0.0 || motion.moving(s.springs[i].val)) {

@@ -7,12 +7,14 @@ pub struct On<E> {
     pub code: u8
 }
 
+/// Synchronous DOM listener options applied in JS before entering Wasm.
 @derive(Copy)
 pub struct Listen {
     pub prevent: bool = false
     pub stop: bool = false
 }
 
+/// Encodes `Listen` options as a wire bitmask (`1` = prevent, `2` = stop).
 pub fn Listen.flags(l: Listen) -> u8 {
     let f: u8 = 0u8
     if l.prevent { f = f | 1u8 }
@@ -20,9 +22,11 @@ pub fn Listen.flags(l: Listen) -> u8 {
     f
 }
 
+/// Input device category reported by a `PointerEvent`.
 @derive(Copy, Eq, Show)
 pub enum PointerKind { Mouse, Touch, Pen, Unknown }
 
+/// Encodes a `PointerKind` as its wire tag byte.
 pub fn PointerKind.code(k: PointerKind) -> u8 {
     match k {
         .Mouse => 0u8,
@@ -32,6 +36,7 @@ pub fn PointerKind.code(k: PointerKind) -> u8 {
     }
 }
 
+/// Decodes a `PointerKind` wire tag byte, defaulting unknown values to `.Unknown`.
 pub fn PointerKind.from_code(b: u8) -> PointerKind {
     match b {
         0u8 => .Mouse,
@@ -113,6 +118,7 @@ pub struct ShortcutOptions {
     pub keyup: bool = false
 }
 
+/// Encodes `ShortcutOptions` into its wire flag bitmask.
 pub fn ShortcutOptions.flags(o: ShortcutOptions) -> u8 {
     (if o.shift { 1u8 } else { 0u8 })
         | (if o.ctrl { 2u8 } else { 0u8 })
@@ -124,6 +130,7 @@ pub fn ShortcutOptions.flags(o: ShortcutOptions) -> u8 {
         | (if o.keyup { 128u8 } else { 0u8 })
 }
 
+/// Keyboard event payload with key name, modifiers, IME, and repeat flags.
 @derive(Eq, Show)
 pub struct KeyEvent {
     pub key: str = ""
@@ -162,6 +169,7 @@ impl Wire for KeyEvent {
     }
 }
 
+/// Form control `input`/`change` payload with value, checked, and IME state.
 @derive(Eq, Show)
 pub struct InputEvent {
     pub value: str = ""
@@ -184,6 +192,7 @@ impl Wire for InputEvent {
     }
 }
 
+/// Empty payload for `focusin` and `focusout` events.
 @derive(Copy, Eq, Show)
 pub struct FocusEvent {}
 
@@ -193,36 +202,64 @@ impl Wire for FocusEvent {
     fn take(mut _src: WireIn) -> Self fails { WireError } { FocusEvent {} }
 }
 
+/// Wire event code for `click`.
 pub const EV_CLICK: u8 = 1u8
+/// Wire event code for `pointerdown`.
 pub const EV_POINTER_DOWN: u8 = 2u8
+/// Wire event code for `pointermove`.
 pub const EV_POINTER_MOVE: u8 = 3u8
+/// Wire event code for `pointerup`.
 pub const EV_POINTER_UP: u8 = 4u8
+/// Wire event code for `pointercancel`.
 pub const EV_POINTER_CANCEL: u8 = 5u8
+/// Wire event code for `pointerenter`.
 pub const EV_POINTER_ENTER: u8 = 6u8
+/// Wire event code for `pointerleave`.
 pub const EV_POINTER_LEAVE: u8 = 7u8
+/// Wire event code for `keydown`.
 pub const EV_KEY_DOWN: u8 = 10u8
+/// Wire event code for `keyup`.
 pub const EV_KEY_UP: u8 = 11u8
+/// Wire event code for `input`.
 pub const EV_INPUT: u8 = 12u8
+/// Wire event code for `change`.
 pub const EV_CHANGE: u8 = 13u8
+/// Wire event code for `focusin`.
 pub const EV_FOCUS_IN: u8 = 14u8
+/// Wire event code for `focusout`.
 pub const EV_FOCUS_OUT: u8 = 15u8
+/// Wire event code for `submit`.
 pub const EV_SUBMIT: u8 = 36u8
+/// Wire event code for `dblclick`.
 pub const EV_DBL_CLICK: u8 = 37u8
 
+/// Element `click` event.
 pub const CLICK: On<PointerEvent> = On { code: 1u8 }
+/// Element `pointerdown` event.
 pub const POINTER_DOWN: On<PointerEvent> = On { code: 2u8 }
+/// Element `pointermove` event.
 pub const POINTER_MOVE: On<PointerEvent> = On { code: 3u8 }
+/// Element `pointerup` event.
 pub const POINTER_UP: On<PointerEvent> = On { code: 4u8 }
+/// Element `pointercancel` event.
 pub const POINTER_CANCEL: On<PointerEvent> = On { code: 5u8 }
+/// Element `pointerenter` event.
 pub const POINTER_ENTER: On<PointerEvent> = On { code: 6u8 }
+/// Element `pointerleave` event.
 pub const POINTER_LEAVE: On<PointerEvent> = On { code: 7u8 }
 /// Element `keydown` event. `Listen { prevent: true }` runs unconditionally in JS before Wasm
 /// sees the key (so it cannot selectively block e.g. arrow keys while keeping typing); use
 /// `Subs.shortcut` with `ignore_inputs: false` to `preventDefault()` specific keys inside inputs.
 pub const KEY_DOWN: On<KeyEvent> = On { code: 10u8 }
+/// Element `keyup` event.
 pub const KEY_UP: On<KeyEvent> = On { code: 11u8 }
+/// Element `input` event.
 pub const INPUT: On<InputEvent> = On { code: 12u8 }
+/// Element `change` event.
 pub const CHANGE: On<InputEvent> = On { code: 13u8 }
+/// Element `focusin` event.
 pub const FOCUS_IN: On<FocusEvent> = On { code: 14u8 }
+/// Element `focusout` event.
 pub const FOCUS_OUT: On<FocusEvent> = On { code: 15u8 }
+/// Element `dblclick` event.
 pub const DOUBLE_CLICK: On<PointerEvent> = On { code: 37u8 }

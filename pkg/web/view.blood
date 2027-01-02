@@ -15,7 +15,9 @@ priv fn view_from_core<M>(move core: ViewCore) -> View<M> {
 
 // ── Identity & elements ──────────────────────────────────────────────────────
 
+/// Returns the current scope `Id`.
 pub fn View.scope_id<M>(v: View<M>) -> Id { ViewCore.scope_id(v.core) }
+/// Derives a child `Id` under the current scope from `key`.
 pub fn View.child_id<M>(v: View<M>, key: str) -> Id { ViewCore.scope_id(v.core).child(key) }
 
 /// Draws a child part with its own message type under an isolated `key` scope and lifts
@@ -43,6 +45,7 @@ pub fn View.route_done<M>(v: View<M>) -> bool {
     ViewCore.is_route(v.core) && (!v.routed.is_empty() || v.core.local_dirty)
 }
 
+/// Opens an element with `tag` and `Attrs`, runs `body`, and closes it.
 pub fn View.el<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
     if v.route_done() { return }
     let had_key = ViewCore.open_el(mut v.core, tag, a)
@@ -50,39 +53,62 @@ pub fn View.el<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}, body: (mut View
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a childless element with `tag` and `Attrs`.
 pub fn View.leaf<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}) {
     if ViewCore.is_route(v.core) { return }
     let had_key = ViewCore.open_el(mut v.core, tag, a)
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a `<div>` element.
 pub fn View.div<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("div", a, body) }
+/// Emits a `<span>` element.
 pub fn View.span<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("span", a, body) }
+/// Emits a `<p>` element.
 pub fn View.p<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("p", a, body) }
+/// Emits an `<h1>` heading element.
 pub fn View.h1<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h1", a, body) }
+/// Emits an `<h2>` heading element.
 pub fn View.h2<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h2", a, body) }
+/// Emits an `<h3>` heading element.
 pub fn View.h3<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h3", a, body) }
+/// Emits a `<header>` element.
 pub fn View.header<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("header", a, body) }
+/// Emits a `<main>` element.
 pub fn View.main<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("main", a, body) }
+/// Emits a `<section>` element.
 pub fn View.section<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("section", a, body) }
+/// Emits an `<aside>` element.
 pub fn View.aside<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("aside", a, body) }
+/// Emits a `<footer>` element.
 pub fn View.footer<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("footer", a, body) }
+/// Emits a `<nav>` element.
 pub fn View.nav<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("nav", a, body) }
+/// Emits a `<ul>` element.
 pub fn View.ul<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("ul", a, body) }
+/// Emits an `<li>` element.
 pub fn View.li<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("li", a, body) }
+/// Emits a `<pre>` element.
 pub fn View.pre<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("pre", a, body) }
+/// Emits a `<code>` element.
 pub fn View.code<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("code", a, body) }
+/// Emits a `<label>` element.
 pub fn View.label<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("label", a, body) }
 
+/// Appends an HTML-escaped text node, coalescing adjacent plain text.
 pub fn View.text<M>(mut v: View<M>, s: str) { ViewCore.push_text(mut v.core, s) }
 /// Inserts trusted markup. Inside an island it is wrapped in a `<span>`, except in server HTML under
 /// `<svg>`, `<math>`, tables, `<select>`, `<option>`, and raw-text elements, where a `<span>` would
 /// break parsing. Element markup in those places is not adopted, so the island remounts on hydration.
 pub fn View.html<M>(mut v: View<M>, h: Html) { ViewCore.push_raw_html(mut v.core, h.text) }
+/// Appends a CSS class token to the currently open element.
 pub fn View.class<M>(mut v: View<M>, name: str) { ViewCore.add_class(mut v.core, name) }
+/// Sets a validated attribute on the currently open element.
 pub fn View.attr<M>(mut v: View<M>, name: str, value: str) { ViewCore.set_attr(mut v.core, name, value) }
+/// Sets the controlled DOM `value` property on the currently open element.
 pub fn View.value<M>(mut v: View<M>, val: str) { ViewCore.set_str_prop(mut v.core, "value", val) }
 
+/// Applies a typed `Aria` attribute to the currently open element.
 pub fn View.aria<M>(mut v: View<M>, a: Aria) {
     match a {
         .Label(s) => ViewCore.set_attr_known(mut v.core, "aria-label", s),
@@ -101,6 +127,7 @@ pub fn View.aria<M>(mut v: View<M>, a: Aria) {
     }
 }
 
+/// Emits an `<a>` element with a validated `href` attribute.
 pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
     if v.route_done() { return }
     let had_key = ViewCore.open_el(mut v.core, "a", a)
@@ -109,6 +136,7 @@ pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut V
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a keyed `<button>` that dispatches `msg` when clicked.
 pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: ButtonOptions = ButtonOptions {}) {
     if v.route_done() { return }
     let (had_key, matched) = open_button(mut v.core, key, o)
@@ -117,6 +145,7 @@ pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: Butto
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a keyed, controlled text `<input>` or `<textarea>` bound to `send`.
 pub fn View.field<M>(
     mut v: View<M>,
     key: str,
@@ -161,6 +190,7 @@ pub fn View.field<M>(
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a keyed, controlled checkbox `<input>` with an accessible label.
 pub fn View.checkbox<M>(mut v: View<M>, key: str, label: str, on: bool, send: bool -> M) {
     if v.route_done() { return }
     let had_key = ViewCore.open_el(mut v.core, "input", Attrs { key, label })
@@ -197,6 +227,7 @@ pub fn View.form<M>(
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a `<button type="submit">` with the given text `label`.
 pub fn View.submit<M>(mut v: View<M>, label: str, a: Attrs = Attrs {}) {
     if ViewCore.is_route(v.core) { return }
     let had_key = ViewCore.open_el(mut v.core, "button", a)
@@ -205,6 +236,7 @@ pub fn View.submit<M>(mut v: View<M>, label: str, a: Attrs = Attrs {}) {
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Renders each item inside a child scope derived from `key`.
 pub fn View.each<M, T>(mut v: View<M>, items: [T], key: T -> str, body: (T, mut View<M>) -> ()) {
     for i in 0..items.len() {
         if v.route_done() { return }
@@ -217,6 +249,7 @@ pub fn View.each<M, T>(mut v: View<M>, items: [T], key: T -> str, body: (T, mut 
 
 // ── Tier 1 declarative actions (zero WASM) ───────────────────────────────────
 
+/// Attaches a declarative Tier 1 `blood-tap` action to the open element.
 pub fn View.tap<M>(mut v: View<M>, move t: Tap) {
     v.core.has_tap = true
     match move t {
@@ -263,6 +296,7 @@ priv fn prefixed_id2(scope: Id, prefix: str, a: str, b: str) -> Id {
 
 // ── Local widget state ───────────────────────────────────────────────────────
 
+/// Reads or initializes scoped, HMR-persisted local widget state.
 pub fn View.local<M, T: Wire>(mut v: View<M>, key: str, move initial: T) -> Local<T> {
     let id = prefixed_id(ViewCore.scope_id(v.core), "local:", key)
     let schema = Wire.schema<T>()
@@ -276,6 +310,7 @@ pub fn View.local<M, T: Wire>(mut v: View<M>, key: str, move initial: T) -> Loca
     Local { id, value: move initial }
 }
 
+/// Updates a `Local<T>` in place when `ev` fires on the open element.
 pub fn View.on_local<M, E: Wire, T: Wire + Storable>(
     mut v: View<M>,
     ev: On<E>,
@@ -302,6 +337,7 @@ pub fn View.on_local<M, E: Wire, T: Wire + Storable>(
 
 // ── Events, timers, routing, fetch, load ─────────────────────────────────────
 
+/// Registers a typed DOM event handler on the open element.
 pub fn View.on<M, E: Wire>(mut v: View<M>, ev: On<E>, o: Listen = Listen {}, f: E -> Option<M>) {
     if ViewCore.register_handler(mut v.core, ev.code, o.flags()) {
         let .Ok(decoded) = try { decode_raw<E>(v.core.payload)? } else { return }
@@ -311,12 +347,14 @@ pub fn View.on<M, E: Wire>(mut v: View<M>, ev: On<E>, o: Listen = Listen {}, f: 
     }
 }
 
+/// Dispatches `msg` when the open element is clicked.
 pub fn View.on_click<M>(mut v: View<M>, move msg: M) {
     if ViewCore.register_handler(mut v.core, EV_CLICK, 0u8) {
         v.routed.push(move msg)
     }
 }
 
+/// Dispatches `msg` when the open element is double-clicked.
 pub fn View.on_double_click<M>(mut v: View<M>, move msg: M) {
     if ViewCore.register_handler(mut v.core, EV_DBL_CLICK, 0u8) {
         v.routed.push(move msg)
@@ -336,6 +374,7 @@ pub fn View.on_hover<M>(mut v: View<M>, move enter: M, move leave: M) {
 
 // ── Motion ───────────────────────────────────────────────────────────────────
 
+/// Tracks a keyed spring toward `to` and returns its `Num` handle.
 pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOptions = MoveOptions {}) -> Num {
     if ViewCore.is_ssr(v.core) { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION; return Num.of(to) }
     if ViewCore.is_route(v.core) { return Num.of(to) }
@@ -346,6 +385,7 @@ pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOptions = MoveOp
     Num.spring(id)
 }
 
+/// Tracks a keyed spring toward a measured DOM `Aim` edge or size.
 pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveOptions {}) -> Num {
     if ViewCore.is_ssr(v.core) { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION; return Num.of(0.0) }
     if ViewCore.is_route(v.core) { return Num.of(0.0) }
@@ -361,6 +401,7 @@ pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveO
     Num.spring(id)
 }
 
+/// Binds a spring-driven `Num` expression to CSS `prop` on the open element.
 pub fn View.bind<M>(mut v: View<M>, move prop: Prop, n: Num) {
     if (prop is .Opacity) && v.core.has_opacity_anim { demote_opacity_anim(mut v.core) }
     ViewCore.add_binding(mut v.core, move prop, n)

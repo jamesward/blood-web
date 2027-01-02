@@ -54,14 +54,16 @@ priv enum HtmlPlace {
     Foreign
 }
 
+priv const BARE_HTML_TAGS: [str; 13] = [
+    "script", "style", "textarea", "title",
+    "option", "optgroup", "select", "table", "thead", "tbody", "tfoot", "tr", "colgroup",
+]
+
 /// Place of the children of a `tag` element (raw ASCII/UTF-8 bytes) that is itself at `outer`.
 pub fn HtmlPlace.inside_bytes(outer: HtmlPlace, tag: [u8]) -> HtmlPlace {
     if outer is .Foreign { return if bytes_eq_ci(tag, "foreignobject") { .Wrapped } else { .Foreign } }
     if bytes_eq_ci(tag, "svg") || bytes_eq_ci(tag, "math") { return .Foreign }
-    for t in [
-        "script", "style", "textarea", "title",
-        "option", "optgroup", "select", "table", "thead", "tbody", "tfoot", "tr", "colgroup",
-    ] {
+    for t in BARE_HTML_TAGS {
         if bytes_eq_ci(tag, t) { return .Bare }
     }
     .Wrapped
@@ -69,7 +71,12 @@ pub fn HtmlPlace.inside_bytes(outer: HtmlPlace, tag: [u8]) -> HtmlPlace {
 
 /// Place of the children of a `tag` element that is itself at `outer`.
 pub fn HtmlPlace.inside(outer: HtmlPlace, tag: str) -> HtmlPlace {
-    HtmlPlace.inside_bytes(outer, std.bytes.of_str(tag))
+    if outer is .Foreign { return if eq_ci(tag, "foreignobject") { .Wrapped } else { .Foreign } }
+    if eq_ci(tag, "svg") || eq_ci(tag, "math") { return .Foreign }
+    for t in BARE_HTML_TAGS {
+        if eq_ci(tag, t) { return .Bare }
+    }
+    .Wrapped
 }
 
 priv fn skip_raw_text_end(html: str, start: u64, tag: str) -> u64 {

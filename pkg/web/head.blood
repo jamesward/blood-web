@@ -10,20 +10,35 @@ namespace web
 /// immediately after tier `60` stylesheets, followed by `modulepreload` at `75`
 /// and `defer`/module scripts at `80`.
 pub const HEAD_WEIGHT_CSP: i32 = -30
+/// `<head>` sort weight for `<meta charset>`.
 pub const HEAD_WEIGHT_CHARSET: i32 = -20
+/// `<head>` sort weight for `<meta name="viewport">`.
 pub const HEAD_WEIGHT_VIEWPORT: i32 = -15
+/// `<head>` sort weight for `<base>`.
 pub const HEAD_WEIGHT_BASE: i32 = -10
+/// `<head>` sort weight for `<meta name="color-scheme">`.
 pub const HEAD_WEIGHT_COLOR_SCHEME: i32 = -5
+/// `<head>` sort weight for `<title>`.
 pub const HEAD_WEIGHT_TITLE: i32 = 10
+/// `<head>` sort weight for `<link rel="preconnect">`.
 pub const HEAD_WEIGHT_PRECONNECT: i32 = 20
+/// `<head>` sort weight for async `<script>` tags.
 pub const HEAD_WEIGHT_ASYNC_SCRIPT: i32 = 30
+/// `<head>` sort weight for inline `<style>` containing `@import`.
 pub const HEAD_WEIGHT_IMPORT_STYLE: i32 = 40
+/// `<head>` sort weight for synchronous blocking `<script>` tags.
 pub const HEAD_WEIGHT_SYNC_SCRIPT: i32 = 50
+/// `<head>` sort weight for stylesheets and inline `<style>` tags.
 pub const HEAD_WEIGHT_STYLESHEET: i32 = 60
+/// `<head>` sort weight for `<link rel="preload">`.
 pub const HEAD_WEIGHT_PRELOAD: i32 = 70
+/// `<head>` sort weight for `<link rel="modulepreload">`.
 pub const HEAD_WEIGHT_MODULEPRELOAD: i32 = 75
+/// `<head>` sort weight for `defer` and `type="module"` scripts.
 pub const HEAD_WEIGHT_DEFER_SCRIPT: i32 = 80
+/// `<head>` sort weight for prefetch and prerender hints.
 pub const HEAD_WEIGHT_PREFETCH: i32 = 90
+/// `<head>` sort weight for remaining metadata, icons, and social tags.
 pub const HEAD_WEIGHT_REST: i32 = 100
 
 /// Card layout for Open Graph and Twitter/X social previews.
