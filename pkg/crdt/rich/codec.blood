@@ -23,30 +23,11 @@ priv struct Cursor {
     end: u64
 }
 
-@inline
-priv fn write_u32_leb(mut out: Vec<u8>, v: u32) {
-    let x: u32 = v
-    while x >= 0x80 {
-        out.push(((x & 0x7f) | 0x80).to_u8())
-        x = x >> 7
-    }
-    out.push(x.to_u8())
-}
-
-@inline
-priv fn write_u64_leb(mut out: Vec<u8>, v: u64) {
-    let x: u64 = v
-    while x >= 0x80 {
-        out.push(((x & 0x7f) | 0x80).to_u8())
-        x = x >> 7
-    }
-    out.push(x.to_u8())
-}
 
 @inline
 priv fn write_str(mut out: Vec<u8>, s: str) {
     let bs: [u8] = s
-    write_u32_leb(mut out, bs.len().to_u32())
+    crdt.internal.write_u32_leb(mut out, bs.len().to_u32())
     out.push_bytes(bs)
 }
 
@@ -60,34 +41,14 @@ priv fn read_u8(bs: [u8], mut c: Cursor) -> Result<u8, crdt.Error> {
 
 @inline
 priv fn read_u32_leb(bs: [u8], mut c: Cursor) -> Result<u32, crdt.Error> {
-    let res: u32 = 0
-    let shift: u32 = 0
-    for step: u64 in 0..5 {
-        if c.off >= c.end { return .Err(.UnexpectedEof) }
-        let b: u8 = bs[c.off]
-        c.off += 1
-        if step == 4 && b > 0x0f { return .Err(.InvalidVarint) }
-        res = res | (((b & 0x7f).to_u32()) << shift)
-        if b < 0x80 { return .Ok(res) }
-        shift += 7
-    }
-    .Err(.InvalidVarint)
+    let end: u64 = c.end
+    crdt.internal.read_u32_leb(bs, mut c.off, end)
 }
 
 @inline
 priv fn read_u64_leb(bs: [u8], mut c: Cursor) -> Result<u64, crdt.Error> {
-    let res: u64 = 0
-    let shift: u64 = 0
-    for step: u64 in 0..10 {
-        if c.off >= c.end { return .Err(.UnexpectedEof) }
-        let b: u8 = bs[c.off]
-        c.off += 1
-        if step == 9 && b > 0x01 { return .Err(.InvalidVarint) }
-        res = res | (((b & 0x7f).to_u64()) << shift)
-        if b < 0x80 { return .Ok(res) }
-        shift += 7
-    }
-    .Err(.InvalidVarint)
+    let end: u64 = c.end
+    crdt.internal.read_u64_leb(bs, mut c.off, end)
 }
 
 priv fn read_str(bs: [u8], mut c: Cursor) -> Result<str, crdt.Error> {
@@ -130,8 +91,8 @@ priv fn write_anchor(mut out: Vec<u8>, a: crdt.Anchor, remap: [u32]) {
         .After => 3,
     }
     out.push(tag)
-    write_u32_leb(mut out, remap[rv.agent.to_u64()])
-    write_u32_leb(mut out, rv.seq)
+    crdt.internal.write_u32_leb(mut out, remap[rv.agent.to_u64()])
+    crdt.internal.write_u32_leb(mut out, rv.seq)
 }
 
 priv fn read_anchor(bs: [u8], mut c: Cursor, num_agents: u32) -> Result<crdt.Anchor, crdt.Error> {
@@ -250,23 +211,23 @@ pub fn encode_bcrr(
     out.push(BCRR_VERSION)
     out.push(0)
 
-    write_u32_leb(mut out, bcrd_bytes.len().to_u32())
+    crdt.internal.write_u32_leb(mut out, bcrd_bytes.len().to_u32())
     if bcrd_bytes.len() > 0 {
         out.push_bytes(bcrd_bytes)
     }
 
-    write_u32_leb(mut out, used.len().to_u32())
+    crdt.internal.write_u32_leb(mut out, used.len().to_u32())
     for i: u64 in 0..used.len() {
         write_str(mut out, doc.agent_name(used[i]))
     }
 
     let rv: [u32] = remap.view_of()
-    write_u32_leb(mut out, mark_idxs.len().to_u32())
+    crdt.internal.write_u32_leb(mut out, mark_idxs.len().to_u32())
     for i: u64 in 0..mark_idxs.len() {
         let m: Mark = marks[mark_idxs[i]].clone()
-        write_u64_leb(mut out, m.id.lamport)
-        write_u32_leb(mut out, rv[m.id.agent.to_u64()])
-        write_u32_leb(mut out, m.id.seq)
+        crdt.internal.write_u64_leb(mut out, m.id.lamport)
+        crdt.internal.write_u32_leb(mut out, rv[m.id.agent.to_u64()])
+        crdt.internal.write_u32_leb(mut out, m.id.seq)
         write_anchor(mut out, m.start, rv)
         write_anchor(mut out, m.end, rv)
         out.push(m.kind.to_tag())
@@ -274,12 +235,12 @@ pub fn encode_bcrr(
         write_mark_value(mut out, m.value)
     }
 
-    write_u32_leb(mut out, block_idxs.len().to_u32())
+    crdt.internal.write_u32_leb(mut out, block_idxs.len().to_u32())
     for i: u64 in 0..block_idxs.len() {
         let b: BlockOp = blocks[block_idxs[i]]
-        write_u64_leb(mut out, b.id.lamport)
-        write_u32_leb(mut out, rv[b.id.agent.to_u64()])
-        write_u32_leb(mut out, b.id.seq)
+        crdt.internal.write_u64_leb(mut out, b.id.lamport)
+        crdt.internal.write_u32_leb(mut out, rv[b.id.agent.to_u64()])
+        crdt.internal.write_u32_leb(mut out, b.id.seq)
         write_anchor(mut out, b.anchor, rv)
         write_block_kind(mut out, b.kind)
     }

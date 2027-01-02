@@ -117,3 +117,263 @@ test "web.worker.Response.encode keeps head and header fields on single lines" {
     }.encode()
     assert f == "FETCH 1 10 GET/x https://example.test/pH:x:1\n\n"
 }
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16()) | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+test "Canvas2d byte layout: string/data arena, multi-byte varints, and put_rgba" {
+    let fb = std.bytes.Bytes.with_capacity(130u64)
+    for _i in 0..130u64 { fb.push_byte('a') }
+    let long_font = std.bytes.Bytes.into_str_lossy(move fb)
+
+    let c = Canvas2d.new()
+    c.font(long_font)
+    c.fill_text("hi", 1.5, -2.0)
+    c.filter("blur(4px)")
+    let px: [u8] = [10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 128u8]
+    c.put_rgba(300u32, 16384u32, 2u32, 1u32, px)
+
+    let buf = c.to_vec()
+    let bv = buf.view_of()
+    assert c.count == 4u32
+    assert read_u16_le(bv, 4u64) == 1u16
+    assert read_u16_le(bv, 6u64) == 0u16
+    assert read_u32_le(bv, 8u64) == 31u32
+    assert read_u32_le(bv, 12u64) == 149u32
+    assert buf.len() == 196u64
+
+    let ops = bv[16u64..47u64]
+    // font: op 35, off=0, len=130 (0x82 0x01)
+    assert ops[0] == 35u8 && ops[1] == 0u8 && ops[2] == 0x82u8 && ops[3] == 0x01u8
+    // fill_text: op 38, off=130 (0x82 0x01), len=2, x=1.5, y=-2.0
+    assert ops[4] == 38u8 && ops[5] == 0x82u8 && ops[6] == 0x01u8 && ops[7] == 2u8
+    assert read_u32_le(ops, 8u64) == std.f32.to_bits(1.5)
+    assert read_u32_le(ops, 12u64) == std.f32.to_bits(-2.0)
+    // filter: op 52, off=132 (0x84 0x01), len=9
+    assert ops[16] == 52u8 && ops[17] == 0x84u8 && ops[18] == 0x01u8 && ops[19] == 9u8
+    // put_rgba: op 43, x=300 (0xac 0x02), y=16384 (0x80 0x80 0x01), w=2, h=1, off=141 (0x8d 0x01), len=8
+    assert ops[20] == 43u8
+    assert ops[21] == 0xacu8 && ops[22] == 0x02u8
+    assert ops[23] == 0x80u8 && ops[24] == 0x80u8 && ops[25] == 0x01u8
+    assert ops[26] == 2u8 && ops[27] == 1u8
+    assert ops[28] == 0x8du8 && ops[29] == 0x01u8 && ops[30] == 8u8
+
+    let data = bv[47u64..196u64]
+    assert data[0] == 'a' && data[129] == 'a'
+    assert std.text.from_utf8_lossy(data[130u64..132u64]) == "hi"
+    assert std.text.from_utf8_lossy(data[132u64..141u64]) == "blur(4px)"
+    for i in 0..8u64 {
+        assert data[141u64 + i] == px[i]
+    }
+}
+
+test "Canvas2d byte layout: gradient stops and partial-stop truncation" {
+    let c = Canvas2d.new()
+    c.linear_grad_stops(0.0, 1.0, 2.0, 3.0, [
+        0.0, 1.0, 0.0, 0.0, 1.0,
+        1.0, 0.0, 0.0, 1.0, 0.5,
+        9.0, 9.0,
+    ])
+    c.radial_grad_stops(0.0, 0.0, 1.0, 4.0, 5.0, 6.0, [0.5, 0.25, 0.5, 0.75, 1.0])
+    c.linear_grad_stroke(1.0, 2.0, 3.0, 4.0, [0.0, 0.1, 0.2])
+
+    let buf = c.to_vec()
+    let bv = buf.view_of()
+    assert read_u32_le(bv, 8u64) == 122u32
+    assert read_u32_le(bv, 12u64) == 0u32
+
+    let ops = bv[16u64..138u64]
+    // linear_grad_stops (op 49): 4 f32 + count=2 + 10 f32 = 58 bytes
+    assert ops[0] == 49u8
+    assert read_u32_le(ops, 13u64) == std.f32.to_bits(3.0)
+    assert ops[17] == 2u8
+    assert read_u32_le(ops, 18u64) == std.f32.to_bits(0.0)
+    assert read_u32_le(ops, 54u64) == std.f32.to_bits(0.5)
+    // radial_grad_stops (op 50): 6 f32 + count=1 + 5 f32 = 46 bytes
+    assert ops[58] == 50u8
+    assert read_u32_le(ops, 79u64) == std.f32.to_bits(6.0)
+    assert ops[83] == 1u8
+    assert read_u32_le(ops, 84u64) == std.f32.to_bits(0.5)
+    assert read_u32_le(ops, 100u64) == std.f32.to_bits(1.0)
+    // linear_grad_stroke (op 54): 4 f32 + count=0 = 18 bytes
+    assert ops[104] == 54u8
+    assert read_u32_le(ops, 105u64) == std.f32.to_bits(1.0)
+    assert ops[121] == 0u8
+}
+
+test "GpuBuffer byte layout: arena refs, signed i32, mat4 zero-pad, instancing, and 3D textures" {
+    let g = GpuBuffer.new()
+    g.create_program(300u32, "vs", "fs!")
+    g.create_buffer(1u32, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8], true)
+    g.create_texture_rgba(2u32, 1u32, 1u32, [1u8, 2u8, 3u8, 4u8], TextureOptions { linear: false, repeat: true })
+    g.uniform_1i("a", -1i32)
+    g.uniform_1i("b", std.i32.MIN)
+    g.uniform_1i("c", 7i32)
+    g.uniform_mat4("m", [1.0, 2.0])
+    g.uniform_4fv("v", [0.5, 1.5, 2.5, 3.5])
+    g.bind_attrib_instanced(1u32, 2u32, 3u32, 16u32, 4u32, 1u32)
+    g.draw_arrays_instanced(GPU_TRIANGLE_STRIP, 0u32, 4u32, 300u32)
+    g.create_texture_3d_r8(9u32, 2u32, 1u32, 1u32, [7u8, 8u8], true)
+    g.bind_texture_3d(3u32, 9u32, "t")
+
+    let buf = g.to_vec()
+    let bv = buf.view_of()
+    assert g.count == 12u32
+    assert read_u16_le(bv, 4u64) == 1u16
+    assert read_u16_le(bv, 6u64) == 0u16
+    assert read_u32_le(bv, 8u64) == 154u32
+    assert read_u32_le(bv, 12u64) == 21u32
+    assert buf.len() == 191u64
+
+    let ops = bv[16u64..170u64]
+    assert ops[0] == 2u8 && ops[1] == 0xacu8 && ops[2] == 0x02u8
+    assert ops[3] == 0u8 && ops[4] == 2u8 && ops[5] == 2u8 && ops[6] == 3u8
+    assert ops[7] == 5u8 && ops[8] == 1u8 && ops[9] == 5u8 && ops[10] == 4u8 && ops[11] == 1u8
+    assert ops[12] == 7u8 && ops[13] == 2u8 && ops[14] == 1u8 && ops[15] == 1u8
+    assert ops[16] == 9u8 && ops[17] == 4u8 && ops[18] == 0u8 && ops[19] == 1u8
+    // uniform_1i two's-complement LE
+    assert ops[20] == 18u8 && ops[21] == 13u8 && ops[22] == 1u8 && read_u32_le(ops, 23u64) == 0xffff_ffffu32
+    assert ops[27] == 18u8 && ops[28] == 14u8 && ops[29] == 1u8 && read_u32_le(ops, 30u64) == 0x8000_0000u32
+    assert ops[34] == 18u8 && ops[35] == 15u8 && ops[36] == 1u8 && read_u32_le(ops, 37u64) == 7u32
+    // uniform_mat4 zero-pads remaining 14 floats
+    assert ops[41] == 19u8 && ops[42] == 16u8 && ops[43] == 1u8
+    assert read_u32_le(ops, 44u64) == std.f32.to_bits(1.0)
+    assert read_u32_le(ops, 48u64) == std.f32.to_bits(2.0)
+    for i in 2u64..16u64 {
+        assert read_u32_le(ops, 44u64 + i * 4u64) == 0u32
+    }
+    // uniform_4fv
+    assert ops[108] == 28u8 && ops[109] == 17u8 && ops[110] == 1u8 && ops[111] == 4u8
+    assert read_u32_le(ops, 112u64) == std.f32.to_bits(0.5)
+    assert read_u32_le(ops, 124u64) == std.f32.to_bits(3.5)
+    // bind_attrib_instanced + draw_arrays_instanced
+    assert ops[128] == 29u8 && ops[132] == 16u8 && ops[133] == 4u8 && ops[134] == 1u8
+    assert ops[135] == 30u8 && ops[136] == GPU_TRIANGLE_STRIP && ops[137] == 0u8 && ops[138] == 4u8
+    assert ops[139] == 0xacu8 && ops[140] == 0x02u8
+    // 3D texture create + bind
+    assert ops[141] == 31u8 && ops[142] == 9u8 && ops[143] == 2u8 && ops[146] == 18u8 && ops[147] == 2u8 && ops[148] == 1u8
+    assert ops[149] == 32u8 && ops[150] == 3u8 && ops[151] == 9u8 && ops[152] == 20u8 && ops[153] == 1u8
+
+    let data = bv[170u64..191u64]
+    assert std.text.from_utf8_lossy(data[0u64..5u64]) == "vsfs!"
+    assert data[5] == 0xdeu8 && data[8] == 0xefu8
+    assert data[18] == 7u8 && data[19] == 8u8 && data[20] == 't'
+}
+
+test "AudioBuffer byte layout: PCM, load_url, and worklet payload order" {
+    let a = AudioBuffer.new()
+    a.load_pcm_f32(1u32, 48000u32, 2u16, [0.5, -0.5])
+    a.load_url(2u32, "/a.ogg")
+    a.worklet_start("/w.js", "/s.wasm", 0x0102_0304u32, 0x0506_0708u32, 0x090a_0b0cu32, 0.75)
+    a.worklet_cmd(6u32, 750u32, 3u32)
+
+    let buf = a.to_vec()
+    let bv = buf.view_of()
+    assert a.count == 4u32
+    assert read_u16_le(bv, 4u64) == 1u16
+    assert read_u16_le(bv, 6u64) == 0u16
+    assert read_u32_le(bv, 8u64) == 38u32
+    assert read_u32_le(bv, 12u64) == 26u32
+    assert buf.len() == 80u64
+
+    let ops = bv[16u64..54u64]
+    // load_pcm_f32: op 4, id=1, sr=48000 (0x80 0xf7 0x02), ch=2, count=2, off=0
+    assert ops[0] == 4u8 && ops[1] == 1u8
+    assert ops[2] == 0x80u8 && ops[3] == 0xf7u8 && ops[4] == 0x02u8
+    assert ops[5] == 2u8 && ops[6] == 2u8 && ops[7] == 0u8
+    // load_url: op 10, id=2, off=8, len=6
+    assert ops[8] == 10u8 && ops[9] == 2u8 && ops[10] == 8u8 && ops[11] == 6u8
+    // worklet_start: op 11, (off1, len1), (off2, len2), fixed LE u32 track/variant/phase, f32 gain
+    assert ops[12] == 11u8
+    assert ops[13] == 14u8 && ops[14] == 5u8 && ops[15] == 19u8 && ops[16] == 7u8
+    assert read_u32_le(ops, 17u64) == 0x0102_0304u32
+    assert read_u32_le(ops, 21u64) == 0x0506_0708u32
+    assert read_u32_le(ops, 25u64) == 0x090a_0b0cu32
+    assert read_u32_le(ops, 29u64) == std.f32.to_bits(0.75)
+    // worklet_cmd: op 12, cmd=6, a=750 (0xee 0x05), arg_b=3
+    assert ops[33] == 12u8 && ops[34] == 6u8 && ops[35] == 0xeeu8 && ops[36] == 0x05u8 && ops[37] == 3u8
+
+    let data = bv[54u64..80u64]
+    assert read_u32_le(data, 0u64) == std.f32.to_bits(0.5)
+    assert read_u32_le(data, 4u64) == std.f32.to_bits(-0.5)
+    assert std.text.from_utf8_lossy(data[8u64..14u64]) == "/a.ogg"
+    assert std.text.from_utf8_lossy(data[14u64..19u64]) == "/w.js"
+    assert std.text.from_utf8_lossy(data[19u64..26u64]) == "/s.wasm"
+}
+
+test "web.worker v1 Request edge cases: any_host, query, malformed, and empty" {
+    let raw = "POST\nhttps://preview.example.test/search?a=1&b=two\npreview.example.test\n/search\na=1&b=two\nexample.test\n1\n  X-Trace : a:b:c  \nno-colon-line\n\nbody\nline2"
+    let req = web.worker.Request.parse(raw)
+    assert req.method == "POST"
+    assert req.host == "preview.example.test"
+    assert req.path == "/search"
+    assert req.query == "a=1&b=two"
+    assert req.canonical_host == "example.test"
+    assert req.any_host
+    assert req.headers.len() == 1u64
+    assert (req.header("x-trace") ?? "") == "a:b:c"
+    assert req.header("missing") is .None
+    assert req.body == "body\nline2"
+
+    // Only exact "1" enables any_host.
+    let non_one = web.worker.Request.parse("GET\nu\nh\n/\n\nh\ntrue\n\n")
+    assert !non_one.any_host
+
+    // Empty and truncated inputs do not trap.
+    let empty = web.worker.Request.parse("")
+    assert empty.method.is_empty() && empty.path.is_empty() && empty.query.is_empty()
+    assert !empty.any_host && empty.headers.is_empty() && empty.body.is_empty()
+
+    let trunc = web.worker.Request.parse("HEAD\nhttps://example.test")
+    assert trunc.method == "HEAD" && trunc.url == "https://example.test"
+    assert trunc.host.is_empty() && !trunc.any_host && trunc.headers.is_empty() && trunc.body.is_empty()
+
+    let shown = std.text.show(web.worker.Header.new("authorization", "secret-value"))
+    assert !shown.contains("secret-value") && shown.contains("<redacted>")
+}
+
+test "web.worker v1 Response: Proxy, Asset, base64 padding, and write_into sizing" {
+    let proxy = web.worker.Response.Proxy {
+        url: "https://origin.example.test/v1\r\nH:x:1",
+        method: "POST /bad\n",
+        headers: [web.worker.Header.new("x-req", "1")],
+        resp_headers: [web.worker.Header.new("x-resp", "2")],
+    }.encode()
+    assert proxy == "PROXY POST/bad https://origin.example.test/v1H:x:1\nH:x-req:1\nR:x-resp:2\n\n"
+
+    let asset_a = web.worker.Response.asset_with([web.worker.Header.new("x-frame-options", "DENY")], true).encode()
+    assert asset_a == "ASSET 1 1\nH:x-frame-options:DENY\n\n"
+    let asset_b = web.worker.Response.Asset { headers: [], cache_immutable_if_v: false, noindex: false }.encode()
+    assert asset_b == "ASSET 0 0\n\n"
+
+    // RFC 4648 base64 padding for lengths 0, 1, 2, 3.
+    assert web.worker.Response.bytes(200u16, "application/octet-stream", []).encode()
+        == "REPLY_B64 200\nH:content-type:application/octet-stream\n\n"
+    assert web.worker.Response.bytes(200u16, "application/octet-stream", ['f']).encode()
+        == "REPLY_B64 200\nH:content-type:application/octet-stream\n\nZg=="
+    assert web.worker.Response.bytes(200u16, "application/octet-stream", ['f', 'o']).encode()
+        == "REPLY_B64 200\nH:content-type:application/octet-stream\n\nZm8="
+    assert web.worker.Response.bytes(200u16, "application/octet-stream", ['f', 'o', 'o']).encode()
+        == "REPLY_B64 200\nH:content-type:application/octet-stream\n\nZm9v"
+
+    // write_into returns required length and leaves a too-small buffer untouched.
+    let resp = web.worker.Response.text(200u16, "ok")
+    let expected = resp.encode()
+    let need = expected.len()
+    let small: Vec<u8> = [0xaau8, 0xbbu8, 0xccu8]
+    assert resp.write_into(mut small) == need.to_u32()
+    assert small[0] == 0xaau8 && small[1] == 0xbbu8 && small[2] == 0xccu8
+
+    let exact: Vec<u8> = Vec.with_capacity<u8>(need)
+    for _i in 0..need { exact.push(0u8) }
+    assert resp.write_into(mut exact) == need.to_u32()
+    assert std.text.from_utf8_lossy(exact.view_of()) == expected
+}

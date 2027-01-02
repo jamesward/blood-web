@@ -214,6 +214,75 @@ priv fn discard_prep(mut d: Doc) {
     d.active_prep = prep_new()
 }
 
+@inline
+priv fn apply_pend_to_cg(mut cg: CausalGraph, agent: u32, base_seq: u32, extra: u32) -> (u32, u32) {
+    let en: u64 = cg.entries.len()
+    let es: [CgEntry] = cg.entries.slice_mut(en - 1, en)
+    es[0].span_len = es[0].span_len + extra
+    let ai: u64 = agent.to_u64()
+    {
+        let ae: [Vec<AgentSpan>] = cg.agent_entries.slice_mut(ai, ai + 1)
+        let an: u64 = ae[0].len()
+        let als: [AgentSpan] = ae[0].slice_mut(an - 1, an)
+        als[0].len = als[0].len + extra
+    }
+    let new_seq: u32 = base_seq + extra
+    cg.agent_seqs.set(ai, new_seq) ?? ()
+    let new_next: u32 = cg.next_lv + extra
+    cg.next_lv = new_next
+    (new_seq, new_next)
+}
+
+@inline
+priv fn apply_pend_to_oplog(
+    mut ol: OpLog,
+    agent: u32,
+    base_seq: u32,
+    kind: u8,
+    pos: u32,
+    extra: u32,
+    extra_bytes: u32,
+) -> (u32, u32) {
+    let (new_seq, new_next): (u32, u32) = apply_pend_to_cg(mut ol.cg, agent, base_seq, extra)
+    let on: u64 = ol.ops.len()
+    let os: [OpRun] = ol.ops.slice_mut(on - 1, on)
+    os[0].kind = kind
+    os[0].pos = pos
+    os[0].len = os[0].len + extra
+    if kind == OP_INS {
+        os[0].content_bytes = os[0].content_bytes + extra_bytes
+    }
+    (new_seq, new_next)
+}
+
+/// Clones only `d.oplog.cg` (skipping `TextRope`, `ops`, `ins_content`, and prep state) and
+/// applies any unflushed pending tail.
+priv fn clone_flushed_cg(d: Doc) -> CausalGraph {
+    let cg: CausalGraph = d.oplog.cg.clone()
+    if d.pend_extra_len > 0 {
+        let _ = apply_pend_to_cg(mut cg, d.pend_agent, d.pend_base_seq, d.pend_extra_len)
+    }
+    cg
+}
+
+/// Clones only `d.oplog` (skipping `TextRope`, `frontier`, and prep/scratch state) and applies
+/// any unflushed pending tail.
+priv fn clone_flushed_oplog(d: Doc) -> OpLog {
+    let ol: OpLog = d.oplog.clone()
+    if d.pend_extra_len > 0 {
+        let _ = apply_pend_to_oplog(
+            mut ol,
+            d.pend_agent,
+            d.pend_base_seq,
+            d.pend_kind,
+            d.pend_pos,
+            d.pend_extra_len,
+            d.pend_extra_bytes,
+        )
+    }
+    ol
+}
+
 /// Flushes any pending coalesced tail run into `d.oplog` and `d.frontier`.
 @inline
 pub fn Doc.flush(mut d: Doc) {
@@ -221,28 +290,15 @@ pub fn Doc.flush(mut d: Doc) {
     if extra == 0 {
         return
     }
-    let en: u64 = d.oplog.cg.entries.len()
-    let es: [CgEntry] = d.oplog.cg.entries.slice_mut(en - 1, en)
-    es[0].span_len = es[0].span_len + extra
-    let ai: u64 = d.pend_agent.to_u64()
-    {
-        let ae: [Vec<AgentSpan>] = d.oplog.cg.agent_entries.slice_mut(ai, ai + 1)
-        let an: u64 = ae[0].len()
-        let als: [AgentSpan] = ae[0].slice_mut(an - 1, an)
-        als[0].len = als[0].len + extra
-    }
-    let new_seq: u32 = d.pend_base_seq + extra
-    d.oplog.cg.agent_seqs.set(ai, new_seq) ?? ()
-    let new_next: u32 = d.oplog.cg.next_lv + extra
-    d.oplog.cg.next_lv = new_next
-    let on: u64 = d.oplog.ops.len()
-    let os: [OpRun] = d.oplog.ops.slice_mut(on - 1, on)
-    os[0].kind = d.pend_kind
-    os[0].pos = d.pend_pos
-    os[0].len = os[0].len + extra
-    if d.pend_kind == OP_INS {
-        os[0].content_bytes = os[0].content_bytes + d.pend_extra_bytes
-    }
+    let (new_seq, new_next): (u32, u32) = apply_pend_to_oplog(
+        mut d.oplog,
+        d.pend_agent,
+        d.pend_base_seq,
+        d.pend_kind,
+        d.pend_pos,
+        extra,
+        d.pend_extra_bytes,
+    )
     d.frontier.set(0, new_next - 1) ?? ()
     d.pend_base_len = d.pend_base_len + extra
     d.pend_base_seq = new_seq
@@ -364,11 +420,7 @@ pub fn Doc.raw_to_lv(d: Doc, agent: u32, seq: u32) -> Option<u32> {
 
 /// Returns a flushed, cloned copy of the document's operation log (accounts for any pending tail).
 pub fn Doc.oplog(d: Doc) -> OpLog {
-    if d.pend_extra_len == 0 {
-        return d.oplog.clone()
-    }
-    let tmp: Doc = d.fork()
-    move tmp.oplog
+    clone_flushed_oplog(d)
 }
 
 /// Returns a cloned copy of the document's current sorted frontier (accounts for any pending tail).
@@ -401,8 +453,8 @@ pub fn Doc.frontier_dominates(d: Doc, a: [u32], b: [u32]) -> bool {
     if d.pend_extra_len == 0 {
         return d.oplog.cg.frontier_dominates(a, b)
     }
-    let tmp: Doc = d.fork()
-    tmp.oplog.cg.frontier_dominates(a, b)
+    let cg: CausalGraph = clone_flushed_cg(d)
+    cg.frontier_dominates(a, b)
 }
 
 @inline

@@ -29,9 +29,17 @@ pub struct Match {
     pub immutable: bool
 }
 
-/// Returns all 7 embedded minified runtime bundles.
+/// Returns all 8 embedded minified runtime bundles.
 pub fn all() -> Vec<Asset> {
     [
+        Asset {
+            name: THEME_NAME,
+            hashed_name: THEME_HASHED_NAME,
+            hash: THEME_HASH,
+            raw_hash: THEME_HASH,
+            body: THEME_JS,
+            hashed_body: THEME_JS,
+        },
         Asset {
             name: TAP_NAME,
             hashed_name: TAP_HASHED_NAME,
@@ -97,6 +105,12 @@ pub fn lookup(name: str) -> Option<Match> {
     if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
         return .None
     }
+    if name == THEME_HASHED_NAME {
+        return .Some(Match { name: THEME_HASHED_NAME, body: THEME_JS, hash: THEME_HASH, immutable: true })
+    }
+    if name == THEME_NAME {
+        return .Some(Match { name: THEME_NAME, body: THEME_JS, hash: THEME_HASH, immutable: false })
+    }
     if name == TAP_HASHED_NAME {
         return .Some(Match { name: TAP_HASHED_NAME, body: TAP_JS, hash: TAP_HASH, immutable: true })
     }
@@ -152,6 +166,13 @@ priv fn join_url(prefix: str, file: str) -> str {
     }
     let base = prefix[0u64..end]
     "${base}/${file}"
+}
+
+/// Content-hashed URL for the classic blocking pre-paint `blood-theme` bootstrap. Uses
+/// `web.runtime`'s SHA-256 hashed name and pairs with `web.http.serve_runtime*`; static sites
+/// built with `web.build` should use `Report.theme_url`.
+pub fn theme_url(prefix: str = "/assets") -> str {
+    join_url(prefix, THEME_HASHED_NAME)
 }
 
 /// Content-hashed URL for the Tier 1 `blood-tap` bundle. Uses `web.runtime`'s SHA-256 hashed

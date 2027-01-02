@@ -59,6 +59,15 @@ test "stream_head honors StreamOptions and fails closed on empty or CRLF overrid
     assert (bad.header("Referrer-Policy") ?? "") == "same-origin"
     assert (bad.header("Content-Security-Policy") ?? "") == csp_for(.Island)
     assert bad.header("X-Injected") is .None
+
+    let strict = stream_head(.Island, StreamOptions { inline_style: false })
+    let strict_csp = csp_for(.Island, CspOptions { inline_style: false })
+    assert (strict.header("Content-Security-Policy") ?? "") == strict_csp
+    let strict_bad = stream_head(.Island, StreamOptions {
+        inline_style: false,
+        csp: "default-src *\r\nX-Injected: 1",
+    })
+    assert (strict_bad.header("Content-Security-Policy") ?? "") == strict_csp
 }
 
 test "pull_page flushes head and shell with PullStep.Wait and streams sections in order" {

@@ -88,7 +88,7 @@ priv fn tpl_is_tricky_span(t: Tree, sp: StrSpan) -> bool {
     let n = sp.len
     if n == 0u32 { return true }
     if n == 1u32 { return t.strs.byte(sp.off.to_u64()) == 'p' }
-    if n == 2u32 { return false } // tr, td, th, li, ul, ol, h1..h6, br, hr, em, dl, dt, dd
+    if n == 2u32 || n > 8u32 { return false } // tr, td, th, li, ul, ol, h1..h6, br, hr, em, dl, dt, dd
     let s = Tree.span_str(t, sp)
     match s {
         "table" | "select" | "textarea" | "title" | "script" | "style" | "template"
@@ -101,8 +101,20 @@ priv fn tpl_is_tricky_span(t: Tree, sp: StrSpan) -> bool {
 priv fn tpl_is_void_span(t: Tree, sp: StrSpan) -> bool {
     let n = sp.len
     if n < 2u32 || n > 6u32 { return false }
+    if n == 2u32 {
+        let lo = sp.off.to_u64()
+        let b0 = t.strs.byte(lo)
+        return (b0 == 'b' || b0 == 'h') && t.strs.byte(lo + 1u64) == 'r'
+    }
     let s = Tree.span_str(t, sp)
     is_void_tag(s) || s == "param"
+}
+
+@inline
+priv fn tpl_extra_ok(t: Tree, ei: u32) -> bool {
+    if ei == NO_NODE { return true }
+    let ex = t.extras[ei.to_u64()]
+    ex.str_props.is_empty() && ex.bool_props.is_empty() && !(ex.flip is .Some(_))
 }
 
 priv fn tpl_scan_node(t: Tree, ni: u64, nest: TplNest, mut scan: TplScan) -> bool {
@@ -115,7 +127,12 @@ priv fn tpl_scan_node(t: Tree, ni: u64, nest: TplNest, mut scan: TplScan) -> boo
             true
         },
         .Elem => {
-            if n.extra_idx != NO_NODE { return false }
+            if n.extra_idx != NO_NODE {
+                let ex = t.extras[n.extra_idx.to_u64()]
+                if !ex.str_props.is_empty() || !ex.bool_props.is_empty() || (ex.flip is .Some(_)) {
+                    return false
+                }
+            }
             if !nest.is_root && n.key_id != 0u64 { return false }
             if tpl_is_tricky_span(t, n.text) { return false }
             let is_a = Tree.span_eq_str(t, n.text, "a")
@@ -155,39 +172,77 @@ priv fn tpl_scan_node(t: Tree, ni: u64, nest: TplNest, mut scan: TplScan) -> boo
     }
 }
 
-priv fn tpl_match_node(t: Tree, ni: u64, entry: TplEntry, mut cur: TplCursor) -> bool {
-    if cur.node_i >= entry.nodes.len() { return false }
-    let en = entry.nodes[cur.node_i]
-    cur.node_i += 1u64
-    let n = t.nodes[ni]
-    if en.is_text { return n.kind is .Text }
-    if !(n.kind is .Elem) { return false }
-    if n.attr_len != en.attr_count || n.child_count != en.child_count { return false }
-    if !Tree.span_eq_str(t, n.text, en.tag) { return false }
-    let ao = n.attr_off.to_u64()
-    let al = n.attr_len.to_u64()
-    if cur.attr_i + al > entry.attrs.len() { return false }
-    for i in 0..al {
-        let a = t.attrs[ao + i]
-        let ea = entry.attrs[cur.attr_i + i]
-        if !Tree.span_eq_str(t, a.name, ea.name) || !Tree.span_eq_str(t, a.val, ea.val) {
-            return false
+/// Matches `t`'s subtree at `ni` against an already-validated `TplEntry`, also checking
+/// the two dynamic per-node invariants not stored in `TplEntry` (`extra_idx` and non-root `key_id`).
+priv fn tpl_match_node(t: Tree, ni: u64, is_root: bool, entry: TplEntry, mut cur: TplCursor) -> bool {
+    let ei = cur.node_i
+    if ei >= entry.nodes.len() { return false }
+    cur.node_i = ei + 1u64
+    let kind = t.nodes[ni].kind
+    if entry.nodes[ei].is_text { return kind is .Text }
+    if !(kind is .Elem) { return false }
+    let al_u16 = t.nodes[ni].attr_len
+    let cc = t.nodes[ni].child_count
+    if al_u16 != entry.nodes[ei].attr_count || cc != entry.nodes[ei].child_count { return false }
+    if !is_root && t.nodes[ni].key_id != 0u64 { return false }
+    if !tpl_extra_ok(t, t.nodes[ni].extra_idx) { return false }
+    if !Tree.span_eq_str(t, t.nodes[ni].text, entry.nodes[ei].tag) { return false }
+    if al_u16 != 0u16 {
+        let ao = t.nodes[ni].attr_off.to_u64()
+        let al = al_u16.to_u64()
+        if cur.attr_i + al > entry.attrs.len() { return false }
+        for i in 0..al {
+            let a = t.attrs[ao + i]
+            let ai = cur.attr_i + i
+            if !Tree.span_eq_str(t, a.name, entry.attrs[ai].name) || !Tree.span_eq_str(t, a.val, entry.attrs[ai].val) {
+                return false
+            }
         }
+        cur.attr_i += al
     }
-    cur.attr_i += al
-    let ch = n.first_child
+    let ch = t.nodes[ni].first_child
+    if cc == 1u32 && cur.node_i < entry.nodes.len() && entry.nodes[cur.node_i].is_text {
+        cur.node_i += 1u64
+        return t.nodes[ch.to_u64()].kind is .Text
+    }
     while ch != NO_NODE {
         let ci = ch.to_u64()
-        if !tpl_match_node(t, ci, entry, mut cur) { return false }
+        if !(std.os.target() is .Wasm) {
+            let cei = cur.node_i
+            if cei + 1u64 < entry.nodes.len()
+                && !entry.nodes[cei].is_text
+                && entry.nodes[cei].attr_count == 0u16
+                && entry.nodes[cei].child_count == 1u32
+                && entry.nodes[cei + 1u64].is_text
+            {
+                if !(t.nodes[ci].kind is .Elem)
+                    || t.nodes[ci].attr_len != 0u16
+                    || t.nodes[ci].child_count != 1u32
+                    || t.nodes[ci].key_id != 0u64
+                    || !tpl_extra_ok(t, t.nodes[ci].extra_idx)
+                    || !tree_span_eq_str_native(t, t.nodes[ci].text, entry.nodes[cei].tag)
+                    || !(t.nodes[t.nodes[ci].first_child.to_u64()].kind is .Text)
+                {
+                    return false
+                }
+                cur.node_i = cei + 2u64
+                ch = t.nodes[ci].next_sib
+                continue
+            }
+        }
+        if !tpl_match_node(t, ci, false, entry, mut cur) { return false }
         ch = t.nodes[ci].next_sib
     }
     true
 }
 
-priv fn tpl_entry_matches(t: Tree, ni: u64, entry: TplEntry, scan: TplScan) -> bool {
-    if entry.hash != scan.hash || entry.node_count != scan.count { return false }
+priv fn tpl_match_entry(t: Tree, ni: u64, entry: TplEntry) -> bool {
     let cur = TplCursor { node_i: 0u64, attr_i: 0u64 }
-    tpl_match_node(t, ni, entry, mut cur) && cur.node_i == entry.nodes.len() && cur.attr_i == entry.attrs.len()
+    tpl_match_node(t, ni, true, entry, mut cur) && cur.node_i == entry.nodes.len() && cur.attr_i == entry.attrs.len()
+}
+
+priv fn tpl_entry_matches(t: Tree, ni: u64, entry: TplEntry, scan: TplScan) -> bool {
+    entry.hash == scan.hash && entry.node_count == scan.count && tpl_match_entry(t, ni, entry)
 }
 
 priv fn tpl_build_node(t: Tree, ni: u64, mut nodes: Vec<TplNode>, mut attrs: Vec<TplAttr>, mut html: std.bytes.Bytes) {
@@ -233,21 +288,34 @@ priv fn tpl_build_node(t: Tree, ni: u64, mut nodes: Vec<TplNode>, mut attrs: Vec
 priv fn tpl_lookup_or_define(mut cache: TplCache, t: Tree, ni: u64, mut ops: OpBuffer) -> Option<TplHit> {
     if !cache.enabled { return .None }
     if !(t.nodes[ni].kind is .Elem) { return .None }
+    // Fast path: match `last_hit` (and tiny caches of <= 4 entries, e.g. alternating row classes)
+    // directly without a separate `tpl_scan_node` hash/validation walk.
+    let elen = cache.entries.len()
+    let last = cache.last_hit
+    if last < elen && tpl_match_entry(t, ni, cache.entries[last]) {
+        return .Some(TplHit { id: cache.entries[last].id, node_count: cache.entries[last].node_count })
+    }
+    let checked_all = elen <= 4u64
+    if checked_all {
+        for i in 0..elen {
+            if i == last { continue }
+            if tpl_match_entry(t, ni, cache.entries[i]) {
+                cache.last_hit = i
+                return .Some(TplHit { id: cache.entries[i].id, node_count: cache.entries[i].node_count })
+            }
+        }
+    }
     let scan = TplScan { hash: 0xcbf2_9ce4_8422_2325u64, count: 0u32 }
     if !tpl_scan_node(t, ni, TplNest { is_root: true, in_a: false, in_btn: false }, mut scan) { return .None }
     if scan.count < TPL_MIN_NODES { return .None }
 
-    let elen = cache.entries.len()
-    if cache.last_hit < elen && tpl_entry_matches(t, ni, cache.entries[cache.last_hit], scan) {
-        let e = cache.entries[cache.last_hit]
-        return .Some(TplHit { id: e.id, node_count: e.node_count })
-    }
-    for i in 0..elen {
-        if i == cache.last_hit { continue }
-        if tpl_entry_matches(t, ni, cache.entries[i], scan) {
-            cache.last_hit = i
-            let e = cache.entries[i]
-            return .Some(TplHit { id: e.id, node_count: e.node_count })
+    if !checked_all {
+        for i in 0..elen {
+            if i == last { continue }
+            if tpl_entry_matches(t, ni, cache.entries[i], scan) {
+                cache.last_hit = i
+                return .Some(TplHit { id: cache.entries[i].id, node_count: cache.entries[i].node_count })
+            }
         }
     }
     if elen >= TPL_MAX_ENTRIES { return .None }
@@ -263,30 +331,63 @@ priv fn tpl_lookup_or_define(mut cache: TplCache, t: Tree, ni: u64, mut ops: OpB
     .Some(TplHit { id, node_count: scan.count })
 }
 
-priv fn tpl_bind_dfs(mut t: Tree, ni: u64, mut cur_did: u32, mut ops: OpBuffer) {
+@inline
+priv fn tpl_bind_text(t: Tree, sp: StrSpan, did: u32, mut ops: OpBuffer) {
+    let lo = sp.off.to_u64()
+    let is_space = sp.len == 1u32 && t.strs.byte(lo) == ' '
+    if !is_space {
+        ops.set_text_b(did, t.strs.view_of()[lo..(lo + sp.len.to_u64())])
+    }
+}
+
+priv fn tpl_bind_dfs(
+    mut t: Tree,
+    ni: u64,
+    mut cur_did: u32,
+    emit_fn: Option<fn(Tree, u32, u32, mut OpBuffer) -> ()>,
+    mut ops: OpBuffer,
+) {
     let did = cur_did
     cur_did += 1u32
     t.nodes[ni].dom_id = did
-    let n = t.nodes[ni]
-    if n.kind is .Text {
-        let is_space = n.text.len == 1u32 && t.strs.byte(n.text.off.to_u64()) == ' '
-        if !is_space {
-            let lo = n.text.off.to_u64()
-            let hi = lo + n.text.len.to_u64()
-            ops.set_text_b(did, t.strs.view_of()[lo..hi])
-        }
+    if t.nodes[ni].kind is .Text {
+        tpl_bind_text(t, t.nodes[ni].text, did, mut ops)
         return
     }
-    if n.handler_len > 0u16 {
-        let ho = n.handler_off.to_u64()
-        let hl = n.handler_len.to_u64()
-        op_set_handlers(mut ops, did, t.handlers.view_of()[ho..(ho + hl)])
+    let hl_u16 = t.nodes[ni].handler_len
+    if hl_u16 > 0u16 {
+        let ho = t.nodes[ni].handler_off.to_u64()
+        op_set_handlers(mut ops, did, t.handlers.view_of()[ho..(ho + hl_u16.to_u64())])
     }
-    let ch = n.first_child
+    let ei = t.nodes[ni].extra_idx
+    if ei != NO_NODE {
+        if emit_fn is .Some(f) { f(t, ei, did, mut ops) }
+    }
+    let ch = t.nodes[ni].first_child
     while ch != NO_NODE {
         let ci = ch.to_u64()
         let next = t.nodes[ci].next_sib
-        tpl_bind_dfs(mut t, ci, mut cur_did, mut ops)
+        if t.nodes[ci].kind is .Text {
+            let tdid = cur_did
+            cur_did += 1u32
+            t.nodes[ci].dom_id = tdid
+            tpl_bind_text(t, t.nodes[ci].text, tdid, mut ops)
+        } else if !(std.os.target() is .Wasm)
+            && t.nodes[ci].handler_len == 0u16
+            && t.nodes[ci].extra_idx == NO_NODE
+            && t.nodes[ci].child_count == 1u32
+            && (t.nodes[t.nodes[ci].first_child.to_u64()].kind is .Text)
+        {
+            let edid = cur_did
+            let tdid = edid + 1u32
+            cur_did = edid + 2u32
+            t.nodes[ci].dom_id = edid
+            let ti = t.nodes[ci].first_child.to_u64()
+            t.nodes[ti].dom_id = tdid
+            tpl_bind_text(t, t.nodes[ti].text, tdid, mut ops)
+        } else {
+            tpl_bind_dfs(mut t, ci, mut cur_did, emit_fn, mut ops)
+        }
         ch = next
     }
 }

@@ -2,6 +2,7 @@
 namespace web.docs
 
 /// URLs and hooks the build knows and the kit does not.
+@derive(Copy)
 pub struct Chrome {
     /// Drawn at the end of `<body>`, after the content (the search island).
     pub tail: fn(Site, mut web.View<()>) -> ()
@@ -53,7 +54,10 @@ pub fn draw_page(site: Site, pages: [Page], at: u64, chrome: Chrome, mut v: web.
 
 priv fn draw_top(site: Site, mut v: web.View<()>) {
     v.header(class: "top") { v =>
-        v.tap_button(.Toggle { target: "docs_nav" }, class: "menu", label: "Toggle navigation") { v => v.text("Menu") }
+        v.tap_button(.Toggle { target: "docs_nav" }, class: "menu", label: "Toggle navigation") { v =>
+            v.attr("aria-controls", "docs_nav")
+            v.text("Menu")
+        }
         let brand_href = if site.brand_href.is_empty() { site.url("/") } else { site.brand_href.clone() }
         v.link(brand_href, class: "brand") { v =>
             v.cls("span", "brand-mark") { _ => () }
@@ -252,6 +256,9 @@ test "sections switcher is omitted when empty and marks matching base" {
     let plain = Site { name: "Web", base: "/docs/web", figure: noop_figure }
     let html_plain = web.render_html { v => draw_page(plain, [page.clone()], 0, Chrome { tail: noop_tail }, mut v) }
     assert !html_plain.contains("Docs sections")
+    assert html_plain.contains("data-bw-target=\"docs_nav\" aria-expanded=\"false\" aria-controls=\"docs_nav\">Menu</button>")
+    assert html_plain.split("aria-expanded=").len() == 2u64
+    assert html_plain.contains("id=\"docs_nav\"")
 
     let with_secs = Site {
         name: "Web",

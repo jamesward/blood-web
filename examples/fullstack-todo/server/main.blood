@@ -87,18 +87,47 @@ priv fn handle_sync_pull(req: http.Request) -> http.Response needs { sql.Db, std
     web.http.sync_json_response(200u16, resp)
 }
 
+priv fn append_nojs(base: str) -> str {
+    let hash_at = for i in 0..base.len() {
+        if base.byte(i) == '#' { break i }
+    } else { base.len() }
+    let head = base[0u64..hash_at]
+    let frag = base[hash_at..base.len()]
+    let q_at = for i in 0..head.len() {
+        if head.byte(i) == '?' { break i }
+    } else { head.len() }
+    if q_at == head.len() {
+        return "${head}?nojs=1${frag}"
+    }
+    let qs = head[(q_at + 1u64)..head.len()].clone()
+    for part in qs.split("&") {
+        if part.starts_with("nojs=") || part == "nojs" {
+            return base.clone()
+        }
+    }
+    let sep = if qs.is_empty() || qs.ends_with("&") { "" } else { "&" }
+    "${head}${sep}nojs=1${frag}"
+}
+
 priv fn next_target(req: http.Request) -> str {
     let q = std.text.from_utf8_lossy(req.query())
     let pairs = http.Form.parse(q)
     let raw = http.Form.get_cloned(pairs, "next") ?? "/"
     let base = web.local_path(raw, "/")
     let nojs = (http.Form.get_cloned(pairs, "nojs") ?? "") == "1"
-    if nojs && !base.contains("nojs=1") { "${base}?nojs=1" } else { base }
+    if nojs { append_nojs(base) } else { base }
 }
 
-priv fn serve_named_asset(req: http.Request, name: str) -> http.Response needs { std.sys.Fs, AppConfig } {
+priv fn serve_named_asset(
+    req: http.Request,
+    name: str,
+    runtime: Option<web.http.RuntimeCache>,
+) -> http.Response needs { std.sys.Fs, AppConfig } {
     if !web.http.is_safe_asset_name(name) { return http.Response.status(400u16) }
     let no_store = AppConfig.dev_mode()
+    if !no_store && runtime is .Some(cache) {
+        if cache.serve(req, name) is .Some(resp) { return resp }
+    }
     match name {
         "todo.wasm" => web.http.serve_file_request(req, AppConfig.wasm_path(), no_store),
         "app.css" | "inspector.js" => web.http.serve_file_request(req, "${AppConfig.public_dir()}/${name}", no_store),
@@ -109,7 +138,7 @@ priv fn serve_named_asset(req: http.Request, name: str) -> http.Response needs {
     }
 }
 
-pub layer TodoExchange: http.Exchange needs {
+pub layer TodoExchange(move runtime: Option<web.http.RuntimeCache>): http.Exchange needs {
     Todos, http.App, sql.Db, http.SseHub, AppConfig, std.sys.Fs, std.sys.Clock, std.sys.Stdio
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -165,7 +194,7 @@ pub layer TodoExchange: http.Exchange needs {
                 .with_header("Vary", "Accept-Encoding")
                 .with_header("Cache-Control", "no-store"))
         }
-        if rid == R_ASSET { return .Reply(serve_named_asset(req, req.param(0u64) ?? "")) }
+        if rid == R_ASSET { return .Reply(serve_named_asset(req, req.param(0u64) ?? "", runtime)) }
         if rid == R_HOME || rid == R_ACTIVE || rid == R_DONE {
             let filter: todo.Filter = if rid == R_ACTIVE { .Active } else if rid == R_DONE { .Done } else { .All }
             let q = std.text.from_utf8_lossy(req.query())
@@ -242,6 +271,12 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
             demo_edits: args.demo_edits,
         }
         let seq = Atomic.new<u64>(0u64)
+        // Pre-compress embedded runtime JS bundles once at startup; --dev serves js/ with no-store.
+        let runtime: Option<web.http.RuntimeCache> = if dev_mode {
+            .None
+        } else {
+            .Some(web.http.RuntimeCache.new())
+        }
         provide {
             AppConfig.Live(config, move seq),
             sql.sqlite.Open(db_path, readers: 2u64, busy_ms: 5000u64),
@@ -251,7 +286,7 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
             http.PipeLane.None,
             SqliteTodos,
             Todos.Http.App,
-            TodoExchange,
+            TodoExchange(move runtime),
         } {
             init_db(!args.no_seed)?
             let (srv, handle) = http.BoundServer.bind(.{
@@ -272,4 +307,18 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
         }
         0u8
     }
+}
+
+test "append_nojs joins with & when query exists and skips existing nojs param" {
+    assert append_nojs("/") == "/?nojs=1"
+    assert append_nojs("/active") == "/active?nojs=1"
+    assert append_nojs("/active?src=ui") == "/active?src=ui&nojs=1"
+    assert append_nojs("/active?") == "/active?nojs=1"
+    assert append_nojs("/active?src=ui&") == "/active?src=ui&nojs=1"
+    assert append_nojs("/active?nojs=1") == "/active?nojs=1"
+    assert append_nojs("/active?nojs=0") == "/active?nojs=0"
+    assert append_nojs("/active?src=ui&nojs=1") == "/active?src=ui&nojs=1"
+    assert append_nojs("/active?xnojs=1") == "/active?xnojs=1&nojs=1"
+    assert append_nojs("/active?src=ui#top") == "/active?src=ui&nojs=1#top"
+    assert append_nojs("/active#top") == "/active?nojs=1#top"
 }

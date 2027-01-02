@@ -1,0 +1,497 @@
+/// Tests for `View.flip`, `FlipOptions`, `FlipAxis`, and `OP_FLIP` (50) emission.
+namespace web
+
+@derive(Copy, Eq, Show, Default, Wire)
+priv struct FlipTestState {
+    pub rev: bool = false
+}
+
+@derive(Copy)
+priv enum FlipTestMsg { Toggle }
+
+priv fn flip_test_on(mut s: FlipTestState, move _m: FlipTestMsg, mut _c: Cmds<FlipTestMsg>) {
+    s.rev = !s.rev
+}
+
+priv fn flip_test_draw(_s: FlipTestState, mut v: View<FlipTestMsg>) {
+    v.ul { v =>
+        v.flip()
+        v.li(Attrs { key: "a" }) { v => v.text("A") }
+        v.li(Attrs { key: "b" }) { v => v.text("B") }
+    }
+}
+
+priv fn flip_test_app() -> App<FlipTestState, FlipTestMsg> {
+    App.new("flip", flip_test_draw, flip_test_on)
+}
+
+@derive(Copy, Eq, Show)
+priv struct FlipOpRec {
+    pub ord: u64
+    pub parent: u32
+    pub duration: f32
+    pub bounce: f32
+    pub flags: u8
+    pub target_off: u32
+    pub target_len: u32
+    pub byte_len: u64
+}
+
+priv struct FlipScan {
+    pub flips: Vec<FlipOpRec>
+    pub first_mut_on_parent: Option<u64>
+    pub ops_seen: Vec<u8>
+}
+
+priv fn ft_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn ft_read_var(b: [u8], mut p: u64) -> u32 {
+    let out: u32 = 0u32
+    let shift: u32 = 0u32
+    while p < b.len() {
+        let byte = b[p]
+        p += 1u64
+        out = out | ((byte & 127u8).to_u32() << shift)
+        if byte < 128u8 { break }
+        shift += 7u32
+    }
+    out
+}
+
+priv fn ft_skip_var(b: [u8], mut p: u64) {
+    while p < b.len() {
+        let byte = b[p]
+        p += 1u64
+        if byte < 128u8 { break }
+    }
+}
+
+priv fn ft_skip_sref(b: [u8], mut p: u64) {
+    ft_skip_var(b, mut p)
+    ft_skip_var(b, mut p)
+}
+
+priv fn scan_flip_ops(ops: OpBuffer, watch_parent: u32) -> FlipScan {
+    let body = ops.body.view_of()
+    let p: u64 = 0u64
+    let ord: u64 = 0u64
+    let flips: Vec<FlipOpRec> = []
+    let first_mut: Option<u64> = .None
+    let ops_seen: Vec<u8> = []
+    while p < body.len() {
+        let op = body[p]
+        p += 1u64
+        ops_seen.push(op)
+        if op == web.internal.OP_FLIP {
+            let start = p - 1u64
+            let parent = ft_u32(body, p); p += 4u64
+            let duration = std.f32.from_bits(ft_u32(body, p)); p += 4u64
+            let bounce = std.f32.from_bits(ft_u32(body, p)); p += 4u64
+            let flags = body[p]; p += 1u64
+            let target_off: u32 = 0u32
+            let target_len: u32 = 0u32
+            if (flags & 16u8) != 0u8 {
+                target_off = ft_read_var(body, mut p)
+                target_len = ft_read_var(body, mut p)
+            }
+            flips.push(FlipOpRec { ord, parent, duration, bounce, flags, target_off, target_len, byte_len: p - start })
+        } else if op == web.internal.OP_CREATE_EL {
+            p += 4u64; ft_skip_sref(body, mut p); p += 8u64
+        } else if op == web.internal.OP_CREATE_TEXT || op == web.internal.OP_SET_TEXT || op == web.internal.OP_DEL_ATTR {
+            p += 4u64; ft_skip_sref(body, mut p)
+        } else if op == web.internal.OP_APPEND {
+            let par = ft_u32(body, p); p += 8u64
+            if par == watch_parent && first_mut is .None { first_mut = .Some(ord) }
+        } else if op == web.internal.OP_INSERT_BEFORE {
+            let par = ft_u32(body, p); p += 12u64
+            if par == watch_parent && first_mut is .None { first_mut = .Some(ord) }
+        } else if op == web.internal.OP_REMOVE || op == web.internal.OP_CLEAR_CHILDREN {
+            p += 4u64
+        } else if op == web.internal.OP_SET_ATTR {
+            let h = ft_u32(body, p); p += 4u64
+            ft_skip_sref(body, mut p); ft_skip_sref(body, mut p)
+            if h == watch_parent && first_mut is .None { first_mut = .Some(ord) }
+        } else if op == web.internal.OP_ADOPT_EL {
+            p += 12u64; ft_skip_sref(body, mut p); p += 8u64
+        } else if op == web.internal.OP_ADOPT_TEXT {
+            p += 12u64; ft_skip_sref(body, mut p)
+        } else {
+            assert false
+        }
+        ord += 1u64
+    }
+    assert ord == ops.count.to_u64()
+    FlipScan { flips, first_mut_on_parent: first_mut, ops_seen }
+}
+
+priv fn build_flip_tree(cls: str, keys: [str], with_flip: bool, o: FlipOptions) -> Tree {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.ul { v =>
+        if !cls.is_empty() { v.class(cls) }
+        if with_flip { v.flip(o) }
+        for i in 0..keys.len() {
+            let k = keys[i]
+            v.li(Attrs { key: k }) { v => v.text(k) }
+        }
+    }
+    let View { core, .. } = v
+    let ViewCore { tree, .. } = core
+    tree
+}
+
+test "SSR View.mount with View.flip emits data-bw-feat=motion and no stray attributes" {
+    let html = render_html { v =>
+        v.mount(flip_test_app(), src: "/assets/flip.wasm")
+    }
+    assert html.contains("data-bw-feat=\"motion\"")
+    assert html.contains("<ul><li>A</li><li>B</li></ul>")
+}
+
+priv fn flip_plain_draw(_s: FlipTestState, mut v: View<FlipTestMsg>) {
+    v.div { v => v.text("plain") }
+}
+
+test "SSR MountOptions.motion emits data-bw-feat=motion without View.flip" {
+    let def = render_html { v =>
+        v.mount(App.new("plain", flip_plain_draw, flip_test_on), src: "/assets/plain.wasm")
+    }
+    assert !def.contains("data-bw-feat")
+
+    let hinted = render_html { v =>
+        v.mount(App.new("plain", flip_plain_draw, flip_test_on), src: "/assets/plain.wasm", motion: true)
+    }
+    assert hinted.contains("data-bw-feat=\"motion\"")
+    assert hinted.contains("<div>plain</div>")
+
+    let co = render_html { v =>
+        v.mount(App.new("plain", flip_plain_draw, flip_test_on), src: "/assets/plain.wasm", client_only: true, motion: true)
+    }
+    assert co.contains("data-bw-feat=\"motion\"")
+    assert !co.contains("<div>plain</div>")
+}
+
+test "View.flip emits OP_FLIP before container attr and child mutations on diff" {
+    let tok = motion.Token {
+        enter: motion.Spring { duration: 0.42, bounce: 0.25 },
+        exit: motion.Spring { duration: 0.2, bounce: 0.0 },
+    }
+    let opts = FlipOptions { token: tok, axis: .Y, lane: .Geometry }
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("grid-1", ["a", "b", "c"], true, opts), mut o0)
+    // Initial detached mount emits one warm-up OP_FLIP on the <ul> (dom_id 1).
+    let s0 = scan_flip_ops(o0, 1u32)
+    assert s0.flips.len() == 1u64
+    assert s0.flips[0].parent == 1u32
+    assert s0.flips[0].duration == 0.42
+    assert s0.flips[0].bounce == 0.25
+    assert s0.flips[0].flags == 13u8 // Y (1) | Geometry (4) | fade_enter (8)
+    assert s0.flips[0].byte_len == 14u64
+
+    // Reorder keyed children and update container class in the same render.
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("grid-2", ["c", "a", "b"], true, opts), mut o1)
+    let s1 = scan_flip_ops(o1, 1u32)
+    assert s1.flips.len() == 1u64
+    let f = s1.flips[0]
+    assert f.parent == 1u32
+    assert f.duration == 0.42
+    assert f.bounce == 0.25
+    assert f.flags == 13u8
+    assert f.byte_len == 14u64
+    let .Some(first_mut) = s1.first_mut_on_parent else { assert false; return }
+    assert f.ord < first_mut
+    assert f.ord == 0u64
+    assert s1.ops_seen.contains(web.internal.OP_SET_ATTR)
+    assert s1.ops_seen.contains(web.internal.OP_INSERT_BEFORE)
+}
+
+test "View.flip is not emitted during SSR adopt" {
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+    Reconciler.adopt(mut rec, build_flip_tree("", ["a", "b"], true, FlipOptions {}), mut ops)
+    let s = scan_flip_ops(ops, 1u32)
+    assert s.flips.is_empty()
+}
+
+test "FlipAxis and Lane encode exact OP_FLIP flags" {
+    let cases: [(FlipAxis, Lane, u8); 7] = [
+        (.Both, .Geometry, 4u8),
+        (.Y, .Geometry, 5u8),
+        (.X, .Geometry, 6u8),
+        (.Both, .Essential, 0u8),
+        (.Y, .Essential, 1u8),
+        (.X, .Essential, 2u8),
+        (.Both, .Fade, 0u8),
+    ]
+    for i in 0..cases.len() {
+        let (axis, lane, want) = cases[i]
+        let opts = FlipOptions { axis, lane }
+        let rec = Reconciler.new()
+        let o0 = OpBuffer.new()
+        Reconciler.adopt(mut rec, build_flip_tree("", ["a", "b"], true, opts), mut o0)
+        let o1 = OpBuffer.new()
+        Reconciler.commit(mut rec, build_flip_tree("", ["b", "a"], true, opts), mut o1)
+        let s = scan_flip_ops(o1, 1u32)
+        assert s.flips.len() == 1u64
+        assert s.flips[0].flags == (want | 8u8) // default fade_enter: true
+
+        let opts_no_fade = FlipOptions { axis, lane, fade_enter: false }
+        let o2 = OpBuffer.new()
+        Reconciler.commit(mut rec, build_flip_tree("", ["a", "b"], true, opts_no_fade), mut o2)
+        let s2 = scan_flip_ops(o2, 1u32)
+        assert s2.flips.len() == 1u64
+        assert s2.flips[0].flags == want
+    }
+}
+
+test "FlipOptions target encodes selector string only when non-empty" {
+    // Empty target: bit 16 unset, exact 14-byte OP_FLIP, 0 bytes added to string arena.
+    let rec0 = Reconciler.new()
+    let a0 = OpBuffer.new()
+    Reconciler.adopt(mut rec0, build_flip_tree("", ["a", "b"], true, FlipOptions {}), mut a0)
+    let d0 = OpBuffer.new()
+    Reconciler.commit(mut rec0, build_flip_tree("", ["b", "a"], true, FlipOptions { target: "" }), mut d0)
+    let s0 = scan_flip_ops(d0, 1u32)
+    assert s0.flips.len() == 1u64
+    assert s0.flips[0].flags == 12u8 // Geometry (4) | fade_enter (8)
+    assert s0.flips[0].byte_len == 14u64
+    assert d0.strs.len() == 0u64
+
+    // Non-empty target: bit 16 set and selector sref emitted on both mount warm-up and diff.
+    let opts = FlipOptions { target: ".row-content" }
+    let rec1 = Reconciler.new()
+    let m1 = OpBuffer.new()
+    Reconciler.commit(mut rec1, build_flip_tree("", ["a", "b"], true, opts), mut m1)
+    let sm = scan_flip_ops(m1, 1u32)
+    assert sm.flips.len() == 1u64
+    let fm = sm.flips[0]
+    assert fm.flags == 28u8 // Geometry (4) | fade_enter (8) | target (16)
+    assert fm.byte_len == 16u64
+    let mlo = fm.target_off.to_u64()
+    assert std.text.from_utf8_lossy(m1.strs.view_of()[mlo..(mlo + fm.target_len.to_u64())]) == ".row-content"
+
+    let d1 = OpBuffer.new()
+    let opts2 = FlipOptions { axis: .Y, lane: .Geometry, fade_enter: false, target: ".row-content" }
+    Reconciler.commit(mut rec1, build_flip_tree("", ["b", "a"], true, opts2), mut d1)
+    let sd = scan_flip_ops(d1, 1u32)
+    assert sd.flips.len() == 1u64
+    let fd = sd.flips[0]
+    assert fd.flags == 21u8 // Y (1) | Geometry (4) | target (16)
+    assert fd.byte_len == 16u64
+    let dlo = fd.target_off.to_u64()
+    assert std.text.from_utf8_lossy(d1.strs.view_of()[dlo..(dlo + fd.target_len.to_u64())]) == ".row-content"
+}
+
+test "View.flip skips OP_FLIP on empty-to-non-empty and non-empty-to-empty diffs" {
+    let empty: [str; 0] = []
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.adopt(mut rec, build_flip_tree("", empty, true, FlipOptions {}), mut o0)
+    assert scan_flip_ops(o0, 1u32).flips.is_empty()
+
+    // Empty -> non-empty: no OP_FLIP.
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("", ["a", "b"], true, FlipOptions {}), mut o1)
+    assert scan_flip_ops(o1, 1u32).flips.is_empty()
+
+    // Non-empty -> empty with fade_exit: false (default): no OP_FLIP.
+    let o2 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("", empty, true, FlipOptions {}), mut o2)
+    assert scan_flip_ops(o2, 1u32).flips.is_empty()
+
+    // Non-empty -> empty with fade_exit: true: emits 1 OP_FLIP with bit 32 set before clear.
+    let o3 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("", ["a", "b"], true, FlipOptions { fade_exit: true }), mut o3)
+    assert scan_flip_ops(o3, 1u32).flips.is_empty()
+    let o4 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("", empty, true, FlipOptions { fade_exit: true }), mut o4)
+    let s4 = scan_flip_ops(o4, 1u32)
+    assert s4.flips.len() == 1u64
+    assert s4.flips[0].ord == 0u64
+    assert s4.flips[0].flags == (4u8 | 8u8 | 32u8)
+}
+
+test "FlipOptions fade_exit sets bit 32 only when enabled" {
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.adopt(mut rec, build_flip_tree("", ["a", "b"], true, FlipOptions {}), mut o0)
+
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("", ["b", "a"], true, FlipOptions {}), mut o1)
+    let s1 = scan_flip_ops(o1, 1u32)
+    assert s1.flips.len() == 1u64
+    assert (s1.flips[0].flags & 32u8) == 0u8
+
+    let o2 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("", ["a", "b"], true, FlipOptions { fade_enter: false, fade_exit: true }), mut o2)
+    let s2 = scan_flip_ops(o2, 1u32)
+    assert s2.flips.len() == 1u64
+    assert s2.flips[0].flags == (4u8 | 32u8)
+}
+
+priv fn build_sibling_flip_tree(label: str, keys: [str]) -> Tree {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.div { v =>
+        v.span { v => v.text(label) }
+        v.ul { v =>
+            v.flip()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                v.li(Attrs { key: k }) { v => v.text(k) }
+            }
+        }
+    }
+    let View { core, .. } = v
+    let ViewCore { tree, .. } = core
+    tree
+}
+
+test "View.flip skips OP_FLIP when only an unrelated sibling changes" {
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.adopt(mut rec, build_sibling_flip_tree("one", ["a", "b"]), mut o0)
+
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_sibling_flip_tree("two", ["a", "b"]), mut o1)
+    let s1 = scan_flip_ops(o1, 0u32)
+    assert s1.ops_seen.contains(web.internal.OP_SET_TEXT)
+    assert s1.flips.is_empty()
+}
+
+priv fn build_dual_flip_tree(k1: [str], k2: [str]) -> Tree {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.div { v =>
+        v.ul { v =>
+            v.flip()
+            for i in 0..k1.len() {
+                let k = k1[i]
+                v.li(Attrs { key: k }) { v => v.text(k) }
+            }
+        }
+        v.ul { v =>
+            v.flip(FlipOptions { target: ".cell" })
+            for i in 0..k2.len() {
+                let k = k2[i]
+                v.li(Attrs { key: k }) { v => v.text(k) }
+            }
+        }
+    }
+    let View { core, .. } = v
+    let ViewCore { tree, .. } = core
+    tree
+}
+
+test "multiple View.flip containers hoist all OP_FLIP ops before the first DOM mutation" {
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.adopt(mut rec, build_dual_flip_tree(["a", "b"], ["x", "y"]), mut o0)
+
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_dual_flip_tree(["b", "a"], ["y", "x"]), mut o1)
+    let s1 = scan_flip_ops(o1, 0u32)
+    assert s1.flips.len() == 2u64
+    assert s1.flips[0].ord == 0u64
+    assert s1.flips[1].ord == 1u64
+    assert s1.ops_seen.len() >= 4u64
+    assert s1.ops_seen[0] == web.internal.OP_FLIP
+    assert s1.ops_seen[1] == web.internal.OP_FLIP
+    assert s1.ops_seen[2] == web.internal.OP_INSERT_BEFORE
+    let lo = s1.flips[1].target_off.to_u64()
+    assert std.text.from_utf8_lossy(o1.strs.view_of()[lo..(lo + s1.flips[1].target_len.to_u64())]) == ".cell"
+}
+
+priv fn build_nested_flip_tree(outer_cls: str, keys: [str]) -> Tree {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.div { v =>
+        v.class(outer_cls)
+        v.ul { v =>
+            v.flip()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                v.li(Attrs { key: k }) { v => v.text(k) }
+            }
+        }
+    }
+    let View { core, .. } = v
+    let ViewCore { tree, .. } = core
+    tree
+}
+
+test "nested View.flip hoists inner OP_FLIP before ancestor OP_SET_ATTR" {
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.adopt(mut rec, build_nested_flip_tree("c1", ["a", "b"]), mut o0)
+
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_nested_flip_tree("c2", ["b", "a"]), mut o1)
+    let s1 = scan_flip_ops(o1, 1u32)
+    assert s1.flips.len() == 1u64
+    let .Some(first_attr) = s1.first_mut_on_parent else { assert false; return }
+    assert s1.flips[0].ord == 0u64
+    assert s1.flips[0].ord < first_attr
+    assert s1.ops_seen[first_attr] == web.internal.OP_SET_ATTR
+}
+
+test "View.flip is a safe no-op with no open element and during event routing" {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.flip()
+    assert v.core.tree.nodes.is_empty()
+    assert v.core.tree.extras.is_empty()
+    assert v.core.feat_mask == 0u8
+
+    let rv = view_from_core<()>(ViewCore.new_route(Store.new(), .Idle, []))
+    rv.ul { v =>
+        v.flip()
+        v.li { v => v.text("x") }
+    }
+    assert rv.core.tree.nodes.is_empty()
+    assert rv.core.tree.extras.is_empty()
+    assert rv.core.feat_mask == 0u8
+}
+
+test "container without View.flip emits zero OP_FLIP" {
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("", ["a", "b"], false, FlipOptions {}), mut o0)
+    assert scan_flip_ops(o0, 1u32).flips.is_empty()
+
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("x", ["b", "a"], false, FlipOptions {}), mut o1)
+    assert scan_flip_ops(o1, 1u32).flips.is_empty()
+}
+
+test "splice_flip_pre inserts at start, middle, and end in place while reusing capacity" {
+    let ops = OpBuffer.new()
+    ops.body.reserve(64u64)
+    let cap0 = ops.body.cap()
+    ops.body.push_bytes([10u8, 20u8, 30u8, 40u8])
+
+    // Empty prefix is a no-op.
+    splice_flip_pre(mut ops, std.bytes.Bytes.new(), 0u64)
+    assert ops.body.view_of() == [10u8, 20u8, 30u8, 40u8]
+
+    // Insert at start (overlapping shift).
+    let p0 = std.bytes.Bytes.new()
+    p0.push_bytes([1u8, 2u8])
+    splice_flip_pre(mut ops, move p0, 0u64)
+    assert ops.body.view_of() == [1u8, 2u8, 10u8, 20u8, 30u8, 40u8]
+
+    // Insert in middle.
+    let p1 = std.bytes.Bytes.new()
+    p1.push_bytes([99u8])
+    splice_flip_pre(mut ops, move p1, 4u64)
+    assert ops.body.view_of() == [1u8, 2u8, 10u8, 20u8, 99u8, 30u8, 40u8]
+
+    // Insert at end.
+    let p2 = std.bytes.Bytes.new()
+    p2.push_bytes([7u8, 8u8])
+    splice_flip_pre(mut ops, move p2, 7u64)
+    assert ops.body.view_of() == [1u8, 2u8, 10u8, 20u8, 99u8, 30u8, 40u8, 7u8, 8u8]
+    assert ops.body.cap() == cap0
+}

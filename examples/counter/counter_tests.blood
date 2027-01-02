@@ -1,0 +1,43 @@
+/// Unit tests for `counter`: reducer, `TestApp` interactions, SSR markup, and `bw_call` adoption.
+namespace counter
+
+test "counter clicks, reset, and optional label render cleanly" {
+    let t = web.TestApp.new(app(), Props { start: 5i64, label: "Items" })?
+    assert t.state() == State { count: 5i64, label: "Items" }
+    let html0 = t.render_html()
+    assert html0.contains("counter__label") && html0.contains("Items")
+    assert html0.contains(">5<")
+
+    assert t.click("inc")
+    assert t.click("inc")
+    assert t.state().count == 7i64
+    assert t.click("dec")
+    assert t.state().count == 6i64
+
+    t.send(.Reset)
+    assert t.state().count == 0i64
+    assert t.click("dec")
+    assert t.state().count == -1i64
+    assert t.render_html().contains(">-1<")
+
+    let plain = web.TestApp.new(app(), Props {})?
+    assert !plain.render_html().contains("counter__label")
+    assert plain.render_html().contains(">0<")
+}
+
+test "counter bw_call opens, adopts without clearing root, and closes" {
+    let none: [u8; 0] = []
+    let out = Vec.filled<u8>(8_192u64, 0u8)
+    let h = bw_call(web.internal.HOST_INIT, 0u64, 0u32, none, mut out)
+    let props = web.WireOut.new()
+    web.Wire.put(Props { start: 3i64, label: "" }, mut props)
+    let open = web.WireOut.new()
+    open.str("counter")
+    open.u8(0u8)
+    open.bytes(props.view_of())
+    let _ = bw_call(web.internal.HOST_OPEN, h, 1u32, open.into_vec(), mut out)
+    let n = bw_call(web.internal.HOST_ADOPT, h, 1u32, none, mut out)
+    assert n > web.internal.BWOP_HEADER_LEN && n < out.len()
+    assert out[web.internal.BWOP_HEADER_LEN] != web.internal.OP_CLEAR_ROOT
+    let _ = bw_call(web.internal.HOST_CLOSE, h, 1u32, none, mut out)
+}

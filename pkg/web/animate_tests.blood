@@ -1,0 +1,594 @@
+/// Tests for compositor-first `View.animate` (`OP_ANIMATE = 51`), stationary
+/// `When.Always` shadow springs, CSS transform longhands, and eligibility fallbacks.
+namespace web
+
+priv struct AnimOpRec {
+    pub dom_id: u32
+    pub specs: Vec<AnimSpec>
+    pub byte_len: u64
+}
+
+priv struct AnimScan {
+    pub anims: Vec<AnimOpRec>
+    pub styles: Vec<(u32, str, str)>
+    pub clone_count: u64
+    pub need_frame_true: bool
+}
+
+priv fn at_u16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn at_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn at_u64(b: [u8], at: u64) -> u64 {
+    at_u32(b, at).to_u64() | (at_u32(b, at + 4u64).to_u64() << 32u64)
+}
+
+priv fn at_read_var(b: [u8], mut p: u64) -> u32 {
+    let out: u32 = 0u32
+    let shift: u32 = 0u32
+    while p < b.len() {
+        let byte = b[p]
+        p += 1u64
+        out = out | ((byte & 127u8).to_u32() << shift)
+        if byte < 128u8 { break }
+        shift += 7u32
+    }
+    out
+}
+
+priv fn at_read_str(b: [u8], strs: [u8], mut p: u64) -> str {
+    let off = at_read_var(b, mut p).to_u64()
+    let len = at_read_var(b, mut p).to_u64()
+    if len == 0u64 { return "" }
+    std.text.from_utf8_lossy(strs[off..(off + len)])
+}
+
+priv fn at_skip_sref(b: [u8], mut p: u64) {
+    let _ = at_read_var(b, mut p)
+    let _ = at_read_var(b, mut p)
+}
+
+priv fn scan_anim_ops(ops: OpBuffer) -> AnimScan {
+    let body = ops.body.view_of()
+    let strs = ops.strs.view_of()
+    let p: u64 = 0u64
+    let ord: u64 = 0u64
+    let anims: Vec<AnimOpRec> = []
+    let styles: Vec<(u32, str, str)> = []
+    let clone_count: u64 = 0u64
+    let need_frame_true = false
+    while p < body.len() {
+        let start = p
+        let op = body[p]
+        p += 1u64
+        if op == web.internal.OP_ANIMATE {
+            let dom_id = at_u32(body, p); p += 4u64
+            let n = at_u16(body, p).to_u64(); p += 2u64
+            let specs: Vec<AnimSpec> = []
+            for _i in 0..n {
+                let sid = at_u64(body, p); p += 8u64
+                let prop = body[p]; p += 1u64
+                let unit = body[p]; p += 1u64
+                let when = body[p]; p += 1u64
+                let lane = body[p]; p += 1u64
+                let flags = body[p]; p += 1u64
+                let to = std.f32.from_bits(at_u32(body, p)); p += 4u64
+                let from = std.f32.from_bits(at_u32(body, p)); p += 4u64
+                let enter_dur = std.f32.from_bits(at_u32(body, p)); p += 4u64
+                let enter_bounce = std.f32.from_bits(at_u32(body, p)); p += 4u64
+                let exit_dur = std.f32.from_bits(at_u32(body, p)); p += 4u64
+                let exit_bounce = std.f32.from_bits(at_u32(body, p)); p += 4u64
+                specs.push(AnimSpec { sid, prop, unit, when, lane, flags, to, from, enter_dur, enter_bounce, exit_dur, exit_bounce, h_start: 0u16, h_len: 0u8 })
+            }
+            anims.push(AnimOpRec { dom_id, specs, byte_len: p - start })
+        } else if op == web.internal.OP_SET_STYLE {
+            let h = at_u32(body, p); p += 4u64
+            let k = at_read_str(body, strs, mut p)
+            let v = at_read_str(body, strs, mut p)
+            styles.push((h, k, v))
+        } else if op == web.internal.OP_CREATE_EL {
+            p += 4u64; at_skip_sref(body, mut p); p += 8u64
+        } else if op == web.internal.OP_CREATE_TEXT || op == web.internal.OP_SET_TEXT || op == web.internal.OP_DEL_ATTR || op == web.internal.OP_DEF_TEMPLATE {
+            p += 4u64; at_skip_sref(body, mut p)
+        } else if op == web.internal.OP_CLONE_SEQ {
+            p += 16u64
+            clone_count += 1u64
+        } else if op == web.internal.OP_APPEND {
+            p += 8u64
+        } else if op == web.internal.OP_INSERT_BEFORE {
+            p += 12u64
+        } else if op == web.internal.OP_REMOVE || op == web.internal.OP_CLEAR_CHILDREN {
+            p += 4u64
+        } else if op == web.internal.OP_SET_ATTR || op == web.internal.OP_SET_PROP_STR {
+            p += 4u64; at_skip_sref(body, mut p); at_skip_sref(body, mut p)
+        } else if op == web.internal.OP_SET_PROP_BOOL {
+            p += 4u64; at_skip_sref(body, mut p); p += 1u64
+        } else if op == web.internal.OP_SET_HANDLERS {
+            p += 4u64
+            let nh = at_u16(body, p).to_u64(); p += 2u64
+            p += nh * 10u64
+        } else if op == web.internal.OP_ADOPT_EL {
+            p += 12u64; at_skip_sref(body, mut p); p += 8u64
+        } else if op == web.internal.OP_ADOPT_TEXT {
+            p += 12u64; at_skip_sref(body, mut p)
+        } else if op == web.internal.OP_NEED_FRAME {
+            if body[p] == 1u8 { need_frame_true = true }
+            p += 1u64
+        } else {
+            assert false
+        }
+        ord += 1u64
+    }
+    assert ord == ops.count.to_u64()
+    AnimScan { anims, styles, clone_count, need_frame_true }
+}
+
+priv fn find_style(styles: [(u32, str, str)], dom_id: u32, prop: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..styles.len() {
+        if styles[i].0 == dom_id && styles[i].1 == prop {
+            found = .Some(styles[i].2.clone())
+        }
+    }
+    found
+}
+
+test "OP_ANIMATE emits exact 37-byte specs on create, adopt, diff, and remove" {
+    let tok = motion.Token {
+        enter: motion.Spring { duration: 0.35, bounce: 0.2 },
+        exit: motion.Spring { duration: 0.18, bounce: 0.0 },
+    }
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+
+    // 1. Create
+    let v1 = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v1.div { v =>
+        v.animate(.X(.Px), 24.0, AnimateOptions { when: .Hover, token: tok, lane: .Fade, from: .Some(4.0) })
+        v.animate(.Opacity, 0.75, AnimateOptions { when: .Press, token: tok, lane: .Essential })
+    }
+    let View { core: c1, .. } = v1
+    let ViewCore { tree: t1, store: st1, .. } = c1
+    Reconciler.commit(mut rec, move t1, mut ops)
+    let s1 = scan_anim_ops(ops)
+    assert s1.anims.len() == 1u64
+    assert s1.anims[0u64].dom_id == 1u32
+    assert s1.anims[0u64].byte_len == 1u64 + 4u64 + 2u64 + 2u64 * 37u64
+    assert s1.anims[0u64].specs.len() == 2u64
+    let a0 = s1.anims[0u64].specs[0u64]
+    assert a0.prop == ANIM_PROP_X && a0.unit == 0u8 && a0.when == 1u8 && a0.lane == 1u8
+    assert a0.flags == ANIM_FLAG_FROM && a0.to == 24.0 && a0.from == 4.0
+    assert a0.enter_dur == 0.35 && a0.enter_bounce == 0.2 && a0.exit_dur == 0.18 && a0.exit_bounce == 0.0
+    let a1 = s1.anims[0u64].specs[1u64]
+    assert a1.prop == ANIM_PROP_OPACITY && a1.unit == 8u8 && a1.when == 2u8 && a1.lane == 2u8
+    assert a1.flags == 0u8 && a1.to == 0.75 && a1.from == 0.0
+
+    // 2. Diff unchanged -> zero OP_ANIMATE
+    let v2 = view_from_core<()>(ViewCore.new_render(move st1, false))
+    v2.div { v =>
+        v.animate(.X(.Px), 24.0, AnimateOptions { when: .Hover, token: tok, lane: .Fade, from: .Some(4.0) })
+        v.animate(.Opacity, 0.75, AnimateOptions { when: .Press, token: tok, lane: .Essential })
+    }
+    let View { core: c2, .. } = v2
+    let ViewCore { tree: t2, store: st2, .. } = c2
+    Reconciler.commit(mut rec, move t2, mut ops)
+    assert scan_anim_ops(ops).anims.is_empty()
+
+    // 3. Diff changed -> re-emits OP_ANIMATE
+    let v3 = view_from_core<()>(ViewCore.new_render(move st2, false))
+    v3.div { v =>
+        v.animate(.X(.Px), 40.0, AnimateOptions { when: .Hover, token: tok, lane: .Fade, from: .Some(4.0) })
+    }
+    let View { core: c3, .. } = v3
+    let ViewCore { tree: t3, store: st3, .. } = c3
+    Reconciler.commit(mut rec, move t3, mut ops)
+    let s3 = scan_anim_ops(ops)
+    assert s3.anims.len() == 1u64 && s3.anims[0u64].specs.len() == 1u64
+    assert s3.anims[0u64].specs[0u64].to == 40.0
+
+    // 4. Diff removed (no NodeExtra left) -> count == 0
+    let v4 = view_from_core<()>(ViewCore.new_render(move st3, false))
+    v4.div { _v => () }
+    let View { core: c4, .. } = v4
+    let ViewCore { tree: t4, .. } = c4
+    Reconciler.commit(mut rec, move t4, mut ops)
+    let s4 = scan_anim_ops(ops)
+    assert s4.anims.len() == 1u64 && s4.anims[0u64].dom_id == 1u32
+    assert s4.anims[0u64].specs.is_empty()
+    assert s4.anims[0u64].byte_len == 7u64
+
+    // 5. Diff removed while NodeExtra remains (controlled prop) -> count == 0
+    let rec2 = Reconciler.new()
+    let va = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    va.el("input") { v =>
+        ViewCore.set_str_prop(mut v.core, "value", "hi")
+        v.animate(.Scale, 1.05, AnimateOptions { when: .Focus })
+    }
+    let View { core: ca, .. } = va
+    let ViewCore { tree: ta, store: sta, .. } = ca
+    Reconciler.commit(mut rec2, move ta, mut ops)
+    assert scan_anim_ops(ops).anims.len() == 1u64
+    let vb = view_from_core<()>(ViewCore.new_render(move sta, false))
+    vb.el("input") { v => ViewCore.set_str_prop(mut v.core, "value", "hi") }
+    let View { core: cb, .. } = vb
+    let ViewCore { tree: tb, .. } = cb
+    Reconciler.commit(mut rec2, move tb, mut ops)
+    let sb = scan_anim_ops(ops)
+    assert sb.anims.len() == 1u64 && sb.anims[0u64].specs.is_empty()
+
+    // 6. Adopt emits OP_ANIMATE
+    let rec_a = Reconciler.new()
+    let vad = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    vad.div { v =>
+        v.animate(.Rotate(.Deg), 15.0, AnimateOptions { when: .Hover })
+    }
+    let View { core: cad, .. } = vad
+    let ViewCore { tree: tad, .. } = cad
+    Reconciler.adopt(mut rec_a, move tad, mut ops)
+    let sad = scan_anim_ops(ops)
+    assert sad.anims.len() == 1u64
+    assert sad.anims[0u64].specs[0u64].prop == ANIM_PROP_ROTATE
+    assert sad.anims[0u64].specs[0u64].unit == 5u8
+}
+
+test "OP_ANIMATE emits inside View.memo and skips when retained" {
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+
+    let v1 = view_from_core<()>(ViewCore.new_render_with(Store.new(), Tree.new(), MemoStore.new(), false))
+    v1.div { v =>
+        v.memo(7u64, 1u64) { v =>
+            v.div { v => v.animate(.Scale, 1.1, AnimateOptions { when: .Hover }) }
+        }
+    }
+    let View { core: c1, .. } = v1
+    let ViewCore { tree: t1, memo_subs: s1, memos: m1, .. } = c1
+    rec.memos = move m1
+    Reconciler.commit_with_memos(mut rec, move t1, move s1, mut ops)
+    let sc1 = scan_anim_ops(ops)
+    assert sc1.anims.len() == 1u64 && sc1.anims[0u64].specs[0u64].to == 1.1
+
+    // Retained rev=1 -> zero OP_ANIMATE
+    let m2 = std.mem.replace(mut rec.memos, MemoStore.new())
+    let v2 = view_from_core<()>(ViewCore.new_render_with(Store.new(), Reconciler.take_spare(mut rec), move m2, true))
+    v2.div { v =>
+        v.memo(7u64, 1u64) { v =>
+            v.div { v => v.animate(.Scale, 1.1, AnimateOptions { when: .Hover }) }
+        }
+    }
+    let View { core: c2, .. } = v2
+    let ViewCore { tree: t2, memo_subs: s2, memos: m2b, .. } = c2
+    rec.memos = move m2b
+    Reconciler.commit_with_memos(mut rec, move t2, move s2, mut ops)
+    assert scan_anim_ops(ops).anims.is_empty()
+
+    // Updated rev=2 -> re-emits OP_ANIMATE with new target
+    let m3 = std.mem.replace(mut rec.memos, MemoStore.new())
+    let v3 = view_from_core<()>(ViewCore.new_render_with(Store.new(), Reconciler.take_spare(mut rec), move m3, true))
+    v3.div { v =>
+        v.memo(7u64, 2u64) { v =>
+            v.div { v => v.animate(.Scale, 1.25, AnimateOptions { when: .Hover }) }
+        }
+    }
+    let View { core: c3, .. } = v3
+    let ViewCore { tree: t3, memo_subs: s3, memos: m3b, .. } = c3
+    rec.memos = move m3b
+    Reconciler.commit_with_memos(mut rec, move t3, move s3, mut ops)
+    let sc3 = scan_anim_ops(ops)
+    assert sc3.anims.len() == 1u64 && sc3.anims[0u64].specs[0u64].to == 1.25
+}
+
+test "OP_ANIMATE emits for every row in a >= 4-row OP_CLONE_SEQ template batch" {
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.ul { v =>
+        for i in 0..5u64 {
+            v.li { v =>
+                v.animate(.Y(.Px), -2.0, AnimateOptions { when: .Hover })
+                v.span { v => v.text("row ${i}") }
+            }
+        }
+    }
+    let View { core, .. } = v
+    let ViewCore { tree, .. } = core
+    Reconciler.commit(mut rec, move tree, mut ops)
+    let sc = scan_anim_ops(ops)
+    assert sc.clone_count == 5u64
+    assert sc.anims.len() == 5u64
+    for i in 0..5u64 {
+        assert sc.anims[i].specs.len() == 1u64
+        assert sc.anims[i].specs[0u64].prop == ANIM_PROP_Y
+        assert sc.anims[i].specs[0u64].to == -2.0
+    }
+}
+
+test "When.Always keeps Wasm shadow spring stationary (0 rAF) and emits CSS longhands" {
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+
+    // Initial mount with `from` on eligible props + a normal `v.bind` on `transform`.
+    let v1 = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v1.div { v =>
+        v.animate(.X(.Px), 12.0, AnimateOptions { from: .Some(0.0) })
+        v.animate(.Y(.Px), 20.0, AnimateOptions { from: .Some(-10.0) })
+        v.animate(.Scale, 1.5, AnimateOptions { from: .Some(0.5) })
+        v.animate(.Rotate(.Deg), 45.0, AnimateOptions { from: .Some(0.0) })
+        v.animate(.Opacity, 0.5, AnimateOptions { from: .Some(0.0) })
+        let sp = v.spring("tf", 8.0)
+        v.bind(.X(.Px), sp)
+    }
+    let View { core: c1, .. } = v1
+    let ViewCore { tree: t1, store: st1, .. } = c1
+    assert !Store.any_moving(st1)
+    Reconciler.commit(mut rec, move t1, mut ops)
+    emit_bindings(rec.current, mut st1, mut ops, true)
+    let sc1 = scan_anim_ops(ops)
+    assert !sc1.need_frame_true
+    assert sc1.anims.len() == 1u64 && sc1.anims[0u64].specs.len() == 5u64
+    assert find_style(sc1.styles, 1u32, "translate") == .Some("12px 20px")
+    assert find_style(sc1.styles, 1u32, "scale") == .Some("1.500")
+    assert find_style(sc1.styles, 1u32, "rotate") == .Some("45deg")
+    assert find_style(sc1.styles, 1u32, "opacity") == .Some("0.500")
+    assert find_style(sc1.styles, 1u32, "transform") == .Some("translateX(8px)")
+
+    // Update `to` on a later render -> still stationary (0 rAF), longhands update/clear!
+    let v2 = view_from_core<()>(ViewCore.new_render(move st1, false))
+    v2.div { v =>
+        v.animate(.X(.Px), 0.0, AnimateOptions { from: .Some(0.0) })
+        v.animate(.Y(.Px), 30.0, AnimateOptions { from: .Some(-10.0) })
+        v.animate(.Scale, 1.0, AnimateOptions { from: .Some(0.5) })
+        v.animate(.Rotate(.Deg), 0.0, AnimateOptions { from: .Some(0.0) })
+        v.animate(.Opacity, 1.0, AnimateOptions { from: .Some(0.0) })
+        let sp = v.spring("tf", 8.0)
+        v.bind(.X(.Px), sp)
+    }
+    let View { core: c2, .. } = v2
+    let ViewCore { tree: t2, store: st2, .. } = c2
+    assert !Store.any_moving(st2)
+    Reconciler.commit(mut rec, move t2, mut ops)
+    emit_bindings(rec.current, mut st2, mut ops, true)
+    let sc2 = scan_anim_ops(ops)
+    assert find_style(sc2.styles, 1u32, "translate") == .Some("0px 30px")
+    assert find_style(sc2.styles, 1u32, "scale") == .Some("")
+    assert find_style(sc2.styles, 1u32, "rotate") == .Some("")
+    assert find_style(sc2.styles, 1u32, "opacity") == .Some("")
+}
+
+test "View.animate eligibility fallbacks and MOTION_HANDLER bit 4" {
+    let v = view_from_core<u32>(ViewCore.new_render(Store.new(), false))
+    v.div { v =>
+        v.on_hover(1u32, 2u32)
+        // Eligible: gets bit 4 and AnimSpec.
+        v.animate(.Scale, 1.1, AnimateOptions { when: .Hover })
+        // Duplicate Scale on same element -> Wasm fallback (no bit 4, no second AnimSpec).
+        v.animate(.Scale, 0.9, AnimateOptions { when: .Press })
+        // Ineligible prop -> Wasm fallback.
+        v.animate(.Blur, 4.0, AnimateOptions { when: .Hover })
+        // Non-finite -> Wasm fallback.
+        v.animate(.X(.Px), std.f32.NAN, AnimateOptions { when: .Hover })
+        // v.bind(.Opacity) before v.animate(.Opacity) -> Wasm fallback.
+        v.bind(.Opacity, Num.of(0.8))
+        v.animate(.Opacity, 0.4, AnimateOptions { when: .Focus })
+    }
+    // Scale with base == 0 runs on the compositor (individual `scale` property, no division by base).
+    let v_zero = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v_zero.div { v =>
+        v.animate(.Scale, 0.0, AnimateOptions { from: .Some(1.0) })
+    }
+    assert v_zero.core.tree.extras[0u64].anims.len() == 1u64
+    assert !Store.any_moving(v_zero.core.store)
+
+    let v_zero_up = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v_zero_up.div { v =>
+        v.animate(.Scale, 1.0, AnimateOptions { from: .Some(0.0) })
+    }
+    assert v_zero_up.core.tree.extras[0u64].anims.len() == 1u64
+    assert !Store.any_moving(v_zero_up.core.store)
+
+    let v_zero_h = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v_zero_h.div { v =>
+        v.animate(.Scale, 1.0, AnimateOptions { when: .Hover, from: .Some(0.0) })
+    }
+    assert v_zero_h.core.tree.extras[0u64].anims.len() == 1u64
+    assert v_zero_h.core.tree.handlers[0u64].flags == MOTION_HANDLER
+
+    let ex = v.core.tree.extras[0u64]
+    assert ex.anims.len() == 1u64
+    assert ex.anims[0u64].prop == ANIM_PROP_SCALE
+
+    let hs = v.core.tree.handlers
+    // [0..2) on_hover: flags 0
+    assert hs[0u64].flags == 0u8 && hs[1u64].flags == 0u8
+    // [2..4) eligible Scale Hover: flags 4 (MOTION_HANDLER)
+    assert hs[2u64].flags == MOTION_HANDLER && hs[3u64].flags == MOTION_HANDLER
+    // [4..7) duplicate Scale Press: flags 0
+    assert hs[4u64].flags == 0u8 && hs[5u64].flags == 0u8 && hs[6u64].flags == 0u8
+    // [7..9) Blur Hover: flags 0
+    assert hs[7u64].flags == 0u8 && hs[8u64].flags == 0u8
+    // [9..11) NaN X Hover: flags 0
+    assert hs[9u64].flags == 0u8 && hs[10u64].flags == 0u8
+    // [11..13) Opacity Focus after v.bind(.Opacity): flags 0
+    assert hs[11u64].flags == 0u8 && hs[12u64].flags == 0u8
+}
+
+test "View.animate validates all 6 floats for finiteness" {
+    let ok = motion.Spring { duration: 0.3, bounce: 0.1 }
+    let bad_ed = motion.Token { enter: motion.Spring { duration: std.f32.NAN, bounce: 0.0 }, exit: ok }
+    let bad_eb = motion.Token { enter: motion.Spring { duration: 0.3, bounce: std.f32.INFINITY }, exit: ok }
+    let bad_xd = motion.Token { enter: ok, exit: motion.Spring { duration: std.f32.NEG_INFINITY, bounce: 0.0 } }
+    let bad_xb = motion.Token { enter: ok, exit: motion.Spring { duration: 0.3, bounce: std.f32.NAN } }
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.div { v =>
+        v.animate(.X(.Px), std.f32.INFINITY, AnimateOptions { when: .Hover })
+        v.animate(.Y(.Px), 10.0, AnimateOptions { when: .Hover, from: .Some(std.f32.NAN) })
+        v.animate(.Scale, 1.1, AnimateOptions { when: .Hover, token: bad_ed })
+        v.animate(.Rotate(.Deg), 10.0, AnimateOptions { when: .Hover, token: bad_eb })
+        v.animate(.Opacity, 0.5, AnimateOptions { when: .Hover, token: bad_xd })
+        v.animate(.X(.Px), 5.0, AnimateOptions { when: .Press, token: bad_xb })
+    }
+    assert v.core.tree.extras[0u64].anims.is_empty()
+    for i in 0..v.core.tree.handlers.len() {
+        assert v.core.tree.handlers[i].flags == 0u8
+    }
+}
+
+test "Duplicate .Opacity and trailing v.bind(.Opacity) demote existing compositor .Opacity" {
+    // 1. Second v.animate(.Opacity) demotes the first while keeping unrelated Scale(Focus).
+    let v1 = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v1.div { v =>
+        v.animate(.Scale, 1.1, AnimateOptions { when: .Focus })
+        v.animate(.Opacity, 0.5, AnimateOptions { when: .Hover })
+        v.animate(.Opacity, 0.2, AnimateOptions { when: .Press })
+    }
+    let ex1 = v1.core.tree.extras[0u64]
+    assert ex1.anims.len() == 1u64
+    assert ex1.anims[0u64].prop == ANIM_PROP_SCALE
+    assert ex1.bindings.len() == 3u64
+    assert ex1.bindings[0u64].compositor
+    assert !ex1.bindings[1u64].compositor
+    assert !ex1.bindings[2u64].compositor
+    let hs1 = v1.core.tree.handlers
+    // [0..2) Scale Focus keeps MOTION_HANDLER
+    assert hs1[0u64].flags == MOTION_HANDLER && hs1[1u64].flags == MOTION_HANDLER
+    // [2..4) demoted Opacity Hover cleared
+    assert hs1[2u64].flags == 0u8 && hs1[3u64].flags == 0u8
+    // [4..7) second Opacity Press stayed 0
+    assert hs1[4u64].flags == 0u8 && hs1[5u64].flags == 0u8 && hs1[6u64].flags == 0u8
+
+    // 2. v.bind(.Opacity) after v.animate(.Opacity) demotes cleanly too.
+    let v2 = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v2.div { v =>
+        v.animate(.Opacity, 0.6, AnimateOptions { when: .Hover })
+        v.bind(.Opacity, Num.of(0.9))
+    }
+    let ex2 = v2.core.tree.extras[0u64]
+    assert ex2.anims.is_empty()
+    assert !ex2.bindings[0u64].compositor
+    assert !ex2.bindings[1u64].compositor
+    assert v2.core.tree.handlers[0u64].flags == 0u8
+    assert v2.core.tree.handlers[1u64].flags == 0u8
+}
+
+test "Migrating between Wasm fallback and compositor clears obsolete transform/longhands" {
+    let ok = motion.Spring { duration: 0.3, bounce: 0.0 }
+    let bad_tok = motion.Token { enter: motion.Spring { duration: std.f32.NAN, bounce: 0.0 }, exit: ok }
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+
+    // 1. Wasm-only transform (Scale 0.5 via non-finite duration fallback).
+    let v1 = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v1.div { v =>
+        v.animate(.Scale, 0.5, AnimateOptions { token: bad_tok })
+    }
+    let View { core: c1, .. } = v1
+    let ViewCore { tree: t1, store: st1, .. } = c1
+    Reconciler.commit(mut rec, move t1, mut ops)
+    emit_bindings(rec.current, mut st1, mut ops, true)
+    let s1 = scan_anim_ops(ops)
+    assert s1.anims.is_empty()
+    assert find_style(s1.styles, 1u32, "transform") == .Some("scale(0.500)")
+
+    // 2. Migrate Wasm -> compositor (Scale 0.0 -> 1.5, plus X and Rotate): clears inline transform!
+    let v2 = view_from_core<()>(ViewCore.new_render(move st1, false))
+    v2.div { v =>
+        v.animate(.Scale, 1.5)
+        v.animate(.X(.Px), 10.0)
+        v.animate(.Rotate(.Deg), 20.0)
+    }
+    let View { core: c2, .. } = v2
+    let ViewCore { tree: t2, store: st2, .. } = c2
+    Reconciler.commit(mut rec, move t2, mut ops)
+    emit_bindings(rec.current, mut st2, mut ops, true)
+    let s2 = scan_anim_ops(ops)
+    assert find_style(s2.styles, 1u32, "transform") == .Some("")
+    assert find_style(s2.styles, 1u32, "scale") == .Some("1.500")
+    assert find_style(s2.styles, 1u32, "translate") == .Some("10px")
+    assert find_style(s2.styles, 1u32, "rotate") == .Some("20deg")
+
+    // 3. Unchanged render -> zero redundant style ops.
+    let v3 = view_from_core<()>(ViewCore.new_render(move st2, false))
+    v3.div { v =>
+        v.animate(.Scale, 1.5)
+        v.animate(.X(.Px), 10.0)
+        v.animate(.Rotate(.Deg), 20.0)
+    }
+    let View { core: c3, .. } = v3
+    let ViewCore { tree: t3, store: st3, .. } = c3
+    Reconciler.commit(mut rec, move t3, mut ops)
+    emit_bindings(rec.current, mut st3, mut ops, true)
+    assert scan_anim_ops(ops).styles.is_empty()
+
+    // 4. Migrate compositor -> Wasm fallback: clears translate, scale, and rotate!
+    let v4 = view_from_core<()>(ViewCore.new_render(move st3, false))
+    v4.div { v =>
+        v.animate(.Scale, 1.5, AnimateOptions { token: bad_tok })
+    }
+    let View { core: c4, .. } = v4
+    let ViewCore { tree: t4, store: st4, .. } = c4
+    Reconciler.commit(mut rec, move t4, mut ops)
+    emit_bindings(rec.current, mut st4, mut ops, true)
+    let s4 = scan_anim_ops(ops)
+    assert find_style(s4.styles, 1u32, "translate") == .Some("")
+    assert find_style(s4.styles, 1u32, "scale") == .Some("")
+    assert find_style(s4.styles, 1u32, "rotate") == .Some("")
+    assert find_style(s4.styles, 1u32, "transform") == .Some("scale(1.500)")
+
+    // 5. Remove all bindings (no NodeExtra left) -> clears transform too.
+    let v5 = view_from_core<()>(ViewCore.new_render(move st4, false))
+    v5.div { _v => () }
+    let View { core: c5, .. } = v5
+    let ViewCore { tree: t5, .. } = c5
+    Reconciler.commit(mut rec, move t5, mut ops)
+    assert find_style(scan_anim_ops(ops).styles, 1u32, "transform") == .Some("")
+}
+
+priv fn pres_spring_target(s: Store, list_key: str, item_key: str) -> Option<f32> {
+    let sid = prefixed_id2(Id.root(), "pres:", list_key, item_key).raw()
+    for i in 0..s.springs.len() {
+        if s.springs[i].id == sid { return .Some(s.springs[i].val.to) }
+    }
+    .None
+}
+
+priv fn render_presence_step(move st: Store, items: [str]) -> (Store, str) {
+    let v = view_from_core<()>(ViewCore.new_render(move st, false))
+    v.presence("list", items, { x => x.clone() }) { move item, move p, mut v =>
+        v.text(if p.leaving { "${item}:out" } else { "${item}:in" })
+    }
+    let View { core, .. } = v
+    let ViewCore { tree, store, .. } = core
+    let out = std.bytes.Bytes.new()
+    render_tree_html(tree, mut out)
+    (move store, std.bytes.Bytes.into_str_lossy(move out))
+}
+
+test "View.presence reorder does not emit phantom exiting items or retarget live springs" {
+    // [A, B] -> [B, A]
+    let (st1, h1) = render_presence_step(Store.new(), ["A", "B"])
+    assert h1 == "<div>A:in</div><div>B:in</div>"
+    st1.hydrated = true
+    let (st2, h2) = render_presence_step(move st1, ["B", "A"])
+    assert h2 == "<div>B:in</div><div>A:in</div>"
+    assert st2.presences.len() == 1u64 && st2.presences[0u64].items.len() == 2u64
+    assert pres_spring_target(st2, "list", "A") == .Some(1.0)
+    assert pres_spring_target(st2, "list", "B") == .Some(1.0)
+
+    // [A, B, C] -> [C, A] with B exiting
+    let (st3, h3) = render_presence_step(Store.new(), ["A", "B", "C"])
+    assert h3 == "<div>A:in</div><div>B:in</div><div>C:in</div>"
+    st3.hydrated = true
+    let (st4, h4) = render_presence_step(move st3, ["C", "A"])
+    assert h4 == "<div>C:in</div><div>A:in</div><div inert>B:out</div>"
+    assert st4.presences.len() == 1u64 && st4.presences[0u64].items.len() == 3u64
+    assert pres_spring_target(st4, "list", "A") == .Some(1.0)
+    assert pres_spring_target(st4, "list", "C") == .Some(1.0)
+    assert pres_spring_target(st4, "list", "B") == .Some(0.0)
+}

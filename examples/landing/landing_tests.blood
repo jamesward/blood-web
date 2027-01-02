@@ -1,0 +1,72 @@
+/// Pure smoke tests for `landing` page builders, tier markup, and shared metadata.
+namespace landing
+
+test "landing header toggles Tier 1 theme controls and keeps Tier 0 clean" {
+    let themed = web.render_page(web.Head { title: "Home" }) { v =>
+        draw_header(true, mut v)
+        draw_footer(mut v)
+    }
+    assert themed.has_tap
+    assert themed.island_count == 0u64
+    assert themed.theme_attrs == ["data-theme"]
+    assert themed.html.contains("href=\"/demo/\"")
+    assert themed.html.contains("href=\"/privacy/\"")
+    assert themed.html.contains("href=\"/llms.txt\"")
+
+    let plain = web.render_page(web.Head { title: "Privacy" }) { v =>
+        draw_header(false, mut v)
+        draw_footer(mut v)
+    }
+    assert !plain.has_tap
+    assert plain.island_count == 0u64
+    assert plain.theme_attrs.is_empty()
+    assert !plain.html.contains("<script")
+}
+
+test "landing install panels, tier tiles, and FAQ items render expected markup" {
+    let html = web.render_html { v =>
+        install_panel("mac", true, "git clone https://example.com/repo", "macOS note", mut v)
+        install_panel("linux", false, "git clone https://example.com/repo", "Linux note", mut v)
+        tier_tile("0 KB", false, "Static HTML", "No JS.", mut v)
+        tier_tile("WASM", true, "Islands", "Hydrated.", mut v)
+        faq_item("Question?", "Answer.", mut v)
+    }
+    assert html.contains("data-bw-panel-group=\"os\"")
+    assert html.contains("data-bw-panel-id=\"mac\"")
+    assert html.contains("data-bw-panel-id=\"linux\"")
+    assert html.contains("hidden")
+    assert html.contains("data-bw-tap=\"copy\"")
+    assert html.contains("tile__size--accent")
+    assert html.contains("<details name=\"faq\"><summary>Question?</summary><p>Answer.</p></details>")
+}
+
+test "landing registers all four pages and shared head metadata without Fs" {
+    let tags = base_head_tags()
+    assert tags.len() == 2u64
+    let social = site_social()
+    assert social.card == .Summary
+    assert social.site_name == "blood-web"
+
+    let site = web.build.Site.new("target/landing-test")
+    site.origin = "https://anoma.ly"
+    let css_url = site.add_css_bytes("styles.css", std.bytes.of_str("body{margin:0}"))
+    let counter_url = site.add_asset_bytes("counter.wasm", [0u8, 0x61u8, 0x73u8, 0x6du8])
+    let todo_url = site.add_asset_bytes("todo-mini.wasm", [0u8, 0x61u8, 0x73u8, 0x6du8])
+
+    let home_canon = site.canonical("/")
+    let demo_canon = site.canonical("/demo/")
+    let priv_canon = site.canonical("/privacy/")
+    assert home_canon == "https://anoma.ly/"
+    assert demo_canon == "https://anoma.ly/demo/"
+    assert priv_canon == "https://anoma.ly/privacy/"
+
+    add_home_page(mut site, css_url, home_canon)
+    add_demo_page(mut site, DemoPage {
+        css_url: css_url.clone(),
+        counter_wasm: counter_url,
+        todo_wasm: todo_url,
+        canonical: demo_canon,
+    })
+    add_privacy_page(mut site, css_url, priv_canon)
+    add_not_found_page(mut site, css_url)
+}

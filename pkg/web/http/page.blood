@@ -1,5 +1,4 @@
-/// Auto-tier SSR page responses (`auto_page`) and unified runtime/static asset serving
-/// (`serve_assets`).
+/// Auto-tier SSR page responses (`auto_page`) with runtime script and island injection.
 namespace web.http
 
 /// Options for `web.http.auto_page`.
@@ -22,19 +21,16 @@ pub struct PageOptions {
     /// Optional explicit tier override; `.None` detects `.Static`, `.Tap`, or `.Island` from the
     /// rendered body (and `head.include_tap`).
     pub tier: Option<Tier> = .None
-}
-
-/// Options for `web.http.serve_assets`.
-@derive(Eq, Show)
-pub struct AssetsOptions {
-    /// URL prefix matched against `req.path()` (default `"/assets/"`).
-    pub prefix: str = "/assets/"
-    /// Optional directory on disk holding additional static assets (`.wasm`, `.css`, fonts,
-    /// images). When empty, only embedded `web.runtime` JS bundles are served.
-    pub dir: str = ""
-    /// When `true`, sends `Cache-Control: no-cache` and skips pre-compressed `.br`/`.gz` disk
-    /// siblings so freshly rebuilt files are always served.
-    pub dev: bool = false
+    /// When `true` and the response status is `200`, attach an RFC 8288 `Link` preload header
+    /// (for 103 Early Hints) covering `head` assets and auto-injected runtime module scripts.
+    pub link_preload: bool = false
+    /// `Referrer-Policy` header value (default `"same-origin"`); empty or invalid values fail closed.
+    pub referrer_policy: str = "same-origin"
+    /// Allow `'unsafe-inline'` in `style-src` on `Tier.Island` when `csp` is empty.
+    pub inline_style: bool = true
+    /// Optional explicit `Content-Security-Policy`; empty or invalid values fail closed to
+    /// `csp_for(tier, CspOptions { inline_style })`.
+    pub csp: str = ""
 }
 
 priv fn is_html_space(b: u8) -> bool {
@@ -54,6 +50,8 @@ priv fn is_safe_asset_url(raw: str) -> bool {
     let s = raw.trim()
     if s.is_empty() || !web.is_safe_url(s) { return false }
     if web.starts_with_ci(s, "mailto:") || web.starts_with_ci(s, "tel:") { return false }
+    // The fork's: `is_safe_url` allows `blob:`, which only a page makes, so a server never links one.
+    if web.starts_with_ci(s, "blob:") { return false }
     true
 }
 
@@ -113,7 +111,7 @@ priv fn is_bundle_basename(base: str, stem: str) -> bool {
     false
 }
 
-priv fn head_has_runtime_script(head: web.Head, exact_url: str, is_boot: bool) -> bool {
+priv fn head_has_runtime_script(head: web.Head, exact_url: str, stem: str) -> bool {
     for i in 0..head.more.len() {
         let t = head.more[i]
         if !web.eq_ci(t.kind, "script") { continue }
@@ -122,12 +120,12 @@ priv fn head_has_runtime_script(head: web.Head, exact_url: str, is_boot: bool) -
             if !web.eq_ci(k, "src") { continue }
             if v == exact_url { return true }
             let base = url_basename(v)
-            let matched = if is_boot {
+            let matched = if stem == "blood-boot" {
                 is_bundle_basename(base, "blood-boot")
                     || is_bundle_basename(base, "blood-boot-prod")
                     || is_bundle_basename(base, "blood-boot-slots-pure")
             } else {
-                is_bundle_basename(base, "blood-tap")
+                is_bundle_basename(base, stem)
             }
             if matched { return true }
         }
@@ -343,28 +341,28 @@ priv fn resolve_island_srcs(
         i = ts
         while i < n {
             let b = html.byte(i)
-            if b <= 32u8 || b == '>' || b == '/' { break }
+            if is_html_space(b) || b == '>' || b == '/' { break }
             i += 1u64
         }
         let tag = html[ts..i]
         let island_name = ""
         let has_src = false
         while i < n {
-            while i < n && (html.byte(i) <= 32u8 || html.byte(i) == '/') { i += 1u64 }
+            while i < n && (is_html_space(html.byte(i)) || html.byte(i) == '/') { i += 1u64 }
             if i >= n || html.byte(i) == '>' { break }
             let ns = i
             while i < n {
                 let b = html.byte(i)
-                if b <= 32u8 || b == '=' || b == '>' || b == '/' { break }
+                if is_html_space(b) || b == '=' || b == '>' || b == '/' { break }
                 i += 1u64
             }
             let aname = html[ns..i]
             let is_island = web.eq_ci(aname, "data-bw-island")
             if web.eq_ci(aname, "data-bw-src") { has_src = true }
-            while i < n && html.byte(i) <= 32u8 { i += 1u64 }
+            while i < n && is_html_space(html.byte(i)) { i += 1u64 }
             if i < n && html.byte(i) == '=' {
                 i += 1u64
-                while i < n && html.byte(i) <= 32u8 { i += 1u64 }
+                while i < n && is_html_space(html.byte(i)) { i += 1u64 }
                 if i < n && (html.byte(i) == '"' || html.byte(i) == '\'') {
                     let q = html.byte(i)
                     i += 1u64
@@ -376,7 +374,7 @@ priv fn resolve_island_srcs(
                     if i < n { i += 1u64 }
                 } else {
                     let vs = i
-                    while i < n && html.byte(i) > 32u8 && html.byte(i) != '>' { i += 1u64 }
+                    while i < n && !is_html_space(html.byte(i)) && html.byte(i) != '>' { i += 1u64 }
                     if is_island && island_name.is_empty() {
                         island_name = html[vs..i].clone()
                     }
@@ -423,42 +421,52 @@ pub fn auto_page(
     body: (mut web.View<()>) -> (),
 ) -> http.Response {
     let rendered = web.render_page(head, body)
-    let (tier, need_tap, need_boot) = match options.tier {
-        .Some(.Static) => (Tier.Static, false, false),
-        .Some(.Tap) => (Tier.Tap, true, false),
-        .Some(.Island) => (Tier.Island, rendered.has_tap, true),
+    let has_theme = !rendered.theme_attrs.is_empty()
+    let (tier, need_tap, need_boot, need_theme) = match options.tier {
+        .Some(.Static) => (Tier.Static, false, false, false),
+        .Some(.Tap) => (Tier.Tap, true, false, has_theme),
+        .Some(.Island) => (Tier.Island, rendered.has_tap, true, has_theme),
         .None => {
             let has_island = rendered.island_count > 0u64
             let t = if has_island {
                 Tier.Island
-            } else if rendered.has_tap {
+            } else if rendered.has_tap || has_theme {
                 Tier.Tap
             } else {
                 Tier.Static
             }
-            (t, rendered.has_tap, has_island)
+            (t, rendered.has_tap, has_island, has_theme)
         },
     }
 
+    let theme_url = if need_theme { web.runtime.theme_url(options.assets_prefix) } else { "" }
     let tap_url = if need_tap { web.runtime.tap_url(options.assets_prefix) } else { "" }
     let boot_url = if need_boot { web.runtime.boot_url(options.assets_prefix, !options.dev) } else { "" }
-    let want_tap = need_tap && is_safe_asset_url(tap_url) && !head_has_runtime_script(head, tap_url, false)
-    let want_boot = need_boot && is_safe_asset_url(boot_url) && !head_has_runtime_script(head, boot_url, true)
+    let want_theme = need_theme && is_safe_asset_url(theme_url) && !head_has_runtime_script(head, theme_url, "blood-theme")
+    let want_tap = need_tap && is_safe_asset_url(tap_url) && !head_has_runtime_script(head, tap_url, "blood-tap")
+    let want_boot = need_boot && is_safe_asset_url(boot_url) && !head_has_runtime_script(head, boot_url, "blood-boot")
     let want_islands = rendered.island_count > 0u64
         && (!options.islands.is_empty() || !options.islands_prefix.is_empty())
 
-    let web.RenderedPage { html, has_tap: _, island_count: _ } = rendered
-    let markup = if want_tap || want_boot || want_islands {
+    let web.RenderedPage { html, has_tap: _, island_count: _, theme_attrs } = rendered
+    let markup = if want_theme || want_tap || want_boot || want_islands {
         let head_at = find_head_insert_at(html)
         let resolved = if want_islands {
             resolve_island_srcs(html, head_at, options.islands.view_of(), options.islands_prefix)
         } else {
             html
         }
-        if want_tap || want_boot {
-            let extra = tap_url.len() + boot_url.len() + 96u64
+        if want_theme || want_tap || want_boot {
+            let extra = theme_url.len() + tap_url.len() + boot_url.len() + 176u64
             let out = std.bytes.Bytes.with_capacity(resolved.len() + extra)
-            if head_at > 0u64 { out.push_str(resolved[0u64..head_at]) }
+            if want_theme {
+                let early = web.theme_head_insert_at(resolved, head_at)
+                if early > 0u64 { out.push_str(resolved[0u64..early]) }
+                web.push_theme_script(mut out, theme_url, theme_attrs.view_of())
+                if head_at > early { out.push_str(resolved[early..head_at]) }
+            } else if head_at > 0u64 {
+                out.push_str(resolved[0u64..head_at])
+            }
             if want_tap { push_module_script(mut out, tap_url) }
             if want_boot { push_module_script(mut out, boot_url) }
             if head_at < resolved.len() { out.push_str(resolved[head_at..resolved.len()]) }
@@ -475,262 +483,17 @@ pub fn auto_page(
     } else {
         500u16
     }
-    html_response(status, move markup, tier, options.gzip)
-}
-
-priv fn matches_ascii3_ci(s: str, a: u8, b: u8, c: u8) -> bool {
-    web.to_lower_ascii(s.byte(0u64)) == a
-        && web.to_lower_ascii(s.byte(1u64)) == b
-        && web.to_lower_ascii(s.byte(2u64)) == c
-}
-
-/// Returns `true` when `seg` is a reserved Windows DOS device name (`CON`, `PRN`, `AUX`, `NUL`,
-/// `COM1`-`COM9`, `LPT1`-`LPT9`, or UTF-8 superscript 1/2/3 variants), ignoring case, any
-/// extension after the first `.` or `:`, and trailing spaces/dots before it.
-priv fn is_dos_device_name(seg: str) -> bool {
-    let end: u64 = seg.len()
-    for i in 0..seg.len() {
-        let b = seg.byte(i)
-        if b == '.' || b == ':' {
-            end = i
-            break
-        }
-    }
-    while end > 0u64 {
-        let b = seg.byte(end - 1u64)
-        if b == ' ' || b == '.' {
-            end -= 1u64
-        } else {
-            break
-        }
-    }
-    if end == 3u64 {
-        return matches_ascii3_ci(seg, 'c', 'o', 'n')
-            || matches_ascii3_ci(seg, 'p', 'r', 'n')
-            || matches_ascii3_ci(seg, 'a', 'u', 'x')
-            || matches_ascii3_ci(seg, 'n', 'u', 'l')
-    }
-    if end == 4u64 {
-        let d = seg.byte(3u64)
-        if d >= '1' && d <= '9' {
-            return matches_ascii3_ci(seg, 'c', 'o', 'm')
-                || matches_ascii3_ci(seg, 'l', 'p', 't')
-        }
-        return false
-    }
-    if end == 5u64 && seg.byte(3u64) == 0xc2u8 {
-        let d = seg.byte(4u64)
-        if d == 0xb9u8 || d == 0xb2u8 || d == 0xb3u8 {
-            return matches_ascii3_ci(seg, 'c', 'o', 'm')
-                || matches_ascii3_ci(seg, 'l', 'p', 't')
-        }
-    }
-    false
-}
-
-priv fn is_safe_asset_segment(seg: str) -> bool {
-    if seg.is_empty() || seg.byte(0u64) == '.' { return false }
-    let last = seg.byte(seg.len() - 1u64)
-    if last == '.' || last == ' ' { return false }
-    for i in 0..seg.len() {
-        let b = seg.byte(i)
-        if b <= 32u8 || b == 127u8 { return false }
-        if b == '/' || b == '\\' || b == '%' || b == ':' || b == '<' || b == '>'
-            || b == '"' || b == '|' || b == '?' || b == '*'
-        {
-            return false
-        }
-    }
-    !is_dos_device_name(seg)
-}
-
-/// Validates a relative `/`-separated static asset path, rejecting traversal (`.`, `..`, `\`,
-/// leading/empty segments), percent-escapes (`%2e`, `%2f`, `%5c`, `%00`, double-encoding),
-/// dot-prefixed hidden segments, control/whitespace/Windows-forbidden bytes, trailing dots,
-/// and reserved Windows DOS device names.
-priv fn is_safe_asset_rel_path(rel: str) -> bool {
-    if rel.is_empty() { return false }
-    if rel.byte(0u64) == '/' || rel.byte(0u64) == '\\' { return false }
-    let parts = rel.split("/")
-    for i in 0..parts.len() {
-        if !is_safe_asset_segment(parts[i]) { return false }
-    }
-    true
-}
-
-priv fn ends_with_ci(s: str, suffix: str) -> bool {
-    if s.len() < suffix.len() { return false }
-    at_bytes_ci(s, s.len() - suffix.len(), suffix)
-}
-
-priv fn is_font_path(path: str) -> bool {
-    ends_with_ci(path, ".woff2")
-        || ends_with_ci(path, ".woff")
-        || ends_with_ci(path, ".ttf")
-        || ends_with_ci(path, ".otf")
-}
-
-priv fn is_hex_token(s: str) -> bool {
-    if s.len() < 8u64 || s.len() > 64u64 { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-        if !ok { return false }
-    }
-    true
-}
-
-/// Returns `true` when `rel`'s filename carries a content-hash segment (`<stem>.<hex>.<ext>` or
-/// `<stem>.<hex>.min.<ext>`, with 8..=64 ASCII hex digits).
-priv fn is_hashed_asset_path(rel: str) -> bool {
-    let start: u64 = 0u64
-    for i in 0..rel.len() {
-        if rel.byte(i) == '/' { start = i + 1u64 }
-    }
-    let leaf = rel[start..rel.len()].clone()
-    let parts = leaf.split(".")
-    let n = parts.len()
-    if n < 3u64 { return false }
-    if is_hex_token(parts[n - 2u64]) { return true }
-    n >= 4u64 && web.eq_ci(parts[n - 2u64], "min") && is_hex_token(parts[n - 3u64])
-}
-
-priv fn asset_mime_for(path: str) -> str {
-    let base = mime_for(path)
-    if base != "application/octet-stream" { return base }
-    if ends_with_ci(path, ".wasm") { return "application/wasm" }
-    if ends_with_ci(path, ".js") || ends_with_ci(path, ".mjs") { return "text/javascript; charset=utf-8" }
-    if ends_with_ci(path, ".css") { return "text/css; charset=utf-8" }
-    if ends_with_ci(path, ".html") { return "text/html; charset=utf-8" }
-    if ends_with_ci(path, ".json") || ends_with_ci(path, ".map") { return "application/json; charset=utf-8" }
-    if ends_with_ci(path, ".webmanifest") { return "application/manifest+json" }
-    if ends_with_ci(path, ".svg") { return "image/svg+xml" }
-    if ends_with_ci(path, ".png") { return "image/png" }
-    if ends_with_ci(path, ".jpg") || ends_with_ci(path, ".jpeg") { return "image/jpeg" }
-    if ends_with_ci(path, ".webp") { return "image/webp" }
-    if ends_with_ci(path, ".avif") { return "image/avif" }
-    if ends_with_ci(path, ".gif") { return "image/gif" }
-    if ends_with_ci(path, ".ico") { return "image/x-icon" }
-    if ends_with_ci(path, ".woff2") { return "font/woff2" }
-    if ends_with_ci(path, ".woff") { return "font/woff" }
-    if ends_with_ci(path, ".ttf") { return "font/ttf" }
-    if ends_with_ci(path, ".otf") { return "font/otf" }
-    if ends_with_ci(path, ".txt") { return "text/plain; charset=utf-8" }
-    if ends_with_ci(path, ".xml") { return "application/xml; charset=utf-8" }
-    "application/octet-stream"
-}
-
-priv fn has_nul_byte(s: str) -> bool {
-    for i in 0..s.len() {
-        if s.byte(i) == 0u8 { return true }
-    }
-    false
-}
-
-priv fn join_disk_path(dir: str, rel: str) -> str {
-    let end: u64 = dir.len()
-    while end > 0u64 && dir.byte(end - 1u64) == '/' {
-        end -= 1u64
-    }
-    if end == 0u64 {
-        return "/${rel}"
-    }
-    let base = dir[0u64..end]
-    "${base}/${rel}"
-}
-
-priv fn build_disk_response(
-    move data: Vec<u8>,
-    is_head: bool,
-    ct: str,
-    cc: str,
-    enc: str,
-) -> http.Response {
-    let body = if is_head {
-        if data.is_empty() { http.Body.Empty } else { http.Body.SizedEmpty(data.len()) }
+    let resp = html_response(status, move markup, tier, options.gzip, HtmlOptions {
+        referrer_policy: options.referrer_policy.clone(),
+        inline_style: options.inline_style,
+        csp: options.csp.clone(),
+    })
+    if options.link_preload && status == 200u16 {
+        let scripts: Vec<str> = []
+        if want_tap { scripts.push(tap_url) }
+        if want_boot { scripts.push(boot_url) }
+        with_preload_links(move resp, head, scripts.view_of())
     } else {
-        http.Body.Bytes(move data)
+        resp
     }
-    let resp = http.Response { status: 200u16, content_type: "", headers: "", body: move body }
-        .with_content_type(ct)
-        .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Cache-Control", cc)
-    if !enc.is_empty() { resp.with_header("Content-Encoding", enc) } else { resp }
-}
-
-/// Serves embedded `web.runtime` JS bundles (via `serve_runtime` / `web.runtime.lookup`) and,
-/// when `options.dir` is non-empty, static files from disk under `options.prefix` (default
-/// `"/assets/"`). Returns `.None` when the request path does not match, fails path-safety checks,
-/// or names a missing file so callers can compose with `??`.
-///
-/// Sets `X-Content-Type-Options: nosniff`, MIME `Content-Type`, and `Cache-Control`:
-/// `no-cache` when `options.dev` is `true`; otherwise `public, max-age=31536000, immutable` for
-/// content-hashed runtime/disk assets and fonts, and `public, max-age=0, must-revalidate` for
-/// unhashed non-font files. Supports `GET`, `HEAD`, `405` on existing assets, and pre-compressed
-/// `.br`/`.gz` disk siblings when `!options.dev`.
-pub fn serve_assets(
-    req: http.Request,
-    options: AssetsOptions = AssetsOptions {},
-) -> Option<http.Response> needs { std.sys.Fs } {
-    let path = std.text.from_utf8_slice(req.path()) catch {
-        std.Malformed { .. } => return .None,
-    }
-    let norm = normalize_url_prefix(options.prefix)
-    if !path.starts_with(norm) { return .None }
-    let rel = path[norm.len()..path.len()].clone()
-    if rel.is_empty() { return .None }
-
-    if serve_runtime(req, rel) is .Some(resp) {
-        if options.dev && (resp.status == 200u16 || resp.status == 304u16) {
-            return .Some(resp.with_header("Cache-Control", "no-cache"))
-        }
-        return .Some(resp)
-    }
-
-    if options.dir.is_empty() || has_nul_byte(options.dir) { return .None }
-    if !is_safe_asset_rel_path(rel) { return .None }
-    let full = join_disk_path(options.dir, rel)
-
-    let is_head = match req.method() {
-        .Get => false,
-        .Head => true,
-        _ => {
-            let exists = try { std.sys.Fs.exists(full)? } catch {
-                std.sys.IoError { .. } => false,
-            }
-            return if exists { .Some(http.Response.wrong_method("GET, HEAD")) } else { .None }
-        },
-    }
-
-    let ct = asset_mime_for(rel)
-    let cc = if options.dev {
-        "no-cache"
-    } else if is_font_path(rel) || is_hashed_asset_path(rel) {
-        "public, max-age=31536000, immutable"
-    } else {
-        "public, max-age=0, must-revalidate"
-    }
-
-    if !options.dev {
-        if accepts_brotli(req) {
-            let br_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read("${full}.br")? }
-            if br_res is .Ok(data) {
-                return .Some(build_disk_response(move data, is_head, ct, cc, "br")
-                    .with_header("Vary", "Accept-Encoding"))
-            }
-        }
-        if accepts_gzip(req) {
-            let gz_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read("${full}.gz")? }
-            if gz_res is .Ok(data) {
-                return .Some(build_disk_response(move data, is_head, ct, cc, "gzip")
-                    .with_header("Vary", "Accept-Encoding"))
-            }
-        }
-    }
-
-    let data = std.sys.Fs.read(full) catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    let resp = build_disk_response(move data, is_head, ct, cc, "")
-    .Some(if !options.dev { resp.with_header("Vary", "Accept-Encoding") } else { resp })
 }

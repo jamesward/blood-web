@@ -1,0 +1,343 @@
+/// Static HTML `Template.Builder` and `Template` for VDOM-free `web.slots` islands.
+namespace web.slots
+
+priv enum TplPart {
+    Lit(str)
+    TextSlot
+}
+
+priv struct TplFrame {
+    priv tag: str
+    priv is_void: bool
+    priv child_count: u32
+    priv slot_off: u32
+    priv last_was_text: bool
+}
+
+/// Builds a single-root static HTML template and records exact `childNodes` paths for dynamic
+/// slots without hand-counting indices.
+pub struct Template.Builder {
+    priv id: u32
+    priv leaf: bool
+    priv in_open_tag: bool
+    priv lit: std.bytes.Bytes
+    priv parts: Vec<TplPart>
+    priv paths: Vec<Vec<u32>>
+    priv stack: Vec<TplFrame>
+    priv cur_path: Vec<u32>
+}
+
+/// Compiled single-root static HTML template with precomputed descendant slot paths.
+/// Each cloned instance owns `span() = 1 + slot_count` contiguous DOM IDs starting at `base_node_id`
+/// (`base_node_id + 0` is the root; `base_node_id + 1 + i` is descendant slot `i`).
+pub struct Template {
+    pub id: u32
+    pub html: str
+    pub slot_count: u32
+    pub leaf: bool
+    priv paths: Vec<Vec<u32>>
+    priv parts: Vec<TplPart>
+}
+
+pub fn Template.Builder.new(id: u32) -> Template.Builder {
+    Template.Builder {
+        id,
+        leaf: true,
+        in_open_tag: false,
+        lit: std.bytes.Bytes.new(),
+        parts: [],
+        paths: [],
+        stack: [],
+        cur_path: [],
+    }
+}
+
+priv fn Template.Builder.flush_lit(mut b: Template.Builder) {
+    if b.lit.is_empty() { return }
+    let s = std.text.from_utf8_lossy(b.lit.view_of())
+    b.lit.clear()
+    b.parts.push(.Lit(move s))
+}
+
+priv fn Template.Builder.flush_open(mut b: Template.Builder) {
+    if !b.in_open_tag { return }
+    b.lit.push_byte('>')
+    b.in_open_tag = false
+}
+
+priv fn copy_path(src: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+/// Opens an element. The closing `>` is emitted lazily on the first child or `close()`, so
+/// `attr`, `class`, `id`, `bool_attr`, `element_slot`, and `child_slot` may be called right after `open`.
+pub fn Template.Builder.open(mut b: Template.Builder, tag: str) {
+    b.flush_open()
+    let is_root = b.stack.is_empty()
+    if !is_root {
+        let top = b.stack.len() - 1u64
+        let idx = b.stack[top].child_count
+        b.stack[top].child_count = idx + 1u32
+        b.stack[top].last_was_text = false
+        b.cur_path.push(idx)
+    }
+    b.lit.push_byte('<')
+    b.lit.push_str(tag)
+    let slot_off = if is_root { 0u32 } else { SLOT_NONE }
+    b.stack.push(TplFrame {
+        tag: tag.clone(),
+        is_void: web.is_void_tag(tag),
+        child_count: 0u32,
+        slot_off,
+        last_was_text: false,
+    })
+    b.in_open_tag = true
+}
+
+/// Closes the currently open element (void elements emit no closing tag).
+pub fn Template.Builder.close(mut b: Template.Builder) {
+    if b.stack.is_empty() { return }
+    b.flush_open()
+    let frame = b.stack.pop() catch { std.NotFound { .. } => return }
+    if !b.stack.is_empty() {
+        let _ = b.cur_path.pop() ?? 0u32
+    }
+    if !frame.is_void {
+        b.lit.push_str("</")
+        b.lit.push_str(frame.tag)
+        b.lit.push_byte('>')
+    }
+}
+
+priv fn push_known_attr(mut b: Template.Builder, name: str, val: str) {
+    if !b.in_open_tag { return }
+    b.lit.push_byte(' ')
+    b.lit.push_str(name)
+    b.lit.push_str("=\"")
+    web.push_escaped(mut b.lit, val)
+    b.lit.push_byte('"')
+}
+
+/// Appends an escaped static attribute to the currently open start tag.
+/// Unsafe attribute names (`on*`, `srcdoc`) and unsafe URLs are ignored; `sandbox` is sanitized.
+pub fn Template.Builder.attr(mut b: Template.Builder, name: str, val: str) {
+    if !b.in_open_tag || !is_safe_attr(name, val) { return }
+    if web.eq_ci(name, "sandbox") { push_known_attr(mut b, "sandbox", web.sanitize_sandbox(val)); return }
+    push_known_attr(mut b, name, val)
+}
+
+/// Appends an escaped static `class` attribute (skips `is_safe_attr` / URL validation).
+pub fn Template.Builder.class(mut b: Template.Builder, val: str) {
+    push_known_attr(mut b, "class", val)
+}
+
+/// Appends an escaped static `id` attribute (skips `is_safe_attr` / URL validation).
+pub fn Template.Builder.id(mut b: Template.Builder, val: str) {
+    push_known_attr(mut b, "id", val)
+}
+
+/// Appends a static boolean attribute (no value) to the currently open start tag.
+pub fn Template.Builder.bool_attr(mut b: Template.Builder, name: str) {
+    if !b.in_open_tag || !web.is_safe_attr_name(name) { return }
+    b.lit.push_byte(' ')
+    b.lit.push_str(name)
+}
+
+/// Appends escaped static text inside the currently open element.
+pub fn Template.Builder.text(mut b: Template.Builder, s: str) {
+    if s.is_empty() { return }
+    b.flush_open()
+    web.push_escaped(mut b.lit, s)
+    if !b.stack.is_empty() {
+        let top = b.stack.len() - 1u64
+        if !b.stack[top].last_was_text {
+            b.stack[top].child_count += 1u32
+            b.stack[top].last_was_text = true
+        }
+    }
+}
+
+/// Registers the currently open element as a dynamic slot and returns its typed `ElementSlot`
+/// (`ElementSlot.root()` for the root element).
+pub fn Template.Builder.element_slot(mut b: Template.Builder) -> ElementSlot {
+    if b.stack.is_empty() { return ElementSlot.root() }
+    let top = b.stack.len() - 1u64
+    let existing = b.stack[top].slot_off
+    if existing != SLOT_NONE { return ElementSlot { off: existing } }
+    let path = copy_path(b.cur_path.view_of())
+    b.paths.push(move path)
+    let off = b.paths.len().to_u32()
+    b.stack[top].slot_off = off
+    ElementSlot { off }
+}
+
+/// Like `element_slot`, and marks the template non-leaf (`leaf = false`) because dynamic children
+/// (such as a `List` or `Branch`) will be attached inside this element.
+pub fn Template.Builder.child_slot(mut b: Template.Builder) -> ChildSlot {
+    b.leaf = false
+    let s = b.element_slot()
+    ChildSlot { off: s.off }
+}
+
+/// Appends a `" "` placeholder `Text` node, registers it as a dynamic slot, and returns its
+/// typed `TextSlot`. Avoid placing a `text_slot` directly adjacent to another text node because
+/// HTML parsers merge adjacent text nodes.
+pub fn Template.Builder.text_slot(mut b: Template.Builder) -> TextSlot {
+    b.flush_open()
+    let path = copy_path(b.cur_path.view_of())
+    if !b.stack.is_empty() {
+        let top = b.stack.len() - 1u64
+        let idx = b.stack[top].child_count
+        b.stack[top].child_count = idx + 1u32
+        b.stack[top].last_was_text = true
+        path.push(idx)
+    }
+    b.paths.push(move path)
+    let off = b.paths.len().to_u32()
+    b.flush_lit()
+    b.parts.push(.TextSlot)
+    TextSlot { off }
+}
+
+/// Finalizes the template, closing any remaining open elements.
+pub fn Template.Builder.finish(move b: Template.Builder) -> Template {
+    while !b.stack.is_empty() { b.close() }
+    b.flush_lit()
+    let Template.Builder { id, leaf, parts, paths, .. } = b
+    let html_buf = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        match parts[i] {
+            .Lit(s) => html_buf.push_str(s),
+            .TextSlot => html_buf.push_byte(' '),
+        }
+    }
+    let html = std.text.from_utf8_lossy(html_buf.view_of())
+    let slot_count = paths.len().to_u32()
+    Template {
+        id,
+        html,
+        slot_count,
+        leaf,
+        paths: move paths,
+        parts: move parts,
+    }
+}
+
+/// Builds a `Template` from **trusted** single-root static HTML and precomputed `childNodes`
+/// paths with zero runtime escaping, attribute/URL checks, or UTF-8 re-validation (so
+/// `Template.Builder` and `from_utf8_lossy` are not linked). Never pass untrusted markup.
+/// Entry `i` in `paths` resolves descendant slot `i + 1` (`0` is the root). Pass `false` for `leaf`
+/// when dynamic children attach inside a descendant `ChildSlot`.
+pub fn Template.trusted_static(id: u32, html: str, move paths: Vec<Vec<u32>>, leaf: bool = true) -> Template {
+    let slot_count = paths.len().to_u32()
+    Template { id, html: html.clone(), slot_count, leaf, paths: move paths, parts: [] }
+}
+
+/// Total contiguous DOM IDs consumed by one instance of this template (`1 + slot_count`).
+pub fn Template.span(t: Template) -> u32 { 1u32 + t.slot_count }
+
+/// Wraps an existing `base_node_id` into a `Instance` with this template's span.
+pub fn Template.instance(t: Template, base_node_id: u32) -> Instance {
+    Instance { base: base_node_id, span: t.span() }
+}
+
+priv fn push_slots_head(mut b: web.OpBuffer, op: u8, tpl_id: u32, attach_code: u32, base_node_id: u32, n_texts: u8) {
+    b.body.push_byte(op)
+    b.body.push_u32_le(tpl_id)
+    b.body.push_u32_le(attach_code)
+    b.body.push_u32_le(base_node_id)
+    b.body.push_byte(n_texts)
+    b.count += 1u32
+}
+
+/// Allocates `t.span()` DOM IDs, clones the template (detached), and returns its `Instance`.
+/// During `HOST_ADOPT`, a detached mount cannot be matched to an SSR parent cursor, so it emits
+/// a detached `OP_ADOPT_SLOTS` (`attach_code = 0`) that triggers a clean remount fallback.
+pub fn Template.mount<Msg>(t: Template, mut arena: Arena<Msg>) -> Instance {
+    let span = t.span()
+    let base = arena.alloc_node_ids(span)
+    arena.ensure_template(t)
+    let op = if arena.adopting { web.internal.OP_ADOPT_SLOTS } else { web.internal.OP_SPAWN_SLOTS }
+    push_slots_head(mut arena.ops, op, t.id, 0u32, base, 0u8)
+    arena.ops.spawn_slots_binds(0u8)
+    Instance { base, span }
+}
+
+/// Allocates `t.span()` DOM IDs, ensures the template is defined, and emits one fused
+/// `OP_SPAWN_SLOTS` (cloning, setting initial texts, binding events, and appending to
+/// `attach_parent` unless `attach_parent == SLOT_NONE`). Falls back to an empty detached
+/// `OP_SPAWN_SLOTS` plus individual ops if counts or any slot offset exceed `255`.
+pub fn Template.spawn<Msg>(
+    t: Template,
+    attach_parent: u32,
+    text_slots: [TextSlot],
+    text_vals: [str],
+    binds: [Binding],
+    mut arena: Arena<Msg>,
+) -> Instance {
+    let span = t.span()
+    let base = arena.alloc_node_ids(span)
+    let nt = if text_slots.len() < text_vals.len() { text_slots.len() } else { text_vals.len() }
+    let nb = binds.len()
+    let fits: bool = nt <= 255u64 && nb <= 255u64
+    if fits {
+        let max_off: u32 = 0u32
+        for i in 0..nt { max_off = max_off | text_slots[i].off }
+        for i in 0..nb { max_off = max_off | binds[i].slot.off }
+        fits = max_off <= 255u32
+    }
+    arena.ensure_template(t)
+    if fits {
+        let attach_code = if attach_parent == SLOT_NONE { 0u32 } else { attach_parent + 1u32 }
+        let op = if arena.adopting { web.internal.OP_ADOPT_SLOTS } else { web.internal.OP_SPAWN_SLOTS }
+        push_slots_head(mut arena.ops, op, t.id, attach_code, base, nt.to_u8())
+        for i in 0..nt {
+            arena.ops.spawn_slots_text(text_slots[i].off.to_u8(), text_vals[i])
+        }
+        arena.ops.spawn_slots_binds(nb.to_u8())
+        for i in 0..nb {
+            let bi = binds[i]
+            arena.ops.spawn_slots_bind(bi.slot.off.to_u8(), bi.kind, bi.handler)
+        }
+    } else if arena.adopting {
+        // Unfused (>255 slots/binds) adoption signals mismatch so the host cleanly remounts.
+        push_slots_head(mut arena.ops, web.internal.OP_ADOPT_SLOTS, t.id, 0u32, base, 0u8)
+        arena.ops.spawn_slots_binds(0u8)
+    } else {
+        arena.ops.spawn_slots_head(t.id, 0u32, base, 0u8)
+        arena.ops.spawn_slots_binds(0u8)
+        for i in 0..nt {
+            arena.ops.set_text(base + text_slots[i].off, text_vals[i])
+        }
+        for i in 0..nb {
+            let bi = binds[i]
+            arena.ops.bind_event(base + bi.slot.off, bi.kind, event_flags(bi.kind), bi.handler)
+        }
+        if attach_parent != SLOT_NONE {
+            arena.ops.append(attach_parent, base)
+        }
+    }
+    Instance { base, span }
+}
+
+/// Renders the template to static HTML with `texts` spliced into `text_slot` positions in
+/// declaration order (0-based, escaped; missing entries render empty).
+pub fn Template.render_html(t: Template, texts: [str]) -> str {
+    if t.parts.is_empty() { return t.html.clone() }
+    let out = std.bytes.Bytes.with_capacity(t.html.len() + 32u64)
+    let ti: u64 = 0u64
+    for i in 0..t.parts.len() {
+        match t.parts[i] {
+            .Lit(s) => out.push_str(s),
+            .TextSlot => {
+                if ti < texts.len() {
+                    web.push_escaped(mut out, texts[ti])
+                }
+                ti += 1u64
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

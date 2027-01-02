@@ -32,7 +32,7 @@ priv fn parse_method(m: str) -> Method {
 }
 
 priv fn host_cmd_to_request(move hc: HostCmd) -> (RequestId, Request) {
-    let HostCmd { method, url, content_type, body, headers, timeout_ms, id, .. } = hc
+    let HostCmd { method, url, content_type, body, headers, timeout_ms, cache, id, .. } = hc
     let parsed_body: Body = if body.is_empty() && content_type.is_empty() {
         .None
     } else if content_type == "application/json" {
@@ -50,6 +50,7 @@ priv fn host_cmd_to_request(move hc: HostCmd) -> (RequestId, Request) {
         body: move parsed_body,
         headers: move headers,
         timeout_ms,
+        cache,
     })
 }
 
@@ -183,7 +184,7 @@ pub fn TestApp.send<S: Storable, M: Storable>(mut t: TestApp<S, M>, move msg: M)
 }
 
 priv enum FoundHandlers {
-    None
+    Absent
     Disabled
     Ids(Vec<u64>)
 }
@@ -211,7 +212,7 @@ priv fn test_app_collect_node_handlers(tree: Tree, idx: u64, ev_code: u8) -> Fou
         let hs = tree.handlers[off + j]
         if hs.ev_code == ev_code { ids.push(hs.id) }
     }
-    if ids.is_empty() { return .None }
+    if ids.is_empty() { return .Absent }
     if test_app_node_disabled(tree, idx) { return .Disabled }
     .Ids(move ids)
 }
@@ -221,17 +222,17 @@ priv fn test_app_find_keyed(tree: Tree, target_id: u64, ev_code: u8) -> FoundHan
         let node = tree.nodes[i]
         if (node.kind is .Elem) && node.key_id == target_id {
             let res = test_app_collect_node_handlers(tree, i, ev_code)
-            if !(res is .None) { return res }
+            if !(res is .Absent) { return res }
         }
     }
-    .None
+    .Absent
 }
 
 priv fn test_app_find_in_scope(tree: Tree, target_id: u64, ev_code: u8, extra_ords: u64) -> FoundHandlers {
     let has_ev = for i in 0..tree.handlers.len() {
         if tree.handlers[i].ev_code == ev_code { break true }
     } else { false }
-    if !has_ev { return .None }
+    if !has_ev { return .Absent }
     let bindings: u64 = 0u64
     for i in 0..tree.extras.len() {
         bindings += tree.extras[i].bindings.len()
@@ -254,7 +255,7 @@ priv fn test_app_find_in_scope(tree: Tree, target_id: u64, ev_code: u8, extra_or
             }
         }
     }
-    .None
+    .Absent
 }
 
 priv fn test_app_has_memo_key(memo_subs: [Option<MemoSub>], key: u64) -> bool {
@@ -305,14 +306,14 @@ priv fn test_app_find_handlers(
         match test_app_find_keyed(tree, target_id, ev_code) {
             .Ids(ids) => return ids,
             .Disabled => return [],
-            .None => (),
+            .Absent => (),
         }
         for mi in 0..memo_subs.len() {
             if memo_subs[mi] is .Some(sub) {
                 match test_app_find_keyed(sub.tree, target_id, ev_code) {
                     .Ids(ids) => return ids,
                     .Disabled => return [],
-                    .None => (),
+                    .Absent => (),
                 }
             }
         }
@@ -324,14 +325,14 @@ priv fn test_app_find_handlers(
         match test_app_find_in_scope(tree, target_id, ev_code, extra_ords) {
             .Ids(ids) => return ids,
             .Disabled => return [],
-            .None => (),
+            .Absent => (),
         }
         for mi in 0..memo_subs.len() {
             if memo_subs[mi] is .Some(sub) {
                 match test_app_find_in_scope(sub.tree, target_id, ev_code, extra_ords) {
                     .Ids(ids) => return ids,
                     .Disabled => return [],
-                    .None => (),
+                    .Absent => (),
                 }
             }
         }
@@ -380,11 +381,41 @@ priv fn test_app_fire_dom<S: Storable, M: Storable>(
     fired
 }
 
+/// Modifier and state flags for `TestApp.key_down` and `TestApp.key_up`.
+@derive(Copy, Eq, Show)
+pub struct KeyOptions {
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
+    pub composing: bool = false
+    pub repeat: bool = false
+}
+
+priv fn encode_key_event(key: str, o: KeyOptions) -> Vec<u8> {
+    encode_raw(KeyEvent {
+        key: key.clone(),
+        shift: o.shift,
+        ctrl: o.ctrl,
+        alt: o.alt,
+        meta: o.meta,
+        composing: o.composing,
+        repeat: o.repeat,
+    })
+}
+
 /// Clicks the element at the `/`-separated key `path` (e.g. `"clear"`, `"filter/clear"`),
 /// routing a real `EV_CLICK` through `draw`. Returns `false` when no click handler matches.
 pub fn TestApp.click<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
     let pl = encode_raw(PointerEvent {})
     test_app_fire_dom(mut t, path, EV_CLICK, pl.view_of())
+}
+
+/// Double-clicks the element at the `/`-separated key `path` (matching `View.on_double_click`
+/// and `DOUBLE_CLICK`). Returns `false` when no double-click handler matches.
+pub fn TestApp.double_click<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(PointerEvent {})
+    test_app_fire_dom(mut t, path, EV_DBL_CLICK, pl.view_of())
 }
 
 /// Sends an `EV_INPUT` with `value` to the control at the `/`-separated key `path`
@@ -394,11 +425,70 @@ pub fn TestApp.input<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str, 
     test_app_fire_dom(mut t, path, EV_INPUT, pl.view_of())
 }
 
+/// Sends an `EV_CHANGE` with `value` to the control at the `/`-separated key `path`
+/// (matching `View.on_change` and `<select>`). Returns `false` when no change handler matches.
+pub fn TestApp.change<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str, value: str) -> bool {
+    let pl = encode_raw(InputEvent { value: value.clone() })
+    test_app_fire_dom(mut t, path, EV_CHANGE, pl.view_of())
+}
+
 /// Sends an `EV_CHANGE` with `checked` to the checkbox at the `/`-separated key `path`
 /// (matching `View.checkbox`). Returns `false` when no change handler matches.
 pub fn TestApp.toggle<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str, checked: bool) -> bool {
     let pl = encode_raw(InputEvent { checked })
     test_app_fire_dom(mut t, path, EV_CHANGE, pl.view_of())
+}
+
+/// Sends an `EV_KEY_DOWN` with `key` and optional modifiers to the element at the `/`-separated
+/// key `path` (matching `KEY_DOWN`). Returns `false` when no keydown handler matches.
+pub fn TestApp.key_down<S: Storable, M: Storable>(
+    mut t: TestApp<S, M>,
+    path: str,
+    key: str,
+    o: KeyOptions = KeyOptions {},
+) -> bool {
+    let pl = encode_key_event(key, o)
+    test_app_fire_dom(mut t, path, EV_KEY_DOWN, pl.view_of())
+}
+
+/// Sends an `EV_KEY_UP` with `key` and optional modifiers to the element at the `/`-separated
+/// key `path` (matching `KEY_UP`). Returns `false` when no keyup handler matches.
+pub fn TestApp.key_up<S: Storable, M: Storable>(
+    mut t: TestApp<S, M>,
+    path: str,
+    key: str,
+    o: KeyOptions = KeyOptions {},
+) -> bool {
+    let pl = encode_key_event(key, o)
+    test_app_fire_dom(mut t, path, EV_KEY_UP, pl.view_of())
+}
+
+/// Sends an `EV_FOCUS_IN` to the element at the `/`-separated key `path` (matching `FOCUS_IN`).
+/// Returns `false` when no focus-in handler matches.
+pub fn TestApp.focus<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(FocusEvent {})
+    test_app_fire_dom(mut t, path, EV_FOCUS_IN, pl.view_of())
+}
+
+/// Sends an `EV_FOCUS_OUT` to the element at the `/`-separated key `path` (matching `FOCUS_OUT`).
+/// Returns `false` when no focus-out handler matches.
+pub fn TestApp.blur<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(FocusEvent {})
+    test_app_fire_dom(mut t, path, EV_FOCUS_OUT, pl.view_of())
+}
+
+/// Sends an `EV_POINTER_ENTER` to the element at the `/`-separated key `path` (matching
+/// `View.on_hover` and `POINTER_ENTER`). Returns `false` when no pointer-enter handler matches.
+pub fn TestApp.hover<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(PointerEvent {})
+    test_app_fire_dom(mut t, path, EV_POINTER_ENTER, pl.view_of())
+}
+
+/// Sends an `EV_POINTER_LEAVE` to the element at the `/`-separated key `path` (matching
+/// `View.on_hover` and `POINTER_LEAVE`). Returns `false` when no pointer-leave handler matches.
+pub fn TestApp.unhover<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(PointerEvent {})
+    test_app_fire_dom(mut t, path, EV_POINTER_LEAVE, pl.view_of())
 }
 
 /// Submits the form at the `/`-separated key `path` with `fields` (preserving order and
@@ -534,12 +624,14 @@ pub fn TestApp.cell_value<S, M>(t: TestApp<S, M>, cell: Cell) -> Option<f32> {
 }
 
 /// Fires a global keyboard shortcut through `App.listen`.
+/// Passing `mod: true` sends the `meta` binding; pass `meta: true` or `ctrl: true` to test each.
 pub fn TestApp.shortcut<S: Storable, M: Storable>(
     mut t: TestApp<S, M>,
     key: str,
     o: ShortcutOptions = ShortcutOptions {},
 ) {
-    let id = "${key}:${o.flags()}"
+    let flags = if o.mod { (o.flags() & SHORTCUT_NO_MOD_MASK) | SHORTCUT_META_BIT } else { o.flags() }
+    let id = "${key}:${flags}"
     test_app_route(mut t, .Shortcut { id }, [])
 }
 

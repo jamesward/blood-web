@@ -206,3 +206,129 @@ test "serve_runtime rejects traversal and unknown names; serve_runtime_prefix ma
     }
     assert serve_runtime_prefix(trav_req) is .None
 }
+
+priv fn assert_same_rt_response(got: Option<http.Response>, want: Option<http.Response>) {
+    match (got, want) {
+        (.None, .None) => (),
+        (.Some(g), .Some(w)) => {
+            assert g.status == w.status
+            assert g.content_type == w.content_type
+            assert g.headers == w.headers
+            assert g.body.len() == w.body.len()
+            assert std.bytes.eq(g.body.as_bytes(), w.body.as_bytes())
+        },
+        _ => assert false,
+    }
+}
+
+test "RuntimeCache pre-compresses distinct bodies and matches serve_runtime byte-for-byte" {
+    let cache = RuntimeCache.new()
+    // 8 embedded bundles + 2 distinct raw (unhashed-import) bodies for blood-boot and blood-boot-prod.
+    assert cache.entries.len() == 10u64
+    let assets = web.runtime.all()
+    for i in 0..assets.len() {
+        let a = assets[i]
+        let .Some(hi) = find_runtime_entry(cache.entries.view_of(), a.hash) else {
+            assert false; return
+        }
+        if cache.entries[hi].br is .Some(br) { assert br.len() < a.hashed_body.len() } else { assert false }
+        if cache.entries[hi].gz is .Some(gz) { assert gz.len() < a.hashed_body.len() } else { assert false }
+        if a.raw_hash != a.hash {
+            let .Some(ri) = find_runtime_entry(cache.entries.view_of(), a.raw_hash) else {
+                assert false; return
+            }
+            if cache.entries[ri].br is .Some(br) { assert br.len() < a.body.len() } else { assert false }
+            if cache.entries[ri].gz is .Some(gz) { assert gz.len() < a.body.len() } else { assert false }
+        }
+    }
+
+    let names: [str; 6] = [
+        web.runtime.BOOT_HASHED_NAME,
+        web.runtime.BOOT_NAME,
+        web.runtime.BOOT_PROD_HASHED_NAME,
+        web.runtime.BOOT_PROD_NAME,
+        web.runtime.TAP_HASHED_NAME,
+        web.runtime.THEME_NAME,
+    ]
+    let ae_headers: [str; 3] = [
+        "",
+        "Accept-Encoding: gzip, br\r\n",
+        "Accept-Encoding: gzip, br;q=0\r\n",
+    ]
+    for ni in 0..names.len() {
+        let nm = names[ni]
+        for ei in 0..ae_headers.len() {
+            let ae = ae_headers[ei]
+            let .Some(get_req) = parse_rt_req("GET /assets/${nm} HTTP/1.1\r\nHost: example.com\r\n${ae}\r\n") else {
+                assert false; return
+            }
+            let want_get = serve_runtime(get_req, nm)
+            let got_get = cache.serve(get_req, nm)
+            let etag = match want_get {
+                .Some(r) => r.header("ETag") ?? "",
+                .None => "",
+            }
+            assert !etag.is_empty()
+            assert_same_rt_response(got_get, want_get)
+
+            let .Some(head_req) = parse_rt_req("HEAD /assets/${nm} HTTP/1.1\r\nHost: example.com\r\n${ae}\r\n") else {
+                assert false; return
+            }
+            assert_same_rt_response(cache.serve(head_req, nm), serve_runtime(head_req, nm))
+
+            let .Some(inm_req) = parse_rt_req("GET /assets/${nm} HTTP/1.1\r\nHost: example.com\r\n${ae}If-None-Match: ${etag}\r\n\r\n") else {
+                assert false; return
+            }
+            let got_304 = cache.serve(inm_req, nm)
+            let want_304 = serve_runtime(inm_req, nm)
+            if got_304 is .Some(r) { assert r.status == 304u16 } else { assert false }
+            assert_same_rt_response(got_304, want_304)
+        }
+
+        let .Some(post_req) = parse_rt_req("POST /assets/${nm} HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n") else {
+            assert false; return
+        }
+        assert_same_rt_response(cache.serve(post_req, nm), serve_runtime(post_req, nm))
+    }
+
+    // Hashed and unhashed blood-boot / blood-boot-prod serve distinct bodies and ETags.
+    let .Some(bh_req) = parse_rt_req("GET /assets/${web.runtime.BOOT_HASHED_NAME} HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: br\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(br_req) = parse_rt_req("GET /assets/${web.runtime.BOOT_NAME} HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: br\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(bh) = cache.serve(bh_req, web.runtime.BOOT_HASHED_NAME) else { assert false; return }
+    let .Some(bu) = cache.serve(br_req, web.runtime.BOOT_NAME) else { assert false; return }
+    assert bh.header("ETag") != bu.header("ETag")
+    assert !std.bytes.eq(bh.body.as_bytes(), bu.body.as_bytes())
+
+    // Unknown and traversal names return .None; serve_prefix matches serve_runtime_prefix.
+    assert cache.serve(bh_req, "") is .None
+    assert cache.serve(bh_req, "../blood-tap.min.js") is .None
+    assert cache.serve(bh_req, "unknown.js") is .None
+
+    let nm = web.runtime.BOOT_PROD_HASHED_NAME
+    let .Some(ok_req) = parse_rt_req("GET /assets/${nm}?v=1 HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: br\r\n\r\n") else {
+        assert false; return
+    }
+    assert_same_rt_response(cache.serve_prefix(ok_req), serve_runtime_prefix(ok_req))
+    assert_same_rt_response(cache.serve_prefix(ok_req, "/assets"), serve_runtime_prefix(ok_req, "/assets"))
+    assert_same_rt_response(cache.serve_prefix(ok_req, "/assets//"), serve_runtime_prefix(ok_req, "/assets//"))
+
+    let .Some(custom_req) = parse_rt_req("GET /static/${nm} HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\n\r\n") else {
+        assert false; return
+    }
+    assert_same_rt_response(cache.serve_prefix(custom_req, "/static"), serve_runtime_prefix(custom_req, "/static"))
+    assert cache.serve_prefix(custom_req) is .None
+
+    let .Some(root_req) = parse_rt_req("GET /${nm} HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert_same_rt_response(cache.serve_prefix(root_req, "/"), serve_runtime_prefix(root_req, "/"))
+
+    let .Some(nested_req) = parse_rt_req("GET /assets/sub/${nm} HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert cache.serve_prefix(nested_req) is .None
+}

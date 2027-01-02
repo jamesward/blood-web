@@ -132,17 +132,18 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         out.u64(r.entity_seed.lo)
         out.u64(r.entity_counter)
 
-        let s = r.inner.to_snapshot()
+        let s = r.inner.snapshot_meta()
+        let pending = r.inner.pending_view()
         out.u64(s.client_id.hi)
         out.u64(s.client_id.lo)
         out.u64(s.entity_counter)
         put_config(s.config, mut out)
-        web.Wire.put<S>(s.base, mut out)
-        out.u32(s.pending.len().to_u32())
-        for i in 0..s.pending.len() {
-            out.u64(s.pending[i].id.raw)
-            web.Wire.put<Op>(s.pending[i].op, mut out)
-            out.bool(s.pending[i].acked)
+        web.Wire.put<S>(r.inner.base(), mut out)
+        out.u32(pending.len().to_u32())
+        for i in 0..pending.len() {
+            out.u64(pending[i].id.raw)
+            web.Wire.put<Op>(pending[i].op, mut out)
+            out.bool(pending[i].acked)
         }
         out.u64(s.next_op_id)
         out.bool(s.needs_refresh)
@@ -154,9 +155,8 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         out.bool(s.pull_dirty)
         out.bool(s.need_snapshot)
         out.u64(s.next_attempt)
-        match s.in_flight_push {
-            .None => out.u8(0u8),
-            .Some((att, ops)) => {
+        match (s.in_flight_push_id, r.inner.in_flight_push_ops()) {
+            (.Some(att), .Some(ops)) => {
                 out.u8(1u8)
                 out.u64(att.raw)
                 out.u32(ops.len().to_u32())
@@ -165,6 +165,7 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
                     web.Wire.put<Op>(ops[i].op, mut out)
                 }
             },
+            _ => out.u8(0u8),
         }
         match s.in_flight_pull {
             .None => out.u8(0u8),

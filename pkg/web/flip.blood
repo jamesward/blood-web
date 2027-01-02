@@ -1,0 +1,93 @@
+/// Synchronous pre-paint, interruptible FLIP layout animation (`View.flip`).
+namespace web
+
+@derive(Copy, Eq, Show)
+pub enum FlipAxis { Both, Y, X }
+
+@derive(Copy)
+pub struct FlipOptions {
+    pub token: motion.Token = motion.SETTLE
+    pub axis: FlipAxis = .Both
+    pub lane: Lane = .Geometry
+    pub fade_enter: bool = true
+    pub fade_exit: bool = false
+    pub target: view str = ""
+}
+
+@derive(Copy, Eq, Show)
+priv struct FlipSpec {
+    pub duration: f32
+    pub bounce: f32
+    pub flags: u8
+    pub target: StrSpan
+}
+
+priv fn flip_flags(o: FlipOptions) -> u8 {
+    let f: u8 = match o.axis {
+        .Both => 0u8,
+        .Y => 1u8,
+        .X => 2u8,
+    }
+    if o.lane is .Geometry { f = f | 4u8 }
+    if o.fade_enter { f = f | 8u8 }
+    if !o.target.is_empty() { f = f | 16u8 }
+    if o.fade_exit { f = f | 32u8 }
+    f
+}
+
+/// Encodes `OP_FLIP` into `pre` while sharing `ops`'s string arena and opcode
+/// count, so `commit_inner` can hoist every `OP_FLIP` (including inside
+/// `View.memo` subtrees) ahead of the frame's first DOM mutation.
+priv fn push_flip_pre(mut ops: OpBuffer, mut pre: std.bytes.Bytes, parent: u32, fs: FlipSpec, target: [u8]) {
+    let saved = std.mem.replace(mut ops.body, std.mem.replace(mut pre, std.bytes.Bytes.new()))
+    op_flip(mut ops, parent, fs.duration, fs.bounce, fs.flags, target)
+    pre = std.mem.replace(mut ops.body, move saved)
+}
+
+/// Splices hoisted `OP_FLIP` bytes into `ops.body` at `body_start` in place,
+/// reusing `ops.body`'s backing capacity across frames.
+priv fn splice_flip_pre(mut ops: OpBuffer, move pre: std.bytes.Bytes, body_start: u64) {
+    let plen = pre.len()
+    if plen == 0u64 { return }
+    let old_len = ops.body.len()
+    if body_start >= old_len {
+        ops.body.push_bytes(pre.view_of())
+        return
+    }
+    ops.body.resize(old_len + plen, 0u8)
+    ops.body.copy_within(body_start + plen, body_start, old_len - body_start)
+    ops.body.copy_from_slice(body_start, pre.view_of(), 0u64, plen)
+}
+
+/// Smoothly animates direct element children of the currently open element
+/// when a render reorders, inserts, removes, or resizes siblings, using
+/// synchronous pre-paint FLIP with velocity-preserving spring interruption.
+///
+/// When `fade_enter` is `true` (default), newly inserted children fade in
+/// (`opacity: 0 -> 1`, 180ms `ease-out`) whenever the container already has
+/// visible children (empty-to-populated transitions do not fade). When
+/// `fade_exit` is `true` (default `false`), removed children are pinned in
+/// place as `inert` clones and fade out (`opacity: 1 -> 0`, 180ms `ease-out`).
+/// When `target` is a non-empty CSS selector, each child's layout delta is
+/// applied to its outermost matching descendants instead of the child itself
+/// (keeping e.g. `<tr>` borders pinned).
+///
+/// During SSR, sets `data-bw-feat="motion"` so the lazy motion chunk
+/// preloads before hydration. No-op during event routing or with no open element.
+/// Snaps immediately under `prefers-reduced-motion: reduce` when `lane` is `.Geometry`.
+pub fn View.flip<M>(mut v: View<M>, o: FlipOptions = FlipOptions {}) {
+    if ViewCore.is_ssr(v.core) {
+        v.core.feat_mask = v.core.feat_mask | FEAT_MOTION
+        return
+    }
+    if ViewCore.is_route(v.core) || v.core.open_stack.is_empty() { return }
+    let idx = v.core.open_stack[v.core.open_stack.len() - 1u64].to_u64()
+    let target = Tree.intern(mut v.core.tree, o.target)
+    let ei = Tree.ensure_extra(mut v.core.tree, idx)
+    v.core.tree.extras[ei].flip = .Some(FlipSpec {
+        duration: o.token.enter.duration,
+        bounce: o.token.enter.bounce,
+        flags: flip_flags(o),
+        target,
+    })
+}

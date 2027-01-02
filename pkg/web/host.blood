@@ -64,18 +64,13 @@ priv fn dispatch_begin(
         }
     }
 
-    let target_name = if op == web.internal.HOST_OPEN || op == web.internal.HOST_RESTORE {
+    let target_name = ""
+    let target_idx: Option<u64> = .None
+    if op == web.internal.HOST_OPEN || op == web.internal.HOST_RESTORE {
         let r = WireIn.new(input)
-        r.str() ?? ""
+        target_name = r.str() ?? ""
     } else {
-        let name = ""
-        for i in 0..table.islands.len() {
-            if table.islands[i].id == arg {
-                name = table.islands[i].part_name.clone()
-                break
-            }
-        }
-        name
+        target_idx = find_island(table, arg)
     }
 
     table.last_out = []
@@ -83,9 +78,11 @@ priv fn dispatch_begin(
         op,
         arg,
         target_name,
+        target_idx,
         input: input.to_vec(),
         table: move table,
         handled: false,
+        with_motion,
     })
 }
 
@@ -95,117 +92,6 @@ priv fn dispatch_end(h: u64, move m: Mounts, mut out: [u8]) -> u64 {
     if n <= out.len() { done_table.last_out = [] }
     let _ = std.hot.try_box_put<InstanceTable>(h, move done_table)
     n
-}
-
-priv fn flush_pending_mount<S: std.Storable, M: std.Storable, P>(
-    mut entry: MountEntry,
-    app: App<S, M, P>,
-) -> bool {
-    let .Some(env) = std.mem.replace(mut entry.pending_mount, .None) else { return false }
-    let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return false }
-    let store = std.mem.replace(mut entry.store, Store.new())
-    let pending = std.mem.replace(mut entry.pending_cmds, [])
-    run_on_mount(app, mut state, mut store, mut pending, env)
-    entry.store = move store
-    entry.pending_cmds = move pending
-    let _ = std.hot.try_box_put<S>(entry.state_box, move state)
-    entry.dirty = true
-    true
-}
-
-priv fn run_adopt<S: std.Storable, M: std.Storable, P>(
-    mut entry: MountEntry,
-    app: App<S, M, P>,
-) -> Vec<u8> {
-    let out = run_commit(mut entry, app, true)
-    if flush_pending_mount(mut entry, app) && out.len() >= 8u64 {
-        out[6u64] = out[6u64] | web.internal.FLAG_POST_MOUNT.to_u8()
-    }
-    out
-}
-
-priv fn run_host_commit<S: std.Storable, M: std.Storable, P>(
-    mut entry: MountEntry,
-    app: App<S, M, P>,
-    input: [u8],
-) -> Vec<u8> {
-    if !input.is_empty() && input[0u64] == 1u8 {
-        entry.rec.force_clear = true
-    }
-    let _ = flush_pending_mount(mut entry, app)
-    run_commit(mut entry, app, false)
-}
-
-/// Registers an `App` inside `web.host.dispatch_all_prod` (or `dispatch_prod`) without HMR
-/// `HOST_SNAPSHOT`/`HOST_RESTORE`, so `S` does not need `Wire` and snapshot code is dropped under `--lto full`.
-pub fn Mounts.mount_prod<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
-    mut b: Mounts,
-    app: App<S, M, P>,
-) {
-    if b.handled || app.name != b.target_name { return }
-    b.handled = true
-
-    if b.op == web.internal.HOST_OPEN {
-        let r = WireIn.new(b.input)
-        let _name = r.str() ?? ""
-        let reduced = (r.u8() ?? 0u8) == 1u8
-        let prop_bytes = r.bytes() ?? []
-        let props: P = if prop_bytes.is_empty() {
-            Default.default<P>()
-        } else {
-            decode<P>(prop_bytes) ?? Default.default<P>()
-        }
-        let .Some(state) = make_initial(app, move props) else { return }
-        let store = Store.new()
-        store.reduced_motion = reduced
-        let pending_mount: Option<Env> = if app.mount_fn is .Some(_) {
-            .Some(decode_env(mut r, reduced))
-        } else {
-            .None
-        }
-        b.table.islands.push(MountEntry {
-            id: b.arg,
-            part_name: app.name.clone(),
-            state_box: std.hot.box_new(move state),
-            store: move store,
-            rec: Reconciler.new(),
-            ops: OpBuffer.new(),
-            pending_cmds: [],
-            dirty: true,
-            has_tick: app.tick_fn is .Some(_),
-            tick_active: app.tick_fn is .Some(_),
-            restore_status: .None,
-            pending_mount: move pending_mount,
-        })
-        b.table.last_out = [1u8]
-        return
-    }
-
-    let .Some(idx) = find_island(b.table, b.arg) else { return }
-    if b.op == web.internal.HOST_ADOPT {
-        b.table.last_out = run_adopt(mut b.table.islands[idx], app)
-    } else if b.op == web.internal.HOST_COMMIT {
-        b.table.last_out = run_host_commit(mut b.table.islands[idx], app, b.input)
-    } else if b.op == web.internal.HOST_EVENT {
-        b.table.last_out = run_event(mut b.table.islands[idx], app, std.mem.take(mut b.input))
-    } else if b.op == web.internal.HOST_FRAME {
-        if app.tick_fn is .Some(tf) && app.tick_hooks is .Some(th) {
-            let sbox = b.table.islands[idx].state_box
-            if std.hot.try_box_take<S>(sbox) is .Some(state) {
-                let ff = th.frame
-                let out: Vec<u8> = []
-                ff(mut b.table.islands[idx], mut state, tf, b.input, mut out)
-                b.table.last_out = move out
-                let _ = std.hot.try_box_put<S>(sbox, move state)
-            }
-        }
-    } else if b.op == web.internal.HOST_CLOSE {
-        if app.tick_hooks is .Some(th) { let df = th.drop_cells; df(mut b.table.islands[idx].store) }
-        let sbox = b.table.islands[idx].state_box
-        let _ = std.hot.try_box_drop<S>(sbox)
-        let _ = b.table.islands.remove(idx) catch { NotFound => return }
-        b.table.last_out = []
-    }
 }
 
 /// Dispatches one host call for a single `App` with full HMR, motion, and network support.
@@ -230,7 +116,7 @@ pub fn web.host.dispatch<S: Wire + std.Storable, M: std.Storable, P: Wire + Defa
 
 /// Production single-`App` dispatcher that omits HMR `HOST_SNAPSHOT`/`HOST_RESTORE`
 /// (dropping `State`'s `Wire` codec and tree/store snapshot code under `--lto full`)
-/// and keeps `HOST_FRAME`/`HOST_LAYOUT` spring stepping opt-in via the trailing `motion` flag (`true`).
+/// and keeps spring bindings plus `HOST_FRAME`/`HOST_LAYOUT` stepping opt-in via the trailing `motion` flag (`true`).
 pub fn web.host.dispatch_prod<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
     app: App<S, M, P>,
     op: u32,
@@ -268,7 +154,7 @@ pub fn web.host.dispatch_all(
 }
 
 /// Production multi-`App` dispatcher for islands registered with `Mounts.mount_prod`.
-/// Keeps `HOST_FRAME`/`HOST_LAYOUT` spring stepping opt-in via the trailing `motion` flag (`true`).
+/// Keeps spring bindings plus `HOST_FRAME`/`HOST_LAYOUT` stepping opt-in via the trailing `motion` flag (`true`).
 pub fn web.host.dispatch_all_prod(
     mounts: fn(mut Mounts) -> (),
     op: u32,

@@ -1,0 +1,212 @@
+/// Unit tests for `web.http.preload_link_header`, `web.http.with_preload_links`,
+/// and `PageOptions.link_preload`.
+namespace web.http
+
+test "preload_link_header returns empty string when nothing to preload" {
+    assert preload_link_header(web.Head {}) == ""
+    assert preload_link_header(web.Head { title: "Hi" }, []) == ""
+    assert preload_link_header(web.Head { styles: ["/a.css"] }, [], PreloadOptions { max_links: 0u64 }) == ""
+}
+
+test "preload_link_header emits styles, fonts with MIME and crossorigin, fetch preload, and modulepreload" {
+    let head = web.Head {
+        styles: ["/a.css", "https://cdn.example.com/b.css?v=1"],
+        preload_fonts: [
+            "/fonts/mono.woff2",
+            "/fonts/sans.WOFF?v=2#latin",
+            "/fonts/serif.ttf#x",
+            "/fonts/display.otf?rev=9",
+            "/fonts/custom.bin?v=1",
+            "/fonts/noext",
+        ],
+        preload: "/assets/app.wasm",
+    }
+    let got = preload_link_header(head, ["/assets/blood-boot-prod.abc123.js"])
+    let want = "</a.css>; rel=preload; as=style, "
+    want.push("<https://cdn.example.com/b.css?v=1>; rel=preload; as=style, ")
+    want.push("</fonts/mono.woff2>; rel=preload; as=font; type=\"font/woff2\"; crossorigin, ")
+    want.push("</fonts/sans.WOFF?v=2#latin>; rel=preload; as=font; type=\"font/woff\"; crossorigin, ")
+    want.push("</fonts/serif.ttf#x>; rel=preload; as=font; type=\"font/ttf\"; crossorigin, ")
+    want.push("</fonts/display.otf?rev=9>; rel=preload; as=font; type=\"font/otf\"; crossorigin, ")
+    want.push("</fonts/custom.bin?v=1>; rel=preload; as=font; crossorigin, ")
+    want.push("</fonts/noext>; rel=preload; as=font; crossorigin, ")
+    want.push("</assets/app.wasm>; rel=preload; as=fetch; crossorigin, ")
+    want.push("</assets/blood-boot-prod.abc123.js>; rel=modulepreload")
+    assert got == want
+}
+
+test "preload_link_header emits non-wasm head.preload as fetch with crossorigin" {
+    let head = web.Head { preload: "/assets/search.bin" }
+    assert preload_link_header(head) == "</assets/search.bin>; rel=preload; as=fetch; crossorigin"
+}
+
+test "preload_link_header rejects header injection, whitespace, control bytes, and unsafe schemes" {
+    let head = web.Head {
+        styles: [
+            "",
+            "   ",
+            " /leading.css",
+            "/trailing.css ",
+            "/has space.css",
+            "/tab\t.css",
+            "/cr\r.css",
+            "/lf\n.css",
+            "/crlf.css\r\nSet-Cookie: pwn=1",
+            "/nul\x00.css",
+            "/ctl\x1f.css",
+            "/del\x7f.css",
+            "/lt<.css",
+            "/gt>.css>; rel=preconnect",
+            "/quote\".css",
+            "/back\\slash.css",
+            "/nonascii-\u{00a0}.css",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/css,body{}",
+            "vbscript:msgbox(1)",
+            "mailto:a@example.com",
+            "MAILTO:a@example.com",
+            "tel:+15551234567",
+            "file:///etc/passwd",
+            "blob:https://example.com/1",
+            "/ok.css",
+        ],
+        preload_fonts: ["data:font/woff2;base64,AA==", "/bad\n.woff2", "/ok.woff2"],
+        preload: "javascript:void(0)",
+    }
+    let got = preload_link_header(head, ["/bad>.js", "mailto:x@y", "/ok.js"])
+    assert got == "</ok.css>; rel=preload; as=style, </ok.woff2>; rel=preload; as=font; type=\"font/woff2\"; crossorigin, </ok.js>; rel=modulepreload"
+}
+
+test "preload_link_header deduplicates identical URLs preserving first occurrence" {
+    let head = web.Head {
+        styles: ["/a.css", "/a.css", "/b.css"],
+        preload_fonts: ["/f.woff2", "/f.woff2", "/a.css"],
+        preload: "/app.wasm",
+    }
+    let got = preload_link_header(head, ["/app.wasm", "/boot.js", "/boot.js", "/b.css"])
+    let want = "</a.css>; rel=preload; as=style, "
+    want.push("</b.css>; rel=preload; as=style, ")
+    want.push("</f.woff2>; rel=preload; as=font; type=\"font/woff2\"; crossorigin, ")
+    want.push("</app.wasm>; rel=preload; as=fetch; crossorigin, ")
+    want.push("</boot.js>; rel=modulepreload")
+    assert got == want
+}
+
+test "preload_link_header enforces default max_links of 10 and custom max_links" {
+    let styles: Vec<str> = []
+    for i in 0..12u64 {
+        styles.push("/s${i}.css")
+    }
+    let head = web.Head {
+        styles,
+        preload_fonts: ["/f.woff2"],
+        preload: "/app.wasm",
+    }
+    let def = preload_link_header(head, ["/boot.js"])
+    let parts = def.split(", ")
+    assert parts.len() == 10u64
+    assert parts[0u64] == "</s0.css>; rel=preload; as=style"
+    assert parts[9u64] == "</s9.css>; rel=preload; as=style"
+    assert !def.contains("/s10.css")
+    assert !def.contains("/f.woff2")
+    assert !def.contains("/boot.js")
+
+    let capped = preload_link_header(head, ["/boot.js"], PreloadOptions { max_links: 2u64 })
+    assert capped == "</s0.css>; rel=preload; as=style, </s1.css>; rel=preload; as=style"
+
+    // Skipped unsafe/duplicate URLs do not consume the max_links budget.
+    let mixed = web.Head {
+        styles: ["javascript:1", "/a.css", "/a.css", "/b.css", "/c.css"],
+    }
+    let got_mixed = preload_link_header(mixed, [], PreloadOptions { max_links: 2u64 })
+    assert got_mixed == "</a.css>; rel=preload; as=style, </b.css>; rel=preload; as=style"
+}
+
+test "with_preload_links attaches Link when non-empty and preserves existing Link" {
+    let base = http.Response.text(200u16, "ok")
+    let untouched = with_preload_links(move base, web.Head {})
+    assert untouched.header("Link") is .None
+
+    let head = web.Head { styles: ["/app.css"] }
+    let added = with_preload_links(move untouched, head, ["/boot.js"])
+    assert added.header("Link") == .Some("</app.css>; rel=preload; as=style, </boot.js>; rel=modulepreload")
+
+    let existing = http.Response.text(200u16, "ok")
+        .with_header("Link", "</page.md>; rel=\"alternate\"; type=\"text/markdown\"")
+    let merged = with_preload_links(move existing, head)
+    let want_headers = "Link: </page.md>; rel=\"alternate\"; type=\"text/markdown\"\r\n"
+    want_headers.push("Link: </app.css>; rel=preload; as=style\r\n")
+    assert merged.headers == want_headers
+
+    // Empty preload leaves existing Link headers untouched.
+    let kept = with_preload_links(move merged, web.Head {})
+    assert kept.headers == want_headers
+}
+
+test "with_preload_links preserves all repeated existing Link headers" {
+    let existing = http.Response.text(200u16, "ok")
+        .with_added_header("Link", "</page.md>; rel=\"alternate\"; type=\"text/markdown\"")
+        .with_added_header("X-Other", "1")
+        .with_added_header("link", "</canonical>; rel=\"canonical\"")
+    let head = web.Head {
+        styles: ["/app.css"],
+        preload_fonts: ["/fonts/sans.woff2"],
+    }
+    let merged = with_preload_links(move existing, head, ["/boot.js"])
+    let want = "Link: </page.md>; rel=\"alternate\"; type=\"text/markdown\"\r\n"
+    want.push("X-Other: 1\r\n")
+    want.push("link: </canonical>; rel=\"canonical\"\r\n")
+    want.push("Link: </app.css>; rel=preload; as=style, </fonts/sans.woff2>; rel=preload; as=font; type=\"font/woff2\"; crossorigin, </boot.js>; rel=modulepreload\r\n")
+    assert merged.headers == want
+}
+
+test "auto_page attaches Link header only when link_preload is true and status is 200" {
+    let head = web.Head {
+        title: "Home",
+        styles: ["/assets/app.css"],
+        preload_fonts: ["/fonts/sans.woff2"],
+        preload: "/assets/counter.wasm",
+    }
+
+    // Default link_preload: false omits Link.
+    let off = auto_page(head) { v =>
+        v.div { v =>
+            v.attr("data-bw-island", "counter")
+            v.attr("data-bw-src", "/assets/counter.wasm")
+        }
+    }
+    assert off.status == 200u16
+    assert off.header("Link") is .None
+
+    // link_preload: true on 200 includes head assets plus auto-injected tap and boot URLs.
+    let on = auto_page(head, link_preload: true) { v =>
+        v.tap_button(.Copy { text: "hi" }) { v => v.text("Copy") }
+        v.div { v =>
+            v.attr("data-bw-island", "counter")
+            v.attr("data-bw-src", "/assets/counter.wasm")
+        }
+    }
+    let tap = web.runtime.tap_url()
+    let boot = web.runtime.boot_url("/assets", true)
+    let want = "</assets/app.css>; rel=preload; as=style, "
+    want.push("</fonts/sans.woff2>; rel=preload; as=font; type=\"font/woff2\"; crossorigin, ")
+    want.push("</assets/counter.wasm>; rel=preload; as=fetch; crossorigin, ")
+    want.push("<${tap}>; rel=modulepreload, ")
+    want.push("<${boot}>; rel=modulepreload")
+    assert on.status == 200u16
+    assert on.header("Link") == .Some(want)
+
+    // Non-200 responses omit Link even when link_preload: true.
+    let not_found = auto_page(head, status: 404u16, link_preload: true) { v =>
+        v.h1 { v => v.text("Missing") }
+    }
+    assert not_found.status == 404u16
+    assert not_found.header("Link") is .None
+
+    // Empty Tier 0 head with link_preload: true emits no Link header.
+    let empty = auto_page(web.Head { title: "Plain" }, link_preload: true) { v =>
+        v.p { v => v.text("Hello") }
+    }
+    assert empty.header("Link") is .None
+}

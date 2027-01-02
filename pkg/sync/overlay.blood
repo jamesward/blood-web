@@ -205,15 +205,7 @@ pub fn Overlay.confirm<S, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, id
     true
 }
 
-/// Removes `id` for standalone REST / Rung 2 failure handling.
-///
-/// If a later pending operation was already marked `acked`, sets `needs_refresh = true` and folds
-/// any newly-contiguous `acked` prefix into `base`, then re-folds `cached`.
-pub fn Overlay.reject<S: std.Clone, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, id: OpId) -> Option<Op> {
-    let removed: Option<Op> = remove_pending_by_id(mut o.pending, id)
-    if removed.is_none() {
-        return .None
-    }
+priv fn reconcile_acked<S, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>) {
     let any_acked: bool = for i in 0u64..o.pending.len() {
         if o.pending[i].acked {
             break true
@@ -223,6 +215,18 @@ pub fn Overlay.reject<S: std.Clone, Op: Apply<S> + std.Storable>(mut o: Overlay<
         o.needs_refresh = true
         let _ = drain_acked_prefix(mut o)
     }
+}
+
+/// Removes `id` for standalone REST / Rung 2 failure handling.
+///
+/// If a later pending operation was already marked `acked`, sets `needs_refresh = true` and folds
+/// any newly-contiguous `acked` prefix into `base`, then re-folds `cached`.
+pub fn Overlay.reject<S: std.Clone, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, id: OpId) -> Option<Op> {
+    let removed: Option<Op> = remove_pending_by_id(mut o.pending, id)
+    if removed.is_none() {
+        return .None
+    }
+    reconcile_acked(mut o)
     refold(mut o)
     removed
 }
@@ -254,19 +258,34 @@ priv fn remove_pending_by_id<Op: std.Storable>(mut pending: Vec<Pending<Op>>, id
     found
 }
 
-/// Removes the pending operation with `id` without mutating `base`, and re-folds `cached`.
-///
-/// Used by [[Room]] when an explicit server rejection arrives.
-pub fn Overlay.drop_id<S: std.Clone, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, id: OpId) -> Option<Op> {
+/// Removes the pending operation with `id` and reconciles any `acked` prefix without
+/// re-folding `cached`. Callers must invoke `refold` once after a batch when any call
+/// returns `.Some(_)`.
+priv fn drop_id_no_refold<S, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, id: OpId) -> Option<Op> {
     let removed: Option<Op> = remove_pending_by_id(mut o.pending, id)
+    if removed.is_some() {
+        reconcile_acked(mut o)
+    }
+    removed
+}
+
+/// Removes the pending operation with `id` and re-folds `cached`.
+///
+/// Leaves `base` untouched unless a remaining pending operation was already marked `acked`, in
+/// which case `needs_refresh` is set to `true` and any newly-contiguous `acked` prefix is folded
+/// into `base`. Used by [[Room]] when an explicit server rejection arrives.
+pub fn Overlay.drop_id<S: std.Clone, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, id: OpId) -> Option<Op> {
+    let removed: Option<Op> = drop_id_no_refold(mut o, id)
     if removed.is_some() {
         refold(mut o)
     }
     removed
 }
 
-/// Removes all pending operations with `id.raw <= through` without mutating `base`, and re-folds
-/// `cached`. Returns the number of removed operations.
+/// Removes all pending operations with `id.raw <= through` and re-folds `cached`. Leaves `base`
+/// untouched unless a remaining pending operation was already marked `acked`, in which case
+/// `needs_refresh` is set to `true` and any newly-contiguous `acked` prefix is folded into
+/// `base`. Returns the number of removed operations.
 pub fn Overlay.drop_through<S: std.Clone, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, through: u64) -> u64 {
     let count: u64 = 0u64
     while count < o.pending.len() && o.pending[count].id.raw <= through {
@@ -274,6 +293,7 @@ pub fn Overlay.drop_through<S: std.Clone, Op: Apply<S> + std.Storable>(mut o: Ov
     }
     if count > 0u64 {
         drop_prefix(mut o.pending, count)
+        reconcile_acked(mut o)
         refold(mut o)
     }
     count

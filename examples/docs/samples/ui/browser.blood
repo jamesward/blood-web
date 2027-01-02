@@ -97,8 +97,7 @@ pub fn on_confirm(msg: Msg, mut c: web.Cmds<Msg>) {
 
 // docs:start keys
 pub fn listen_keys(mut sub: web.Subs<Msg>) {
-    sub.shortcut("k", .Search, meta: true)
-    sub.shortcut("k", .Search, ctrl: true)
+    sub.shortcut("k", .Search, mod: true)
     sub.window_key("arrows") { move ev =>
         if ev.in_widget { return .Nothing }
         match ev.key.key {

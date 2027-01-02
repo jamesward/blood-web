@@ -1,0 +1,195 @@
+/// MIME mapping and HTML-aware live-reload script injection for `blood-web dev` static-site mode.
+namespace web.cli
+
+/// Tiny SSE live-reload snippet injected only into `200 OK` `text/html` responses in dev mode.
+pub const LIVE_RELOAD_SCRIPT: str = "<script>(()=>{const e=new EventSource(\"/__bw_dev/events\");e.addEventListener(\"reload\",()=>location.reload())})()</script>"
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if ascii_lower(s.byte(off + i)) != suffix.byte(i) { return false }
+    }
+    true
+}
+
+/// Maps a file path to its HTTP `Content-Type`, reusing `web.http.mime_for` and covering the
+/// remaining static-site extensions case-insensitively.
+pub fn static_mime_for(path: str) -> str {
+    let base = web.http.mime_for(path)
+    if base != "application/octet-stream" { return base }
+    if ends_with_ascii_ci(path, ".html") { return "text/html; charset=utf-8" }
+    if ends_with_ascii_ci(path, ".css") { return "text/css; charset=utf-8" }
+    if ends_with_ascii_ci(path, ".js") || ends_with_ascii_ci(path, ".mjs") { return "text/javascript; charset=utf-8" }
+    if ends_with_ascii_ci(path, ".wasm") { return "application/wasm" }
+    if ends_with_ascii_ci(path, ".json") || ends_with_ascii_ci(path, ".map") { return "application/json; charset=utf-8" }
+    if ends_with_ascii_ci(path, ".webmanifest") { return "application/manifest+json" }
+    if ends_with_ascii_ci(path, ".svg") { return "image/svg+xml" }
+    if ends_with_ascii_ci(path, ".png") { return "image/png" }
+    if ends_with_ascii_ci(path, ".jpg") || ends_with_ascii_ci(path, ".jpeg") { return "image/jpeg" }
+    if ends_with_ascii_ci(path, ".webp") { return "image/webp" }
+    if ends_with_ascii_ci(path, ".avif") { return "image/avif" }
+    if ends_with_ascii_ci(path, ".gif") { return "image/gif" }
+    if ends_with_ascii_ci(path, ".woff2") { return "font/woff2" }
+    if ends_with_ascii_ci(path, ".woff") { return "font/woff" }
+    if ends_with_ascii_ci(path, ".ttf") { return "font/ttf" }
+    if ends_with_ascii_ci(path, ".otf") { return "font/otf" }
+    if ends_with_ascii_ci(path, ".ico") { return "image/x-icon" }
+    if ends_with_ascii_ci(path, ".txt") { return "text/plain; charset=utf-8" }
+    if ends_with_ascii_ci(path, ".xml") { return "application/xml; charset=utf-8" }
+    if ends_with_ascii_ci(path, ".md") { return "text/markdown; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv fn is_html_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0cu8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_tag_name_end(b: u8) -> bool {
+    b == '>' || b == '/' || is_html_ws(b)
+}
+
+priv fn matches_ci_at(data: [u8], pos: u64, lit: str) -> bool {
+    if pos + lit.len() > data.len() { return false }
+    for k in 0u64..lit.len() {
+        if ascii_lower(data[pos + k]) != lit.byte(k) { return false }
+    }
+    true
+}
+
+/// Advances past an HTML comment starting at `<!--` (`start`), returning `data.len()` if unclosed.
+priv fn skip_html_comment(data: [u8], start: u64) -> u64 {
+    let len = data.len()
+    let i = start + 4u64
+    if i < len && data[i] == '>' { return i + 1u64 }
+    if i + 1u64 < len && data[i] == '-' && data[i + 1u64] == '>' { return i + 2u64 }
+    while i + 3u64 <= len {
+        if data[i] == '-' && data[i + 1u64] == '-' && data[i + 2u64] == '>' {
+            return i + 3u64
+        }
+        i += 1u64
+    }
+    len
+}
+
+/// Advances past the closing `>` of a tag starting at `start`, skipping single- and double-quoted
+/// attribute values. Returns `data.len()` if unclosed.
+priv fn skip_html_tag(data: [u8], start: u64) -> u64 {
+    let len = data.len()
+    let i = start
+    let quote: u8 = 0u8
+    while i < len {
+        let b = data[i]
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    len
+}
+
+/// Returns the lowercase raw-text/RCDATA tag name when `data` at `name_start` opens `script`,
+/// `style`, `textarea`, or `title`.
+priv fn raw_text_tag_at(data: [u8], name_start: u64) -> Option<str> {
+    let tags: [str; 4] = ["script", "style", "textarea", "title"]
+    for t in 0u64..4u64 {
+        let name = tags[t]
+        if matches_ci_at(data, name_start, name) {
+            let after = name_start + name.len()
+            if after < data.len() && is_tag_name_end(data[after]) {
+                return .Some(name.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Advances past the matching `</tag>` end tag for a raw-text element, or returns `data.len()`.
+priv fn skip_raw_text(data: [u8], start: u64, tag: str) -> u64 {
+    let len = data.len()
+    let i = start
+    while i + 2u64 < len {
+        if data[i] == '<' && data[i + 1u64] == '/' && matches_ci_at(data, i + 2u64, tag) {
+            let after = i + 2u64 + tag.len()
+            if after < len && is_tag_name_end(data[after]) {
+                return skip_html_tag(data, after)
+            }
+        }
+        i += 1u64
+    }
+    len
+}
+
+/// Scans `data` forward and returns the byte offset of the last real `</body>` end tag
+/// (case-insensitive, followed by HTML whitespace or `>`), skipping HTML comments, quoted
+/// attribute values inside tags, and raw-text elements (`script`, `style`, `textarea`, `title`).
+priv fn find_last_body_close(data: [u8]) -> Option<u64> {
+    let last: Option<u64> = .None
+    let len = data.len()
+    let i: u64 = 0u64
+    while i < len {
+        if data[i] != '<' {
+            i += 1u64
+            continue
+        }
+        if matches_ci_at(data, i, "<!--") {
+            i = skip_html_comment(data, i)
+            continue
+        }
+        if i + 1u64 < len && data[i + 1u64] == '/' {
+            if matches_ci_at(data, i + 2u64, "body") {
+                let after = i + 6u64
+                if after < len && (data[after] == '>' || is_html_ws(data[after])) {
+                    let end = skip_html_tag(data, after)
+                    if end > after && data[end - 1u64] == '>' {
+                        last = .Some(i)
+                    }
+                    i = end
+                    continue
+                }
+            }
+            i = skip_html_tag(data, i + 2u64)
+            continue
+        }
+        if i + 1u64 < len && is_ascii_alpha(data[i + 1u64]) {
+            let raw = raw_text_tag_at(data, i + 1u64)
+            let after_open = skip_html_tag(data, i + 1u64)
+            if raw is .Some(tag) {
+                i = skip_raw_text(data, after_open, tag)
+            } else {
+                i = after_open
+            }
+            continue
+        }
+        if i + 1u64 < len && (data[i + 1u64] == '!' || data[i + 1u64] == '?') {
+            i = skip_html_tag(data, i + 2u64)
+            continue
+        }
+        i += 1u64
+    }
+    last
+}
+
+/// Inserts `LIVE_RELOAD_SCRIPT` before the last real `</body>` tag (case-insensitive, skipping
+/// comments, quoted tag attributes, and `script`/`style`/`textarea`/`title` contents), or appends
+/// it at the end of the document when no real closing `</body>` tag is present.
+pub fn inject_live_reload(data: [u8]) -> Vec<u8> {
+    let at = find_last_body_close(data) ?? data.len()
+    let out = Vec.with_capacity<u8>(data.len() + LIVE_RELOAD_SCRIPT.len())
+    for i in 0u64..at { out.push(data[i]) }
+    out.push_str(LIVE_RELOAD_SCRIPT)
+    for i in at..data.len() { out.push(data[i]) }
+    out
+}

@@ -237,7 +237,30 @@ priv fn is_valid_port(port: str) -> bool {
     val >= 1u64 && val <= MAX_PORT
 }
 
-priv fn is_valid_origin(origin: str) -> bool {
+priv fn is_loopback_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn host_matches_rp_id(host: str, rp_id: str) -> bool {
+    if ascii_eq_ignore_case(host, rp_id) { return true }
+    if host.len() <= rp_id.len() { return false }
+    let dot = host.len() - rp_id.len() - 1u64
+    host.byte(dot) == '.' && ascii_eq_ignore_case(host[dot + 1u64..host.len()], rp_id)
+}
+
+priv fn is_valid_origin_for_rp(origin: str, rp_id: str) -> bool {
     if origin.is_empty() || origin.ends_with("/") || has_ws_or_ctrl(origin) {
         return false
     }
@@ -254,23 +277,35 @@ priv fn is_valid_origin(origin: str) -> bool {
     if authority.is_empty() || authority.contains("/") || authority.contains("@") {
         return false
     }
-    if authority.byte(0u64) == '[' {
+    let host = if authority.byte(0u64) == '[' {
         let close = authority.find("]") catch { NotFound {} => return false }
         if !is_valid_ipv6_literal(authority[1u64..close]) {
             return false
         }
-        if close + 1u64 == authority.len() {
-            return true
+        if close + 1u64 < authority.len() {
+            if authority.byte(close + 1u64) != ':' || !is_valid_port(authority[close + 2u64..authority.len()]) {
+                return false
+            }
         }
-        if authority.byte(close + 1u64) != ':' {
-            return false
+        authority[0u64..close + 1u64]
+    } else {
+        let colon_opt: Option<u64> = (try { authority.find(":")? }).ok()
+        let h = match colon_opt {
+            .Some(colon) => {
+                if !is_valid_port(authority[colon + 1u64..authority.len()]) {
+                    return false
+                }
+                authority[0u64..colon]
+            },
+            .None => authority,
         }
-        return is_valid_port(authority[close + 2u64..authority.len()])
+        if !is_valid_hostname(h) { return false }
+        h
     }
-    let colon = authority.find(":") catch {
-        NotFound {} => return is_valid_hostname(authority),
+    if scheme != "https" && !is_loopback_host(host) {
+        return false
     }
-    is_valid_hostname(authority[0u64..colon]) && is_valid_port(authority[colon + 1u64..authority.len()])
+    host_matches_rp_id(host, rp_id)
 }
 
 /// Validates `rp`: lowercase ASCII hostname `id` (`<= 253` bytes, labels `[a-z0-9-]` of
@@ -279,9 +314,10 @@ priv fn is_valid_origin(origin: str) -> bool {
 /// (lowercase hostname/IPv4 or bracketed lowercase IPv6 literal, optional port `1..=65535`,
 /// no userinfo, whitespace, trailing slash, path, query, or fragment).
 ///
-/// `rp.id` must be equal to or a registrable domain suffix of each origin's host; browsers
-/// enforce that rule (this function does not bundle the Public Suffix List), so callers must
-/// configure matching values.
+/// Requires `https://` for every origin outside loopback (`localhost`, `127.0.0.1`) and
+/// requires each origin's host to equal `rp.id` or end with `.${rp.id}` (because `rp.id` must
+/// be a hostname rather than a bracketed IPv6 literal, `[::1]` origins are rejected; this
+/// function does not bundle the Public Suffix List, so callers must still avoid public suffixes).
 pub fn RelyingParty.validate(rp: RelyingParty) fails { WebAuthnError } {
     if !is_valid_hostname(rp.id) {
         fail .InvalidRelyingParty
@@ -290,7 +326,7 @@ pub fn RelyingParty.validate(rp: RelyingParty) fails { WebAuthnError } {
         fail .InvalidRelyingParty
     }
     for i in 0u64..rp.origins.len() {
-        if !is_valid_origin(rp.origins[i]) {
+        if !is_valid_origin_for_rp(rp.origins[i], rp.id) {
             fail .InvalidRelyingParty
         }
     }

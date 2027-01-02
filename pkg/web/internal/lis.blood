@@ -9,30 +9,33 @@ pub fn compute_lis(matched: [u64], sentinel: u64) -> Vec<bool> {
     let in_lis = Vec.filled<bool>(n, false)
     if n == 0u64 { return in_lis }
 
-    // Fast path: already strictly increasing (no moves needed).
+    // Fast path: already strictly increasing (no moves needed), marked in one pass.
     let has_prev = false
     let prev_v: u64 = 0u64
-    let ordered = for i in 0..n {
+    let first_bad = for i in 0..n {
         let m = matched[i]
         if m >= sentinel { continue }
-        if has_prev && m <= prev_v { break false }
+        if has_prev && m <= prev_v { break i }
+        in_lis[i] = true
         prev_v = m
         has_prev = true
-    } else { true }
-    if ordered {
-        for i in 0..n {
-            if matched[i] < sentinel { in_lis[i] = true }
-        }
-        return in_lis
-    }
+    } else { n }
+    if first_bad == n { return in_lis }
+    for i in 0..first_bad { in_lis[i] = false }
 
     let tails: Vec<u64> = []
     let prev_idx = Vec.filled<u64>(n, n)
     for i in 0..n {
         let m = matched[i]
         if m >= sentinel { continue }
+        let tlen = tails.len()
+        if tlen == 0u64 || matched[tails[tlen - 1u64]] < m {
+            if tlen > 0u64 { prev_idx[i] = tails[tlen - 1u64] }
+            tails.push(i)
+            continue
+        }
         let lo: u64 = 0u64
-        let hi: u64 = tails.len()
+        let hi: u64 = tlen - 1u64
         while lo < hi {
             let mid = lo + (hi - lo) / 2u64
             if matched[tails[mid]] < m {
@@ -44,11 +47,7 @@ pub fn compute_lis(matched: [u64], sentinel: u64) -> Vec<bool> {
         if lo > 0u64 {
             prev_idx[i] = tails[lo - 1u64]
         }
-        if lo == tails.len() {
-            tails.push(i)
-        } else {
-            tails[lo] = i
-        }
+        tails[lo] = i
     }
     if !tails.is_empty() {
         let cur = tails[tails.len() - 1u64]

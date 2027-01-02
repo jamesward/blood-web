@@ -177,7 +177,7 @@ pub fn on_event(mut s: State, move msg: Msg, _ev: u8, payload: [u8], mut a: web.
             a.ops.set_prop_str(s.shell.root() + INPUT, "value", "")
         },
         .Toggle(id) => {
-            for i in 0..s.items.len() { if s.items[i].id == id { s.items[i].done = !s.items[i].done } }
+            for i in 0..s.items.len() { if s.items[i].id == id { s.items[i].done = !s.items[i].done; break } }
         },
         .Remove(id) => {
             for i in 0..s.items.len() { if s.items[i].id == id { let _ = s.items.try_remove(i); break } }

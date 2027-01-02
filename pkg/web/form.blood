@@ -40,22 +40,26 @@ pub struct InputOptions {
     pub disabled: bool = false
 }
 
-/// Renders an uncontrolled `<label>{label}<input ...></label>` (or `<textarea>` when
-/// `o.kind` is `.Area`). The browser owns the value until the enclosing form submits.
-/// `o.class` and `o.disabled` are placed on the inner control, and `name` defaults to `key`.
-pub fn View.input<M>(mut v: View<M>, key: str, label: str, o: InputOptions = InputOptions {}) {
-    if ViewCore.is_route(v.core) { return }
-    let is_area = o.kind is .Area
-    let tag = if is_area { "textarea" } else { "input" }
-    let outer = ViewCore.open_el(mut v.core, "label", Attrs {})
-    ViewCore.push_text(mut v.core, label)
-    let inner = ViewCore.open_el(mut v.core, tag, Attrs {
-        key,
-        class: o.class,
-        disabled: o.disabled,
-    })
-    if !is_area {
-        let ty = match o.kind {
+/// Shared control attributes written by both `View.input` and `View.field`.
+priv struct FieldControlAttrs {
+    pub kind: FieldKind
+    pub key: view str
+    pub name: view str
+    pub placeholder: view str
+    pub autocomplete: view str
+    pub inputmode: view str
+    pub emit_empty_name: bool = false
+}
+
+@inline
+priv fn field_tag(kind: FieldKind) -> str {
+    if kind is .Area { "textarea" } else { "input" }
+}
+
+@inline
+priv fn set_field_control_attrs(mut core: ViewCore, a: FieldControlAttrs) {
+    if !(a.kind is .Area) {
+        let ty = match a.kind {
             .Text | .Area => "text",
             .Email => "email",
             .Password => "password",
@@ -65,16 +69,39 @@ pub fn View.input<M>(mut v: View<M>, key: str, label: str, o: InputOptions = Inp
             .Url => "url",
             .Date => "date",
         }
-        ViewCore.set_attr_known(mut v.core, "type", ty)
+        ViewCore.set_attr_known(mut core, "type", ty)
     }
-    if !o.name.is_empty() {
-        ViewCore.set_attr_known(mut v.core, "name", o.name)
-    } else if !key.is_empty() {
-        ViewCore.set_attr_known(mut v.core, "name", key)
+    if !a.name.is_empty() {
+        ViewCore.set_attr_known(mut core, "name", a.name)
+    } else if !a.key.is_empty() || a.emit_empty_name {
+        ViewCore.set_attr_known(mut core, "name", a.key)
     }
-    if !o.placeholder.is_empty() { ViewCore.set_attr_known(mut v.core, "placeholder", o.placeholder) }
-    if !o.autocomplete.is_empty() { ViewCore.set_attr_known(mut v.core, "autocomplete", o.autocomplete) }
-    if !o.inputmode.is_empty() { ViewCore.set_attr_known(mut v.core, "inputmode", o.inputmode) }
+    if !a.placeholder.is_empty() { ViewCore.set_attr_known(mut core, "placeholder", a.placeholder) }
+    if !a.autocomplete.is_empty() { ViewCore.set_attr_known(mut core, "autocomplete", a.autocomplete) }
+    if !a.inputmode.is_empty() { ViewCore.set_attr_known(mut core, "inputmode", a.inputmode) }
+}
+
+/// Renders an uncontrolled `<label>{label}<input ...></label>` (or `<textarea>` when
+/// `o.kind` is `.Area`). The browser owns the value until the enclosing form submits.
+/// `o.class` and `o.disabled` are placed on the inner control, and `name` defaults to `key`.
+pub fn View.input<M>(mut v: View<M>, key: str, label: str, o: InputOptions = InputOptions {}) {
+    if ViewCore.is_route(v.core) { return }
+    let is_area = o.kind is .Area
+    let outer = ViewCore.open_el(mut v.core, "label", Attrs {})
+    ViewCore.push_text(mut v.core, label)
+    let inner = ViewCore.open_el(mut v.core, field_tag(o.kind), Attrs {
+        key,
+        class: o.class,
+        disabled: o.disabled,
+    })
+    set_field_control_attrs(mut v.core, FieldControlAttrs {
+        kind: o.kind,
+        key,
+        name: o.name,
+        placeholder: o.placeholder,
+        autocomplete: o.autocomplete,
+        inputmode: o.inputmode,
+    })
     if o.maxlength is .Some(n) { ViewCore.set_attr_known(mut v.core, "maxlength", "${n}") }
     if o.minlength is .Some(n) { ViewCore.set_attr_known(mut v.core, "minlength", "${n}") }
     if !is_area && !o.pattern.is_empty() { ViewCore.set_attr_known(mut v.core, "pattern", o.pattern) }

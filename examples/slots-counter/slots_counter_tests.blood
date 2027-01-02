@@ -1,0 +1,49 @@
+/// Unit tests for `slots_counter`: mount, single-op updates, and `bw_call` adoption.
+namespace slots_counter
+
+test "inc and dec each update count with a single DOM op" {
+    let a = web.slots.Arena.new<Msg>()
+    let none: [u8; 0] = []
+    let s = init(none)
+    assert s.count == 0i64
+    mount(mut s, mut a)
+    let mount_ops = a.ops.count
+    assert mount_ops > 0u32
+
+    a.begin()
+    on_event(mut s, .Inc, web.EV_CLICK, none, mut a)
+    assert s.count == 1i64 && a.ops.count == 1u32
+
+    a.begin()
+    on_event(mut s, .Dec, web.EV_CLICK, none, mut a)
+    assert s.count == 0i64 && a.ops.count == 1u32
+
+    a.begin()
+    on_event(mut s, .Dec, web.EV_CLICK, none, mut a)
+    assert s.count == -1i64 && a.ops.count == 1u32
+
+    // Mounting with a non-zero count emits one extra text update.
+    let a2 = web.slots.Arena.new<Msg>()
+    let s2 = init(none)
+    s2.count = 42i64
+    mount(mut s2, mut a2)
+    assert a2.ops.count == mount_ops + 1u32
+}
+
+test "slots_counter bw_call adopts server HTML and clears on mismatch" {
+    let none: [u8; 0] = []
+    let out = Vec.filled<u8>(8_192u64, 0u8)
+    let h = bw_call(web.internal.HOST_INIT, 0u64, 0u32, none, mut out)
+    let open = web.WireOut.new()
+    open.str("slots-counter")
+    open.u8(0u8)
+    open.bytes(none)
+    let _ = bw_call(web.internal.HOST_OPEN, h, 1u32, open.into_vec(), mut out)
+    let n = bw_call(web.internal.HOST_ADOPT, h, 1u32, none, mut out)
+    assert n > web.internal.BWOP_HEADER_LEN && n < out.len()
+    assert out[web.internal.BWOP_HEADER_LEN] != web.internal.OP_CLEAR_ROOT
+    let again: [u8; 1] = [1u8]
+    let _ = bw_call(web.internal.HOST_COMMIT, h, 1u32, again, mut out)
+    assert out[web.internal.BWOP_HEADER_LEN] == web.internal.OP_CLEAR_ROOT
+    let _ = bw_call(web.internal.HOST_CLOSE, h, 1u32, none, mut out)
+}

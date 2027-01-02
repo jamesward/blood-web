@@ -15,6 +15,7 @@ priv enum NavChildMsg {
 @derive(Eq, Show)
 priv enum NavMsg {
     Load(str),
+    Go(str, bool),
     Reload,
     Scoped(str),
     Child(NavChildMsg),
@@ -27,6 +28,7 @@ priv fn nav_draw(_s: NavState, mut v: View<NavMsg>) {
 priv fn nav_on(mut s: NavState, move m: NavMsg, mut c: Cmds<NavMsg>) {
     match move m {
         .Load(url) => c.load(url),
+        .Go(url, replace) => c.navigate(url, NavigateOptions { replace }),
         .Reload => c.reload(),
         .Scoped(url) => {
             c.scope({ move cm => NavMsg.Child(move cm) }) { cc =>
@@ -158,4 +160,63 @@ test "web.host.dispatch emits OP_CMD_LOAD (40) and OP_CMD_RELOAD (41) in BWOP v4
     assert patch[body_end - 1u64] == web.internal.OP_CMD_RELOAD
     assert !strs.contains("javascript:")
     assert !strs.contains("evil.example")
+}
+
+test "Cmds.navigate allows same-origin relative URLs and rejects schemes, protocol-relative, and controls" {
+    let ok: [str; 9] = [
+        "/",
+        "/items/42?tab=diff#l10",
+        "  /trimmed  ",
+        "./next",
+        "../up",
+        "?page=2",
+        "#section",
+        "items/42",
+        "items/http:literal",
+    ]
+    for i in 0..ok.len() {
+        assert is_safe_nav_url(ok[i])
+    }
+
+    let bad: [str; 16] = [
+        "",
+        "   ",
+        "https://example.com/a",
+        "HTTP://127.0.0.1:8080/ok",
+        "  https://example.com",
+        "http:foo",
+        "http ://example.com",
+        "javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        "data:text/html,<script>1</script>",
+        "vbscript:msgbox(1)",
+        "mailto:a@example.com",
+        "//evil.example/x",
+        "/\\evil.example/x",
+        "\\\\evil.example/x",
+        "\\evil",
+    ]
+    for i in 0..bad.len() {
+        assert !is_safe_nav_url(bad[i])
+    }
+    assert !is_safe_nav_url(std.text.from_utf8_lossy([0u8, '/']))
+    assert !is_safe_nav_url(std.text.from_utf8_lossy(['/', 'a', 13u8, 10u8]))
+    assert !is_safe_nav_url(std.text.from_utf8_lossy(['/', 'a', 127u8]))
+    assert !is_safe_nav_url(std.text.from_utf8_lossy([9u8, '/', 'a']))
+
+    let t = TestApp.new(nav_app(), ())?
+    t.send(.Go("  /about ", false))
+    t.send(.Go("?page=2", true))
+    t.send(.Go("#top", false))
+    t.send(.Go("./child", false))
+    t.send(.Go("https://example.com/x", false))
+    t.send(.Go("javascript:alert(1)", false))
+    t.send(.Go("//evil.example/x", true))
+    t.send(.Go("/\\evil.example/x", false))
+    assert t.navigations() == [
+        ("/about", false),
+        ("?page=2", true),
+        ("#top", false),
+        ("./child", false),
+    ]
 }

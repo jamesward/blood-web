@@ -356,37 +356,51 @@ pub fn RichDoc.blocks(d: RichDoc) -> Vec<Block> {
     render_blocks(d.doc, d.ids, d.marks.view_of(), d.blocks.view_of())
 }
 
+@inline
+priv fn pack_op_key(agent: u32, seq: u32) -> u64 {
+    (agent.to_u64() << 32) | seq.to_u64()
+}
+
 /// Returns `d`'s portable sync cursor (text version vector + contiguous mark/block version vector).
 pub fn RichDoc.version(d: RichDoc) -> RichVersion {
     let text: crdt.RawFrontier = d.doc.raw_version_vector()
     let n: u64 = d.doc.agent_count()
     let entries: Vec<crdt.NamedVersion> = Vec.new<crdt.NamedVersion>()
-    let seqs: Vec<u32> = Vec.new<u32>()
-    for ai: u64 in 0..n {
-        let aid: u32 = ai.to_u32()
-        seqs.clear()
+    let total: u64 = d.marks.len() + d.blocks.len()
+    if total > 0 && n > 0 {
+        let keys: Vec<u64> = Vec.with_capacity<u64>(total)
         for i: u64 in 0..d.marks.len() {
-            if d.marks[i].id.agent == aid { seqs.push(d.marks[i].id.seq) }
+            let id: OpId = d.marks[i].id
+            if id.agent.to_u64() < n { keys.push(pack_op_key(id.agent, id.seq)) }
         }
         for i: u64 in 0..d.blocks.len() {
-            if d.blocks[i].id.agent == aid { seqs.push(d.blocks[i].id.seq) }
+            let id: OpId = d.blocks[i].id
+            if id.agent.to_u64() < n { keys.push(pack_op_key(id.agent, id.seq)) }
         }
-        if seqs.is_empty() { continue }
-        seqs.sort()
-        let contig: u32 = 0
-        for i: u64 in 0..seqs.len() {
-            let s: u32 = seqs[i]
-            if s == contig {
-                contig += 1
-            } else if s > contig {
-                break
+        keys.sort()
+        let i: u64 = 0
+        let kn: u64 = keys.len()
+        while i < kn {
+            let aid: u32 = (keys[i] >> 32).to_u32()
+            let contig: u32 = 0
+            let gap: bool = false
+            while i < kn && (keys[i] >> 32).to_u32() == aid {
+                if !gap {
+                    let s: u32 = (keys[i] & 0xffff_ffffu64).to_u32()
+                    if s == contig {
+                        contig += 1
+                    } else if s > contig {
+                        gap = true
+                    }
+                }
+                i += 1
+            }
+            if contig > 0 {
+                entries.push(crdt.NamedVersion { agent: d.doc.agent_name(aid), seq: contig - 1 })
             }
         }
-        if contig > 0 {
-            entries.push(crdt.NamedVersion { agent: d.doc.agent_name(aid), seq: contig - 1 })
-        }
+        entries.sort()
     }
-    entries.sort()
     RichVersion {
         text: move text,
         marks: crdt.RawFrontier { entries: move entries },
@@ -437,11 +451,15 @@ pub fn RichDoc.encode_since(d: RichDoc, remote: RichVersion) -> Result<Vec<u8>, 
     .Ok(encode_bcrr(d.doc, bcrd.view_of(), d.marks.view_of(), mi.view_of(), d.blocks.view_of(), bi.view_of()))
 }
 
-priv fn wire_anchor_eq_local(d: RichDoc, wire_agents: [str], wa: crdt.Anchor, la: crdt.Anchor) -> bool {
+@inline
+priv fn wire_anchor_eq_local(wire_to_local: [Option<u32>], wa: crdt.Anchor, la: crdt.Anchor) -> bool {
     if wa.bias != la.bias { return false }
     match (wa.id, la.id) {
         (.None, .None) => true,
-        (.Some(wr), .Some(lr)) => wr.seq == lr.seq && wire_agents[wr.agent.to_u64()] == d.doc.agent_name(lr.agent),
+        (.Some(wr), .Some(lr)) => {
+            if wr.seq != lr.seq { return false }
+            if wire_to_local[wr.agent.to_u64()] is .Some(wla) { wla == lr.agent } else { false }
+        },
         _ => false,
     }
 }
@@ -456,43 +474,42 @@ priv fn remap_anchor(a: crdt.Anchor, local_ids: [u32]) -> crdt.Anchor {
 
 /// Checks decoded `marks` and `blocks` against `d` for conflicting `(agent, seq)` ops before
 /// any mutation occurs, ensuring atomic rollback on invalid payloads.
-priv fn check_no_metadata_conflicts(d: RichDoc, dec: DecodedBcrr) -> Result<(), crdt.Error> {
-    let wa: [str] = dec.agents.view_of()
+priv fn check_no_metadata_conflicts(
+    d: RichDoc,
+    dec: DecodedBcrr,
+    wire_to_local: [Option<u32>],
+    mark_idx: std.Map<u64, u64>,
+    block_idx: std.Map<u64, u64>,
+) -> Result<(), crdt.Error> {
     for i: u64 in 0..dec.marks.len() {
-        let wm: Mark = dec.marks[i].clone()
-        let .Some(la) = d.doc.find_agent(wa[wm.id.agent.to_u64()]) else { continue }
-        for j: u64 in 0..d.marks.len() {
-            if d.marks[j].id.agent == la && d.marks[j].id.seq == wm.id.seq {
-                let same: bool = d.marks[j].id.lamport == wm.id.lamport
-                    && d.marks[j].kind == wm.kind
-                    && d.marks[j].key == wm.key
-                    && d.marks[j].value == wm.value
-                    && wire_anchor_eq_local(d, wa, wm.start, d.marks[j].start)
-                    && wire_anchor_eq_local(d, wa, wm.end, d.marks[j].end)
-                if !same { return .Err(.ConflictingOp) }
-            }
+        let wid: OpId = dec.marks[i].id
+        let .Some(la) = wire_to_local[wid.agent.to_u64()] else { continue }
+        let k: u64 = pack_op_key(la, wid.seq)
+        if mark_idx.lookup(k) is .Some(j) {
+            let same: bool = d.marks[j].id.lamport == wid.lamport
+                && d.marks[j].kind == dec.marks[i].kind
+                && d.marks[j].key == dec.marks[i].key
+                && d.marks[j].value == dec.marks[i].value
+                && wire_anchor_eq_local(wire_to_local, dec.marks[i].start, d.marks[j].start)
+                && wire_anchor_eq_local(wire_to_local, dec.marks[i].end, d.marks[j].end)
+            if !same { return .Err(.ConflictingOp) }
         }
-        for j: u64 in 0..d.blocks.len() {
-            if d.blocks[j].id.agent == la && d.blocks[j].id.seq == wm.id.seq {
-                return .Err(.ConflictingOp)
-            }
+        if block_idx.lookup(k) is .Some(_) {
+            return .Err(.ConflictingOp)
         }
     }
     for i: u64 in 0..dec.blocks.len() {
         let wb: BlockOp = dec.blocks[i]
-        let .Some(la) = d.doc.find_agent(wa[wb.id.agent.to_u64()]) else { continue }
-        for j: u64 in 0..d.blocks.len() {
-            if d.blocks[j].id.agent == la && d.blocks[j].id.seq == wb.id.seq {
-                let same: bool = d.blocks[j].id.lamport == wb.id.lamport
-                    && d.blocks[j].kind == wb.kind
-                    && wire_anchor_eq_local(d, wa, wb.anchor, d.blocks[j].anchor)
-                if !same { return .Err(.ConflictingOp) }
-            }
+        let .Some(la) = wire_to_local[wb.id.agent.to_u64()] else { continue }
+        let k: u64 = pack_op_key(la, wb.id.seq)
+        if block_idx.lookup(k) is .Some(j) {
+            let same: bool = d.blocks[j].id.lamport == wb.id.lamport
+                && d.blocks[j].kind == wb.kind
+                && wire_anchor_eq_local(wire_to_local, wb.anchor, d.blocks[j].anchor)
+            if !same { return .Err(.ConflictingOp) }
         }
-        for j: u64 in 0..d.marks.len() {
-            if d.marks[j].id.agent == la && d.marks[j].id.seq == wb.id.seq {
-                return .Err(.ConflictingOp)
-            }
+        if mark_idx.lookup(k) is .Some(_) {
+            return .Err(.ConflictingOp)
         }
     }
     .Ok(())
@@ -502,62 +519,82 @@ priv fn check_no_metadata_conflicts(d: RichDoc, dec: DecodedBcrr) -> Result<(), 
 /// visible text `MergePatch`es applied. On any error, `d` is left completely unchanged.
 pub fn RichDoc.merge_bytes_with_patches(mut d: RichDoc, bytes: [u8]) -> Result<Vec<crdt.MergePatch>, crdt.Error> {
     let dec: DecodedBcrr = decode_bcrr(bytes)?
-    check_no_metadata_conflicts(d, dec)?
+    let has_incoming: bool = !dec.marks.is_empty() || !dec.blocks.is_empty()
+    let has_existing: bool = !d.marks.is_empty() || !d.blocks.is_empty()
+    let mark_idx: std.Map<u64, u64> = if has_incoming && has_existing {
+        std.Map.with_capacity(d.marks.len())
+    } else {
+        std.Map.new()
+    }
+    let block_idx: std.Map<u64, u64> = if has_incoming && has_existing {
+        std.Map.with_capacity(d.blocks.len())
+    } else {
+        std.Map.new()
+    }
+    if has_incoming && has_existing {
+        let wire_to_local: Vec<Option<u32>> = Vec.with_capacity<Option<u32>>(dec.agents.len())
+        for i: u64 in 0..dec.agents.len() {
+            wire_to_local.push(d.doc.find_agent(dec.agents[i]))
+        }
+        for j: u64 in 0..d.marks.len() {
+            let id: OpId = d.marks[j].id
+            mark_idx.insert(pack_op_key(id.agent, id.seq), j)
+        }
+        for j: u64 in 0..d.blocks.len() {
+            let id: OpId = d.blocks[j].id
+            block_idx.insert(pack_op_key(id.agent, id.seq), j)
+        }
+        check_no_metadata_conflicts(d, dec, wire_to_local.view_of(), mark_idx, block_idx)?
+    }
 
-    let patches: Vec<crdt.MergePatch> = if dec.bcrd_end > dec.bcrd_start {
-        d.doc.merge_bytes_tracked(mut d.ids, bytes[dec.bcrd_start..dec.bcrd_end])?
+    let DecodedBcrr { bcrd_start, bcrd_end, agents, marks: dec_marks, blocks: dec_blocks } = move dec
+    let patches: Vec<crdt.MergePatch> = if bcrd_end > bcrd_start {
+        d.doc.merge_bytes_tracked(mut d.ids, bytes[bcrd_start..bcrd_end])?
     } else {
         Vec.new<crdt.MergePatch>()
     }
 
-    let local_ids: Vec<u32> = Vec.with_capacity<u32>(dec.agents.len())
-    for i: u64 in 0..dec.agents.len() {
-        local_ids.push(d.doc.get_or_create_agent(dec.agents[i]))
+    let local_ids: Vec<u32> = Vec.with_capacity<u32>(agents.len())
+    for i: u64 in 0..agents.len() {
+        local_ids.push(d.doc.get_or_create_agent(agents[i]))
     }
     ensure_agent_seqs(mut d)
     let lv: [u32] = local_ids.view_of()
 
-    for i: u64 in 0..dec.marks.len() {
-        let wm: Mark = dec.marks[i].clone()
+    // `decode_bcrr` already enforces unique `agents` and deduplicates `(agent, seq)` within the
+    // payload, so checking against the pre-merge index suffices; drain moves without cloning.
+    for wm in move dec_marks {
         let la: u32 = lv[wm.id.agent.to_u64()]
-        let exists: bool = for j: u64 in 0..d.marks.len() {
-            if d.marks[j].id.agent == la && d.marks[j].id.seq == wm.id.seq {
-                break true
-            }
-        } else { false }
-        if !exists {
-            if wm.id.lamport >= d.clock { d.clock = wm.id.lamport + 1 }
-            let ai: u64 = la.to_u64()
-            if wm.id.seq >= d.agent_op_seqs[ai] { d.agent_op_seqs.set(ai, wm.id.seq + 1) ?? () }
-            d.marks.push(Mark {
-                id: OpId { lamport: wm.id.lamport, agent: la, seq: wm.id.seq },
-                start: remap_anchor(wm.start, lv),
-                end: remap_anchor(wm.end, lv),
-                kind: wm.kind,
-                key: move wm.key,
-                value: move wm.value,
-            })
+        if has_existing && mark_idx.lookup(pack_op_key(la, wm.id.seq)) is .Some(_) {
+            continue
         }
+        if wm.id.lamport >= d.clock { d.clock = wm.id.lamport + 1 }
+        let ai: u64 = la.to_u64()
+        if wm.id.seq >= d.agent_op_seqs[ai] { d.agent_op_seqs.set(ai, wm.id.seq + 1) ?? () }
+        d.marks.push(Mark {
+            id: OpId { lamport: wm.id.lamport, agent: la, seq: wm.id.seq },
+            start: remap_anchor(wm.start, lv),
+            end: remap_anchor(wm.end, lv),
+            kind: wm.kind,
+            key: move wm.key,
+            value: move wm.value,
+        })
     }
 
-    for i: u64 in 0..dec.blocks.len() {
-        let wb: BlockOp = dec.blocks[i]
+    for i: u64 in 0..dec_blocks.len() {
+        let wb: BlockOp = dec_blocks[i]
         let la: u32 = lv[wb.id.agent.to_u64()]
-        let exists: bool = for j: u64 in 0..d.blocks.len() {
-            if d.blocks[j].id.agent == la && d.blocks[j].id.seq == wb.id.seq {
-                break true
-            }
-        } else { false }
-        if !exists {
-            if wb.id.lamport >= d.clock { d.clock = wb.id.lamport + 1 }
-            let ai: u64 = la.to_u64()
-            if wb.id.seq >= d.agent_op_seqs[ai] { d.agent_op_seqs.set(ai, wb.id.seq + 1) ?? () }
-            d.blocks.push(BlockOp {
-                id: OpId { lamport: wb.id.lamport, agent: la, seq: wb.id.seq },
-                anchor: remap_anchor(wb.anchor, lv),
-                kind: wb.kind,
-            })
+        if has_existing && block_idx.lookup(pack_op_key(la, wb.id.seq)) is .Some(_) {
+            continue
         }
+        if wb.id.lamport >= d.clock { d.clock = wb.id.lamport + 1 }
+        let ai: u64 = la.to_u64()
+        if wb.id.seq >= d.agent_op_seqs[ai] { d.agent_op_seqs.set(ai, wb.id.seq + 1) ?? () }
+        d.blocks.push(BlockOp {
+            id: OpId { lamport: wb.id.lamport, agent: la, seq: wb.id.seq },
+            anchor: remap_anchor(wb.anchor, lv),
+            kind: wb.kind,
+        })
     }
 
     .Ok(move patches)

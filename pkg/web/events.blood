@@ -1,0 +1,265 @@
+/// DOM event descriptors, payload types, and `Wire` codecs for `blood-web` v4.
+namespace web
+
+/// Typed DOM event descriptor.
+@derive(Copy, Eq, Show)
+pub struct On<E> {
+    pub code: u8
+}
+
+/// Synchronous DOM listener options applied in JS before entering Wasm.
+@derive(Copy)
+pub struct Listen {
+    pub prevent: bool = false
+    pub stop: bool = false
+}
+
+/// Encodes `Listen` options as a wire bitmask (`1` = prevent, `2` = stop).
+pub fn Listen.flags(l: Listen) -> u8 {
+    let f: u8 = 0u8
+    if l.prevent { f = f | 1u8 }
+    if l.stop { f = f | 2u8 }
+    f
+}
+
+/// Input device category reported by a `PointerEvent`.
+@derive(Copy, Eq, Show)
+pub enum PointerKind { Mouse, Touch, Pen, Unknown }
+
+/// Encodes a `PointerKind` as its wire tag byte.
+pub fn PointerKind.code(k: PointerKind) -> u8 {
+    match k {
+        .Mouse => 0u8,
+        .Touch => 1u8,
+        .Pen => 2u8,
+        .Unknown => 3u8,
+    }
+}
+
+/// Decodes a `PointerKind` wire tag byte, defaulting unknown values to `.Unknown`.
+pub fn PointerKind.from_code(b: u8) -> PointerKind {
+    match b {
+        0u8 => .Mouse,
+        1u8 => .Touch,
+        2u8 => .Pen,
+        _ => .Unknown,
+    }
+}
+
+/// Pointer/mouse event payload. `x`/`y` are viewport (`clientX`/`clientY`);
+/// `local_x`/`local_y` and `width`/`height` are relative to the bound element's bounding rect.
+@derive(Copy, Eq, Show)
+pub struct PointerEvent {
+    pub button: u8 = 0u8
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub kind: PointerKind = .Mouse
+    pub buttons: u16 = 0u16
+    pub pointer_id: i32 = 0i32
+    pub local_x: f32 = 0.0
+    pub local_y: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
+    /// `true` when the event originated directly on the element owning the handler (`e.target === el`).
+    pub is_self: bool = false
+}
+
+impl Wire for PointerEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.PointerEvent:v4") }
+    fn put(x: Self, mut out: WireOut) {
+        out.u8(x.button); out.f32(x.x); out.f32(x.y); out.u8(x.kind.code())
+        let m: u8 = (if x.shift { 1u8 } else { 0u8 }) | (if x.ctrl { 2u8 } else { 0u8 })
+            | (if x.alt { 4u8 } else { 0u8 }) | (if x.meta { 8u8 } else { 0u8 })
+            | (if x.is_self { 16u8 } else { 0u8 })
+        out.u16(x.buttons); out.i32(x.pointer_id); out.u8(m)
+        out.f32(x.local_x); out.f32(x.local_y); out.f32(x.width); out.f32(x.height)
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        if src.remaining() == 0u64 { return PointerEvent {} }
+        let button = src.u8()?
+        if src.remaining() < 8u64 { return PointerEvent { button } }
+        let x = src.f32()?; let y = src.f32()?
+        let kind = if src.remaining() > 0u64 { PointerKind.from_code(src.u8()?) } else { PointerKind.Mouse }
+        if src.remaining() < 7u64 { return PointerEvent { button, x, y, kind } }
+        let buttons = src.u16()?; let pointer_id = src.i32()?; let m = src.u8()?
+        let (local_x, local_y, width, height): (f32, f32, f32, f32) = if src.remaining() >= 16u64 {
+            (src.f32()?, src.f32()?, src.f32()?, src.f32()?)
+        } else { (0.0, 0.0, 0.0, 0.0) }
+        PointerEvent {
+            button, x, y, kind, buttons, pointer_id, local_x, local_y, width, height,
+            shift: (m & 1u8) != 0u8, ctrl: (m & 2u8) != 0u8, alt: (m & 4u8) != 0u8, meta: (m & 8u8) != 0u8,
+            is_self: (m & 16u8) != 0u8,
+        }
+    }
+}
+
+/// Options for a declarative global `window` keyboard shortcut (`Subs.shortcut`).
+/// Filtering and `preventDefault()` run synchronously in JS before crossing into WASM;
+/// IME composition events (`isComposing` / `keyCode === 229`) are always ignored.
+@derive(Copy)
+pub struct ShortcutOptions {
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
+    /// Match either `meta` or `ctrl` (not both), overriding `ctrl`/`meta` like `mod+` in `wake_key`.
+    pub mod: bool = false
+    /// Call `preventDefault()` synchronously in JS when the shortcut matches.
+    pub prevent: bool = true
+    /// Ignore keystrokes while focus is inside `input`, `textarea`, `select`, or `contenteditable`.
+    pub ignore_inputs: bool = true
+    /// Fire on held-key auto-repeat events.
+    pub repeat: bool = false
+    /// Listen on `keyup` instead of `keydown`.
+    pub keyup: bool = false
+}
+
+/// Encodes `ShortcutOptions` into its wire flag bitmask.
+pub fn ShortcutOptions.flags(o: ShortcutOptions) -> u8 {
+    (if o.shift { 1u8 } else { 0u8 })
+        | (if o.ctrl { 2u8 } else { 0u8 })
+        | (if o.alt { 4u8 } else { 0u8 })
+        | (if o.meta { 8u8 } else { 0u8 })
+        | (if o.prevent { 16u8 } else { 0u8 })
+        | (if o.ignore_inputs { 32u8 } else { 0u8 })
+        | (if o.repeat { 64u8 } else { 0u8 })
+        | (if o.keyup { 128u8 } else { 0u8 })
+}
+
+/// Keyboard event payload with key name, modifiers, IME, and repeat flags.
+@derive(Eq, Show)
+pub struct KeyEvent {
+    pub key: str = ""
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
+    pub composing: bool = false
+    pub repeat: bool = false
+}
+
+impl Wire for KeyEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.KeyEvent:v2") }
+    fn put(x: Self, mut out: WireOut) {
+        out.str(x.key)
+        let m: u8 = (if x.shift { 1u8 } else { 0u8 })
+            | (if x.ctrl { 2u8 } else { 0u8 })
+            | (if x.alt { 4u8 } else { 0u8 })
+            | (if x.meta { 8u8 } else { 0u8 })
+            | (if x.composing { 16u8 } else { 0u8 })
+            | (if x.repeat { 32u8 } else { 0u8 })
+        out.u8(m)
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        let key = src.str()?
+        let m = if src.remaining() > 0u64 { src.u8()? } else { 0u8 }
+        KeyEvent {
+            key,
+            shift: (m & 1u8) != 0u8,
+            ctrl: (m & 2u8) != 0u8,
+            alt: (m & 4u8) != 0u8,
+            meta: (m & 8u8) != 0u8,
+            composing: (m & 16u8) != 0u8,
+            repeat: (m & 32u8) != 0u8,
+        }
+    }
+}
+
+/// Form control `input`/`change` payload with value, checked, and IME state.
+@derive(Eq, Show)
+pub struct InputEvent {
+    pub value: str = ""
+    pub checked: bool = false
+    pub composing: bool = false
+}
+
+impl Wire for InputEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.InputEvent:v2") }
+    fn put(x: Self, mut out: WireOut) {
+        out.str(x.value)
+        out.bool(x.checked)
+        out.bool(x.composing)
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        let value = src.str()?
+        let checked = if src.remaining() > 0u64 { src.bool()? } else { false }
+        let composing = if src.remaining() > 0u64 { src.bool()? } else { false }
+        InputEvent { value, checked, composing }
+    }
+}
+
+/// Empty payload for `focusin` and `focusout` events.
+@derive(Copy, Eq, Show)
+pub struct FocusEvent {}
+
+impl Wire for FocusEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.FocusEvent") }
+    fn put(_x: Self, mut _out: WireOut) {}
+    fn take(mut _src: WireIn) -> Self fails { WireError } { FocusEvent {} }
+}
+
+/// Wire event code for `click`.
+pub const EV_CLICK: u8 = 1u8
+/// Wire event code for `pointerdown`.
+pub const EV_POINTER_DOWN: u8 = 2u8
+/// Wire event code for `pointermove`.
+pub const EV_POINTER_MOVE: u8 = 3u8
+/// Wire event code for `pointerup`.
+pub const EV_POINTER_UP: u8 = 4u8
+/// Wire event code for `pointercancel`.
+pub const EV_POINTER_CANCEL: u8 = 5u8
+/// Wire event code for `pointerenter`.
+pub const EV_POINTER_ENTER: u8 = 6u8
+/// Wire event code for `pointerleave`.
+pub const EV_POINTER_LEAVE: u8 = 7u8
+/// Wire event code for `keydown`.
+pub const EV_KEY_DOWN: u8 = 10u8
+/// Wire event code for `keyup`.
+pub const EV_KEY_UP: u8 = 11u8
+/// Wire event code for `input`.
+pub const EV_INPUT: u8 = 12u8
+/// Wire event code for `change`.
+pub const EV_CHANGE: u8 = 13u8
+/// Wire event code for `focusin`.
+pub const EV_FOCUS_IN: u8 = 14u8
+/// Wire event code for `focusout`.
+pub const EV_FOCUS_OUT: u8 = 15u8
+/// Wire event code for `submit`.
+pub const EV_SUBMIT: u8 = 36u8
+/// Wire event code for `dblclick`.
+pub const EV_DBL_CLICK: u8 = 37u8
+
+/// Element `click` event.
+pub const CLICK: On<PointerEvent> = On { code: 1u8 }
+/// Element `pointerdown` event.
+pub const POINTER_DOWN: On<PointerEvent> = On { code: 2u8 }
+/// Element `pointermove` event.
+pub const POINTER_MOVE: On<PointerEvent> = On { code: 3u8 }
+/// Element `pointerup` event.
+pub const POINTER_UP: On<PointerEvent> = On { code: 4u8 }
+/// Element `pointercancel` event.
+pub const POINTER_CANCEL: On<PointerEvent> = On { code: 5u8 }
+/// Element `pointerenter` event.
+pub const POINTER_ENTER: On<PointerEvent> = On { code: 6u8 }
+/// Element `pointerleave` event.
+pub const POINTER_LEAVE: On<PointerEvent> = On { code: 7u8 }
+/// Element `keydown` event. `Listen { prevent: true }` runs unconditionally in JS before Wasm
+/// sees the key (so it cannot selectively block e.g. arrow keys while keeping typing); use
+/// `Subs.shortcut` with `ignore_inputs: false` to `preventDefault()` specific keys inside inputs.
+pub const KEY_DOWN: On<KeyEvent> = On { code: 10u8 }
+/// Element `keyup` event.
+pub const KEY_UP: On<KeyEvent> = On { code: 11u8 }
+/// Element `input` event.
+pub const INPUT: On<InputEvent> = On { code: 12u8 }
+/// Element `change` event.
+pub const CHANGE: On<InputEvent> = On { code: 13u8 }
+/// Element `focusin` event.
+pub const FOCUS_IN: On<FocusEvent> = On { code: 14u8 }
+/// Element `focusout` event.
+pub const FOCUS_OUT: On<FocusEvent> = On { code: 15u8 }
+/// Element `dblclick` event.
+pub const DOUBLE_CLICK: On<PointerEvent> = On { code: 37u8 }

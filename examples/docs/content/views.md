@@ -120,7 +120,7 @@ SVG and MathML tags work like any other tag.
 ```blood sample=samples/ui/views.blood#document title=home.blood
 ```
 
-`web.Head` covers icons, social cards, font preloading and the web app manifest. Add anything else through `more`, for example `more: [web.Head.Tag.meta("robots", "noindex")]`.
+`web.Head` covers icons, social cards, font preloading, the web app manifest and `theme` (remembered `data-*` attributes restored before first paint by `blood-theme.min.js`, see [Tap](/tap/#theme)). Add anything else through `more`, for example `more: [web.Head.Tag.meta("robots", "noindex")]`.
 
 ## Safe by default
 

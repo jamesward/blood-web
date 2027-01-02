@@ -449,3 +449,123 @@ test "p2_fork_preserves_empty_doc_agents_and_unflushed_tail" {
     assert(live.to_string() == "ab" && live.agent_count() == 1)
     assert(f_live.to_string() == "abcd" && f_live.agent_count() == 2)
 }
+
+test "diff_bounded single-LV fast path respects base boundary" {
+    let d: Doc = Doc.new()
+    let alice: u32 = d.get_or_create_agent("alice")
+    assert(d.insert(alice, 0, "0123456789ab") is .Ok(()))
+    d.flush()
+    let ol: OpLog = d.oplog()
+    let only_a: Vec<Span> = Vec.new<Span>()
+    let only_b: Vec<Span> = Vec.new<Span>()
+    let heap: Vec<u64> = Vec.new<u64>()
+
+    // Below base: a=[2], b=[10], base=Some(5) must return false (and symmetric a=[10], b=[2]).
+    assert(!ol.cg.diff_bounded([2], [10], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(only_a.is_empty() && only_b.is_empty())
+    assert(!ol.cg.diff_bounded([10], [2], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(!ol.cg.diff_bounded([4], [10], .Some(5), mut only_a, mut only_b, mut heap))
+
+    // At base: a=[5], b=[10], base=Some(5) succeeds with only_b=[6..11); symmetric for a=[10], b=[5].
+    assert(ol.cg.diff_bounded([5], [10], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(only_a.is_empty() && only_b.len() == 1 && only_b[0] == Span { start: 6, len: 5 })
+    assert(ol.cg.diff_bounded([10], [5], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(only_b.is_empty() && only_a.len() == 1 && only_a[0] == Span { start: 6, len: 5 })
+
+    // Above base: a=[6], b=[10], base=Some(5) succeeds with only_b=[7..11); symmetric for a=[10], b=[6].
+    assert(ol.cg.diff_bounded([6], [10], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(only_a.is_empty() && only_b.len() == 1 && only_b[0] == Span { start: 7, len: 4 })
+    assert(ol.cg.diff_bounded([10], [6], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(only_b.is_empty() && only_a.len() == 1 && only_a[0] == Span { start: 7, len: 4 })
+
+    // Unbounded (base=None) still returns 3..11.
+    assert(ol.cg.diff_bounded([2], [10], .None, mut only_a, mut only_b, mut heap))
+    assert(only_a.is_empty() && only_b.len() == 1 && only_b[0] == Span { start: 3, len: 8 })
+}
+
+test "merge_bytes merges already-present unmerged delta tips" {
+    // 1. Delta-to-self when an op is already in oplog (merge_now = false) and next_lv doesn't grow.
+    let d: Doc = Doc.new()
+    let alice: u32 = d.get_or_create_agent("alice")
+    let bob: u32 = d.get_or_create_agent("bob")
+    assert(d.insert(alice, 0, "hi") is .Ok(()))
+    assert(d.add_insert_at(bob, [1], 2, "!", 0, 1, false) is .Ok(2))
+    assert(d.to_string() == "hi" && d.oplog_len() == 3)
+    assert(frontier_eq(d.frontier_view(), [1]))
+
+    let snap: Vec<u8> = d.encode()
+    assert(d.merge_bytes(snap.view_of()) is .Ok(()))
+    assert(d.to_string() == "hi!" && d.oplog_len() == 3)
+    assert(frontier_eq(d.frontier_view(), [2]))
+
+    // Re-merging an already-dominated snapshot is a clean no-op with zero patches.
+    let .Ok(patches) = d.merge_bytes_with_patches(snap.view_of()) else { assert(false); return }
+    assert(patches.is_empty() && d.to_string() == "hi!")
+
+    // 2. Peer delta containing only an already-present unmerged op (plus a concurrent new op).
+    let d1: Doc = Doc.new()
+    let a1: u32 = d1.get_or_create_agent("alice")
+    let b1: u32 = d1.get_or_create_agent("bob")
+    assert(d1.insert(a1, 0, "hi") is .Ok(()))
+    assert(d1.add_insert_at(b1, [1], 2, "!", 0, 1, false) is .Ok(2))
+
+    let peer: Doc = d1.fork()
+    assert(peer.merge_frontier([2]) is .Ok(()))
+    let .Ok(delta_only) = peer.encode_since([1]) else { assert(false); return }
+    let d1_only: Doc = d1.fork()
+    assert(d1_only.merge_bytes(delta_only.view_of()) is .Ok(()))
+    assert(d1_only.to_string() == "hi!")
+    assert(frontier_eq(d1_only.frontier_view(), [2]))
+
+    // Concurrent new op alongside the already-present unmerged op: both tips must merge.
+    let c_peer: u32 = peer.get_or_create_agent("carol")
+    assert(peer.add_insert_at(c_peer, [1], 0, ">", 0, 1, true) is .Ok(3))
+    let .Ok(delta_both) = peer.encode_since([1]) else { assert(false); return }
+    assert(d1.merge_bytes(delta_both.view_of()) is .Ok(()))
+    assert(d1.to_string() == peer.to_string())
+    assert(d1.to_string() == ">hi!")
+}
+
+test "causal_graph_add_span_normalizes_unsorted_and_duplicate_parents" {
+    let cg: CausalGraph = CausalGraph.new()
+    let a: u32 = cg.get_or_create_agent("a")
+    let b: u32 = cg.get_or_create_agent("b")
+    let c: u32 = cg.get_or_create_agent("c")
+
+    assert(cg.add_span(a, 0, 1, []) is .Ok(0))
+    // Duplicate single sequential parent [0, 0] deduplicates to [0] and coalesces.
+    assert(cg.add_span(a, 1, 1, [0, 0]) is .Ok(1))
+    assert(cg.entry_count() == 1)
+
+    // Two concurrent branches at lv 2 and lv 3.
+    assert(cg.add_span(b, 0, 1, []) is .Ok(2))
+    assert(cg.add_span(c, 0, 1, []) is .Ok(3))
+
+    // Unsorted and duplicate merge parents are sorted and deduplicated in storage.
+    assert(cg.add_span(a, 2, 1, [3, 1, 3, 2, 1]) is .Ok(4))
+    let got: Vec<u32> = []
+    cg.parents_of_into(4, mut got)
+    assert(frontier_eq(got.view_of(), [1, 2, 3]))
+
+    // Duplicate non-sequential single parent collapses to inline single parent.
+    assert(cg.add_span(b, 1, 1, [2, 2, 2]) is .Ok(5))
+    cg.parents_of_into(5, mut got)
+    assert(frontier_eq(got.view_of(), [2]))
+
+    // Out-of-range parent inside an unsorted slice is still rejected.
+    assert(cg.add_span(c, 1, 1, [2, 99, 1]) is .Err(.InvalidParent))
+
+    // OpLog.push_insert inherits normalization and coalescing.
+    let ol: OpLog = OpLog.new()
+    let oa: u32 = ol.cg.get_or_create_agent("a")
+    let ob: u32 = ol.cg.get_or_create_agent("b")
+    let bytes: [u8; 3] = [0x78, 0x79, 0x7a]
+    assert(ol.push_insert(oa, 0, [], 0, bytes, 0, 1, 1) is .Ok(0))
+    assert(ol.push_insert(oa, 1, [0, 0], 1, bytes, 1, 1, 1) is .Ok(1))
+    assert(ol.cg.entry_count() == 1)
+    assert(ol.ops.len() == 1)
+    assert(ol.push_insert(ob, 0, [], 0, bytes, 2, 1, 1) is .Ok(2))
+    assert(ol.push_insert(oa, 2, [2, 1, 2], 2, bytes, 0, 1, 1) is .Ok(3))
+    ol.cg.parents_of_into(3, mut got)
+    assert(frontier_eq(got.view_of(), [1, 2]))
+}

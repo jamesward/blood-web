@@ -1,6 +1,76 @@
 /// HTTP serving helpers for embedded `web.runtime` JS bundles with ETag, 304, HEAD, and compression.
 namespace web.http
 
+priv const RUNTIME_COMPRESS_MIN: u64 = 256u64
+priv const RUNTIME_GZIP_LEVEL: u8 = 4u8
+
+priv struct RuntimeEntry {
+    pub hash: str
+    pub br: Option<Vec<u8>>
+    pub gz: Option<Vec<u8>>
+}
+
+/// Immutable, pre-compressed cache of embedded `web.runtime` JS bundles.
+///
+/// Construct once at startup with `RuntimeCache.new()` and share across concurrent HTTP handlers
+/// with zero locks, mutation, or `unsafe`. Produces responses byte-identical to `serve_runtime`
+/// and `serve_runtime_prefix` without re-compressing on every `GET` or `HEAD`.
+pub struct RuntimeCache {
+    priv entries: Vec<RuntimeEntry>
+}
+
+priv fn find_runtime_entry(entries: [RuntimeEntry], hash: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].hash == hash { return .Some(i) }
+    }
+    .None
+}
+
+priv fn push_runtime_entry(mut entries: Vec<RuntimeEntry>, hash: str, body: str) {
+    if body.len() <= RUNTIME_COMPRESS_MIN || find_runtime_entry(entries.view_of(), hash) is .Some(_) {
+        return
+    }
+    let raw = std.bytes.of_str(body)
+    let br: Option<Vec<u8>> = .Some(brotli.compress(raw))
+    let gz: Option<Vec<u8>> = .Some(std.compress.gzip.compress_level(raw, RUNTIME_GZIP_LEVEL))
+    entries.push(RuntimeEntry { hash: hash.clone(), br: move br, gz: move gz })
+}
+
+/// Pre-compresses every distinct embedded `web.runtime` bundle body (both `hashed_body` and raw
+/// `body` when `raw_hash != hash`, such as `blood-boot` and `blood-boot-prod`) once at startup,
+/// storing Brotli and gzip payloads for every body above the compression threshold so GET/HEAD
+/// requests never recompress at request time and match `serve_runtime` byte-for-byte.
+pub fn RuntimeCache.new() -> RuntimeCache {
+    let assets = web.runtime.all()
+    let entries: Vec<RuntimeEntry> = []
+    for i in 0..assets.len() {
+        let a = assets[i]
+        push_runtime_entry(mut entries, a.hash, a.hashed_body)
+        if a.raw_hash != a.hash {
+            push_runtime_entry(mut entries, a.raw_hash, a.body)
+        }
+    }
+    RuntimeCache { entries: move entries }
+}
+
+/// Serves an embedded `web.runtime` JS bundle by exact filename using pre-compressed bytes from
+/// `c`, returning `.None` when `name` is unknown. Identical semantics and headers to `serve_runtime`.
+pub fn RuntimeCache.serve(c: RuntimeCache, req: http.Request, name: str) -> Option<http.Response> {
+    serve_runtime_with(c.entries.view_of(), req, name)
+}
+
+/// Serves an embedded `web.runtime` JS bundle when `req`'s path starts with `prefix`
+/// (default `"/assets/"`) using pre-compressed bytes from `c`. Identical semantics and headers to
+/// `serve_runtime_prefix`.
+pub fn RuntimeCache.serve_prefix(
+    c: RuntimeCache,
+    req: http.Request,
+    prefix: str = "/assets/",
+) -> Option<http.Response> {
+    let .Some(name) = strip_runtime_prefix(req, prefix) else { return .None }
+    serve_runtime_with(c.entries.view_of(), req, name)
+}
+
 priv fn if_none_match_matches(header_val: str, etag: str) -> bool {
     if header_val.is_empty() { return false }
     let parts = header_val.split(",")
@@ -18,17 +88,29 @@ priv fn if_none_match_matches(header_val: str, etag: str) -> bool {
     false
 }
 
-/// Serves an embedded `web.runtime` JS bundle by exact filename (`name`), or returns `.None`
-/// when `name` does not match a known hashed or unhashed runtime bundle.
-///
-/// Sets `Content-Type: text/javascript; charset=utf-8`, `X-Content-Type-Options: nosniff`,
-/// `Vary: Accept-Encoding`, a representation-specific `ETag` (`"<hash>"`, `"<hash>-br"`, or
-/// `"<hash>-gz"`), and `Cache-Control: public, max-age=31536000, immutable` for hashed names
-/// or `public, max-age=0, must-revalidate` for unhashed names. Supports `If-None-Match` (304),
-/// `HEAD` (`http.Body.SizedEmpty` matching `GET`'s `Content-Length` per RFC 9110 §8.6), and
-/// `br`/`gzip` compression. Compresses on cache miss to keep embedded `web.runtime` assets free
-/// of binary blobs; hashed URLs are `immutable` for 1 year and `304` skips compression.
-pub fn serve_runtime(req: http.Request, name: str) -> Option<http.Response> {
+priv fn strip_runtime_prefix(req: http.Request, prefix: str) -> Option<str> {
+    let path = std.text.from_utf8_slice(req.path()) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let end: u64 = prefix.len()
+    while end > 0u64 && prefix.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let norm = if end == 0u64 {
+        "/"
+    } else {
+        let base = prefix[0u64..end]
+        "${base}/"
+    }
+    if !path.starts_with(norm) { return .None }
+    .Some(path[norm.len()..path.len()].clone())
+}
+
+priv fn serve_runtime_with(
+    entries: [RuntimeEntry],
+    req: http.Request,
+    name: str,
+) -> Option<http.Response> {
     let .Some(m) = web.runtime.lookup(name) else { return .None }
     let is_head = match req.method() {
         .Get => false,
@@ -40,9 +122,9 @@ pub fn serve_runtime(req: http.Request, name: str) -> Option<http.Response> {
     } else {
         "public, max-age=0, must-revalidate"
     }
-    let (enc, etag) = if m.body.len() > 256u64 && accepts_brotli(req) {
+    let (enc, etag) = if m.body.len() > RUNTIME_COMPRESS_MIN && accepts_brotli(req) {
         ("br", "\"${m.hash}-br\"")
-    } else if m.body.len() > 256u64 && accepts_gzip(req) {
+    } else if m.body.len() > RUNTIME_COMPRESS_MIN && accepts_gzip(req) {
         ("gzip", "\"${m.hash}-gz\"")
     } else {
         ("", "\"${m.hash}\"")
@@ -60,12 +142,21 @@ pub fn serve_runtime(req: http.Request, name: str) -> Option<http.Response> {
         }
     }
 
+    let hit: Option<u64> = if enc.is_empty() { .None } else { find_runtime_entry(entries, m.hash) }
     let body = if enc == "br" {
-        let encoded = brotli.compress(std.bytes.of_str(m.body))
-        if is_head { http.Body.SizedEmpty(encoded.len()) } else { http.Body.Bytes(move encoded) }
+        if hit is .Some(idx) && entries[idx].br is .Some(cached) {
+            if is_head { http.Body.SizedEmpty(cached.len()) } else { http.Body.Bytes(cached.clone()) }
+        } else {
+            let encoded = brotli.compress(std.bytes.of_str(m.body))
+            if is_head { http.Body.SizedEmpty(encoded.len()) } else { http.Body.Bytes(move encoded) }
+        }
     } else if enc == "gzip" {
-        let encoded = std.compress.gzip.compress_level(std.bytes.of_str(m.body), 4u8)
-        if is_head { http.Body.SizedEmpty(encoded.len()) } else { http.Body.Bytes(move encoded) }
+        if hit is .Some(idx) && entries[idx].gz is .Some(cached) {
+            if is_head { http.Body.SizedEmpty(cached.len()) } else { http.Body.Bytes(cached.clone()) }
+        } else {
+            let encoded = std.compress.gzip.compress_level(std.bytes.of_str(m.body), RUNTIME_GZIP_LEVEL)
+            if is_head { http.Body.SizedEmpty(encoded.len()) } else { http.Body.Bytes(move encoded) }
+        }
     } else if is_head {
         if m.body.is_empty() { http.Body.Empty } else { http.Body.SizedEmpty(m.body.len()) }
     } else {
@@ -86,24 +177,26 @@ pub fn serve_runtime(req: http.Request, name: str) -> Option<http.Response> {
     }
 }
 
+/// Serves an embedded `web.runtime` JS bundle by exact filename (`name`), or returns `.None`
+/// when `name` does not match a known hashed or unhashed runtime bundle.
+///
+/// Sets `Content-Type: text/javascript; charset=utf-8`, `X-Content-Type-Options: nosniff`,
+/// `Vary: Accept-Encoding`, a representation-specific `ETag` (`"<hash>"`, `"<hash>-br"`, or
+/// `"<hash>-gz"`), and `Cache-Control: public, max-age=31536000, immutable` for hashed names
+/// or `public, max-age=0, must-revalidate` for unhashed names. Supports `If-None-Match` (304),
+/// `HEAD` (`http.Body.SizedEmpty` matching `GET`'s `Content-Length` per RFC 9110 §8.6), and
+/// `br`/`gzip` compression. Compresses on cache miss to keep embedded `web.runtime` assets free
+/// of binary blobs; hashed URLs are `immutable` for 1 year and `304` skips compression.
+/// Prefer `RuntimeCache` to pre-compress once at server startup.
+pub fn serve_runtime(req: http.Request, name: str) -> Option<http.Response> {
+    let empty: [RuntimeEntry; 0] = []
+    serve_runtime_with(empty, req, name)
+}
+
 /// Serves an embedded `web.runtime` JS bundle when `req`'s path starts with `prefix`
 /// (default `"/assets/"`), returning `.None` for non-matching paths, nested segments, or
 /// unknown bundle names.
 pub fn serve_runtime_prefix(req: http.Request, prefix: str = "/assets/") -> Option<http.Response> {
-    let path = std.text.from_utf8_slice(req.path()) catch {
-        std.Malformed { .. } => return .None,
-    }
-    let end: u64 = prefix.len()
-    while end > 0u64 && prefix.byte(end - 1u64) == '/' {
-        end -= 1u64
-    }
-    let norm = if end == 0u64 {
-        "/"
-    } else {
-        let base = prefix[0u64..end]
-        "${base}/"
-    }
-    if !path.starts_with(norm) { return .None }
-    let name = path[norm.len()..path.len()].clone()
+    let .Some(name) = strip_runtime_prefix(req, prefix) else { return .None }
     serve_runtime(req, name)
 }

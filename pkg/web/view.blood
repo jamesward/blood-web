@@ -15,7 +15,9 @@ priv fn view_from_core<M>(move core: ViewCore) -> View<M> {
 
 // ── Identity & elements ──────────────────────────────────────────────────────
 
+/// Returns the current scope `Id`.
 pub fn View.scope_id<M>(v: View<M>) -> Id { ViewCore.scope_id(v.core) }
+/// Derives a child `Id` under the current scope from `key`.
 pub fn View.child_id<M>(v: View<M>, key: str) -> Id { ViewCore.scope_id(v.core).child(key) }
 
 /// Draws a child part with its own message type under an isolated `key` scope and lifts
@@ -43,6 +45,7 @@ pub fn View.route_done<M>(v: View<M>) -> bool {
     ViewCore.is_route(v.core) && (!v.routed.is_empty() || v.core.local_dirty)
 }
 
+/// Opens an element with `tag` and `Attrs`, runs `body`, and closes it.
 pub fn View.el<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
     if v.route_done() { return }
     let had_key = ViewCore.open_el(mut v.core, tag, a)
@@ -50,39 +53,62 @@ pub fn View.el<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}, body: (mut View
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a childless element with `tag` and `Attrs`.
 pub fn View.leaf<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}) {
     if ViewCore.is_route(v.core) { return }
     let had_key = ViewCore.open_el(mut v.core, tag, a)
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a `<div>` element.
 pub fn View.div<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("div", a, body) }
+/// Emits a `<span>` element.
 pub fn View.span<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("span", a, body) }
+/// Emits a `<p>` element.
 pub fn View.p<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("p", a, body) }
+/// Emits an `<h1>` heading element.
 pub fn View.h1<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h1", a, body) }
+/// Emits an `<h2>` heading element.
 pub fn View.h2<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h2", a, body) }
+/// Emits an `<h3>` heading element.
 pub fn View.h3<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h3", a, body) }
+/// Emits a `<header>` element.
 pub fn View.header<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("header", a, body) }
+/// Emits a `<main>` element.
 pub fn View.main<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("main", a, body) }
+/// Emits a `<section>` element.
 pub fn View.section<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("section", a, body) }
+/// Emits an `<aside>` element.
 pub fn View.aside<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("aside", a, body) }
+/// Emits a `<footer>` element.
 pub fn View.footer<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("footer", a, body) }
+/// Emits a `<nav>` element.
 pub fn View.nav<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("nav", a, body) }
+/// Emits a `<ul>` element.
 pub fn View.ul<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("ul", a, body) }
+/// Emits an `<li>` element.
 pub fn View.li<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("li", a, body) }
+/// Emits a `<pre>` element.
 pub fn View.pre<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("pre", a, body) }
+/// Emits a `<code>` element.
 pub fn View.code<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("code", a, body) }
+/// Emits a `<label>` element.
 pub fn View.label<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("label", a, body) }
 
+/// Appends an HTML-escaped text node, coalescing adjacent plain text.
 pub fn View.text<M>(mut v: View<M>, s: str) { ViewCore.push_text(mut v.core, s) }
 /// Inserts trusted markup. Inside an island it is wrapped in a `<span>`, except in server HTML under
 /// `<svg>`, `<math>`, tables, `<select>`, `<option>`, and raw-text elements, where a `<span>` would
 /// break parsing. Element markup in those places is not adopted, so the island remounts on hydration.
 pub fn View.html<M>(mut v: View<M>, h: Html) { ViewCore.push_raw_html(mut v.core, h.text) }
+/// Appends a CSS class token to the currently open element.
 pub fn View.class<M>(mut v: View<M>, name: str) { ViewCore.add_class(mut v.core, name) }
+/// Sets a validated attribute on the currently open element.
 pub fn View.attr<M>(mut v: View<M>, name: str, value: str) { ViewCore.set_attr(mut v.core, name, value) }
+/// Sets the controlled DOM `value` property on the currently open element.
 pub fn View.value<M>(mut v: View<M>, val: str) { ViewCore.set_str_prop(mut v.core, "value", val) }
 
+/// Applies a typed `Aria` attribute to the currently open element.
 pub fn View.aria<M>(mut v: View<M>, a: Aria) {
     match a {
         .Label(s) => ViewCore.set_attr_known(mut v.core, "aria-label", s),
@@ -101,6 +127,7 @@ pub fn View.aria<M>(mut v: View<M>, a: Aria) {
     }
 }
 
+/// Emits an `<a>` element with a validated `href` attribute.
 pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
     if v.route_done() { return }
     let had_key = ViewCore.open_el(mut v.core, "a", a)
@@ -109,24 +136,16 @@ pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut V
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a keyed `<button>` that dispatches `msg` when clicked.
 pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: ButtonOptions = ButtonOptions {}) {
     if v.route_done() { return }
-    let had_key = ViewCore.open_el(mut v.core, "button", Attrs {
-        key,
-        class: o.class,
-        label: o.label,
-        title: o.title,
-        disabled: o.disabled,
-    })
-    ViewCore.set_attr_known(mut v.core, "type", "button")
-    let flags: u8 = if o.stop { 2u8 } else { 0u8 }
-    if ViewCore.register_handler(mut v.core, EV_CLICK, flags) {
-        v.routed.push(move msg)
-    }
+    let (had_key, matched) = open_button(mut v.core, key, o)
+    if matched { v.routed.push(move msg) }
     ViewCore.push_text(mut v.core, text)
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a keyed, controlled text `<input>` or `<textarea>` bound to `send`.
 pub fn View.field<M>(
     mut v: View<M>,
     key: str,
@@ -136,9 +155,7 @@ pub fn View.field<M>(
     send: (move str) -> M,
 ) {
     if v.route_done() { return }
-    let is_area = o.kind is .Area
-    let tag = if is_area { "textarea" } else { "input" }
-    let had_key = ViewCore.open_el(mut v.core, tag, Attrs {
+    let had_key = ViewCore.open_el(mut v.core, field_tag(o.kind), Attrs {
         key,
         class: o.class,
         role: o.role,
@@ -146,24 +163,15 @@ pub fn View.field<M>(
         disabled: o.disabled,
     })
     if !ViewCore.is_route(v.core) {
-        let name = if o.name.is_empty() { key.clone() } else { o.name.to_owned() }
-        if !is_area {
-            let ty = match o.kind {
-                .Text | .Area => "text",
-                .Email => "email",
-                .Password => "password",
-                .Number => "number",
-                .Search => "search",
-                .Tel => "tel",
-                .Url => "url",
-                .Date => "date",
-            }
-            ViewCore.set_attr_known(mut v.core, "type", ty)
-        }
-        ViewCore.set_attr_known(mut v.core, "name", name)
-        if !o.placeholder.is_empty() { ViewCore.set_attr_known(mut v.core, "placeholder", o.placeholder) }
-        if !o.autocomplete.is_empty() { ViewCore.set_attr_known(mut v.core, "autocomplete", o.autocomplete) }
-        if !o.inputmode.is_empty() { ViewCore.set_attr_known(mut v.core, "inputmode", o.inputmode) }
+        set_field_control_attrs(mut v.core, FieldControlAttrs {
+            kind: o.kind,
+            key,
+            name: o.name,
+            placeholder: o.placeholder,
+            autocomplete: o.autocomplete,
+            inputmode: o.inputmode,
+            emit_empty_name: true,
+        })
         if o.required { ViewCore.set_attr_known(mut v.core, "required", "") }
         if o.readonly { ViewCore.set_attr_known(mut v.core, "readonly", "") }
         if !o.error.is_empty() { ViewCore.set_attr_known(mut v.core, "aria-invalid", "true") }
@@ -182,6 +190,7 @@ pub fn View.field<M>(
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a keyed, controlled checkbox `<input>` with an accessible label.
 pub fn View.checkbox<M>(mut v: View<M>, key: str, label: str, on: bool, send: bool -> M) {
     if v.route_done() { return }
     let had_key = ViewCore.open_el(mut v.core, "input", Attrs { key, label })
@@ -218,6 +227,7 @@ pub fn View.form<M>(
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits a `<button type="submit">` with the given text `label`.
 pub fn View.submit<M>(mut v: View<M>, label: str, a: Attrs = Attrs {}) {
     if ViewCore.is_route(v.core) { return }
     let had_key = ViewCore.open_el(mut v.core, "button", a)
@@ -226,6 +236,7 @@ pub fn View.submit<M>(mut v: View<M>, label: str, a: Attrs = Attrs {}) {
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Renders each item inside a child scope derived from `key`.
 pub fn View.each<M, T>(mut v: View<M>, items: [T], key: T -> str, body: (T, mut View<M>) -> ()) {
     for i in 0..items.len() {
         if v.route_done() { return }
@@ -238,6 +249,7 @@ pub fn View.each<M, T>(mut v: View<M>, items: [T], key: T -> str, body: (T, mut 
 
 // ── Tier 1 declarative actions (zero WASM) ───────────────────────────────────
 
+/// Attaches a declarative Tier 1 `blood-tap` action to the open element.
 pub fn View.tap<M>(mut v: View<M>, move t: Tap) {
     v.core.has_tap = true
     match move t {
@@ -269,10 +281,24 @@ pub fn View.tap<M>(mut v: View<M>, move t: Tap) {
     }
 }
 
+/// Matches `scope.child("${prefix}${key}")` bit-for-bit without allocating a concatenated string.
+priv fn prefixed_id(scope: Id, prefix: str, key: str) -> Id {
+    let h = wire_hash(wire_hash(wire_mix(scope.raw(), 0x2fu64), prefix), key)
+    Id.from_bits(if h == 0u64 { 1u64 } else { h })
+}
+
+/// Matches `scope.child("${prefix}${a}:${b}")` bit-for-bit without allocating.
+priv fn prefixed_id2(scope: Id, prefix: str, a: str, b: str) -> Id {
+    let h0 = wire_hash(wire_mix(scope.raw(), 0x2fu64), prefix)
+    let h = wire_hash(wire_hash(wire_hash(h0, a), ":"), b)
+    Id.from_bits(if h == 0u64 { 1u64 } else { h })
+}
+
 // ── Local widget state ───────────────────────────────────────────────────────
 
+/// Reads or initializes scoped, HMR-persisted local widget state.
 pub fn View.local<M, T: Wire>(mut v: View<M>, key: str, move initial: T) -> Local<T> {
-    let id = ViewCore.scope_id(v.core).child("local:${key}")
+    let id = prefixed_id(ViewCore.scope_id(v.core), "local:", key)
     let schema = Wire.schema<T>()
     if Store.get_local_bytes(mut v.core.store, id.raw(), schema) is .Some(bytes) {
         if (try { decode_raw<T>(bytes)? }) is .Ok(val) {
@@ -284,6 +310,7 @@ pub fn View.local<M, T: Wire>(mut v: View<M>, key: str, move initial: T) -> Loca
     Local { id, value: move initial }
 }
 
+/// Updates a `Local<T>` in place when `ev` fires on the open element.
 pub fn View.on_local<M, E: Wire, T: Wire + Storable>(
     mut v: View<M>,
     ev: On<E>,
@@ -310,6 +337,7 @@ pub fn View.on_local<M, E: Wire, T: Wire + Storable>(
 
 // ── Events, timers, routing, fetch, load ─────────────────────────────────────
 
+/// Registers a typed DOM event handler on the open element.
 pub fn View.on<M, E: Wire>(mut v: View<M>, ev: On<E>, o: Listen = Listen {}, f: E -> Option<M>) {
     if ViewCore.register_handler(mut v.core, ev.code, o.flags()) {
         let .Ok(decoded) = try { decode_raw<E>(v.core.payload)? } else { return }
@@ -319,12 +347,14 @@ pub fn View.on<M, E: Wire>(mut v: View<M>, ev: On<E>, o: Listen = Listen {}, f: 
     }
 }
 
+/// Dispatches `msg` when the open element is clicked.
 pub fn View.on_click<M>(mut v: View<M>, move msg: M) {
     if ViewCore.register_handler(mut v.core, EV_CLICK, 0u8) {
         v.routed.push(move msg)
     }
 }
 
+/// Dispatches `msg` when the open element is double-clicked.
 pub fn View.on_double_click<M>(mut v: View<M>, move msg: M) {
     if ViewCore.register_handler(mut v.core, EV_DBL_CLICK, 0u8) {
         v.routed.push(move msg)
@@ -344,20 +374,22 @@ pub fn View.on_hover<M>(mut v: View<M>, move enter: M, move leave: M) {
 
 // ── Motion ───────────────────────────────────────────────────────────────────
 
+/// Tracks a keyed spring toward `to` and returns its `Num` handle.
 pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOptions = MoveOptions {}) -> Num {
     if ViewCore.is_ssr(v.core) { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION; return Num.of(to) }
     if ViewCore.is_route(v.core) { return Num.of(to) }
-    let id = ViewCore.scope_id(v.core).child("spring:${key}").raw()
+    let id = prefixed_id(ViewCore.scope_id(v.core), "spring:", key).raw()
     let delay_s: f32 = if o.delay.ns <= 0i64 { 0.0 } else { (o.delay.ns.to_f64() / 1_000_000_000.0).to_f32() }
     let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
     Store.touch_spring(mut v.core.store, id, to, sp, o.lane, o.from, delay_s: delay_s)
     Num.spring(id)
 }
 
+/// Tracks a keyed spring toward a measured DOM `Aim` edge or size.
 pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveOptions {}) -> Num {
     if ViewCore.is_ssr(v.core) { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION; return Num.of(0.0) }
     if ViewCore.is_route(v.core) { return Num.of(0.0) }
-    let id = ViewCore.scope_id(v.core).child("follow:${key}").raw()
+    let id = prefixed_id(ViewCore.scope_id(v.core), "follow:", key).raw()
     Store.touch_spring(mut v.core.store, id, 0.0, o.token.enter, o.lane, o.from, is_follow: true)
     Store.set_follow_token(mut v.core.store, id, o.token)
     v.core.aims.push(AimReq {
@@ -369,7 +401,9 @@ pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveO
     Num.spring(id)
 }
 
+/// Binds a spring-driven `Num` expression to CSS `prop` on the open element.
 pub fn View.bind<M>(mut v: View<M>, move prop: Prop, n: Num) {
+    if (prop is .Opacity) && v.core.has_opacity_anim { demote_opacity_anim(mut v.core) }
     ViewCore.add_binding(mut v.core, move prop, n)
 }
 
@@ -425,15 +459,15 @@ priv fn prop_rest_value(p: Prop) -> f32 {
 
 priv fn animate_flag(mut c: ViewCore, id_raw: u64) -> Local<bool> {
     let id = Id.from_bits(id_raw)
+    // Route mode only needs `id` for `on_local`, which loads the stored value only on match.
+    if ViewCore.is_route(c) { return Local { id, value: false } }
     let schema = Wire.schema<bool>()
     if Store.get_local_bytes(mut c.store, id_raw, schema) is .Some(bytes) {
-        if (try { decode_raw<bool>(bytes)? }) is .Ok(val) {
-            return Local { id, value: val }
+        if !bytes.is_empty() && bytes[0u64] <= 1u8 {
+            return Local { id, value: bytes[0u64] == 1u8 }
         }
     }
-    if !ViewCore.is_route(c) {
-        Store.set_local_bytes(mut c.store, id_raw, schema, encode_raw<bool>(false))
-    }
+    Store.set_local_bytes(mut c.store, id_raw, schema, encode_raw<bool>(false))
     Local { id, value: false }
 }
 
@@ -444,6 +478,9 @@ priv fn animate_flag(mut c: ViewCore, id_raw: u64) -> Local<bool> {
 /// internal descendant transitions), `When.Press` (`pointerdown`/`pointerup`/`pointercancel`),
 /// and `When.Focus` (`focusin`/`focusout`). Triggered variants settle back to `o.from`
 /// (or the property's identity: `1.0` for `Scale`/`Opacity`/`Collapse`, `0.0` otherwise).
+/// Eligible `X`/`Y`/`Scale`/`Rotate`/`Opacity` calls run on the compositor via WAAPI
+/// (`OP_ANIMATE`), emitting base state in individual CSS transform longhands; combining
+/// multiple `.Opacity` animations or `v.bind(.Opacity, ..)` on one element keeps `.Opacity` on Wasm.
 pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptions = AnimateOptions {}) {
     if ViewCore.is_ssr(v.core) {
         v.core.feat_mask = v.core.feat_mask | FEAT_MOTION
@@ -451,33 +488,48 @@ pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptio
     }
     // Advance the scope ordinal in both Render and Route passes so handler IDs stay aligned.
     let slot = ViewCore.next_handler_id(mut v.core, 0u8)
+    if (o.when is .Always) && ViewCore.is_route(v.core) { return }
     let raw = wire_mix(wire_hash(slot, "anim"), prop_key_tag(prop))
     let sid = if raw == 0u64 { 1u64 } else { raw }
+    let comp = anim_compositor_codes(v.core, prop, to, o)
     if o.when is .Always {
-        if ViewCore.is_route(v.core) { return }
         let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
-        Store.touch_spring(mut v.core.store, sid, to, sp, o.lane, o.from)
-        v.bind(move prop, Num.spring(sid))
+        if comp is .Some((pc, uc)) {
+            touch_spring_stationary(mut v.core.store, sid, to, sp, o.lane)
+            push_anim_spec(mut v.core, sid, pc, uc, to, o, 0u16, 0u8)
+            ViewCore.add_binding(mut v.core, move prop, Num.spring(sid), true)
+        } else {
+            Store.touch_spring(mut v.core.store, sid, to, sp, o.lane, o.from)
+            v.bind(move prop, Num.spring(sid))
+        }
         return
     }
     let loc = animate_flag(mut v.core, sid)
+    let hf: u8 = if comp is .Some(_) { MOTION_HANDLER } else { 0u8 }
+    let h_start: u16 = if hf != 0u8 { open_handler_len(v.core) } else { 0u16 }
     if o.when is .Hover {
-        v.on_local(POINTER_ENTER, loc) { a, _e => a = true }
-        v.on_local(POINTER_LEAVE, loc) { a, _e => a = false }
+        on_anim_flag(mut v.core, POINTER_ENTER, hf, loc, true)
+        on_anim_flag(mut v.core, POINTER_LEAVE, hf, loc, false)
     } else if o.when is .Press {
-        v.on_local(POINTER_DOWN, loc) { a, _e => a = true }
-        v.on_local(POINTER_UP, loc) { a, _e => a = false }
-        v.on_local(POINTER_CANCEL, loc) { a, _e => a = false }
+        on_anim_flag(mut v.core, POINTER_DOWN, hf, loc, true)
+        on_anim_flag(mut v.core, POINTER_UP, hf, loc, false)
+        on_anim_flag(mut v.core, POINTER_CANCEL, hf, loc, false)
     } else {
-        v.on_local(FOCUS_IN, loc) { a, _e => a = true }
-        v.on_local(FOCUS_OUT, loc) { a, _e => a = false }
+        on_anim_flag(mut v.core, FOCUS_IN, hf, loc, true)
+        on_anim_flag(mut v.core, FOCUS_OUT, hf, loc, false)
     }
     if ViewCore.is_route(v.core) { return }
     let rest = o.from ?? prop_rest_value(prop)
     let target = if loc.value { to } else { rest }
     let sp = if loc.value { o.token.enter } else { o.token.exit }
     Store.touch_spring(mut v.core.store, sid, target, sp, o.lane, .Some(rest))
-    v.bind(move prop, Num.spring(sid))
+    if comp is .Some((pc, uc)) {
+        let h_len: u8 = (open_handler_len(v.core) - h_start).to_u8()
+        push_anim_spec(mut v.core, sid, pc, uc, to, o, h_start, h_len)
+        ViewCore.add_binding(mut v.core, move prop, Num.spring(sid), true)
+    } else {
+        v.bind(move prop, Num.spring(sid))
+    }
 }
 
 /// Mounts `body` inside a keyed wrapper while `on` is true or its exit spring is still settling.
@@ -500,7 +552,7 @@ pub fn View.show<M>(
         return
     }
     let target: f32 = if on { 1.0 } else { 0.0 }
-    let sid = ViewCore.scope_id(v.core).child("show:${key}").raw()
+    let sid = prefixed_id(ViewCore.scope_id(v.core), "show:", key).raw()
     let animate_in = v.core.store.hydrated || o.appear
     if !ViewCore.is_route(v.core) {
         let start: f32 = if on && animate_in { 0.0 } else { target }
@@ -529,14 +581,10 @@ pub fn View.presence<M, T: Wire + Storable>(
     o: PresenceOptions = PresenceOptions {},
     body: (move T, move Presence, mut View<M>) -> (),
 ) {
-    if ViewCore.is_ssr(v.core) { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION }
-    let list_id = ViewCore.scope_id(v.core).child("pres:${key}").raw()
-    let schema = Wire.schema<T>()
-    let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
     let is_ssr = ViewCore.is_ssr(v.core)
     let is_route = ViewCore.is_route(v.core)
-    let animate_in = (v.core.store.hydrated || o.appear) && !is_ssr
-    let stagger_s: f32 = if o.stagger.ns <= 0i64 { 0.0 } else { (o.stagger.ns.to_f64() / 1_000_000_000.0).to_f32() }
+    if is_ssr { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION }
+    let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
 
     if is_ssr || is_route {
         if is_route && !v.routed.is_empty() { return }
@@ -555,6 +603,11 @@ pub fn View.presence<M, T: Wire + Storable>(
         return
     }
 
+    let list_id = prefixed_id(ViewCore.scope_id(v.core), "pres:", key).raw()
+    let schema = Wire.schema<T>()
+    let animate_in = v.core.store.hydrated || o.appear
+    let stagger_s: f32 = if o.stagger.ns <= 0i64 { 0.0 } else { (o.stagger.ns.to_f64() / 1_000_000_000.0).to_f32() }
+
     // Reconcile incoming live items with previously tracked (possibly exiting) items.
     let prev_items: Vec<PresenceItem> = []
     let found_idx: Option<u64> = .None
@@ -567,12 +620,9 @@ pub fn View.presence<M, T: Wire + Storable>(
     }
 
     let merged: Vec<PresenceItem> = []
-    let live_keys: Vec<str> = []
     for i in 0..items.len() {
-        let k = key_of(items[i])
-        live_keys.push(k.clone())
         merged.push(PresenceItem {
-            key: k,
+            key: key_of(items[i]),
             schema,
             bytes: encode_raw<T>(items[i]),
             alive: true,
@@ -584,15 +634,15 @@ pub fn View.presence<M, T: Wire + Storable>(
     let ordered: Vec<PresenceItem> = []
     let live_used = Vec.filled<bool>(merged.len(), false)
     for pi in 0..prev_items.len() {
-        let pk = prev_items[pi].key.clone()
         let match_li: Option<u64> = .None
         for li in 0..merged.len() {
-            if !live_used[li] && merged[li].key == pk {
+            if merged[li].key == prev_items[pi].key {
                 match_li = .Some(li)
                 break
             }
         }
         if match_li is .Some(li) {
+            if live_used[li] { continue }
             // Emit any newly-inserted live items that appear before `li`.
             for pre in 0..li {
                 if !live_used[pre] {
@@ -616,7 +666,7 @@ pub fn View.presence<M, T: Wire + Storable>(
             })
         } else if prev_items[pi].schema == schema {
             ordered.push(PresenceItem {
-                key: pk,
+                key: prev_items[pi].key.clone(),
                 schema,
                 bytes: prev_items[pi].bytes.clone(),
                 alive: false,
@@ -640,7 +690,7 @@ pub fn View.presence<M, T: Wire + Storable>(
     let enter_rank: u64 = 0u64
     for i in 0..ordered.len() {
         let it = ordered[i]
-        let sid = ViewCore.scope_id(v.core).child("pres:${key}:${it.key}").raw()
+        let sid = prefixed_id2(ViewCore.scope_id(v.core), "pres:", key, it.key).raw()
         let target: f32 = if it.alive { 1.0 } else { 0.0 }
         let sp = if it.alive { o.token.enter } else { o.token.exit }
         let was_present = Store.spring_value(v.core.store, Num.spring(sid)) is .Some(_)

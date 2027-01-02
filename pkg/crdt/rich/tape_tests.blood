@@ -1,0 +1,151 @@
+/// `std.Tape` property and fuzz tests for `crdt.rich` (`BCRR` v1 codec and `RichVersion`).
+/// Tests both raw/corrupted inputs and CRC32-recomputed payloads so fuzzing reaches
+/// past the trailer checksum into embedded `BCRD`, agent, mark, and block decoding.
+namespace crdt.rich
+
+priv fn rt_append_crc(mut buf: Vec<u8>) {
+    let crc: u32 = std.hash.crc32(buf.view_of())
+    buf.push((crc & 0xffu32).to_u8())
+    buf.push(((crc >> 8u32) & 0xffu32).to_u8())
+    buf.push(((crc >> 16u32) & 0xffu32).to_u8())
+    buf.push(((crc >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn rt_fix_crc(mut buf: Vec<u8>) {
+    if buf.len() < 4u64 {
+        rt_append_crc(mut buf)
+        return
+    }
+    let pe: u64 = buf.len() - 4u64
+    let crc: u32 = std.hash.crc32(buf[0u64..pe])
+    buf[pe] = (crc & 0xffu32).to_u8()
+    buf[pe + 1u64] = ((crc >> 8u32) & 0xffu32).to_u8()
+    buf[pe + 2u64] = ((crc >> 16u32) & 0xffu32).to_u8()
+    buf[pe + 3u64] = ((crc >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn rt_mutate(mut t: std.Tape, base: [u8], fix_crc: bool) -> Vec<u8> {
+    let palette = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x06u8, 0x07u8, 0x08u8, 0x7fu8, 0x80u8, 0xfeu8, 0xffu8]
+    let mode = std.draw.pick_tag(mut t, 6u64, 0u64)
+    let out: Vec<u8> = if mode == 0u64 || base.is_empty() {
+        std.draw.bytes_biased(mut t, 128u64, palette, 50u64)
+    } else if mode == 1u64 || mode == 2u64 {
+        // Valid BCRR v1 header; mode 2 sets bcrd_len = 0 to hit mark/block tables directly.
+        let v: Vec<u8> = [0x42u8, 0x43u8, 0x52u8, 0x52u8, 0x01u8, 0x00u8]
+        if mode == 2u64 { v.push(0x00u8) }
+        let body = std.draw.bytes_biased(mut t, 96u64, palette, 65u64)
+        for i in 0u64..body.len() { v.push(body[i]) }
+        if fix_crc {
+            rt_append_crc(mut v)
+            return v
+        }
+        v
+    } else if mode == 3u64 {
+        let cut = std.draw.pick_tag(mut t, base.len() + 1u64, 0u64)
+        base[0u64..cut].to_vec()
+    } else if mode == 4u64 {
+        let v = base.to_vec()
+        let edits = 1u64 + std.draw.pick_tag(mut t, 6u64, 0u64)
+        for _ in 0u64..edits {
+            let idx = std.draw.pick_tag(mut t, v.len(), 0u64)
+            let b = if t.bool() {
+                palette[std.draw.pick_tag(mut t, palette.len(), 0u64)]
+            } else {
+                std.draw.pick_tag(mut t, 256u64, 0u64).to_u8()
+            }
+            v[idx] = b
+        }
+        v
+    } else {
+        let v = base.to_vec()
+        let tail = std.draw.bytes_biased(mut t, 16u64, palette, 50u64)
+        for i in 0u64..tail.len() { v.push(tail[i]) }
+        v
+    }
+    if fix_crc { rt_fix_crc(mut out) }
+    out
+}
+
+priv fn rt_sample_bytes() -> (Vec<u8>, Vec<u8>) {
+    let d = RichDoc.new()
+    let a = d.get_or_create_agent("alice")
+    let b = d.get_or_create_agent("bob")
+    assert d.insert(a, 0u32, "hello café\nsecond line 🎉").is_ok()
+    assert d.format(a, 0u32, 5u32, .Bold, .Bool(true)).is_ok()
+    assert d.format(b, 6u32, 10u32, .Link, .Str("https://example.com")).is_ok()
+    assert d.unmark(b, 2u32, 4u32, .Bold, .After).is_ok()
+    assert d.set_block(a, 0u32, .Heading(2u8)).is_ok()
+    assert d.set_block(b, 12u32, .Todo { checked: true }).is_ok()
+    (d.encode(), d.version().encode())
+}
+
+test "tape: RichDoc.decode, merge_bytes, and RichVersion.decode never trap" (_seed: u64, mut t: std.Tape) {
+    let (full, ver) = rt_sample_bytes()
+    assert !full.is_empty()
+
+    for i in 0u64..16u64 {
+        let fix_crc = (i & 1u64) == 0u64
+        let m = rt_mutate(mut t, full, fix_crc)
+
+        if RichDoc.decode(m) is .Ok(dec) {
+            let _ = dec.to_string()
+            let _ = dec.spans()
+            let _ = dec.blocks()
+            let _ = dec.encode()
+        }
+
+        let live = match RichDoc.decode(full) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        if live.merge_bytes(m).is_ok() {
+            let _ = live.to_string()
+            let _ = live.spans()
+            let _ = live.blocks()
+            let _ = live.encode()
+        }
+
+        let mv = rt_mutate(mut t, ver, false)
+        let _ = RichVersion.decode(mv)
+    }
+}
+
+test "tape: RichDoc randomized edits round-trip cleanly" (_seed: u64, mut t: std.Tape) {
+    let snippets = ["a", "hi ", "\n", "é", "🎉", "ok"]
+    let d = RichDoc.new()
+    let a = d.get_or_create_agent("alice")
+    let b = d.get_or_create_agent("bob")
+    let steps = 1u64 + std.draw.pick_tag(mut t, 14u64, 0u64)
+    for _ in 0u64..steps {
+        let agent = if t.bool() { a } else { b }
+        let len = d.len_chars()
+        let op = std.draw.pick_tag(mut t, 5u64, 0u64)
+        if op <= 1u64 || len == 0u32 {
+            let pos = std.draw.pick_tag(mut t, len.to_u64() + 1u64, 0u64).to_u32()
+            let s = snippets[std.draw.pick_tag(mut t, snippets.len(), 0u64)]
+            assert d.insert(agent, pos, s).is_ok()
+        } else if op == 2u64 {
+            let pos = std.draw.pick_tag(mut t, len.to_u64(), 0u64).to_u32()
+            let rem = (len - pos).to_u64()
+            let cap = if rem > 3u64 { 3u64 } else { rem }
+            let dlen = (1u64 + std.draw.pick_tag(mut t, cap, 0u64)).to_u32()
+            assert d.delete(agent, pos, dlen).is_ok()
+        } else if op == 3u64 {
+            let lo = std.draw.pick_tag(mut t, len.to_u64(), 0u64).to_u32()
+            let hi = lo + (1u64 + std.draw.pick_tag(mut t, (len - lo).to_u64(), 0u64)).to_u32()
+            if t.bool() {
+                assert d.format(agent, lo, hi, .Bold, .Bool(true)).is_ok()
+            } else {
+                assert d.unmark(agent, lo, hi, .Bold, .Neither).is_ok()
+            }
+        } else {
+            let pos = std.draw.pick_tag(mut t, len.to_u64(), 0u64).to_u32()
+            let kind: BlockKind = if t.bool() { .Heading(1u8) } else { .Quote }
+            assert d.set_block(agent, pos, kind).is_ok()
+        }
+    }
+
+    let encoded = d.encode()
+    let .Ok(d2) = RichDoc.decode(encoded) else { assert false; return }
+    assert d2.to_string() == d.to_string()
+    assert d2.spans() == d.spans()
+    assert d2.blocks().len() == d.blocks().len()
+    assert RichVersion.decode(d.version().encode()).is_ok()
+}

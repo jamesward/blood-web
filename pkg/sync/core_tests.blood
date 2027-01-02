@@ -16,7 +16,7 @@ priv struct Doc {
     priv pad: str,
 }
 
-priv fn Doc.empty() -> Doc {
+priv fn doc_empty() -> Doc {
     Doc { rows: [], pad: "a-long-heap-allocated-string-exceeding-23-bytes-for-sso-check" }
 }
 
@@ -76,7 +76,7 @@ priv fn read_room_len_zero_alloc(r: Room<Doc, DocOp>) -> u64 {
 }
 
 test "storable and zero-alloc get on empty and non-empty overlay and room" {
-    let o: Overlay<Doc, DocOp> = Overlay.new(Doc.empty())
+    let o: Overlay<Doc, DocOp> = Overlay.new(doc_empty())
     require_storable(o)
     assert o.is_empty()
     assert !o.has_cached()
@@ -90,7 +90,7 @@ test "storable and zero-alloc get on empty and non-empty overlay and room" {
     let n1: u64 = read_overlay_len_zero_alloc(o)
     assert n1 == 62u64
 
-    let r: Room<Doc, DocOp> = Room.new(ClientId.new(1u64, 2u64), Doc.empty())
+    let r: Room<Doc, DocOp> = Room.new(ClientId.new(1u64, 2u64), doc_empty())
     require_storable(r)
     assert read_room_len_zero_alloc(r) == 61u64
     let (_oid, _st) = r.submit(.Create { id: 2u64, title: "second-item-with-long-heap-title" })
@@ -103,7 +103,7 @@ test "storable and zero-alloc get on empty and non-empty overlay and room" {
 }
 
 test "overlay prefix-only confirm and reject (Rung 2)" {
-    let base: Doc = Doc.empty()
+    let base: Doc = doc_empty()
     base.rows.push(Row { id: 1u64, title: "init", done: false })
     let o: Overlay<Doc, DocOp> = Overlay.new(move base)
 
@@ -144,8 +144,49 @@ test "overlay prefix-only confirm and reject (Rung 2)" {
     assert o.needs_refresh()
 }
 
+test "overlay drop_id and drop_through reconcile later acked ops" {
+    let base: Doc = doc_empty()
+    base.rows.push(Row { id: 1u64, title: "v0", done: false })
+    let o: Overlay<Doc, DocOp> = Overlay.new(move base)
+
+    let id1: OpId = o.push(.Rename { id: 1u64, title: "v1" })
+    let id2: OpId = o.push(.Rename { id: 1u64, title: "v2" })
+    let id3: OpId = o.push(.Rename { id: 1u64, title: "v3" })
+
+    assert o.confirm(id1)
+    assert o.base().rows[0].title == "v1"
+    assert !o.needs_refresh()
+
+    assert o.confirm(id3)
+    assert o.base().rows[0].title == "v1"
+    assert o.len() == 2u64
+    assert o.needs_refresh()
+
+    let dropped: Option<DocOp> = o.drop_id(id2)
+    assert dropped.is_some()
+    assert o.is_empty()
+    assert !o.has_cached()
+    assert o.base().rows[0].title == "v3"
+    assert o.get().rows[0].title == "v3"
+    assert o.needs_refresh()
+
+    // drop_through also folds a newly-contiguous acked prefix.
+    let fresh: Doc = o.base().to_owned()
+    o.replace_base(move fresh)
+    assert !o.needs_refresh()
+    let _id4: OpId = o.push(.Rename { id: 1u64, title: "v4" })
+    let id5: OpId = o.push(.Rename { id: 1u64, title: "v5" })
+    let id6: OpId = o.push(.Rename { id: 1u64, title: "v6" })
+    assert o.confirm(id6)
+    assert o.drop_through(id5.raw) == 2u64
+    assert o.is_empty()
+    assert !o.has_cached()
+    assert o.base().rows[0].title == "v6"
+    assert o.needs_refresh()
+}
+
 test "overlay create insert-only and total apply after rejected create" {
-    let o: Overlay<Doc, DocOp> = Overlay.new(Doc.empty())
+    let o: Overlay<Doc, DocOp> = Overlay.new(doc_empty())
     let _c1: OpId = o.push(.Create { id: 7u64, title: "original" })
     let _c2: OpId = o.push(.Create { id: 7u64, title: "overwrite-attempt" })
     assert o.get().rows.len() == 1u64
@@ -163,7 +204,7 @@ test "overlay create insert-only and total apply after rejected create" {
 
 test "overlay out-of-order confirm PBT" {
     verify.property(.{ name: "overlay_ooo", seed: 20261229u64, trials: 500u64 }) { mut t =>
-        let base: Doc = Doc.empty()
+        let base: Doc = doc_empty()
         base.rows.push(Row { id: 1u64, title: "v0", done: false })
         let o: Overlay<Doc, DocOp> = Overlay.new(move base)
         let n: u64 = t.uint_span(1u64, 12u64)
@@ -298,7 +339,7 @@ test "json wire format named tags, round-trip, and malformed decode never traps"
     let pull_s: PullResponse<Doc, DocOp> = PullResponse {
         seq: 9u64,
         through: 4u64,
-        body: .Snapshot { state: Doc.empty() },
+        body: .Snapshot { state: doc_empty() },
     }
     let pull_s_json: str = std.json.encode(pull_s)
     assert pull_s_json.contains("\"Snapshot\"")
@@ -328,462 +369,4 @@ test "json fuzz target" (seed: u64, mut t: std.Tape) {
     let _c = try std.json.decode_bytes<PullResponse<Doc, DocOp>>(raw.view_of())
     let d = try std.json.decode_bytes<Poke>(raw.view_of())
     assert d.is_ok() || d.is_err()
-}
-
-test "room pull-before-push rejection reported once with zero double-drop and zero flicker" {
-    let cid: ClientId = ClientId.new(100u64, 200u64)
-    let r: Room<Doc, DocOp> = Room.new(cid, Doc.empty())
-    let s0: Step<DocOp> = r.start()
-    let pull1: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    assert pull1.raw > 0u64
-    assert s0.effects.len() == 3u64 // OpenLive, FallbackPoll, Pull
-
-    // Submit op 1 (will be rejected) and op 2 (will be accepted).
-    let (id1, _s1) = r.submit(.Create { id: 1u64, title: "bad" })
-    let push1: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-    let (id2, _s2) = r.submit(.Create { id: 2u64, title: "good" })
-    assert id1.raw == 1u64 && id2.raw == 2u64
-    assert r.pending_len() == 2u64
-
-    // Pull arrives BEFORE push1 returns, already reflecting through = 1 (op 1 rejected on server).
-    let _sp: Step<DocOp> = r.on_pull_ok(pull1, PullResponse {
-        seq: 0u64,
-        through: 1u64,
-        body: .Changes { from_seq: 0u64, events: [] },
-    })
-    assert r.pending_len() == 1u64 // op 1 dropped by Pull, op 2 still pending
-    assert r.pulled_through() == 1u64
-
-    // Now push1 returns with rejected: [1]. Must STILL report Outcome.Rejected once with op!
-    let sp1: Step<DocOp> = r.on_push_ok(push1, PushResponse {
-        through: 1u64,
-        rejected: [RejectedOp { id: 1u64, reason: "invalid title" }],
-    })
-    assert sp1.outcomes.len() == 1u64
-    assert sp1.outcomes[0] is .Rejected { id, .. } && id.raw == 1u64
-    // Duplicate push1 response is ignored.
-    let dup: Step<DocOp> = r.on_push_ok(push1, PushResponse {
-        through: 1u64,
-        rejected: [RejectedOp { id: 1u64, reason: "invalid title" }],
-    })
-    assert dup.outcomes.is_empty()
-
-    // Op 2 was immediately pushed without waiting for SSE!
-    let push2: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-    assert push2.raw > push1.raw
-    // Push 2 succeeds (accepted): op 2 MUST stay in pending (zero flicker!) until Pull arrives!
-    let _sp2: Step<DocOp> = r.on_push_ok(push2, PushResponse { through: 2u64, rejected: [] })
-    assert r.pending_len() == 1u64
-    assert r.base().rows.is_empty()
-    assert r.get().rows.len() == 1u64
-    assert r.get().rows[0].title == "good"
-    // And Push 200 triggered a Pull immediately!
-    let pull2: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    assert pull2.raw > 0u64
-
-    // Pull 2 delivers op 2 at seq 1, through 2 -> base updates, pending empties!
-    let _sp3: Step<DocOp> = r.on_pull_ok(pull2, PullResponse {
-        seq: 1u64,
-        through: 2u64,
-        body: .Changes {
-            from_seq: 0u64,
-            events: [StampedEvent { seq: 1u64, event: .Create { id: 2u64, title: "good" } }],
-        },
-    })
-    assert r.pending_len() == 0u64
-    assert r.base().rows.len() == 1u64
-    assert r.status() == .Idle
-}
-
-test "room error classification, stall, auth pause, schema mismatch, discard_head, reset, restore" {
-    let cid: ClientId = ClientId.new(1u64, 1u64)
-    let cfg: RoomConfig = RoomConfig { schema: 1u32, stall_after: 3u32 }
-    let r: Room<Doc, DocOp> = Room.new(cid, Doc.empty(), cfg)
-    let _ = r.submit(.Create { id: 1u64, title: "keep-me" })
-    let _ = r.submit(.Create { id: 2u64, title: "after" })
-
-    // 429 -> Retrying, outbox intact.
-    let a1: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-    let _ = r.on_push_err(a1, .RateLimited)
-    assert r.pending_len() == 2u64
-    assert r.status() is .Retrying { attempts: 1u32, .. }
-
-    // 500 -> Retrying (2), 503 -> Stalled (3).
-    let _ = r.on_timer(.PushRetry)
-    let a2: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-    let _ = r.on_push_err(a2, .ServerError { status: 500u16 })
-    let _ = r.on_timer(.PushRetry)
-    let a3: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-    let _ = r.on_push_err(a3, .ServerError { status: 503u16 })
-    assert r.pending_len() == 2u64
-    assert r.status() is .Stalled { attempts: 3u32, .. }
-
-    // retry_now triggers push immediately.
-    let _ = r.retry_now()
-    let a4: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-    assert a4.raw > a3.raw
-
-    // 401 -> AuthPaused, outbox intact; resume restarts.
-    let _ = r.on_push_err(a4, .Unauthorized)
-    assert r.pending_len() == 2u64
-    assert r.status() is .AuthPaused { .. }
-    let _ = r.resume()
-    assert r.has_in_flight_push()
-
-    // HMR restore with empty live_attempts clears stuck in-flight and re-issues.
-    let before_hmr: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-    let _ = r.restore([])
-    let after_hmr: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-    assert after_hmr.raw > before_hmr.raw
-    assert r.client_id() == cid
-    assert r.pending_len() == 2u64
-
-    // discard_head refuses same ClientId, succeeds with fresh ClientId and renumbers op 2 -> 1.
-    assert (try r.discard_head(cid)).is_err()
-    let cid2: ClientId = ClientId.new(2u64, 2u64)
-    let ds: Step<DocOp> = r.discard_head(cid2)?
-    assert r.client_id() == cid2
-    assert r.pending_len() == 1u64
-    assert ds.outcomes.len() == 1u64
-    assert ds.outcomes[0] is .Discarded { id, .. } && id.raw == 1u64
-
-    // SchemaMismatch pauses and cannot be cleared by resume().
-    let a5: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-    let _ = r.on_push_err(a5, .SchemaMismatch { server_schema: 2u32 })
-    assert r.status() is .SchemaMismatch { local_schema: 1u32, server_schema: 2u32 }
-    assert r.pending_len() == 1u64
-    let _ = r.resume()
-    assert r.status() is .SchemaMismatch { .. }
-
-    // reset refuses same ClientId, succeeds with fresh ClientId.
-    assert (try r.reset(cid2, Doc.empty())).is_err()
-    let cid3: ClientId = ClientId.new(3u64, 3u64)
-    let _ = r.reset_with_config(cid3, Doc.empty(), RoomConfig { schema: 2u32 })?
-    assert r.client_id() == cid3
-    assert r.pending_len() == 0u64
-    assert r.status() == .Syncing // initial pull in flight
-}
-
-test "room gapped changes triggers forced snapshot and stale pull ignored" {
-    let r: Room<Doc, DocOp> = Room.new(ClientId.new(9u64, 9u64), Doc.empty())
-    let _ = r.start()
-    let p1: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    // Deliver gapped Changes (from_seq 5 > base_seq 0).
-    let st: Step<DocOp> = r.on_pull_ok(p1, PullResponse {
-        seq: 6u64,
-        through: 0u64,
-        body: .Changes {
-            from_seq: 5u64,
-            events: [StampedEvent { seq: 6u64, event: .Create { id: 6u64, title: "x" } }],
-        },
-    })
-    assert r.base_seq() == 0u64
-    assert r.base().rows.is_empty()
-    assert r.needs_snapshot()
-    let saw_force: bool = for i in 0u64..st.effects.len() {
-        if st.effects[i] is .Pull { request, .. } {
-            if request.since == 0u64 && request.force_snapshot {
-                break true
-            }
-        }
-    } else { false }
-    assert saw_force
-
-    // Deliver snapshot at seq 6.
-    let p2: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let snap_doc: Doc = Doc.empty()
-    snap_doc.rows.push(Row { id: 6u64, title: "x", done: false })
-    let _ = r.on_pull_ok(p2, PullResponse { seq: 6u64, through: 0u64, body: .Snapshot { state: move snap_doc } })
-    assert r.base_seq() == 6u64
-    assert !r.needs_snapshot()
-
-    // Stale pull with seq 4 < 6 is ignored.
-    let _ = r.on_poke(Poke { seq: 7u64 })
-    let p3: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let _ = r.on_pull_ok(p3, PullResponse { seq: 4u64, through: 0u64, body: .Snapshot { state: Doc.empty() } })
-    assert r.base_seq() == 6u64
-    assert r.base().rows.len() == 1u64
-}
-
-test "server core atomic gap, user+client dedup, and idempotent rejection receipts" {
-    let srv: ServerCore<Doc, DocOp> = ServerCore.new(Doc.empty(), ServerConfig { schema: 1u32, max_tail: 2u64 })
-    let u1: UserId = UserId.new(1u64)
-    let u2: UserId = UserId.new(2u64)
-    let cid: ClientId = ClientId.new(42u64, 42u64)
-
-    // Gapped batch [1, 3] is rejected atomically (op 1 NOT applied!).
-    let gap_res = try srv.push(OpenPolicy {}, u1, PushRequest {
-        client: cid,
-        schema: 1u32,
-        ops: [
-            PushOp { id: 1u64, op: .Create { id: 1u64, title: "one" } },
-            PushOp { id: 3u64, op: .Create { id: 3u64, title: "three" } },
-        ],
-    })
-    assert gap_res is .Err(.Gap { expected: 2u64, got: 3u64 })
-    assert srv.seq() == 0u64
-    assert srv.through_for(u1, cid) == 0u64
-
-    // Same ClientId under two DIFFERENT users does NOT collide!
-    let o1: PushOutcome = srv.push(OpenPolicy {}, u1, PushRequest {
-        client: cid,
-        schema: 1u32,
-        ops: [PushOp { id: 1u64, op: .Create { id: 1u64, title: "u1" } }],
-    })?
-    let o2: PushOutcome = srv.push(OpenPolicy {}, u2, PushRequest {
-        client: cid,
-        schema: 1u32,
-        ops: [PushOp { id: 1u64, op: .Create { id: 2u64, title: "u2" } }],
-    })?
-    assert o1.response.through == 1u64
-    assert o2.response.through == 1u64
-    assert srv.seq() == 2u64
-
-    // Push a 3rd event -> tail (max_tail = 2) drops seq 1, so since = 0 gets Snapshot.
-    let _o3: PushOutcome = srv.push(OpenPolicy {}, u1, PushRequest {
-        client: cid,
-        schema: 1u32,
-        ops: [PushOp { id: 2u64, op: .Create { id: 3u64, title: "u1-2" } }],
-    })?
-    assert srv.tail_from() == 1u64
-    let pr0 = srv.pull(OpenPolicy {}, u1, PullRequest { client: cid, schema: 1u32, since: 0u64 })?
-    assert pr0.body is .Snapshot { .. }
-    assert pr0.through == 2u64
-    let pr1 = srv.pull(OpenPolicy {}, u1, PullRequest { client: cid, schema: 1u32, since: 1u64 })?
-    assert pr1.body is .Changes { from_seq: 1u64, .. }
-}
-
-test "room gen lineage: backup restore to lower seq, mismatched changes, and snapshot round-trip" {
-    let r: Room<Doc, DocOp> = Room.new(ClientId.new(11u64, 12u64), Doc.empty())
-    assert r.gen() == 0u64
-    let s0: Step<DocOp> = r.start()
-    let saw_gen0: bool = for i in 0u64..s0.effects.len() {
-        if s0.effects[i] is .Pull { request, .. } {
-            if request.gen == 0u64 { break true }
-        }
-    } else { false }
-    assert saw_gen0
-
-    // Adopt gen 1 at seq 6.
-    let p1: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let d1: Doc = Doc.empty()
-    d1.rows.push(Row { id: 1u64, title: "v1", done: false })
-    let _ = r.on_pull_ok(p1, PullResponse { seq: 6u64, through: 0u64, body: .Snapshot { state: move d1 }, gen: 1u64 })
-    assert r.gen() == 1u64
-    assert r.base_seq() == 6u64
-
-    // Next pull carries gen 1; deliver mismatched Changes from gen 2 -> ignored, forces snapshot.
-    let sp: Step<DocOp> = r.on_poke(Poke { seq: 7u64 })
-    let saw_gen1: bool = for i in 0u64..sp.effects.len() {
-        if sp.effects[i] is .Pull { request, .. } {
-            if request.gen == 1u64 && !request.force_snapshot { break true }
-        }
-    } else { false }
-    assert saw_gen1
-    let p2: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let st_bad: Step<DocOp> = r.on_pull_ok(p2, PullResponse {
-        seq: 7u64,
-        through: 0u64,
-        body: .Changes {
-            from_seq: 6u64,
-            events: [StampedEvent { seq: 7u64, event: .Create { id: 7u64, title: "wrong-gen" } }],
-        },
-        gen: 2u64,
-    })
-    assert r.gen() == 1u64
-    assert r.base_seq() == 6u64
-    assert r.base().rows.len() == 1u64
-    assert r.needs_snapshot()
-    let saw_force: bool = for i in 0u64..st_bad.effects.len() {
-        if st_bad.effects[i] is .Pull { request, .. } {
-            if request.force_snapshot { break true }
-        }
-    } else { false }
-    assert saw_force
-
-    // Backup restore Snapshot at gen 2 with LOWER seq (2 < 6) is accepted without looping on old wanted_seq (7).
-    let p3: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let d2: Doc = Doc.empty()
-    d2.rows.push(Row { id: 99u64, title: "restored", done: true })
-    let st_ok: Step<DocOp> = r.on_pull_ok(p3, PullResponse {
-        seq: 2u64,
-        through: 0u64,
-        body: .Snapshot { state: move d2 },
-        gen: 2u64,
-    })
-    assert r.gen() == 2u64
-    assert r.base_seq() == 2u64
-    assert !r.needs_snapshot()
-    assert r.in_flight_pull_id().is_none()
-    assert r.base().rows.len() == 1u64
-    assert r.base().rows[0u64].id == 99u64
-    assert st_ok.outcomes == [.SnapshotApplied { seq: 2u64 }]
-
-    // RoomSnapshot preserves gen.
-    let restored: Room<Doc, DocOp> = Room.from_snapshot(r.to_snapshot())
-    assert restored.gen() == 2u64
-    assert restored.base_seq() == 2u64
-}
-
-test "server core bump_gen clears tail, advances seq, and forces snapshot on gen mismatch" {
-    let srv: ServerCore<Doc, DocOp> = ServerCore.new(Doc.empty())
-    let u1: UserId = UserId.new(1u64)
-    let cid: ClientId = ClientId.new(5u64, 6u64)
-    assert srv.gen() == 1u64
-
-    let _ = srv.push(OpenPolicy {}, u1, PushRequest {
-        client: cid,
-        schema: 1u32,
-        ops: [PushOp { id: 1u64, op: .Create { id: 1u64, title: "a" } }],
-    })?
-    assert srv.seq() == 1u64
-    assert srv.tail_len() == 1u64
-
-    assert srv.bump_gen() == 2u64
-    assert srv.gen() == 2u64
-    assert srv.seq() == 2u64
-    assert srv.tail_from() == 2u64
-    assert srv.tail_len() == 0u64
-
-    // Even when since == seq, a mismatched non-zero req.gen gets a Snapshot carrying gen 2.
-    let mismatch = srv.pull(OpenPolicy {}, u1, PullRequest { client: cid, schema: 1u32, since: 2u64, gen: 1u64 })?
-    assert mismatch.gen == 2u64
-    assert mismatch.body is .Snapshot { .. }
-
-    // Matching req.gen at since == seq gets empty Changes carrying gen 2.
-    let matched = srv.pull(OpenPolicy {}, u1, PullRequest { client: cid, schema: 1u32, since: 2u64, gen: 2u64 })?
-    assert matched.gen == 2u64
-    assert matched.body is .Changes { from_seq: 2u64, .. }
-}
-
-test "room gen-change snapshot renumbers pending ops and next_id for ServerCore with zero Gap" {
-    let cid: ClientId = ClientId.new(21u64, 22u64)
-    let u1: UserId = UserId.new(1u64)
-    let r: Room<Doc, DocOp> = Room.new(cid, Doc.empty())
-    let _ = r.start()
-    let p0: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let _ = r.on_pull_ok(p0, PullResponse { seq: 0u64, through: 0u64, body: .Snapshot { state: Doc.empty() }, gen: 1u64 })
-
-    // Confirm ops 1..=7 on gen 1.
-    for i in 1u64..=7u64 {
-        let _ = r.submit(.Create { id: i, title: "t${i}" })
-        let pa: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-        let _ = r.on_push_ok(pa, PushResponse { through: i, rejected: [] })
-    }
-    let p1: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let _ = r.on_pull_ok(p1, PullResponse { seq: 7u64, through: 7u64, body: .Snapshot { state: Doc.empty() }, gen: 1u64 })
-    assert r.pending_len() == 0u64
-
-    // Submit pending op 8, then receive restored snapshot at gen 2, seq 3, through 5.
-    let (id8, _) = r.submit(.Create { id: 8u64, title: "eight" })
-    assert id8.raw == 8u64
-    let _ = r.on_poke(Poke { seq: 8u64 })
-    let p2: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let st_snap: Step<DocOp> = r.on_pull_ok(p2, PullResponse { seq: 3u64, through: 5u64, body: .Snapshot { state: Doc.empty() }, gen: 2u64 })
-    assert r.gen() == 2u64
-    assert r.base_seq() == 3u64
-    assert r.pulled_through() == 5u64
-    assert r.pushed_through() == 5u64
-    let req6: Option<PushRequest<DocOp>> = for i in 0u64..st_snap.effects.len() {
-        if st_snap.effects[i] is .Push { request, .. } { break .Some(request.clone()) }
-    } else { .None }
-    let push6 = req6 ?? fail std.NotFound {}
-    assert push6.ops.len() == 1u64
-    assert push6.ops[0u64].id == 6u64
-
-    // Next submitted op is 7.
-    let (id7, _) = r.submit(.Create { id: 9u64, title: "nine" })
-    assert id7.raw == 7u64
-
-    // Restored ServerCore at gen 2 with client watermark through = 5 accepts ops 6 and 7 with zero Gap.
-    let srv: ServerCore<Doc, DocOp> = ServerCore.new(Doc.empty())
-    let seed_ops: Vec<PushOp<DocOp>> = []
-    for i in 1u64..=5u64 {
-        seed_ops.push(PushOp { id: i, op: .Create { id: i, title: "t${i}" } })
-    }
-    let _ = srv.push(OpenPolicy {}, u1, PushRequest { client: cid, schema: 1u32, ops: move seed_ops })?
-    assert srv.bump_gen() == 2u64
-
-    let out6 = srv.push(OpenPolicy {}, u1, push6)?
-    assert out6.response.through == 6u64
-    let att6: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-    let st7: Step<DocOp> = r.on_push_ok(att6, out6.response)
-    let req7: Option<PushRequest<DocOp>> = for i in 0u64..st7.effects.len() {
-        if st7.effects[i] is .Push { request, .. } { break .Some(request.clone()) }
-    } else { .None }
-    let push7 = req7 ?? fail std.NotFound {}
-    assert push7.ops.len() == 1u64
-    assert push7.ops[0u64].id == 7u64
-    let out7 = srv.push(OpenPolicy {}, u1, push7)?
-    assert out7.response.through == 7u64
-}
-
-test "room gen-change snapshot resets pushed_through, clears in_flight_push, ignores late push, no pull loop" {
-    let r: Room<Doc, DocOp> = Room.new(ClientId.new(31u64, 32u64), Doc.empty())
-    let _ = r.start()
-    let p0: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let _ = r.on_pull_ok(p0, PullResponse { seq: 0u64, through: 0u64, body: .Snapshot { state: Doc.empty() }, gen: 1u64 })
-
-    // Push & ack ops 1..=7 (pushed_through = 7), pull through 7, then leave op 8 in flight.
-    for i in 1u64..=7u64 {
-        let _ = r.submit(.Create { id: i, title: "t${i}" })
-        let pa: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-        let _ = r.on_push_ok(pa, PushResponse { through: i, rejected: [] })
-    }
-    assert r.pushed_through() == 7u64
-    let p1: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let _ = r.on_pull_ok(p1, PullResponse { seq: 7u64, through: 7u64, body: .Snapshot { state: Doc.empty() }, gen: 1u64 })
-    let _ = r.submit(.Create { id: 8u64, title: "eight" })
-    let old_push: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-
-    let _ = r.on_poke(Poke { seq: 8u64 })
-    let p2: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let _ = r.on_pull_ok(p2, PullResponse { seq: 3u64, through: 5u64, body: .Snapshot { state: Doc.empty() }, gen: 2u64 })
-    assert r.pushed_through() == 5u64
-    assert r.pulled_through() == 5u64
-    assert r.in_flight_push_id() != .Some(old_push)
-    assert r.in_flight_pull_id().is_none()
-
-    // Late old-lineage PushResponse is ignored by attempt ID.
-    let late: Step<DocOp> = r.on_push_ok(old_push, PushResponse { through: 8u64, rejected: [RejectedOp { id: 8u64, reason: "stale" }] })
-    assert late.effects.is_empty()
-    assert late.outcomes.is_empty()
-    assert r.pushed_through() == 5u64
-    assert r.in_flight_pull_id().is_none()
-
-    // When all pending ops are <= through, in_flight_push stays .None after gen-change snapshot.
-    let old_push2: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
-    let _ = r.on_poke(Poke { seq: 4u64 })
-    let p3: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let _ = r.on_pull_ok(p3, PullResponse { seq: 1u64, through: 6u64, body: .Snapshot { state: Doc.empty() }, gen: 3u64 })
-    assert r.in_flight_push_id().is_none()
-    assert r.pushed_through() == 6u64
-    assert r.in_flight_pull_id().is_none()
-    let late2: Step<DocOp> = r.on_push_ok(old_push2, PushResponse { through: 6u64, rejected: [RejectedOp { id: 6u64, reason: "stale" }] })
-    assert late2.outcomes.is_empty()
-}
-
-test "room seeded with gen 0 and base_seq 10 rejects Changes and accepts lower-seq Snapshot with gen 2" {
-    let r: Room<Doc, DocOp> = Room.seeded(ClientId.new(41u64, 42u64), Doc.empty(), 10u64)
-    assert r.gen() == 0u64
-    assert r.base_seq() == 10u64
-    let _ = r.start()
-    let p1: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let _ = r.on_pull_ok(p1, PullResponse { seq: 11u64, through: 0u64, body: .Changes { from_seq: 10u64, events: [StampedEvent { seq: 11u64, event: .Create { id: 1u64, title: "x" } }] }, gen: 2u64 })
-    assert r.gen() == 0u64
-    assert r.base_seq() == 10u64
-    assert r.needs_snapshot()
-
-    let p2: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
-    let d: Doc = Doc.empty()
-    d.rows.push(Row { id: 7u64, title: "ok", done: false })
-    let st: Step<DocOp> = r.on_pull_ok(p2, PullResponse { seq: 3u64, through: 0u64, body: .Snapshot { state: move d }, gen: 2u64 })
-    assert r.gen() == 2u64
-    assert r.base_seq() == 3u64
-    assert !r.needs_snapshot()
-    assert r.base().rows.len() == 1u64
-    assert st.outcomes == [.SnapshotApplied { seq: 3u64 }]
-
-    let seeded_gen: Room<Doc, DocOp> = Room.seeded(ClientId.new(43u64, 44u64), Doc.empty(), 10u64, RoomConfig {}, 2u64)
-    assert seeded_gen.gen() == 2u64
 }

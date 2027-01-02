@@ -73,6 +73,8 @@ function contextOpts(canvas) {
 const FUNCS = [0x0200, 0x0201, 0x0202, 0x0203, 0x0204, 0x0205, 0x0206, 0x0207]; // NEVER..ALWAYS
 const STENCIL_OPS = [0x1E00, 0, 0x1E01, 0x1E02, 0x1E03, 0x150A, 0x8507, 0x8508]; // KEEP ZERO REPLACE INCR DECR INVERT INCR_WRAP DECR_WRAP
 const states = new WeakMap();
+const scratchMat4 = new Float32Array(16);
+let scratchFv = new Float32Array(16);
 
 function createGpuState(canvas, gl, onContextEvent) {
   const st = {
@@ -224,17 +226,33 @@ export function applyGpu(canvas, bytes, onContextEvent) {
   const opsEnd = 16 + opsLen;
   if (opsEnd + dataLen > bytes.byteLength) throw new Error("blood-gpu: truncated frame");
   const data = bytes.subarray(opsEnd, opsEnd + dataLen);
-  const str = (off, len) => (len === 0 ? "" : td.decode(data.subarray(off, off + len)));
-  const blob = (off, len) => data.subarray(off, off + len);
+  const blob = (off, len) => {
+    if (off > data.length || len > data.length - off) throw new RangeError("blood-gpu: data out of range");
+    return data.subarray(off, off + len);
+  };
+  const str = (off, len) => {
+    const s = blob(off, len);
+    return len === 0 ? "" : td.decode(s);
+  };
 
   let p = 16;
+  const need = (n) => {
+    if (n > opsEnd - p) throw new RangeError("blood-gpu: truncated op");
+  };
   const u = () => {
     let v = 0, s = 0, b;
-    do { b = bytes[p++]; v |= (b & 127) << s; s += 7; } while (b & 128);
-    return v >>> 0;
+    for (;;) {
+      if (p >= opsEnd) throw new RangeError("blood-gpu: truncated varint");
+      b = bytes[p++];
+      if (s === 28 && b > 15) throw new RangeError("blood-gpu: varint overflow");
+      v |= (b & 127) << s;
+      if ((b & 128) === 0) return v >>> 0;
+      s += 7;
+    }
   };
-  const f = () => { const v = dv.getFloat32(p, true); p += 4; return v; };
-  const i = () => { const v = dv.getInt32(p, true); p += 4; return v; };
+  const u8 = () => { need(1); return bytes[p++]; };
+  const f = () => { need(4); const v = dv.getFloat32(p, true); p += 4; return v; };
+  const i = () => { need(4); const v = dv.getInt32(p, true); p += 4; return v; };
   const strRef = () => { const off = u(); const len = u(); return str(off, len); };
   const blobRef = () => { const off = u(); const len = u(); return blob(off, len); };
 
@@ -276,7 +294,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
     } else if (op === OP_CREATE_BUFFER) {
       const id = u();
       const dataBytes = blobRef();
-      const dynamic = bytes[p++] === 1;
+      const dynamic = u8() === 1;
       // Re-creating an id respecifies its buffer in place, so attributes that read from it stay attached.
       const buf = st.buffers.get(id)?.buf ?? gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -294,8 +312,8 @@ export function applyGpu(canvas, bytes, onContextEvent) {
     } else if (op === OP_CREATE_TEXTURE_RGBA) {
       const id = u(), w = u(), h = u();
       const rgba = blobRef();
-      const linear = bytes[p++] === 1;
-      const repeat = bytes[p++] === 1;
+      const linear = u8() === 1;
+      const repeat = u8() === 1;
       // Re-creating an id respecifies its texture in place, so units and FBOs that use it stay attached.
       const tex = st.textures.get(id)?.tex ?? gl.createTexture();
       withTexture(gl, gl.TEXTURE_2D, tex, () => {
@@ -311,7 +329,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
     } else if (op === OP_CREATE_TEXTURE_3D_R8) {
       const id = u(), w = u(), h = u(), d = u();
       const dataBytes = blobRef();
-      const linear = bytes[p++] === 1;
+      const linear = u8() === 1;
       const tex = st.textures3d.get(id)?.tex ?? gl.createTexture();
       withTexture(gl, gl.TEXTURE_3D, tex, () => {
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -377,7 +395,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       gl.clearColor(f(), f(), f(), f());
       gl.clear(gl.COLOR_BUFFER_BIT);
     } else if (op === OP_SET_BLEND) {
-      setBlend(gl, bytes[p++]);
+      setBlend(gl, u8());
     } else if (op === OP_UNIFORM_1F) {
       const name = strRef(); const x = f();
       const e = currentEntry(st);
@@ -400,10 +418,10 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       if (e) gl.uniform1i(uniformLoc(e, name), v);
     } else if (op === OP_UNIFORM_MAT4) {
       const name = strRef();
-      const vals = new Float32Array(16);
-      for (let k = 0; k < 16; k++) vals[k] = f();
+      need(64);
+      for (let k = 0; k < 16; k++) scratchMat4[k] = f();
       const e = currentEntry(st);
-      if (e) gl.uniformMatrix4fv(uniformLoc(e, name), false, vals);
+      if (e) gl.uniformMatrix4fv(uniformLoc(e, name), false, scratchMat4);
     } else if (op === OP_BIND_TEXTURE) {
       const unit = u(), texId = u();
       const name = strRef();
@@ -437,13 +455,13 @@ export function applyGpu(canvas, bytes, onContextEvent) {
         gl.vertexAttribDivisor(loc, divisor);
       }
     } else if (op === OP_DRAW_ARRAYS) {
-      const mode = MODES[bytes[p++]] ?? gl.TRIANGLES;
+      const mode = MODES[u8()] ?? gl.TRIANGLES;
       const first = u(), cnt = u();
       if (st.currentProgram === null) continue;
       gl.bindVertexArray(null);
       gl.drawArrays(mode, first, cnt);
     } else if (op === OP_DRAW_ARRAYS_INSTANCED) {
-      const mode = MODES[bytes[p++]] ?? gl.TRIANGLES;
+      const mode = MODES[u8()] ?? gl.TRIANGLES;
       const first = u(), cnt = u(), instances = u();
       if (st.currentProgram === null) continue;
       gl.bindVertexArray(null);
@@ -478,11 +496,17 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       if (entry) { gl.deleteTexture(entry.tex); st.textures.delete(id); }
       const entry3d = st.textures3d.get(id);
       if (entry3d) { gl.deleteTexture(entry3d.tex); st.textures3d.delete(id); }
-    } else if (op === OP_UNIFORM_1FV) {
-      const name = strRef(), n = u(), vals = new Float32Array(n);
-      for (let k = 0; k < n; k++) vals[k] = f();
+    } else if (op === OP_UNIFORM_1FV || op === OP_UNIFORM_4FV) {
+      const name = strRef(), n = u();
+      need(n * 4);
+      if (n > scratchFv.length) scratchFv = new Float32Array(Math.max(n, scratchFv.length * 2));
+      for (let k = 0; k < n; k++) scratchFv[k] = f();
       const e = currentEntry(st);
-      if (e) gl.uniform1fv(uniformLoc(e, name), vals);
+      if (e) {
+        const vals = scratchFv.subarray(0, n);
+        if (op === OP_UNIFORM_1FV) gl.uniform1fv(uniformLoc(e, name), vals);
+        else gl.uniform4fv(uniformLoc(e, name), vals);
+      }
     } else if (op === OP_DEPTH) {
       const test = bytes[p++], write = bytes[p++];
       if (test) { gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); } else gl.disable(gl.DEPTH_TEST);
@@ -514,15 +538,12 @@ export function applyGpu(canvas, bytes, onContextEvent) {
         gl.vertexAttribDivisor(loc, divisor);
       }
     } else if (op === OP_UNIFORM_3FV) {
-      const name = strRef(), n = u(), vals = new Float32Array(n);
+      const name = strRef(), n = u();
+      need(n * 4);
+      const vals = new Float32Array(n);
       for (let k = 0; k < n; k++) vals[k] = f();
       const e = currentEntry(st);
       if (e) gl.uniform3fv(uniformLoc(e, name), vals);
-    } else if (op === OP_UNIFORM_4FV) {
-      const name = strRef(), n = u(), vals = new Float32Array(n);
-      for (let k = 0; k < n; k++) vals[k] = f();
-      const e = currentEntry(st);
-      if (e) gl.uniform4fv(uniformLoc(e, name), vals);
     } else {
       throw new Error("blood-gpu: unknown BWGL op " + op);
     }

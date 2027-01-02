@@ -2,6 +2,7 @@
 /// Used for island props, `v.local`, and `SNAPSHOT` / `RESTORE` hot reload.
 namespace web
 
+/// Errors returned when decoding a `Wire` binary payload.
 @derive(Copy, Eq, Show)
 pub enum WireError {
     UnexpectedEof
@@ -11,142 +12,182 @@ pub enum WireError {
     BadData
 }
 
+/// Growable little-endian binary writer for `Wire` encoding.
 pub struct WireOut {
     priv buf: std.bytes.Bytes
 }
 
+/// Creates an empty `WireOut` buffer.
 pub fn WireOut.new() -> WireOut {
     WireOut { buf: std.bytes.Bytes.new() }
 }
 
+/// Creates a `WireOut` buffer preallocated for `cap` bytes.
 pub fn WireOut.with_capacity(cap: u64) -> WireOut {
     WireOut { buf: std.bytes.Bytes.with_capacity(cap) }
 }
 
+/// Consumes `out` and returns the encoded byte vector.
 pub fn WireOut.into_vec(move out: WireOut) -> Vec<u8> {
     let WireOut { buf } = out
     std.bytes.Bytes.into_vec(move buf)
 }
 
+/// Borrows the encoded bytes written so far.
 pub fn WireOut.view_of(out: WireOut) -> [u8] {
     out.buf.view_of()
 }
 
+/// Returns the number of bytes written so far.
 pub fn WireOut.len(out: WireOut) -> u64 {
     out.buf.len()
 }
 
+/// Appends a single unsigned byte.
 pub fn WireOut.u8(mut out: WireOut, v: u8) { out.buf.push_byte(v) }
+/// Appends a boolean as `0` or `1`.
 pub fn WireOut.bool(mut out: WireOut, v: bool) { out.buf.push_byte(if v { 1u8 } else { 0u8 }) }
+/// Appends a little-endian `u16`.
 pub fn WireOut.u16(mut out: WireOut, v: u16) { out.buf.push_u16_le(v) }
+/// Appends a little-endian `u32`.
 pub fn WireOut.u32(mut out: WireOut, v: u32) { out.buf.push_u32_le(v) }
+/// Appends a little-endian `u64`.
 pub fn WireOut.u64(mut out: WireOut, v: u64) { out.buf.push_u64_le(v) }
 
+/// Appends a little-endian `i32`.
 @overflow(wrap)
 pub fn WireOut.i32(mut out: WireOut, v: i32) {
     out.buf.push_u32_le(v.to_u32())
 }
 
+/// Appends a little-endian `i64`.
 @overflow(wrap)
 pub fn WireOut.i64(mut out: WireOut, v: i64) {
     out.buf.push_u64_le(v.to_u64())
 }
 
+/// Appends an IEEE-754 little-endian `f32`.
 pub fn WireOut.f32(mut out: WireOut, v: f32) {
     out.buf.push_u32_le(std.f32.to_bits(v))
 }
 
+/// Appends an IEEE-754 little-endian `f64`.
 pub fn WireOut.f64(mut out: WireOut, v: f64) {
     out.buf.push_u64_le(std.f64.to_bits(v))
 }
 
+/// Appends a `u32` length-prefixed byte slice.
 pub fn WireOut.bytes(mut out: WireOut, v: [u8]) {
     out.buf.push_u32_le(v.len().to_u32())
     out.buf.push_bytes(v)
 }
 
+/// Appends raw bytes without a length prefix.
 pub fn WireOut.raw(mut out: WireOut, v: [u8]) {
     out.buf.push_bytes(v)
 }
 
+/// Appends a `u32` length-prefixed UTF-8 string.
+@inline
 pub fn WireOut.str(mut out: WireOut, s: str) {
     out.buf.push_u32_le(s.len().to_u32())
-    out.buf.push_str(s)
+    if !(std.os.target() is .Wasm) {
+        push_bytes_short(mut out.buf, s)
+    } else {
+        out.buf.push_str(s)
+    }
 }
 
+/// Cursor-based little-endian binary reader for `Wire` decoding.
 pub struct WireIn {
     priv data: Vec<u8>
     priv pos: u64
     priv zero_items: u64
 }
 
+/// Creates a `WireIn` reader copying `src`.
 pub fn WireIn.new(src: [u8]) -> WireIn {
     WireIn { data: src.to_vec(), pos: 0u64, zero_items: 0u64 }
 }
 
+/// Creates a `WireIn` reader taking ownership of `data` without copying.
 pub fn WireIn.from_vec(move data: Vec<u8>) -> WireIn {
     WireIn { data, pos: 0u64, zero_items: 0u64 }
 }
 
+/// Returns the number of unread bytes left in `src`.
 pub fn WireIn.remaining(src: WireIn) -> u64 {
     if src.pos >= src.data.len() { 0u64 } else { src.data.len() - src.pos }
 }
 
+/// Reads a single unsigned byte.
 pub fn WireIn.u8(mut src: WireIn) -> u8 fails { WireError } {
-    if src.pos + 1u64 > src.data.len() { fail .UnexpectedEof }
+    if src.pos >= src.data.len() { fail .UnexpectedEof }
     let v = src.data[src.pos]
     src.pos += 1u64
     v
 }
 
+/// Reads a boolean byte (`0` or `1`), failing with `.BadTag` otherwise.
 pub fn WireIn.bool(mut src: WireIn) -> bool fails { WireError } {
     let b = src.u8()?
     if b == 0u8 { false } else if b == 1u8 { true } else { fail .BadTag }
 }
 
+/// Reads a little-endian `u16`.
 pub fn WireIn.u16(mut src: WireIn) -> u16 fails { WireError } {
-    if src.pos + 2u64 > src.data.len() { fail .UnexpectedEof }
-    let b0 = src.data[src.pos].to_u16()
-    let b1 = src.data[src.pos + 1u64].to_u16()
-    src.pos += 2u64
-    b0 | (b1 << 8u16)
+    let p = src.pos
+    let len = src.data.len()
+    if len < 2u64 || p > len - 2u64 { fail .UnexpectedEof }
+    let v = std.bytes.load_u16_le(src.data, p)
+    src.pos = p + 2u64
+    v
 }
 
+/// Reads a little-endian `u32`.
 pub fn WireIn.u32(mut src: WireIn) -> u32 fails { WireError } {
-    if src.pos + 4u64 > src.data.len() { fail .UnexpectedEof }
-    let b0 = src.data[src.pos].to_u32()
-    let b1 = src.data[src.pos + 1u64].to_u32()
-    let b2 = src.data[src.pos + 2u64].to_u32()
-    let b3 = src.data[src.pos + 3u64].to_u32()
-    src.pos += 4u64
-    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    let p = src.pos
+    let len = src.data.len()
+    if len < 4u64 || p > len - 4u64 { fail .UnexpectedEof }
+    let v = std.bytes.load_u32_le(src.data, p)
+    src.pos = p + 4u64
+    v
 }
 
+/// Reads a little-endian `u64`.
 pub fn WireIn.u64(mut src: WireIn) -> u64 fails { WireError } {
-    let lo = src.u32()?.to_u64()
-    let hi = src.u32()?.to_u64()
-    lo | (hi << 32u64)
+    let p = src.pos
+    let len = src.data.len()
+    if len < 8u64 || p > len - 8u64 { fail .UnexpectedEof }
+    let v = std.bytes.load_u64_le(src.data, p)
+    src.pos = p + 8u64
+    v
 }
 
+/// Reads a little-endian `i32`.
 pub fn WireIn.i32(mut src: WireIn) -> i32 fails { WireError } {
     src.u32()?.to_i32()
 }
 
+/// Reads a little-endian `i64`.
 pub fn WireIn.i64(mut src: WireIn) -> i64 fails { WireError } {
     src.u64()?.to_i64()
 }
 
+/// Reads an IEEE-754 little-endian `f32`.
 pub fn WireIn.f32(mut src: WireIn) -> f32 fails { WireError } {
     std.f32.from_bits(src.u32()?)
 }
 
+/// Reads an IEEE-754 little-endian `f64`.
 pub fn WireIn.f64(mut src: WireIn) -> f64 fails { WireError } {
     std.f64.from_bits(src.u64()?)
 }
 
+/// Reads a `u32` length-prefixed byte vector.
 pub fn WireIn.bytes(mut src: WireIn) -> Vec<u8> fails { WireError } {
     let n = src.u32()?.to_u64()
-    if src.pos + n > src.data.len() { fail .UnexpectedEof }
+    if n > src.remaining() { fail .UnexpectedEof }
     let out = src.data[src.pos..src.pos + n].to_vec()
     src.pos += n
     out
@@ -164,15 +205,24 @@ priv fn wire_last_bytes(move src: WireIn) -> Vec<u8> fails { WireError } {
     buf.into_vec()
 }
 
+/// Reads and UTF-8-validates a `u32` length-prefixed string.
 pub fn WireIn.str(mut src: WireIn) -> str fails { WireError } {
-    let raw = src.bytes()?
-    std.text.from_utf8(raw) catch { std.Malformed { .. } => fail .BadUtf8 }
+    let n = src.u32()?.to_u64()
+    let start = src.pos
+    let len = src.data.len()
+    if n > len || start > len - n { src.pos = start - 4u64; fail .UnexpectedEof }
+    let end = start + n
+    src.pos = end
+    std.text.from_utf8_slice(src.data[start..end]) catch {
+        std.Malformed { .. } => fail .BadUtf8,
+    }
 }
 
 /// FNV-1a 64-bit offset basis.
 pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
 priv const FNV_PRIME: u64 = 0x0000_0100_0000_01b3u64
 
+/// Hashes `s` into `seed` using 64-bit FNV-1a.
 @overflow(wrap)
 pub fn wire_hash(seed: u64, s: str) -> u64 {
     let h = seed
@@ -182,6 +232,7 @@ pub fn wire_hash(seed: u64, s: str) -> u64 {
     h
 }
 
+/// Mixes the 8 little-endian bytes of `b` into FNV-1a hash `a`.
 @overflow(wrap)
 pub fn wire_mix(a: u64, b: u64) -> u64 {
     let h = a
@@ -203,19 +254,23 @@ pub trait Wire {
 
 /// Encodes `x` prefixed by its 8-byte little-endian schema fingerprint.
 pub fn encode<T: Wire>(x: T) -> Vec<u8> {
-    let out = WireOut.new()
+    let out = if std.os.target() is .Wasm { WireOut.new() } else { WireOut.with_capacity(64u64) }
     out.u64(T.schema())
     T.put(x, mut out)
     out.into_vec()
 }
 
-/// Decodes `src`, verifying the 8-byte schema fingerprint first.
+/// Decodes a single framed value from `src`, verifying the 8-byte schema fingerprint and
+/// rejecting trailing bytes.
 pub fn decode<T: Wire>(src: [u8]) -> T fails { WireError } {
-    let r = WireIn.new(src)
-    let got = r.u64()?
+    if src.len() < 8u64 { fail .UnexpectedEof }
+    let got = std.bytes.load_u64_le(src, 0u64)
     let expected = T.schema()
     if got != expected { fail .SchemaMismatch { expected, got } }
-    T.take(mut r)?
+    let r = WireIn.new(src[8u64..])
+    let v = T.take(mut r)?
+    if r.remaining() != 0u64 { fail .BadData }
+    v
 }
 
 /// Encodes `x` without the schema header (caller stores `T.schema()` separately).
@@ -225,10 +280,12 @@ pub fn encode_raw<T: Wire>(x: T) -> Vec<u8> {
     out.into_vec()
 }
 
-/// Decodes `src` without a schema header.
+/// Decodes `src` without a schema header, rejecting trailing bytes.
 pub fn decode_raw<T: Wire>(src: [u8]) -> T fails { WireError } {
     let r = WireIn.new(src)
-    T.take(mut r)?
+    let v = T.take(mut r)?
+    if r.remaining() != 0u64 { fail .BadData }
+    v
 }
 
 impl Wire for bool {
@@ -307,8 +364,14 @@ priv fn note_zero_item(mut src: WireIn, before: u64) fails { WireError } {
 impl<T: Wire> Wire for Vec<T> {
     fn schema() -> u64 { wire_mix(wire_hash(FNV_OFFSET, "Vec"), T.schema()) }
     fn put(x: Self, mut out: WireOut) {
-        out.u32(x.len().to_u32())
-        for i in 0..x.len() {
+        let n = x.len()
+        if !(std.os.target() is .Wasm) && n > 0u64 {
+            let elem = std.num.min(std.mem.size_of<T>(), 128u64)
+            let hint = std.num.min(n, 8192u64) * elem
+            if hint > 0u64 { out.buf.reserve(4u64 + hint) }
+        }
+        out.u32(n.to_u32())
+        for i in 0..n {
             T.put(x[i], mut out)
         }
     }

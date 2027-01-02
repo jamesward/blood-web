@@ -34,7 +34,7 @@ test "Id hex/JSON, Event, State round-trip and overflow-safe fmt_bytes" {
 }
 
 test "sqlite sync_push/sync_pull: ordering, dedup, rejection receipts, gap, schema, isolation" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Host, sql.sqlite.Memory } {
         init_db(true)?
         let (gen0, seq0, seeded) = db_snapshot()
         assert gen0 == 1u64
@@ -111,7 +111,7 @@ test "sqlite sync_push/sync_pull: ordering, dedup, rejection receipts, gap, sche
 }
 
 test "sqlite tail truncation returns Snapshot with through and 0-JS form ops emit pokes" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Host, sql.sqlite.Memory } {
         init_db(false)?
         let c1 = sync.ClientId.new(7u64, 8u64)
         let id1 = todo.Id.new(0u64, 101u64)

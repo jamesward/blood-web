@@ -94,6 +94,7 @@ pub struct PageEntry {
     pub html: str
     pub tier: Tier
     pub has_tap: bool
+    pub theme_attrs: Vec<str> = []
     pub island_count: u64
     pub in_sitemap: bool
     pub canonical: str = ""
@@ -125,6 +126,20 @@ pub struct Site {
     /// `.bw-manifest` lives in `out_dir` (exclude it from public static deploys if you have
     /// unlisted/noindex pages, or set `prune = false`), and assumes one `Site` per `out_dir`.
     pub prune: bool
+    /// When `true` (default `false`), incremental (`clean = false`, `prune = true`,
+    /// `emit_manifest = true`) rebuilds retain the previous build's content-hashed
+    /// `assets/<stem>.<12hex><ext>` files (read from the prior `build-manifest.json`, or
+    /// `manifest_path` when set) for one extra build (an `N-1` ring) so open tabs, bfcache entries,
+    /// and cached HTML do not 404 right after a deploy. Files from `N-2` are pruned on the
+    /// following build with no extra state files. Ignored with a warning in `Report.warnings` when
+    /// `prune` is `true` and `emit_manifest` is `false` (such as `Site.for_subpath`), so a stale
+    /// manifest cannot pin obsolete assets indefinitely.
+    pub retain_previous_assets: bool
+    /// Classic blocking pre-paint theme/doc-attr bootstrap (`blood-theme.min.js`, falling back to
+    /// `blood-theme.js` on disk, then the unhashed embedded `web.runtime` bundle; warns on
+    /// non-default fallback or miss). Emitted only when a page sets `Head.theme` or renders a
+    /// remembered `doc-attr` element.
+    pub theme_file: str = "js/blood-theme.min.js"
     /// Tier 1 declarative runtime (`blood-tap.min.js`, falling back to `blood-tap.js` on disk,
     /// then the unhashed embedded `web.runtime` bundle; warns on non-default fallback or miss).
     pub tap_file: str
@@ -138,6 +153,14 @@ pub struct Site {
     pub emit_sitemap: bool
     pub emit_robots: bool
     pub emit_cf_headers: bool
+    /// When `true` (default `false`) and `emit_cf_headers` is `true`, emits a strict tier-matched
+    /// `Content-Security-Policy` rule under `/*` in `_headers` matching `web.http.csp_for` verbatim
+    /// (`'wasm-unsafe-eval'` is included only when at least one page is Tier 2 / has an island).
+    /// Opt-in so sites loading external CDN fonts, images, or analytics do not silently break when
+    /// upgrading. Placed before `Site.header` rules so callers can override it.
+    pub emit_csp: bool
+    /// Options passed to `csp_for_tier` when `emit_csp` is `true` (ignored otherwise).
+    pub csp: CspOptions
     pub emit_manifest: bool
     /// Optional explicit output path for `build-manifest.json` when `emit_manifest` is true.
     /// Empty (default) writes `<out_dir>/build-manifest.json`.
@@ -148,8 +171,32 @@ pub struct Site {
     /// entries to `_headers`.
     pub prefetch: bool
     /// Extra URLPattern strings excluded from `speculation-rules.json` in addition to the built-in
-    /// `"/api/*"`, `"/auth/*"`, and `"/logout*"` exclusions.
+    /// `"/api/*"`, `"/auth/*"`, `"/logout*"`, `"/admin/*"`, and `"/checkout/*"` exclusions.
     pub prefetch_exclude: Vec<str>
+    /// When `true` (default `false`), scans every built HTML page (after island `data-bw-src` and
+    /// runtime script injection) for broken internal links, broken `#fragment` anchors, duplicate
+    /// `id` attributes, `<img>` elements missing `alt`/`width`/`height`, and strict-CSP traps
+    /// (inline executable `<script>` and `on*` event handler attributes), appending
+    /// `"<route>: <reason>"` entries to `Report.warnings`.
+    pub check_html: bool
+    /// Root-relative, segment-boundary URL path prefixes skipped by `check_html` link and
+    /// cross-page `#fragment` checks (for separately built child subpath sites such as
+    /// `["/docs/web/", "/docs/ui/"]`). Matched against the full root-relative path before
+    /// stripping `base_path`; empty entries and entries not starting with `"/"` are ignored.
+    pub check_html_ignore: Vec<str>
+    /// Optional raw byte budget per emitted `.wasm` asset (default `0`, disabled). When `> 0`,
+    /// appends a warning to `Report.warnings` for any emitted `.wasm` file whose raw byte length
+    /// exceeds `max_wasm_bytes`.
+    pub max_wasm_bytes: u64
+    /// When `true` (default), `Site.add_css_bytes` and `Site.add_css_bundle` minify valid UTF-8
+    /// stylesheets with `minify_css` before content-hashing. `Site.add_asset` and
+    /// `Site.add_asset_bytes` always keep bytes verbatim.
+    pub minify_css: bool = true
+    /// When `true` (default `false`), writes strictly-smaller `<path>.gz` (gzip level 9) and
+    /// `<path>.br` (Brotli quality 6) sidecars alongside emitted compressible files
+    /// (`.html`, `.css`, `.js`, `.mjs`, `.wasm`, `.json`, `.svg`, `.xml`, `.txt`) larger than
+    /// 256 bytes, and records them in `.bw-manifest` when `prune` is enabled.
+    pub precompress: bool = false
     priv assets: Vec<AssetEntry>
     priv pages: Vec<PageEntry>
     priv raws: Vec<RawEntry>
@@ -168,15 +215,24 @@ pub fn Site.new(out_dir: str) -> Site {
         islands_dir: "",
         clean: false,
         prune: true,
+        retain_previous_assets: false,
+        theme_file: "js/blood-theme.min.js",
         tap_file: "js/blood-tap.min.js",
         runtime_file: "js/blood-boot-prod.min.js",
         emit_sitemap: true,
         emit_robots: true,
         emit_cf_headers: true,
+        emit_csp: false,
+        csp: CspOptions {},
         emit_manifest: true,
         manifest_path: "",
         prefetch: false,
         prefetch_exclude: [],
+        check_html: false,
+        check_html_ignore: [],
+        max_wasm_bytes: 0u64,
+        minify_css: true,
+        precompress: false,
         assets: [],
         pages: [],
         raws: [],
@@ -234,8 +290,22 @@ pub fn Site.add_asset(mut s: Site, logical: str, src_path: str) -> str needs { s
     s.add_asset_bytes(logical, move bytes)
 }
 
-/// Reads each CSS file in order, joins them with `"\n"`, hashes the bundle with BLAKE3,
-/// and returns the single public URL.
+/// Registers an in-memory CSS stylesheet with a BLAKE3 content hash (`assets/<stem>.<hash><ext>`),
+/// minifying valid UTF-8 input with `minify_css` when `s.minify_css` is `true`, and returns its
+/// public URL (including `base_path`). Invalid UTF-8 bytes are registered verbatim.
+pub fn Site.add_css_bytes(mut s: Site, logical: str, move bytes: Vec<u8>) -> str {
+    if s.minify_css {
+        let text_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(bytes)? }
+        if text_res is .Ok(text) {
+            return s.add_asset_bytes(logical, std.bytes.of_str(minify_css(text)))
+        }
+    }
+    s.add_asset_bytes(logical, move bytes)
+}
+
+/// Reads each CSS file in order, joins them with `"\n"`, minifies valid UTF-8 output with
+/// `minify_css` when `s.minify_css` is `true`, hashes the bundle with BLAKE3, and returns the
+/// single public URL.
 pub fn Site.add_css_bundle(mut s: Site, logical: str, src_paths: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     for i in 0..src_paths.len() {
@@ -243,7 +313,7 @@ pub fn Site.add_css_bundle(mut s: Site, logical: str, src_paths: [str]) -> str n
         let bytes = std.sys.Fs.read(src_paths[i])?
         buf.push_bytes(bytes)
     }
-    s.add_asset_bytes(logical, std.bytes.Bytes.into_vec(move buf))
+    s.add_css_bytes(logical, std.bytes.Bytes.into_vec(move buf))
 }
 
 /// Registers an in-memory `.wasm` bundle for island `name` (the `data-bw-island` name passed to
@@ -324,21 +394,23 @@ priv fn push_page_entry(
     island_count: u64,
     o: PageOptions,
     move canonical: str = "",
+    move theme_attrs: Vec<str> = [],
 ) {
     let out_rel = route_to_file(route)
-    let (tier, eff_tap, eff_islands) = match o.tier {
-        .Some(.Static) => (Tier.Static, false, 0u64),
-        .Some(.Tap) => (Tier.Tap, true, 0u64),
-        .Some(.Island) => (Tier.Island, has_tap, if island_count > 0u64 { island_count } else { 1u64 }),
+    let has_theme = !theme_attrs.is_empty()
+    let (tier, eff_tap, eff_islands, eff_theme): (Tier, bool, u64, Vec<str>) = match o.tier {
+        .Some(.Static) => (Tier.Static, false, 0u64, []),
+        .Some(.Tap) => (Tier.Tap, true, 0u64, theme_attrs),
+        .Some(.Island) => (Tier.Island, has_tap, if island_count > 0u64 { island_count } else { 1u64 }, theme_attrs),
         .None => {
             let t: Tier = if island_count > 0u64 {
                 .Island
-            } else if has_tap {
+            } else if has_tap || has_theme {
                 .Tap
             } else {
                 .Static
             }
-            (t, has_tap, island_count)
+            (t, has_tap, island_count, theme_attrs)
         }
     }
     s.pages.push(PageEntry {
@@ -347,6 +419,7 @@ priv fn push_page_entry(
         html: move html,
         tier,
         has_tap: eff_tap,
+        theme_attrs: move eff_theme,
         island_count: eff_islands,
         in_sitemap: o.in_sitemap,
         canonical: move canonical,
@@ -358,12 +431,16 @@ priv fn push_page_entry(
 /// Pass `tier: .Some(...)` to record the tier explicitly without scanning HTML; otherwise
 /// detects Tier 0/1/2 from emitted `data-bw-tap` / `data-bw-island` attributes.
 pub fn Site.add_html(mut s: Site, route: str, move html: str, o: PageOptions = PageOptions {}) {
+    let theme_attrs: Vec<str> = []
     let (has_tap, island_count) = match o.tier {
         .Some(.Static) => (false, 0u64),
-        .Some(.Tap) => (true, 0u64),
-        _ => web.scan_runtime_attrs(html),
+        .Some(.Tap) => {
+            let _ = web.scan_runtime_attrs_into(html, 0u64, mut theme_attrs)
+            (true, 0u64)
+        },
+        _ => web.scan_runtime_attrs_into(html, 0u64, mut theme_attrs),
     }
-    push_page_entry(mut s, route, move html, has_tap, island_count, o)
+    push_page_entry(mut s, route, move html, has_tap, island_count, o, "", move theme_attrs)
 }
 
 /// Renders a full HTML document with `web.render_page(head, body)` and registers it at `route`,
@@ -384,9 +461,9 @@ pub fn Site.add_page(
     let in_sm = o.in_sitemap && !head.noindex
     let canonical = head.canonical.to_owned()
     let rendered = web.render_page(head, body)
-    let web.RenderedPage { html, has_tap, island_count } = rendered
+    let web.RenderedPage { html, has_tap, island_count, theme_attrs } = rendered
     let eff = PageOptions { in_sitemap: in_sm, tier: o.tier, runtime: o.runtime.clone() }
-    push_page_entry(mut s, route, move html, has_tap, island_count, eff, move canonical)
+    push_page_entry(mut s, route, move html, has_tap, island_count, eff, move canonical, move theme_attrs)
 }
 
 /// Adds a raw UTF-8 file (e.g. `llms.txt`, `site.webmanifest`, `index.md`).
@@ -410,6 +487,7 @@ pub fn Site.add_raw_file(mut s: Site, out_rel: str, src_path: str) -> () needs {
 pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
     let flavor = std.path.host_flavor()
     let out_dir = validate_site(s, flavor)?
+    validate_public_overlap_fs(flavor, out_dir, s.public_dir)?
 
     // Keep assets appended during a build (auto-discovered `islands_dir` bundles and emitted
     // runtime chunks) local to this call so repeated `Site.build()` calls stay idempotent.

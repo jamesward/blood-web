@@ -8,7 +8,8 @@ pub struct web.internal.DiffHarness {
 }
 
 priv fn diff_harness_commit<M>(mut rec: Reconciler, body: (mut View<M>) -> ()) -> Vec<u8> {
-    let v = view_from_core<M>(ViewCore.new_render(Store.new(), false))
+    let spare = Reconciler.take_spare(mut rec)
+    let v = view_from_core<M>(ViewCore.new_render_with(Store.new(), move spare, MemoStore.new(), false))
     body(mut v)
     let View { core, routed: _ } = v
     let ops = OpBuffer.new()

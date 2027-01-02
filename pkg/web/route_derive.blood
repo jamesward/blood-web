@@ -1,0 +1,518 @@
+/// Compile-time `@derive(web.Route)` pattern parser and code generator.
+namespace web
+
+// ── `@derive(web.Route)` ─────────────────────────────────────────────────────
+
+priv enum PatSeg {
+    Lit(str)
+    Param(str)
+}
+
+priv struct ParsedVariant {
+    pub variant_idx: u64
+    pub name: str
+    pub raw_path: str
+    pub trailing_slash: bool
+    pub positional: bool
+    pub segs: Vec<PatSeg>
+    /// For each `PatSeg.Param` in pattern order: `(seg_index, field_index)`.
+    pub params: Vec<(u64, u64)>
+}
+
+priv fn parse_route_pattern(
+    vname: str,
+    raw: str,
+) -> (Vec<PatSeg>, bool) fails { std.meta.Refused } {
+    if raw.is_empty() || raw.byte(0u64) != '/' {
+        fail std.meta.Refused {
+            field: vname.clone(),
+            reason: "@web.Route pattern must start with '/'",
+        }
+    }
+    if raw.contains("?") || raw.contains("#") {
+        fail std.meta.Refused {
+            field: vname.clone(),
+            reason: "@web.Route pattern must not contain '?' or '#'",
+        }
+    }
+    if raw == "/" {
+        return ([], false)
+    }
+    let end = raw.len()
+    let trailing = raw.byte(end - 1u64) == '/'
+    if trailing { end -= 1u64 }
+    if end <= 1u64 {
+        fail std.meta.Refused {
+            field: vname.clone(),
+            reason: "@web.Route pattern must not contain empty segments ('//')",
+        }
+    }
+    let body = raw[1u64..end].clone()
+    let parts = body.split("/")
+    let segs: Vec<PatSeg> = Vec.with_capacity(parts.len())
+    let seen: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() {
+            fail std.meta.Refused {
+                field: vname.clone(),
+                reason: "@web.Route pattern must not contain empty segments ('//')",
+            }
+        }
+        if p.byte(0u64) == '{' && p.byte(p.len() - 1u64) == '}' {
+            let pname = p[1u64..(p.len() - 1u64)]
+            if pname.is_empty() || pname.contains("{") || pname.contains("}") {
+                fail std.meta.Refused {
+                    field: vname.clone(),
+                    reason: "invalid parameter segment `${p}` in @web.Route pattern",
+                }
+            }
+            for j in 0..seen.len() {
+                if seen[j] == pname {
+                    fail std.meta.Refused {
+                        field: vname.clone(),
+                        reason: "duplicate parameter `{${pname}}` in @web.Route pattern",
+                    }
+                }
+            }
+            seen.push(pname.clone())
+            segs.push(.Param(pname.clone()))
+        } else if p.contains("{") || p.contains("}") {
+            fail std.meta.Refused {
+                field: vname.clone(),
+                reason: "partial-segment parameter `${p}` is not supported; use a whole `{name}` segment",
+            }
+        } else {
+            if p == "." || p == ".." {
+                fail std.meta.Refused {
+                    field: vname.clone(),
+                    reason: "@web.Route pattern must not contain dot segment `${p}`",
+                }
+            }
+            for j in 0..p.len() {
+                if !is_safe_route_lit_byte(p.byte(j)) {
+                    fail std.meta.Refused {
+                        field: vname.clone(),
+                        reason: "@web.Route literal segment `${p}` contains an unsafe character; only RFC 3986 path-segment ASCII (without '%') is allowed",
+                    }
+                }
+            }
+            segs.push(.Lit(p.clone()))
+        }
+    }
+    (segs, trailing)
+}
+
+priv fn bind_variant_params(
+    v: std.meta.Variant,
+    positional: bool,
+    segs: [PatSeg],
+) -> Vec<(u64, u64)> fails { std.meta.Refused } {
+    let params: Vec<(u64, u64)> = []
+    let pcount: u64 = 0u64
+    for si in 0..segs.len() {
+        if segs[si] is .Param(pname) {
+            if positional {
+                if pcount >= v.fields.len() {
+                    fail std.meta.Refused {
+                        field: v.name.clone(),
+                        reason: "@web.Route has more `{param}` segments than variant fields",
+                    }
+                }
+                params.push((si, pcount))
+            } else {
+                let found: Option<u64> = .None
+                for fi in 0..v.fields.len() {
+                    if v.fields[fi].name == pname {
+                        found = .Some(fi)
+                        break
+                    }
+                }
+                let .Some(fi) = found else {
+                    fail std.meta.Refused {
+                        field: v.name.clone(),
+                        reason: "@web.Route parameter `{${pname}}` does not match any field of `${v.name}`",
+                    }
+                }
+                params.push((si, fi))
+            }
+            pcount += 1u64
+        }
+    }
+    if pcount != v.fields.len() {
+        fail std.meta.Refused {
+            field: v.name.clone(),
+            reason: "@web.Route parameter count (${pcount}) does not match `${v.name}` field count (${v.fields.len()})",
+        }
+    }
+    params
+}
+
+/// Returns `true` when `a` is strictly more specific than `b` (same segment count, static
+/// segment before `{param}` segment at the first differing position).
+priv fn more_specific(a: ParsedVariant, b: ParsedVariant) -> bool {
+    if a.segs.len() != b.segs.len() { return a.segs.len() < b.segs.len() }
+    for i in 0..a.segs.len() {
+        let a_lit = a.segs[i] is .Lit(_)
+        let b_lit = b.segs[i] is .Lit(_)
+        if a_lit != b_lit { return a_lit }
+    }
+    false
+}
+
+priv fn is_safe_route_lit_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '~' || b == '-'
+        || b == '!' || b == '$' || b == '&' || b == '\''
+        || b == '(' || b == ')' || b == '*' || b == '+'
+        || b == ',' || b == ';' || b == '=' || b == ':' || b == '@'
+}
+
+priv fn scalar_tag(k: std.meta.Scalar) -> u8 {
+    match k {
+        .U8 => 1u8, .U16 => 2u8, .U32 => 3u8, .U64 => 4u8,
+        .I8 => 5u8, .I16 => 6u8, .I32 => 7u8, .I64 => 8u8,
+        .F16 => 9u8, .F32 => 10u8, .F64 => 11u8, .Bool => 12u8,
+    }
+}
+
+priv fn same_meta_ty(s: std.meta.Schema, a: std.meta.Ty, b: std.meta.Ty, depth: u32) -> bool {
+    if a.id == b.id { return true }
+    if depth >= 32u32 { return false }
+    match (std.meta.ty_node(s, a), std.meta.ty_node(s, b)) {
+        (.Unit, .Unit) | (.Bool, .Bool) | (.Str, .Str) | (.SelfType, .SelfType) => true,
+        (.Scalar { kind: x }, .Scalar { kind: y }) => scalar_tag(x) == scalar_tag(y),
+        (.Param { index: x }, .Param { index: y }) => x == y,
+        (.Emitted { item: x }, .Emitted { item: y }) => x == y,
+        (.Any { target: x }, .Any { target: y }) => x.id == y.id,
+        (.Variant { target: tx, variant: vx }, .Variant { target: ty, variant: vy }) =>
+            tx.id == ty.id && vx == vy,
+        (.Slice { elem: x }, .Slice { elem: y })
+        | (.Buf { elem: x }, .Buf { elem: y })
+        | (.View { elem: x }, .View { elem: y })
+        | (.Mut { elem: x }, .Mut { elem: y }) => same_meta_ty(s, x, y, depth + 1u32),
+        (.Array { len: lx, elem: x }, .Array { len: ly, elem: y }) =>
+            lx == ly && same_meta_ty(s, x, y, depth + 1u32),
+        (.Named { def: dx, args: ax }, .Named { def: dy, args: ay }) => {
+            if dx.id != dy.id || ax.len() != ay.len() { return false }
+            for i in 0..ax.len() {
+                if !same_meta_ty(s, ax[i], ay[i], depth + 1u32) { return false }
+            }
+            true
+        },
+        (.Tuple { items: ax }, .Tuple { items: ay }) => {
+            if ax.len() != ay.len() { return false }
+            for i in 0..ax.len() {
+                if !same_meta_ty(s, ax[i], ay[i], depth + 1u32) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn same_route_pattern(
+    s: std.meta.Schema,
+    va: std.meta.Variant,
+    a: ParsedVariant,
+    vb: std.meta.Variant,
+    b: ParsedVariant,
+) -> bool {
+    if a.segs.len() != b.segs.len() || a.params.len() != b.params.len() { return false }
+    let pi: u64 = 0u64
+    for i in 0..a.segs.len() {
+        match (a.segs[i], b.segs[i]) {
+            (.Lit(x), .Lit(y)) => if x != y { return false },
+            (.Param(_), .Param(_)) => {
+                let (_, fa) = a.params[pi]
+                let (_, fb) = b.params[pi]
+                pi += 1u64
+                if !same_meta_ty(s, va.fields[fa].ty, vb.fields[fb].ty, 0u32) { return false }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn opt_none(mut b: std.meta.Builder, opt_def: std.meta.Def) -> std.meta.Expr {
+    std.meta.enum_unit(mut b, opt_def, "None")
+}
+
+priv fn opt_some(mut b: std.meta.Builder, opt_def: std.meta.Def, val: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit {
+        ty: opt_def,
+        type_args: [],
+        variant: "Some",
+        fields: [std.meta.FieldInit { name: "value", value: val }],
+    })
+}
+
+priv fn opt_some_pat(mut b: std.meta.Builder, opt_def: std.meta.Def, bind_name: str) -> std.meta.Pat {
+    let bp = std.meta.bind_pat(mut b, bind_name)
+    std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+        ty: opt_def,
+        variant: "Some",
+        fields: [std.meta.PatField { name: "value", pat: bp }],
+    })
+}
+
+priv fn build_href_arm(
+    mut b: std.meta.Builder,
+    target: std.meta.Def,
+    param_tr: std.meta.Def,
+    concat_fn: std.meta.Def,
+    v: std.meta.Variant,
+    pv: ParsedVariant,
+) -> std.meta.MatchArm {
+    let pat = std.meta.variant_bind_pat(mut b, target, v.name, "r_", v.fields)
+    if pv.params.is_empty() {
+        let lit = std.meta.str_lit(mut b, pv.raw_path)
+        return std.meta.arm(mut b, pat, lit)
+    }
+    let acc: Option<std.meta.Expr> = .None
+    let buf = ""
+    let pi: u64 = 0u64
+    for si in 0..pv.segs.len() {
+        buf.push("/")
+        match pv.segs[si] {
+            .Lit(text) => buf.push(text),
+            .Param(_) => {
+                let (_, fi) = pv.params[pi]
+                pi += 1u64
+                let f = v.fields[fi]
+                let prefix_e = std.meta.str_lit(mut b, buf)
+                buf = ""
+                let base = match acc {
+                    .None => prefix_e,
+                    .Some(prev) => std.meta.fn_call(
+                        mut b, concat_fn,
+                        [std.meta.read_arg(prev), std.meta.read_arg(prefix_e)],
+                    ),
+                }
+                let fval = std.meta.local(mut b, "r_${f.name}")
+                let fmt = std.meta.trait_call_typed(
+                    mut b, param_tr, "format_param", [f.ty], [std.meta.read_arg(fval)],
+                )
+                acc = .Some(std.meta.fn_call(
+                    mut b, concat_fn,
+                    [std.meta.read_arg(base), std.meta.read_arg(fmt)],
+                ))
+            },
+        }
+    }
+    if pv.trailing_slash { buf.push("/") }
+    let body = match acc {
+        .None => std.meta.str_lit(mut b, buf),
+        .Some(prev) => if buf.is_empty() {
+            prev
+        } else {
+            let tail = std.meta.str_lit(mut b, buf)
+            std.meta.fn_call(mut b, concat_fn, [std.meta.read_arg(prev), std.meta.read_arg(tail)])
+        },
+    }
+    std.meta.arm(mut b, pat, body)
+}
+
+priv fn build_parse_stmt(
+    mut b: std.meta.Builder,
+    target: std.meta.Def,
+    opt_def: std.meta.Def,
+    param_tr: std.meta.Def,
+    segs_len_fn: std.meta.Def,
+    seg_eq_fn: std.meta.Def,
+    seg_raw_fn: std.meta.Def,
+    v: std.meta.Variant,
+    pv: ParsedVariant,
+) -> std.meta.Expr {
+    let s_len = std.meta.local(mut b, "bw_s")
+    let n_loc = std.meta.fn_call(mut b, segs_len_fn, [std.meta.read_arg(s_len)])
+    let len_lit = std.meta.u64_lit(mut b, pv.segs.len())
+    let cond = std.meta.bin(mut b, std.meta.BinOp.Eq, n_loc, len_lit)
+    for si in 0..pv.segs.len() {
+        if pv.segs[si] is .Lit(text) {
+            let s_e = std.meta.local(mut b, "bw_s")
+            let path_e = std.meta.param(mut b, 0u32)
+            let idx_e = std.meta.u64_lit(mut b, si)
+            let lit_e = std.meta.str_lit(mut b, text)
+            let eq_e = std.meta.fn_call(
+                mut b, seg_eq_fn,
+                [std.meta.read_arg(s_e), std.meta.read_arg(path_e), std.meta.read_arg(idx_e), std.meta.read_arg(lit_e)],
+            )
+            cond = std.meta.bin(mut b, std.meta.BinOp.And, cond, eq_e)
+        }
+    }
+
+    let inits: Vec<std.meta.FieldInit> = []
+    for fi in 0..v.fields.len() {
+        let f = v.fields[fi]
+        let loc = std.meta.local(mut b, "bw_p_${fi}")
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: loc })
+    }
+    let vname = v.name.clone()
+    let built = if pv.positional {
+        std.meta.positional_variant(mut b, target, vname, inits)
+    } else if inits.is_empty() {
+        std.meta.enum_unit(mut b, target, vname)
+    } else {
+        quote { $target.$vname { ..$inits } }
+    }
+    let some_built = opt_some(mut b, opt_def, built)
+    let inner = std.meta.push_expr(mut b, std.meta.ExprNode.Return { value: some_built })
+
+    for k in 0..pv.params.len() {
+        let (si, fi) = pv.params[pv.params.len() - 1u64 - k]
+        let f = v.fields[fi]
+        let s_e = std.meta.local(mut b, "bw_s")
+        let path_e = std.meta.param(mut b, 0u32)
+        let idx_e = std.meta.u64_lit(mut b, si)
+        let raw_e = std.meta.fn_call(
+            mut b, seg_raw_fn,
+            [std.meta.read_arg(s_e), std.meta.read_arg(path_e), std.meta.read_arg(idx_e)],
+        )
+        let parsed_e = std.meta.trait_call_typed(
+            mut b, param_tr, "parse_param", [f.ty], [std.meta.read_arg(raw_e)],
+        )
+        let sp = opt_some_pat(mut b, opt_def, "bw_p_${fi}")
+        let wp = std.meta.wild_pat(mut b)
+        let u = std.meta.unit(mut b)
+        let arms: Vec<std.meta.MatchArm> = [std.meta.arm(mut b, sp, inner), std.meta.arm(mut b, wp, u)]
+        inner = std.meta.match_expr(mut b, parsed_e, arms)
+    }
+
+    let skip = std.meta.unit(mut b)
+    std.meta.if_expr(mut b, cond, inner, skip)
+}
+
+priv fn route_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    std.meta.check_target_non_generic(s, "web.Route")?
+    if std.meta.def_attrs(s, s.target).len() != 0u64 {
+        fail std.meta.Refused {
+            field: "",
+            reason: "`@web.Route` applies to enum variants, not the type header",
+        }
+    }
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Enum { variants, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "web.Route can only be derived on enums" }
+    }
+
+    let parsed: Vec<ParsedVariant> = Vec.with_capacity(variants.len())
+    for i in 0..variants.len() {
+        let v = variants[i]
+        for fi in 0..v.fields.len() {
+            if v.fields[fi].attrs.len() != 0u64 {
+                fail std.meta.Refused {
+                    field: v.fields[fi].name.clone(),
+                    reason: "`@web.Route` applies to enum variants, not variant fields",
+                }
+            }
+        }
+        let raw_path = match std.meta.attr(v.attrs, "path")? {
+            .Some(std.meta.AttrValue.Str { value }) => value,
+            .Some(_) => fail std.meta.Refused {
+                field: v.name.clone(),
+                reason: "`@web.Route` path must be a string literal",
+            },
+            .None => fail std.meta.Refused {
+                field: v.name.clone(),
+                reason: "variant `${v.name}` is missing `@web.Route(\"/...\")`",
+            },
+        }
+        let (segs, trailing_slash) = parse_route_pattern(v.name, raw_path)?
+        let positional = v.positional || std.meta.is_positional(v.fields.view_of())
+        let params = bind_variant_params(v, positional, segs.view_of())?
+        let pv = ParsedVariant {
+            variant_idx: i,
+            name: v.name.clone(),
+            raw_path,
+            trailing_slash,
+            positional,
+            segs,
+            params,
+        }
+        for j in 0..parsed.len() {
+            if same_route_pattern(s, variants[parsed[j].variant_idx], parsed[j], v, pv) {
+                let reason = if pv.params.is_empty() {
+                    "duplicate static @web.Route pattern shared with `${parsed[j].name}`"
+                } else {
+                    "duplicate @web.Route pattern with identical parameter types shared with `${parsed[j].name}`"
+                }
+                fail std.meta.Refused { field: v.name.clone(), reason }
+            }
+        }
+        parsed.push(move pv)
+    }
+
+    // Stable insertion sort of variant indices: static segments before `{param}` segments.
+    let order: Vec<u64> = Vec.with_capacity(parsed.len())
+    for i in 0..parsed.len() {
+        order.push(i)
+        let k = i
+        while k > 0u64 && more_specific(parsed[order[k]], parsed[order[k - 1u64]]) {
+            let tmp = order[k - 1u64]
+            order[k - 1u64] = order[k]
+            order[k] = tmp
+            k -= 1u64
+        }
+    }
+
+    let param_tr = std.meta.declared_use(s, "web.RouteParam")?
+    let scan_fn = std.meta.declared_use(s, "web.route_scan")?
+    let segs_len_fn = std.meta.declared_use(s, "web.route_segs_len")?
+    let seg_eq_fn = std.meta.declared_use(s, "web.route_segs_eq")?
+    let seg_raw_fn = std.meta.declared_use(s, "web.route_segs_raw")?
+    let concat_fn = std.meta.declared_use(s, "std.text.concat")?
+    let opt_def = std.meta.declared_use(s, "std.Option")?
+
+    let b = std.meta.builder(s)
+    let target = s.target
+
+    let href_arms: Vec<std.meta.MatchArm> = Vec.with_capacity(parsed.len())
+    for i in 0..parsed.len() {
+        href_arms.push(build_href_arm(mut b, target, param_tr, concat_fn, variants[i], parsed[i]))
+    }
+    let r_param = std.meta.param(mut b, 0u32)
+    let href_body = std.meta.match_expr(mut b, r_param, href_arms)
+
+    let parse_body = if parsed.is_empty() {
+        opt_none(mut b, opt_def)
+    } else {
+        let stmts: Vec<std.meta.Expr> = Vec.with_capacity(order.len())
+        for i in 0..order.len() {
+            let idx = order[i]
+            stmts.push(build_parse_stmt(
+                mut b, target, opt_def, param_tr, segs_len_fn, seg_eq_fn, seg_raw_fn,
+                variants[parsed[idx].variant_idx], parsed[idx],
+            ))
+        }
+        let none_tail = opt_none(mut b, opt_def)
+        let checks = std.meta.block_tail(mut b, stmts, none_tail)
+        let path_e = std.meta.param(mut b, 0u32)
+        let cnt_e = std.meta.fn_call(mut b, scan_fn, [std.meta.read_arg(path_e)])
+        let sp = opt_some_pat(mut b, opt_def, "bw_s")
+        let wp = std.meta.wild_pat(mut b)
+        let none_arm = opt_none(mut b, opt_def)
+        std.meta.match_expr(mut b, cnt_e, [
+            std.meta.arm(mut b, sp, checks),
+            std.meta.arm(mut b, wp, none_arm),
+        ])
+    }
+
+    let mode = std.meta.OverflowMode.Default
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "parse", overflow: mode, body: parse_body },
+        std.meta.ImplFn { name: "href", overflow: mode, body: href_body },
+    ])
+}
+
+/// Deriver entry point for `@derive(web.Route)`.
+@budget(max_steps: 4000000)
+pub fn derive_route(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { route_impl(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

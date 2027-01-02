@@ -1,0 +1,127 @@
+/// Unit tests for `TestApp` element-event helpers.
+namespace web
+
+@derive(Default, Eq, Show, Wire)
+priv struct TaEvState {
+    pub last_down: Option<KeyEvent> = .None
+    pub last_up: Option<KeyEvent> = .None
+    pub selected: str = ""
+    pub focused: bool = false
+    pub hovered: bool = false
+    pub dbl_clicks: u32 = 0u32
+    pub locked: bool = false
+}
+
+priv enum TaEvMsg {
+    KeyDown(KeyEvent)
+    KeyUp(KeyEvent)
+    Pick(str)
+    Focus
+    Blur
+    Enter
+    Leave
+    DblClick
+}
+
+priv fn ta_ev_on(mut s: TaEvState, move msg: TaEvMsg, mut _c: Cmds<TaEvMsg>) {
+    match move msg {
+        .KeyDown(ev) => { s.last_down = .Some(move ev) },
+        .KeyUp(ev) => { s.last_up = .Some(move ev) },
+        .Pick(val) => { s.selected = move val },
+        .Focus => { s.focused = true },
+        .Blur => { s.focused = false },
+        .Enter => { s.hovered = true },
+        .Leave => { s.hovered = false },
+        .DblClick => { s.dbl_clicks += 1u32 },
+    }
+}
+
+priv fn ta_ev_draw(s: TaEvState, mut v: View<TaEvMsg>) {
+    v.div { v =>
+        v.el("input", key: "box", disabled: s.locked) { v =>
+            v.on(KEY_DOWN) { ev => .Some(.KeyDown(ev.clone())) }
+            v.on(KEY_UP) { ev => .Some(.KeyUp(ev.clone())) }
+            v.on(FOCUS_IN) { _ev => .Some(.Focus) }
+            v.on(FOCUS_OUT) { _ev => .Some(.Blur) }
+        }
+        v.select(key: "pick", disabled: s.locked) { v =>
+            v.on_change { move val => .Pick(move val) }
+            v.option("a", "Alpha", s.selected == "a")
+            v.option("b", "Beta", s.selected == "b")
+        }
+        v.scope("panel", { move m => m }) { v =>
+            v.div(key: "card") { v =>
+                v.on_hover(.Enter, .Leave)
+                v.on_double_click(.DblClick)
+                v.text("card")
+            }
+        }
+        v.el("button", key: "dbl-typed") { v =>
+            v.on(DOUBLE_CLICK) { _ev => .Some(.DblClick) }
+            v.text("open")
+        }
+    }
+}
+
+test "TestApp key_down, key_up, change, focus, blur, hover, unhover, and double_click" {
+    let t = TestApp.new(App.new("ta-ev", ta_ev_draw, ta_ev_on), ())?
+
+    // key_down and key_up with defaults and modifier/state flags.
+    assert t.key_down("box", "Enter")
+    assert t.state().last_down == .Some(KeyEvent { key: "Enter" })
+    assert t.key_down("box", "k", shift: true, ctrl: true, alt: true, meta: true, composing: true, repeat: true)
+    assert t.state().last_down == .Some(KeyEvent {
+        key: "k",
+        shift: true,
+        ctrl: true,
+        alt: true,
+        meta: true,
+        composing: true,
+        repeat: true,
+    })
+    assert t.key_up("box", "Escape", shift: true)
+    assert t.state().last_up == .Some(KeyEvent { key: "Escape", shift: true })
+
+    // change routes InputEvent.value to View.on_change.
+    assert t.change("pick", "b")
+    assert t.state().selected == "b"
+
+    // focus and blur.
+    assert !t.state().focused
+    assert t.focus("box")
+    assert t.state().focused
+    assert t.blur("box")
+    assert !t.state().focused
+
+    // hover and unhover inside a nested scope.
+    assert !t.state().hovered
+    assert t.hover("panel/card")
+    assert t.state().hovered
+    assert t.unhover("panel/card")
+    assert !t.state().hovered
+
+    // double_click works for both View.on_double_click and View.on(DOUBLE_CLICK).
+    assert t.double_click("panel/card")
+    assert t.double_click("dbl-typed")
+    assert t.state().dbl_clicks == 2u32
+
+    // Missing paths and mismatched event kinds return false.
+    assert !t.key_down("missing", "Enter")
+    assert !t.key_up("pick", "Enter")
+    assert !t.change("box", "x")
+    assert !t.focus("pick")
+    assert !t.blur("missing")
+    assert !t.hover("box")
+    assert !t.unhover("missing")
+    assert !t.double_click("box")
+
+    // Disabled controls do not fire.
+    t.state.locked = true
+    assert !t.key_down("box", "a")
+    assert !t.key_up("box", "a")
+    assert !t.focus("box")
+    assert !t.blur("box")
+    assert !t.change("pick", "a")
+    assert t.state().selected == "b"
+    assert t.state().last_up == .Some(KeyEvent { key: "Escape", shift: true })
+}

@@ -1,0 +1,703 @@
+/// Unit tests for `blood-web dev` static-site mode selection, lock detection, static serving,
+/// MIME mapping, live-reload injection, and source snapshot change detection.
+namespace web.cli
+
+priv fn make_dev_args(root: str) -> DevArgs {
+    DevArgs {
+        server: "",
+        site: "",
+        island: "",
+        out: "target",
+        site_out: "target/dist",
+        port: 3000u16,
+        root: root.clone(),
+        blood: "blood",
+        db: "target/dev.db",
+        js_dir: "js",
+        x64: false,
+    }
+}
+
+priv fn parse_test_req(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 4096u64) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}
+
+priv fn body_str(resp: http.Response) -> str {
+    std.text.from_utf8_lossy(resp.body.as_bytes())
+}
+
+test "parses dev static-site flags and defaults" {
+    let d0 = cli.parse<Command>(["dev"])?
+    match d0 {
+        .Dev(a) => {
+            assert a.server == ""
+            assert a.site == ""
+            assert a.out == "target"
+            assert a.site_out == "target/dist"
+            assert a.port == 3000u16
+        },
+        _ => assert false,
+    }
+
+    let d1 = cli.parse<Command>([
+        "dev", "--site", "landing.main", "--out", "target/build",
+        "--site-out", "target/sdev", "-p", "14321",
+    ])?
+    match d1 {
+        .Dev(a) => {
+            assert a.site == "landing.main"
+            assert a.out == "target/build"
+            assert a.site_out == "target/sdev"
+            assert a.port == 14321u16
+        },
+        _ => assert false,
+    }
+}
+
+test "select_dev_mode and resolve_dev_plan cover server, 1-site, multi-site, and explicit --site" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("devmode")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        // 1. `blood-web new` layout: 0 servers, 1 site, 1 island -> StaticSite auto-selected.
+        let starter = "${base}/tasks"
+        let pkg = scaffold_project(starter)?
+        assert pkg == "tasks"
+        let starter_plan = resolve_dev_plan(make_dev_args(starter))?
+        match starter_plan {
+            .StaticSite(cfg) => {
+                let abs_starter = std.sys.Fs.resolve(starter)?
+                assert cfg.site_entry == "tasks.site.main"
+                assert cfg.islands == ["tasks"]
+                assert cfg.abs_out == join_path(abs_starter, "target")
+                assert cfg.abs_site_out == join_path(join_path(abs_starter, "target"), "dist")
+            },
+            .Server(_) => assert false,
+        }
+
+        // 2. Workspace with both a server and a site -> Server unless --site is passed.
+        let both = "${base}/both"
+        std.sys.Fs.make_dir_all("${both}/ui")?
+        std.sys.Fs.make_dir_all("${both}/srv")?
+        std.sys.Fs.make_dir_all("${both}/site")?
+        std.sys.write_text("${both}/workspace.blood", "Workspace {\n    toolchain: \"0.0.30\"\n    members: [\"ui\", \"srv\", \"site\"]\n}\n")?
+        std.sys.write_text("${both}/ui/package.blood", "Package { name: \"b.ui\", caps: [] }\n")?
+        std.sys.write_text("${both}/ui/lib.blood", "namespace b.ui\npub fn bw_call() {}\n")?
+        std.sys.write_text("${both}/srv/package.blood", "Package { name: \"b.srv\", deps: [Dep { name: \"http\", source: .Blood }] }\n")?
+        std.sys.write_text("${both}/srv/main.blood", "namespace b.srv\npub fn main() -> u8 { 0u8 }\n")?
+        std.sys.write_text("${both}/site/package.blood", "Package { name: \"b.site\", deps: [Dep { name: \"web.build\" }] }\n")?
+        std.sys.write_text("${both}/site/main.blood", "namespace b.site\npub fn main() -> u8 { 0u8 }\n")?
+
+        let both_plan = resolve_dev_plan(make_dev_args(both))?
+        match both_plan {
+            .Server(cfg) => {
+                assert cfg.server_entry == "b.srv.main"
+                assert cfg.wasm_entry == "b.ui.bw_call"
+            },
+            .StaticSite(_) => assert false,
+        }
+
+        // Explicit --site overrides discovered server and builds only the chosen site (unless --island).
+        let exp_args = make_dev_args(both)
+        exp_args.site = "b.site.main"
+        match resolve_dev_plan(exp_args)? {
+            .StaticSite(cfg) => {
+                assert cfg.site_entry == "b.site.main"
+                assert cfg.islands.is_empty()
+            },
+            .Server(_) => assert false,
+        }
+
+        let exp_island = make_dev_args(both)
+        exp_island.site = "b.site.main"
+        exp_island.island = "b.ui"
+        match resolve_dev_plan(exp_island)? {
+            .StaticSite(cfg) => assert cfg.islands == ["b.ui"],
+            .Server(_) => assert false,
+        }
+
+        // Passing both --server and --site is rejected.
+        let conflict = make_dev_args(both)
+        conflict.server = "b.srv.main"
+        conflict.site = "b.site.main"
+        let conflict_err = try { let _ = resolve_dev_plan(conflict)?; false } catch {
+            Error { message } => message.contains("--server") && message.contains("--site"),
+            _ => ?,
+        }
+        assert conflict_err
+
+        // 3. Explicit --server on a site-only workspace selects Server mode.
+        let starter_ws = discover_workspace(starter)?
+        let srv_override = make_dev_args(starter)
+        srv_override.server = "custom.srv.main"
+        assert select_dev_mode(srv_override, starter_ws)? == .Server
+
+        // 4. 0 servers and >1 sites -> clear error asking for --site <entry>.
+        let multi = "${base}/multi"
+        std.sys.Fs.make_dir_all("${multi}/s1")?
+        std.sys.Fs.make_dir_all("${multi}/s2")?
+        std.sys.write_text("${multi}/workspace.blood", "Workspace {\n    toolchain: \"0.0.30\"\n    members: [\"s1\", \"s2\"]\n}\n")?
+        std.sys.write_text("${multi}/s1/package.blood", "Package { name: \"m.one\", deps: [Dep { name: \"web.build\" }] }\n")?
+        std.sys.write_text("${multi}/s1/main.blood", "namespace m.one\npub fn main() -> u8 { 0u8 }\n")?
+        std.sys.write_text("${multi}/s2/package.blood", "Package { name: \"m.two\", deps: [Dep { name: \"web.build\" }] }\n")?
+        std.sys.write_text("${multi}/s2/main.blood", "namespace m.two\npub fn main() -> u8 { 0u8 }\n")?
+
+        let multi_msg = try { let _ = resolve_dev_plan(make_dev_args(multi))?; "" } catch {
+            Error { message } => message,
+            _ => ?,
+        }
+        assert multi_msg.contains("2 site packages")
+        assert multi_msg.contains("--site <entry>")
+        assert multi_msg.contains("m.one.main")
+        assert multi_msg.contains("m.two.main")
+
+        // 5. 0 servers and 0 sites -> clear error.
+        let empty = "${base}/empty"
+        std.sys.Fs.make_dir_all("${empty}/lib")?
+        std.sys.write_text("${empty}/workspace.blood", "Workspace {\n    toolchain: \"0.0.30\"\n    members: [\"lib\"]\n}\n")?
+        std.sys.write_text("${empty}/lib/package.blood", "Package { name: \"e.lib\", caps: [] }\n")?
+        let empty_msg = try { let _ = resolve_dev_plan(make_dev_args(empty))?; "" } catch {
+            Error { message } => message,
+            _ => ?,
+        }
+        assert empty_msg.contains("--server") && empty_msg.contains("--site")
+    }
+}
+
+test "resolve_dev_plan refuses unsafe --site-out and --out in dev" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("dev-siteout")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let starter = "${base}/app"
+        let _ = scaffold_project(starter)?
+
+        let bad_site_outs: [str; 5] = [".", "..", "target", "app", ".git"]
+        for i in 0u64..5u64 {
+            let a = make_dev_args(starter)
+            a.site_out = bad_site_outs[i].clone()
+            let refused = try { let _ = resolve_dev_plan(a)?; false } catch {
+                Error { message } => message.contains("--site-out"),
+                _ => ?,
+            }
+            assert refused
+        }
+
+        let bad_out = make_dev_args(starter)
+        bad_out.out = "."
+        let out_refused = try { let _ = resolve_dev_plan(bad_out)?; false } catch {
+            Error { message } => message.contains("--out"),
+            _ => ?,
+        }
+        assert out_refused
+
+        // Also refused when explicitly choosing server mode.
+        let srv_bad = make_dev_args(starter)
+        srv_bad.server = "custom.srv.main"
+        srv_bad.site_out = "."
+        let srv_refused = try { let _ = resolve_dev_plan(srv_bad)?; false } catch {
+            Error { message } => message.contains("--site-out"),
+            _ => ?,
+        }
+        assert srv_refused
+    }
+}
+
+test "needs_pkg_lock detects missing package.lock with .Git deps and ignores comments/strings" {
+    assert manifest_has_git_dep("Package { name: \"a\", deps: [Dep { name: \"web\", source: .Git { url: \"https://example.com/x.git\" } }] }")
+    assert !manifest_has_git_dep("Package { name: \"a\", deps: [Dep { name: \"http\", source: .Blood }] }")
+    assert !manifest_has_git_dep("// Dep { name: \"w\", source: .Git { url: \"x\" } }\nPackage { name: \"a\", deps: [] }")
+    assert !manifest_has_git_dep("Package { name: \"a\", deps: [Dep { name: \"source: .Git\" }] }")
+    assert !manifest_has_git_dep("Package { name: \"a\", deps: [Dep { name: \"w\", source: .GitHub }] }")
+
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("pkglock")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let starter = "${base}/tasks"
+        let _ = scaffold_project(starter)?
+        let ws = discover_workspace(starter)?
+        assert needs_pkg_lock(starter, ws)?
+
+        std.sys.write_text("${starter}/package.lock", "# locked\n")?
+        assert !needs_pkg_lock(starter, ws)?
+
+        let local_root = "${base}/local"
+        std.sys.Fs.make_dir_all(local_root)?
+        std.sys.write_text("${local_root}/package.blood", "Package { name: \"loc\", deps: [Dep { name: \"web\" }, Dep { name: \"http\", source: .Blood }] }\n")?
+        let local_ws = discover_workspace(local_root)?
+        assert !needs_pkg_lock(local_root, local_ws)?
+    }
+}
+
+test "static_path_candidates resolves clean routes and rejects traversal, escapes, hidden, and DOS names" {
+    assert static_path_candidates("/") == .Some(["index.html"])
+    assert static_path_candidates("/foo") == .Some(["foo", "foo/index.html", "foo.html"])
+    assert static_path_candidates("/foo/") == .Some(["foo/index.html", "foo.html"])
+    assert static_path_candidates("/docs/guide/intro") == .Some([
+        "docs/guide/intro",
+        "docs/guide/intro/index.html",
+        "docs/guide/intro.html",
+    ])
+    assert static_path_candidates("/assets/app.1234abcd.css") == .Some([
+        "assets/app.1234abcd.css",
+        "assets/app.1234abcd.css/index.html",
+        "assets/app.1234abcd.css.html",
+    ])
+
+    let bad: [str; 22] = [
+        "",
+        "index.html",
+        "//",
+        "/foo//bar",
+        "/foo//",
+        "/.",
+        "/..",
+        "/../etc/passwd",
+        "/a/../b",
+        "/a/./b",
+        "/.env",
+        "/.git/config",
+        "/sub/.hidden",
+        "/%2e%2e/etc/passwd",
+        "/foo%2fbar",
+        "/foo%00.html",
+        "/a\\b",
+        "/..\\etc\\passwd",
+        "/CON",
+        "/nul.txt",
+        "/dir/com1.html",
+        "/lpt9",
+    ]
+    for i in 0u64..22u64 {
+        assert static_path_candidates(bad[i]) is .None
+    }
+    assert static_path_candidates("/foo.") is .None
+    assert static_path_candidates("/foo:bar") is .None
+    assert static_path_candidates("/foo bar") is .None
+    assert static_path_candidates("/PRN/index.html") is .None
+    assert static_path_candidates("/aux.css") is .None
+    assert is_dos_device_segment("COM\u{00b9}")
+    assert !is_dos_device_segment("console.js")
+    assert !is_dos_device_segment("com0")
+}
+
+test "static_mime_for maps all required static-site extensions" {
+    assert static_mime_for("index.html") == "text/html; charset=utf-8"
+    assert static_mime_for("INDEX.HTML") == "text/html; charset=utf-8"
+    assert static_mime_for("a.css") == "text/css; charset=utf-8"
+    assert static_mime_for("a.js") == "text/javascript; charset=utf-8"
+    assert static_mime_for("a.mjs") == "text/javascript; charset=utf-8"
+    assert static_mime_for("a.wasm") == "application/wasm"
+    assert static_mime_for("a.json") == "application/json; charset=utf-8"
+    assert static_mime_for("a.js.map") == "application/json; charset=utf-8"
+    assert static_mime_for("a.svg") == "image/svg+xml"
+    assert static_mime_for("a.png") == "image/png"
+    assert static_mime_for("a.jpg") == "image/jpeg"
+    assert static_mime_for("a.JPEG") == "image/jpeg"
+    assert static_mime_for("a.webp") == "image/webp"
+    assert static_mime_for("a.avif") == "image/avif"
+    assert static_mime_for("a.woff2") == "font/woff2"
+    assert static_mime_for("a.woff") == "font/woff"
+    assert static_mime_for("a.ttf") == "font/ttf"
+    assert static_mime_for("a.otf") == "font/otf"
+    assert static_mime_for("favicon.ico") == "image/x-icon"
+    assert static_mime_for("llms.txt") == "text/plain; charset=utf-8"
+    assert static_mime_for("sitemap.xml") == "application/xml; charset=utf-8"
+    assert static_mime_for("README.md") == "text/markdown; charset=utf-8"
+    assert static_mime_for("site.webmanifest") == "application/manifest+json"
+    assert static_mime_for("blob.bin") == "application/octet-stream"
+}
+
+test "serve_static_request handles index, clean URLs, HEAD, 405, 404.html, headers, and symlink escape" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("sdev-serve")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let dist = "${base}/dist"
+        let outside = "${base}/secret.txt"
+        std.sys.Fs.make_dir_all("${dist}/about")?
+        std.sys.Fs.make_dir_all("${dist}/assets")?
+        std.sys.write_text(outside, "top-secret")?
+        std.sys.write_text("${dist}/index.html", "<html><body><h1>Home</h1></body></html>")?
+        std.sys.write_text("${dist}/about/index.html", "<html><body>About</body></html>")?
+        std.sys.write_text("${dist}/notes.html", "<html><body>Notes</body></html>")?
+        std.sys.write_text("${dist}/404.html", "<html><body>Custom 404</body></html>")?
+        std.sys.write_text("${dist}/assets/app.css", "body{margin:0}")?
+        std.sys.write_text("${dist}/.secret", "hidden")?
+        let is_posix = std.path.host_flavor() is .Posix
+        if is_posix {
+            std.sys.Fs.symlink(outside, "${dist}/escape.txt")?
+        }
+
+        let .Some(r_root) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res_root = serve_static_request(dist, r_root)
+        assert res_root.status == 200u16
+        assert res_root.content_type == "text/html; charset=utf-8"
+        assert res_root.header("X-Content-Type-Options") == .Some("nosniff")
+        assert res_root.header("Cache-Control") == .Some("no-store")
+        let root_html = body_str(res_root)
+        assert root_html == "<html><body><h1>Home</h1>${LIVE_RELOAD_SCRIPT}</body></html>"
+
+        // HEAD matches GET status/headers/length with empty body.
+        let .Some(r_head) = parse_test_req("HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res_head = serve_static_request(dist, r_head)
+        assert res_head.status == 200u16
+        assert res_head.content_type == "text/html; charset=utf-8"
+        assert res_head.header("Cache-Control") == .Some("no-store")
+        assert res_head.body.as_bytes().is_empty()
+        match res_head.body {
+            .SizedEmpty(n) => assert n == root_html.len(),
+            _ => assert false,
+        }
+
+        // /about and /about/ -> about/index.html; /notes and /notes/ -> notes.html.
+        let .Some(r_about) = parse_test_req("GET /about HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        assert body_str(serve_static_request(dist, r_about)).contains("About")
+        let .Some(r_about_s) = parse_test_req("GET /about/ HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        assert body_str(serve_static_request(dist, r_about_s)).contains("About")
+        let .Some(r_notes) = parse_test_req("GET /notes HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        assert body_str(serve_static_request(dist, r_notes)).contains("Notes")
+        let .Some(r_notes_s) = parse_test_req("GET /notes/ HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        assert body_str(serve_static_request(dist, r_notes_s)).contains("Notes")
+
+        // Non-HTML asset is served verbatim with no live-reload injection.
+        let .Some(r_css) = parse_test_req("GET /assets/app.css HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res_css = serve_static_request(dist, r_css)
+        assert res_css.status == 200u16
+        assert res_css.content_type == "text/css; charset=utf-8"
+        assert body_str(res_css) == "body{margin:0}"
+
+        // Missing path serves 404.html with status 404 and no live-reload injection.
+        let .Some(r_miss) = parse_test_req("GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res_miss = serve_static_request(dist, r_miss)
+        assert res_miss.status == 404u16
+        assert res_miss.content_type == "text/html; charset=utf-8"
+        assert body_str(res_miss) == "<html><body>Custom 404</body></html>"
+
+        // Non-GET/HEAD -> 405 with Allow: GET, HEAD.
+        let .Some(r_post) = parse_test_req("POST / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res_post = serve_static_request(dist, r_post)
+        assert res_post.status == 405u16
+        assert res_post.header("Allow") == .Some("GET, HEAD")
+
+        // Hidden file and symlink escape are rejected.
+        let .Some(r_hid) = parse_test_req("GET /.secret HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        assert serve_static_request(dist, r_hid).status == 400u16
+        if is_posix {
+            let .Some(r_esc) = parse_test_req("GET /escape.txt HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+            let res_esc = serve_static_request(dist, r_esc)
+            assert res_esc.status == 403u16
+            assert !body_str(res_esc).contains("top-secret")
+        }
+
+        // Traversal via raw wire request (if accepted by parser) is rejected with 400.
+        if parse_test_req("GET /../secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n") is .Some(r_trav) {
+            assert serve_static_request(dist, r_trav).status == 400u16
+        }
+        if parse_test_req("GET /%2e%2e/secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n") is .Some(r_pct) {
+            assert serve_static_request(dist, r_pct).status == 400u16
+        }
+    }
+}
+
+test "snapshot_sources and diff_snapshots detect .blood, .css, .md changes and skip ignored dirs" {
+    provide { std.sys.SystemFs } {
+        let root = temp_dir("sdev-watch")?
+        defer std.sys.Fs.remove_tree(root) ?? ()
+
+        std.sys.Fs.make_dir_all("${root}/app")?
+        std.sys.Fs.make_dir_all("${root}/target")?
+        std.sys.Fs.make_dir_all("${root}/.git")?
+        std.sys.Fs.make_dir_all("${root}/.blood")?
+        std.sys.Fs.make_dir_all("${root}/node_modules")?
+        std.sys.Fs.make_dir_all("${root}/custom-dist")?
+
+        std.sys.write_text("${root}/app/main.blood", "namespace app\n")?
+        std.sys.write_text("${root}/app/style.css", "a{}")?
+        std.sys.write_text("${root}/README.md", "# hi\n")?
+        std.sys.write_text("${root}/notes.log", "ignored")?
+        std.sys.write_text("${root}/target/gen.blood", "ignored")?
+        std.sys.write_text("${root}/.git/x.blood", "ignored")?
+        std.sys.write_text("${root}/.blood/x.blood", "ignored")?
+        std.sys.write_text("${root}/node_modules/x.css", "ignored")?
+        std.sys.write_text("${root}/custom-dist/out.css", "ignored")?
+
+        let skip: [str; 1] = ["${root}/custom-dist"]
+        let s0 = snapshot_sources(root, skip)
+        assert s0.len() == 3u64
+        assert !diff_snapshots(s0.view_of(), s0.view_of()).any()
+
+        // Editing an ignored file produces no change.
+        std.sys.write_text("${root}/target/gen.blood", "changed content here")?
+        std.sys.write_text("${root}/custom-dist/out.css", "body{color:red}")?
+        std.sys.write_text("${root}/notes.log", "still ignored")?
+        let s1 = snapshot_sources(root, skip)
+        assert !diff_snapshots(s0.view_of(), s1.view_of()).any()
+
+        // Editing .css sets asset_changed only (no island rebuild needed).
+        std.sys.write_text("${root}/app/style.css", "a{color:red;padding:4px}")?
+        let s2 = snapshot_sources(root, skip)
+        let d_css = diff_snapshots(s1.view_of(), s2.view_of())
+        assert d_css.asset_changed && !d_css.blood_changed
+
+        // Adding a .md file sets asset_changed only.
+        std.sys.write_text("${root}/app/guide.md", "# guide\n")?
+        let s3 = snapshot_sources(root, skip)
+        let d_md = diff_snapshots(s2.view_of(), s3.view_of())
+        assert d_md.asset_changed && !d_md.blood_changed
+
+        // Editing a .blood file sets blood_changed.
+        std.sys.write_text("${root}/app/main.blood", "namespace app\npub fn f() {}\n")?
+        let s4 = snapshot_sources(root, skip)
+        let d_bl = diff_snapshots(s3.view_of(), s4.view_of())
+        assert d_bl.blood_changed && !d_bl.asset_changed
+
+        // Deleting a .blood file sets blood_changed.
+        std.sys.Fs.remove("${root}/app/main.blood")?
+        let s5 = snapshot_sources(root, skip)
+        let d_del = diff_snapshots(s4.view_of(), s5.view_of())
+        assert d_del.blood_changed && !d_del.asset_changed
+
+        // Pure diff handles unsorted inputs and mtime-only / inode-only changes.
+        let a: [FileStamp; 2] = [
+            FileStamp { path: "b.css", len: 10u64, mtime_ns: 1i64, inode: 2u64 },
+            FileStamp { path: "a.blood", len: 5u64, mtime_ns: 1i64, inode: 1u64 },
+        ]
+        let b: [FileStamp; 2] = [
+            FileStamp { path: "a.blood", len: 5u64, mtime_ns: 1i64, inode: 1u64 },
+            FileStamp { path: "b.css", len: 10u64, mtime_ns: 2i64, inode: 2u64 },
+        ]
+        let d_mt = diff_snapshots(a, b)
+        assert d_mt.asset_changed && !d_mt.blood_changed
+
+        // Skip-dir matching normalizes mixed separators and trailing slashes on Windows.
+        let win_skip: [str; 1] = [clean_norm(.Windows, "/tmp/r/custom-dist/")]
+        assert should_skip_watch_dir(.Windows, "/tmp/r\\custom-dist", win_skip)
+        assert !should_skip_watch_dir(.Windows, "/tmp/r\\other", win_skip)
+        assert clean_norm(.Windows, "C:\\a\\b/target/dist/sub/") == "C:\\a\\b\\target\\dist\\sub"
+    }
+}
+
+priv fn inject_str(html: str) -> str {
+    let raw = Vec.with_capacity<u8>(html.len())
+    raw.push_str(html)
+    let out = inject_live_reload(raw.view_of())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "revalidate_static_dev_paths and serve_static_request pin canonical paths" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("sdev-pin")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let app = "${base}/app"
+        let _ = scaffold_project(app)?
+        let .StaticSite(cfg) = resolve_dev_plan(make_dev_args(app))? else {
+            assert false
+            return
+        }
+        assert cfg.expected_root == resolve_path_for_check(cfg.abs_root)
+        assert cfg.expected_out == resolve_path_for_check(cfg.abs_out)
+        assert cfg.expected_site_out == resolve_path_for_check(cfg.abs_site_out)
+
+        // Valid before and after target/dist is created.
+        let _ = revalidate_static_dev_paths(cfg)?
+        std.sys.Fs.make_dir_all(cfg.abs_site_out)?
+        std.sys.write_text("${cfg.abs_site_out}/index.html", "<body>v1</body>")?
+        let _ = revalidate_static_dev_paths(cfg)?
+
+        let .Some(r1) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res1 = serve_static_request(cfg.abs_site_out, r1, true, cfg.expected_site_out)
+        assert res1.status == 200u16
+        assert body_str(res1).contains("v1")
+
+        // Atomic directory rename at the same canonical path (like `site.clean = true`) stays valid.
+        let stage = "${cfg.abs_out}/dist.stage"
+        let old = "${cfg.abs_out}/dist.old"
+        std.sys.Fs.make_dir_all(stage)?
+        std.sys.write_text("${stage}/index.html", "<body>v2</body>")?
+        std.sys.Fs.rename(cfg.abs_site_out, old)?
+        std.sys.Fs.rename(stage, cfg.abs_site_out)?
+        std.sys.Fs.remove_tree(old)?
+        let _ = revalidate_static_dev_paths(cfg)?
+        let .Some(r2) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res2 = serve_static_request(cfg.abs_site_out, r2, true, cfg.expected_site_out)
+        assert res2.status == 200u16
+        assert body_str(res2).contains("v2")
+
+        let is_posix = std.path.host_flavor() is .Posix
+        if is_posix {
+            // Symlink-swapping site_out is refused by both serve_static_request (403) and revalidation.
+            let other = "${base}/other"
+            std.sys.Fs.make_dir_all(other)?
+            std.sys.write_text("${other}/index.html", "<body>evil</body>")?
+            std.sys.Fs.remove_tree(cfg.abs_site_out)?
+            std.sys.Fs.symlink(other, cfg.abs_site_out)?
+
+            let .Some(r3) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+            let res3 = serve_static_request(cfg.abs_site_out, r3, true, cfg.expected_site_out)
+            assert res3.status == 403u16
+            assert !body_str(res3).contains("evil")
+
+            let site_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+                Error { message } => message,
+                _ => ?,
+            }
+            assert site_swap_err.contains("--site-out") && site_swap_err.contains("changed")
+
+            // Dangling symlink at site_out is also refused.
+            std.sys.Fs.remove(cfg.abs_site_out)?
+            std.sys.Fs.symlink("${base}/does-not-exist", cfg.abs_site_out)?
+            let dangling_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+                Error { message } => message,
+                _ => ?,
+            }
+            assert dangling_err.contains("--site-out")
+            std.sys.Fs.remove(cfg.abs_site_out)?
+        }
+
+        // Newly introduced .git marker inside site_out is refused on revalidation.
+        std.sys.Fs.make_dir_all("${cfg.abs_site_out}/.git")?
+        let marker_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+            Error { message } => message,
+            _ => ?,
+        }
+        assert marker_err.contains("--site-out") && marker_err.contains(".git")
+
+        let moved = "${base}/app-moved"
+        if is_posix {
+            // Symlink-swapping --out is refused.
+            let other_out = "${base}/other-out"
+            std.sys.Fs.make_dir_all(other_out)?
+            std.sys.Fs.remove_tree(cfg.abs_out)?
+            std.sys.Fs.symlink(other_out, cfg.abs_out)?
+            let out_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+                Error { message } => message,
+                _ => ?,
+            }
+            assert out_swap_err.contains("--out") && out_swap_err.contains("changed")
+
+            // Moving/symlink-swapping project root is refused.
+            std.sys.Fs.remove(cfg.abs_out)?
+            std.sys.Fs.rename(cfg.abs_root, moved)?
+            std.sys.Fs.symlink(moved, cfg.abs_root)?
+            let root_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+                Error { message } => message,
+                _ => ?,
+            }
+            assert root_swap_err.contains("project root") && root_swap_err.contains("changed")
+            std.sys.Fs.remove(cfg.abs_root)?
+        } else {
+            std.sys.Fs.rename(cfg.abs_root, moved)?
+        }
+
+        // Deleting/moving project root away without replacement is refused.
+        let root_gone_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+            Error { message } => message,
+            _ => ?,
+        }
+        assert root_gone_err.contains("project root")
+    }
+}
+
+test "capture_static_snapshot before build detects mid-build edits and skips outputs" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("sdev-prebuild")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let app = "${base}/app"
+        let _ = scaffold_project(app)?
+        let args = make_dev_args(app)
+        args.out = "build-out"
+        args.site_out = "build-dist"
+        let .StaticSite(cfg) = resolve_dev_plan(args)? else {
+            assert false
+            return
+        }
+
+        // Baseline captured before the initial build starts.
+        let baseline = capture_static_snapshot(cfg)
+
+        // Build outputs written under custom --out and --site-out do not trigger a rebuild.
+        std.sys.Fs.make_dir_all(cfg.abs_out)?
+        std.sys.Fs.make_dir_all(cfg.abs_site_out)?
+        std.sys.write_text("${cfg.abs_out}/gen.blood", "namespace gen\n")?
+        std.sys.write_text("${cfg.abs_site_out}/site.css", "body{}")?
+        let after_outputs = capture_static_snapshot(cfg)
+        assert !diff_snapshots(baseline.view_of(), after_outputs.view_of()).any()
+
+        // A source edit made while the initial build is running is detected on the first tick.
+        std.sys.write_text("${cfg.abs_root}/app/mid_build.blood", "namespace app\n")?
+        let first_tick = capture_static_snapshot(cfg)
+        let ch = diff_snapshots(baseline.view_of(), first_tick.view_of())
+        assert ch.blood_changed && !ch.asset_changed
+    }
+}
+
+test "PendingRebuild retains failed .blood change across subsequent asset-only edits" {
+    let css = WatchChange { blood_changed: false, asset_changed: true }
+    let blood = WatchChange { blood_changed: true, asset_changed: false }
+    let pending = PendingRebuild {}
+
+    // Asset-only edit (even when failing) does not force an island rebuild.
+    assert !pending.begin(css)
+    pending.finish(false)
+    assert !pending.blood
+    assert !pending.begin(css)
+    pending.finish(true)
+    assert !pending.blood
+
+    // Failed .blood rebuild retains the pending island rebuild.
+    assert pending.begin(blood)
+    pending.finish(false)
+    assert pending.blood
+
+    // A subsequent .css-only edit still requests an island rebuild until it succeeds.
+    assert pending.begin(css)
+    pending.finish(false)
+    assert pending.blood
+
+    // Once the island+site rebuild succeeds, pending .blood clears.
+    assert pending.begin(css)
+    pending.finish(true)
+    assert !pending.blood
+    assert !pending.begin(css)
+}
+
+test "inject_live_reload skips comments, quoted attributes, and raw-text elements" {
+    let s = LIVE_RELOAD_SCRIPT
+
+    // Normal and case-insensitive/whitespace closing </body>.
+    assert inject_str("<html><body>hi</body></html>") == "<html><body>hi${s}</body></html>"
+    assert inject_str("<html><body>hi</BODY  ></html>") == "<html><body>hi${s}</BODY  ></html>"
+    assert inject_str("<body>a</body><body>b</body>") == "<body>a</body><body>b${s}</body>"
+    assert inject_str("<body><p>1 < 2</p></body>") == "<body><p>1 < 2</p>${s}</body>"
+
+    // Trailing comment containing </body> (with and without a real </body>).
+    assert inject_str("<body>hi</body><!-- </body> -->") == "<body>hi${s}</body><!-- </body> -->"
+    assert inject_str("<body>hi<!-- </body> -->") == "<body>hi<!-- </body> -->${s}"
+    assert inject_str("<body>hi<!--></body>") == "<body>hi<!-->${s}</body>"
+
+    // Inline <script> containing </body> when real </body> is omitted vs present.
+    let js_only = "<body><script>const x = \"</body>\";</script>"
+    assert inject_str(js_only) == "${js_only}${s}"
+    let js_attr = "<body><script data-x=\">\">const x = \"</body>\";</script>"
+    assert inject_str(js_attr) == "${js_attr}${s}"
+    let js_real = "<body><script>const x = \"</body>\";</script></body>"
+    assert inject_str(js_real) == "<body><script>const x = \"</body>\";</script>${s}</body>"
+
+    // Other raw-text/RCDATA elements: style, textarea, title.
+    let raw_elems = "<title></body></title><style>/* </body> */</style><textarea></body></textarea>"
+    assert inject_str(raw_elems) == "${raw_elems}${s}"
+
+    // Quoted attribute values and non-matching tag names.
+    let attrs = "<body><div data-a=\"</body>\" data-b='</body>'></div></bodyx>"
+    assert inject_str(attrs) == "${attrs}${s}"
+}

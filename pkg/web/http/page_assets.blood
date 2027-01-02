@@ -1,0 +1,275 @@
+/// Unified embedded-runtime and static disk asset serving (`serve_assets`).
+namespace web.http
+
+/// Options for `web.http.serve_assets`.
+@derive(Eq, Show)
+pub struct AssetsOptions {
+    /// URL prefix matched against `req.path()` (default `"/assets/"`).
+    pub prefix: str = "/assets/"
+    /// Optional directory on disk holding additional static assets (`.wasm`, `.css`, fonts,
+    /// images). When empty, only embedded `web.runtime` JS bundles are served.
+    pub dir: str = ""
+    /// When `true`, sends `Cache-Control: no-cache` and skips pre-compressed `.br`/`.gz` disk
+    /// siblings so freshly rebuilt files are always served.
+    pub dev: bool = false
+}
+
+priv fn matches_ascii3_ci(s: str, a: u8, b: u8, c: u8) -> bool {
+    web.to_lower_ascii(s.byte(0u64)) == a
+        && web.to_lower_ascii(s.byte(1u64)) == b
+        && web.to_lower_ascii(s.byte(2u64)) == c
+}
+
+/// Returns `true` when `seg` is a reserved Windows DOS device name (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`-`COM9`, `LPT1`-`LPT9`, or UTF-8 superscript 1/2/3 variants), ignoring case, any
+/// extension after the first `.` or `:`, and trailing spaces/dots before it.
+priv fn is_dos_device_name(seg: str) -> bool {
+    let end: u64 = seg.len()
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b == '.' || b == ':' {
+            end = i
+            break
+        }
+    }
+    while end > 0u64 {
+        let b = seg.byte(end - 1u64)
+        if b == ' ' || b == '.' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 3u64 {
+        return matches_ascii3_ci(seg, 'c', 'o', 'n')
+            || matches_ascii3_ci(seg, 'p', 'r', 'n')
+            || matches_ascii3_ci(seg, 'a', 'u', 'x')
+            || matches_ascii3_ci(seg, 'n', 'u', 'l')
+    }
+    if end == 4u64 {
+        let d = seg.byte(3u64)
+        if d >= '1' && d <= '9' {
+            return matches_ascii3_ci(seg, 'c', 'o', 'm')
+                || matches_ascii3_ci(seg, 'l', 'p', 't')
+        }
+        return false
+    }
+    if end == 5u64 && seg.byte(3u64) == 0xc2u8 {
+        let d = seg.byte(4u64)
+        if d == 0xb9u8 || d == 0xb2u8 || d == 0xb3u8 {
+            return matches_ascii3_ci(seg, 'c', 'o', 'm')
+                || matches_ascii3_ci(seg, 'l', 'p', 't')
+        }
+    }
+    false
+}
+
+priv fn is_safe_asset_segment(seg: str) -> bool {
+    if seg.is_empty() || seg.byte(0u64) == '.' { return false }
+    let last = seg.byte(seg.len() - 1u64)
+    if last == '.' || last == ' ' { return false }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+        if b == '/' || b == '\\' || b == '%' || b == ':' || b == '<' || b == '>'
+            || b == '"' || b == '|' || b == '?' || b == '*'
+        {
+            return false
+        }
+    }
+    !is_dos_device_name(seg)
+}
+
+/// Validates a relative `/`-separated static asset path, rejecting traversal (`.`, `..`, `\`,
+/// leading/empty segments), percent-escapes (`%2e`, `%2f`, `%5c`, `%00`, double-encoding),
+/// dot-prefixed hidden segments, control/whitespace/Windows-forbidden bytes, trailing dots,
+/// and reserved Windows DOS device names.
+priv fn is_safe_asset_rel_path(rel: str) -> bool {
+    if rel.is_empty() { return false }
+    if rel.byte(0u64) == '/' || rel.byte(0u64) == '\\' { return false }
+    let parts = rel.split("/")
+    for i in 0..parts.len() {
+        if !is_safe_asset_segment(parts[i]) { return false }
+    }
+    true
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    at_bytes_ci(s, s.len() - suffix.len(), suffix)
+}
+
+priv fn is_font_path(path: str) -> bool {
+    ends_with_ci(path, ".woff2")
+        || ends_with_ci(path, ".woff")
+        || ends_with_ci(path, ".ttf")
+        || ends_with_ci(path, ".otf")
+}
+
+priv fn is_hex_token(s: str) -> bool {
+    if s.len() < 8u64 || s.len() > 64u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Returns `true` when `rel`'s filename carries a content-hash segment (`<stem>.<hex>.<ext>` or
+/// `<stem>.<hex>.min.<ext>`, with 8..=64 ASCII hex digits).
+priv fn is_hashed_asset_path(rel: str) -> bool {
+    let start: u64 = 0u64
+    for i in 0..rel.len() {
+        if rel.byte(i) == '/' { start = i + 1u64 }
+    }
+    let leaf = rel[start..rel.len()].clone()
+    let parts = leaf.split(".")
+    let n = parts.len()
+    if n < 3u64 { return false }
+    if is_hex_token(parts[n - 2u64]) { return true }
+    n >= 4u64 && web.eq_ci(parts[n - 2u64], "min") && is_hex_token(parts[n - 3u64])
+}
+
+
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn join_disk_path(dir: str, rel: str) -> str {
+    let end: u64 = dir.len()
+    while end > 0u64 && dir.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "/${rel}"
+    }
+    let base = dir[0u64..end]
+    "${base}/${rel}"
+}
+
+priv fn build_disk_response(
+    move data: Vec<u8>,
+    is_head: bool,
+    ct: str,
+    cc: str,
+    enc: str,
+) -> http.Response {
+    let body = if is_head {
+        if data.is_empty() { http.Body.Empty } else { http.Body.SizedEmpty(data.len()) }
+    } else {
+        http.Body.Bytes(move data)
+    }
+    let resp = http.Response { status: 200u16, content_type: "", headers: "", body: move body }
+        .with_content_type(ct)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", cc)
+    if !enc.is_empty() { resp.with_header("Content-Encoding", enc) } else { resp }
+}
+
+/// Serves embedded `web.runtime` JS bundles (via `serve_runtime` / `web.runtime.lookup`) and,
+/// when `options.dir` is non-empty, static files from disk under `options.prefix` (default
+/// `"/assets/"`). Returns `.None` when the request path does not match, fails path-safety checks,
+/// or names a missing file so callers can compose with `??`.
+///
+/// Sets `X-Content-Type-Options: nosniff`, MIME `Content-Type`, and `Cache-Control`:
+/// `no-cache` when `options.dev` is `true`; otherwise `public, max-age=31536000, immutable` for
+/// content-hashed runtime/disk assets and fonts, and `public, max-age=0, must-revalidate` for
+/// unhashed non-font files. Supports `GET`, `HEAD`, `405` on existing assets, and pre-compressed
+/// `.br`/`.gz` disk siblings when `!options.dev`.
+pub fn serve_assets(
+    req: http.Request,
+    options: AssetsOptions = AssetsOptions {},
+) -> Option<http.Response> needs { std.sys.Fs } {
+    let .Some(rel) = asset_rel_path(req, options.prefix) else { return .None }
+    let rt = serve_runtime(req, rel)
+    finish_serve_assets(req, rel, move rt, options)
+}
+
+/// Like `serve_assets`, but serves embedded `web.runtime` JS bundles through a pre-compressed
+/// `RuntimeCache` (`cache.serve`) so runtime `GET` and `HEAD` requests never recompress at
+/// request time.
+pub fn serve_assets_cached(
+    req: http.Request,
+    cache: RuntimeCache,
+    options: AssetsOptions = AssetsOptions {},
+) -> Option<http.Response> needs { std.sys.Fs } {
+    let .Some(rel) = asset_rel_path(req, options.prefix) else { return .None }
+    let rt = cache.serve(req, rel)
+    finish_serve_assets(req, rel, move rt, options)
+}
+
+priv fn asset_rel_path(req: http.Request, prefix: str) -> Option<str> {
+    let path = std.text.from_utf8_slice(req.path()) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let norm = normalize_url_prefix(prefix)
+    if !path.starts_with(norm) { return .None }
+    let rel = path[norm.len()..path.len()].clone()
+    if rel.is_empty() { return .None }
+    .Some(rel)
+}
+
+priv fn finish_serve_assets(
+    req: http.Request,
+    rel: str,
+    move runtime_resp: Option<http.Response>,
+    options: AssetsOptions,
+) -> Option<http.Response> needs { std.sys.Fs } {
+    if move runtime_resp is .Some(resp) {
+        if options.dev && (resp.status == 200u16 || resp.status == 304u16) {
+            return .Some(resp.with_header("Cache-Control", "no-cache"))
+        }
+        return .Some(resp)
+    }
+
+    if options.dir.is_empty() || has_nul_byte(options.dir) { return .None }
+    if !is_safe_asset_rel_path(rel) { return .None }
+    let full = join_disk_path(options.dir, rel)
+
+    let is_head = match req.method() {
+        .Get => false,
+        .Head => true,
+        _ => {
+            let exists = try { std.sys.Fs.exists(full)? } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return if exists { .Some(http.Response.wrong_method("GET, HEAD")) } else { .None }
+        },
+    }
+
+    let ct = mime_for(rel)
+    let cc = if options.dev {
+        "no-cache"
+    } else if is_font_path(rel) || is_hashed_asset_path(rel) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=0, must-revalidate"
+    }
+
+    if !options.dev {
+        if accepts_brotli(req) {
+            let br_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read("${full}.br")? }
+            if br_res is .Ok(data) {
+                return .Some(build_disk_response(move data, is_head, ct, cc, "br")
+                    .with_header("Vary", "Accept-Encoding"))
+            }
+        }
+        if accepts_gzip(req) {
+            let gz_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read("${full}.gz")? }
+            if gz_res is .Ok(data) {
+                return .Some(build_disk_response(move data, is_head, ct, cc, "gzip")
+                    .with_header("Vary", "Accept-Encoding"))
+            }
+        }
+    }
+
+    let data = std.sys.Fs.read(full) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let resp = build_disk_response(move data, is_head, ct, cc, "")
+    .Some(if !options.dev { resp.with_header("Vary", "Accept-Encoding") } else { resp })
+}

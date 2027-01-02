@@ -695,3 +695,38 @@ test "apply_push_result and apply_push_events_result map ServerError to Err and 
         assert ev_gap == .Err(sync.ServerError.Gap { expected: 2u64, got: 5u64 })
     }
 }
+
+test "begin_push replays only requested retried rejections in request order" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let u1 = sync.UserId.new(1u64)
+        let c1 = sync.ClientId.new(7u64, 8u64)
+        let _ = run_push("r", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [
+                .{ id: 1u64, op: .Add("one") },
+                .{ id: 2u64, op: .Bad("two") },
+                .{ id: 3u64, op: .Bad("three") },
+                .{ id: 4u64, op: .Bad("four") },
+            ],
+        })?
+        // Retry ids 4 and 2 (skipping rejected id 3 inside the [2, 4] range) with a duplicate 4.
+        let retry = run_push("r", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [
+                .{ id: 4u64, op: .Bad("four") },
+                .{ id: 1u64, op: .Add("one") },
+                .{ id: 2u64, op: .Bad("two") },
+                .{ id: 4u64, op: .Bad("four") },
+                .{ id: 5u64, op: .Add("five") },
+            ],
+        })?
+        assert retry.response.through == 5u64
+        assert retry.response.rejected == [
+            sync.RejectedOp { id: 4u64, reason: "four" },
+            sync.RejectedOp { id: 2u64, reason: "two" },
+        ]
+    }
+}

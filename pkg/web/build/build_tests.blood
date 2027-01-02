@@ -627,3 +627,76 @@ test "sitemap honors explicit same-origin Head.canonical, escapes, deduplicates,
         assert !sm.contains("javascript:")
     }
 }
+
+test "blood-theme is emitted only when needed, injected before stylesheet, promotes CSP, and passes check_html" {
+    provide { std.sys.MemFs } {
+        // Site without Head.theme or remembered doc-attr emits zero blood-theme assets.
+        let plain = Site.new("dist-plain")
+        plain.emit_csp = true
+        plain.check_html = true
+        plain.add_page("/", web.Head { title: "Plain" }) { v => v.p { v => v.text("Hi") } }
+        let rp = plain.build()?
+        assert !rp.theme_emitted
+        assert rp.theme_url.is_empty()
+        assert rp.theme_bytes == 0u64
+        assert !rp.runtime_emitted
+        assert rp.warnings.is_empty()
+        assert !std.sys.Fs.read_text("dist-plain/index.html")?.contains("blood-theme")
+        let plain_hdr = std.sys.Fs.read_text("dist-plain/_headers")?
+        assert !plain_hdr.contains("script-src")
+
+        // Site with Head.theme on an otherwise static page emits blood-theme (not blood-tap),
+        // injects classic blocking script before <link rel="stylesheet">, and promotes CSP to Tap.
+        let site = Site.new("dist-theme")
+        site.emit_csp = true
+        site.check_html = true
+        let css = site.add_asset_bytes("app.css", std.bytes.of_str("body{margin:0}"))
+        site.add_page("/", web.Head {
+            title: "Themed",
+            color_scheme: "dark light",
+            styles: [css.clone()],
+            theme: ["data-theme", "onclick", "data-density", "data-theme"],
+        }) { v =>
+            v.p { v => v.text("Themed") }
+        }
+        site.add_page("/plain", web.Head { title: "Unthemed", styles: [css] }) { v =>
+            v.p { v => v.text("No theme") }
+        }
+        let rep = site.build()?
+        assert rep.theme_emitted
+        assert !rep.tap_emitted
+        assert !rep.boot_emitted
+        assert rep.runtime_emitted
+        assert rep.theme_url.starts_with("/assets/blood-theme.")
+        assert rep.runtime_url == rep.theme_url
+        assert rep.theme_bytes == web.runtime.THEME_LEN
+        assert rep.warnings.len() == 1u64
+        assert rep.warnings[0u64] == "/: Head.theme entry omitted (invalid data-* attribute name)"
+        assert rep.pages[0u64].tier is .Tap
+        assert rep.pages[1u64].tier is .Static
+
+        let home = std.sys.Fs.read_text("dist-theme/index.html")?
+        let expected_tag = "<script src=\"${rep.theme_url}\" data-bw-theme=\"data-theme,data-density\" blocking=\"render\"></script>"
+        let tag_at = home.find(expected_tag) ?? home.len()
+        let vp_at = home.find("name=\"viewport\"") ?? home.len()
+        let css_at = home.find("<link rel=\"stylesheet\"") ?? home.len()
+        let head_end = home.find("</head>") ?? home.len()
+        assert tag_at < home.len()
+        assert vp_at < tag_at
+        assert tag_at < css_at
+        assert tag_at < head_end
+        assert !home.contains("type=\"module\"")
+        assert !home.contains("blood-tap")
+
+        let unthemed = std.sys.Fs.read_text("dist-theme/plain/index.html")?
+        assert !unthemed.contains("<script")
+
+        let hdr = std.sys.Fs.read_text("dist-theme/_headers")?
+        assert hdr.contains("script-src 'self'")
+        assert !hdr.contains("wasm-unsafe-eval")
+
+        let man = std.sys.Fs.read_text("dist-theme/build-manifest.json")?
+        assert man.contains("\"theme_runtime\": \"${rep.theme_url}\"")
+        assert rep.format_table().contains("theme=${rep.theme_url}")
+    }
+}

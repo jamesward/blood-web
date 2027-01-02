@@ -989,6 +989,9 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
       else if (html === "<listing> </listing>") first = mk("listing", tx(" "));
       else if (html === "<div>  </div>") first = mk("div", tx("  "));
       else if (html === "<div> <b></b></div>") first = mk("div", tx(" "), mk("b"));
+      else if (html === "<div><section></section></div>") first = mk("div", mk("section"));
+      else if (html === "<div></div>") first = mk("div");
+      else if (html === "<span> </span>") first = mk("span", tx(" "));
       this.content = { firstChild: first };
     }
     setAttribute(k, v) { this.attrs.set(k, v); }
@@ -1197,6 +1200,125 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
       inst.unmount();
     }
     assert.equal(warns.length, badCases.length);
+
+    // 11f. Generic empty/conditional ChildSlot (non-leaf template) rejects stale SSR DOM and adopts valid DOM.
+    {
+      const mkShellRemount = (withChild = false) => {
+        const rm = mkEnc();
+        rm.op(27); // CLEAR_ROOT
+        rm.defTpl(1, "<div><section></section></div>", false, [[0]]);
+        rm.slots(36, 1, 1, 1);
+        if (withChild) {
+          rm.defTpl(2, "<span> </span>", true, [[0]]);
+          rm.slots(36, 2, 3, 10, [[1, "ok"]]);
+        }
+        return rm.done(2);
+      };
+      // Descendant empty ChildSlot with stale SSR child -> mismatch + clean remount.
+      {
+        const root = el("div", el("div", el("section", el("span", tx("stale")))));
+        const e = mkEnc();
+        e.defTpl(1, "<div><section></section></div>", false, [[0]]);
+        e.slots(39, 1, 1, 1);
+        const { inst, remounted } = runAdopt(root, e.done(1), mkShellRemount(false));
+        assert.equal(remounted, true, "stale SSR inside empty descendant ChildSlot must remount");
+        assert.equal(root.childNodes[0].childNodes[0].childNodes.length, 0);
+        inst.unmount();
+      }
+      // Descendant empty ChildSlot with empty SSR -> adopts cleanly in place.
+      {
+        const ssrSec = el("section");
+        const ssrShell = el("div", ssrSec);
+        const root = el("div", ssrShell);
+        const e = mkEnc();
+        e.defTpl(1, "<div><section></section></div>", false, [[0]]);
+        e.slots(39, 1, 1, 1);
+        const { inst, remounted } = runAdopt(root, e.done(1), mkShellRemount(false));
+        assert.equal(remounted, false, "empty descendant ChildSlot with empty SSR must adopt");
+        assert.equal(root.childNodes[0], ssrShell);
+        assert.equal(ssrShell.childNodes[0], ssrSec);
+        inst.unmount();
+      }
+      // Descendant non-empty ChildSlot with matching child -> adopts cleanly in place.
+      {
+        const ssrSpan = el("span", tx("ok"));
+        const ssrSec = el("section", ssrSpan);
+        const ssrShell = el("div", ssrSec);
+        const root = el("div", ssrShell);
+        const e = mkEnc();
+        e.defTpl(1, "<div><section></section></div>", false, [[0]]);
+        e.defTpl(2, "<span> </span>", true, [[0]]);
+        e.slots(39, 1, 1, 1);
+        e.slots(39, 2, 3, 10, [[1, "ok"]]);
+        const { inst, remounted } = runAdopt(root, e.done(1), mkShellRemount(true));
+        assert.equal(remounted, false, "matching non-empty ChildSlot must adopt in place");
+        assert.equal(root.childNodes[0], ssrShell);
+        assert.equal(ssrSec.childNodes[0], ssrSpan);
+        assert.equal(ssrSpan.__bh, 10);
+        inst.unmount();
+      }
+      // Descendant non-empty ChildSlot with extra stale sibling -> mismatch + clean remount.
+      {
+        const root = el("div", el("div", el("section", el("span", tx("ok")), el("span", tx("stale")))));
+        const e = mkEnc();
+        e.defTpl(1, "<div><section></section></div>", false, [[0]]);
+        e.defTpl(2, "<span> </span>", true, [[0]]);
+        e.slots(39, 1, 1, 1);
+        e.slots(39, 2, 3, 10, [[1, "ok"]]);
+        const { inst, remounted } = runAdopt(root, e.done(1), mkShellRemount(true));
+        assert.equal(remounted, true, "extra stale child in non-empty ChildSlot must remount");
+        assert.equal(root.childNodes[0].childNodes[0].childNodes.length, 1);
+        inst.unmount();
+      }
+      // Root empty ChildSlot with stale SSR child -> mismatch + clean remount.
+      {
+        const root = el("div", el("div", el("span", tx("stale"))));
+        const e = mkEnc();
+        e.defTpl(1, "<div></div>", false, []);
+        e.slots(39, 1, 1, 1);
+        const rm = mkEnc();
+        rm.op(27);
+        rm.defTpl(1, "<div></div>", false, []);
+        rm.slots(36, 1, 1, 1);
+        const { inst, remounted } = runAdopt(root, e.done(1), rm.done(2));
+        assert.equal(remounted, true, "stale SSR inside empty root ChildSlot must remount");
+        assert.equal(root.childNodes[0].childNodes.length, 0);
+        inst.unmount();
+      }
+      // Root empty <table> ChildSlot with stale implicit <tbody><tr> -> mismatch + clean remount.
+      {
+        const root = el("div", el("table", el("tbody", el("tr", el("td", tx("stale"))))));
+        const e = mkEnc();
+        e.defTpl(1, "<table></table>", false, []);
+        e.slots(39, 1, 1, 1);
+        const rm = mkEnc();
+        rm.op(27);
+        rm.defTpl(1, "<table></table>", false, []);
+        rm.slots(36, 1, 1, 1);
+        const { inst, remounted } = runAdopt(root, e.done(1), rm.done(2));
+        assert.equal(remounted, true, "stale implicit <tbody> inside empty <table> ChildSlot must remount");
+        assert.equal(root.childNodes[0].childNodes.length, 0);
+        inst.unmount();
+      }
+      // <table> ChildSlot with implicit <tbody> plus extra trailing <tfoot> -> mismatch.
+      {
+        const root = el("div", el("table", el("tbody", el("tr", el("td", tx("a")))), el("tfoot")));
+        const e = mkEnc();
+        e.defTpl(1, "<table></table>", false, []);
+        e.defTpl(2, "<tr><td> </td></tr>", true, [[0, 0]]);
+        e.slots(39, 1, 1, 1);
+        e.slots(39, 2, 2, 10, [[1, "a"]]);
+        const rm = mkEnc();
+        rm.op(27);
+        rm.defTpl(1, "<table></table>", false, []);
+        rm.defTpl(2, "<tr><td> </td></tr>", true, [[0, 0]]);
+        rm.slots(36, 1, 1, 1);
+        rm.slots(36, 2, 2, 10, [[1, "a"]]);
+        const { inst, remounted } = runAdopt(root, e.done(1), rm.done(2));
+        assert.equal(remounted, true, "extra sibling after implicit <tbody> must remount");
+        inst.unmount();
+      }
+    }
   } finally {
     globalThis.document = origDoc;
     console.warn = origWarn;
@@ -1427,10 +1549,11 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.equal(ioList[0].disconnected, true);
     assert.deepEqual(started, ["e1", "e2", "idle", "vis"]);
 
-    // Interact starts once, keeps focusin/click/submit capture while booting, and removes all 4 on settle.
-    assert.equal(rInt.listeners.size, 4);
+    // Interact starts once, keeps focusin/click/submit capture while booting, and removes all 5 on settle.
+    assert.equal(rInt.listeners.size, 5);
     rInt.listeners.get("focusin")();
     assert.equal(rInt.listeners.has("pointerenter"), false);
+    assert.equal(rInt.listeners.has("input"), false);
     assert.deepEqual(started, ["e1", "e2", "idle", "vis", "int"]);
     resolvers.int();
     await Promise.resolve();
@@ -1698,14 +1821,25 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   const prodCode = readFileSync(join(dir, "blood-boot-prod.min.js"), "utf8");
   const pureCode = readFileSync(join(dir, "blood-boot-slots-pure.min.js"), "utf8");
 
-  for (const tok of ["integer_overflow", "bw:trace", "hmr-swap"]) {
+  for (const tok of ["integer_overflow", "bw:trace", "hmr-swap", "data-bw-dev", "no-store", "restoreMeta", "case 28:"]) {
     assert.equal(prodCode.includes(tok), false, `prod bundle must strip ${tok}`);
     assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
   }
   assert.equal(prodCode.includes("./blood-motion.min.js"), true);
   assert.equal(prodCode.includes("./blood-net.min.js"), true);
   assert.equal(prodCode.includes("__bwReplayed"), true, "prod bundle must keep interact replay");
-  for (const tok of ["blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet", "__bwReplayed"]) {
+  assert.equal(prodCode.includes("data-bw-key"), true, "prod bundle must keep data-bw-key wake");
+  for (const tok of ["BWAU", "BWGL", "BWC2", "applyAudio", "stopAudio", "applyGpu", "applyCanvas2d", "rejected cap URL", "failed to load cap"]) {
+    assert.equal(prodCode.includes(tok), false, `prod bundle must not inline/retain ${tok}`);
+  }
+  assert.equal(prodCode.includes("data-bw-cap-"), true, "prod bundle must keep lazy CMD_CAP loader");
+  for (const tok of [
+    "blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet",
+    "data-bw-cap-", "bw-cap-", "__bw_caps", "BWAU", "BWGL", "BWC2", "stopAudio", "?.stop",
+    "__bwReplayed", "__bwRestoredFocus", "data-bw-key", "defaultValue", "defaultChecked", "defaultSelected",
+    "setSelectionRange", "preventScroll", "input,textarea,select",
+    "data-bw-feat", "pointerdown", "pointerover", "relatedTarget", "postCmds", "case 1:",
+  ]) {
     assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
   }
 
@@ -2958,6 +3092,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     frame.set(sb, 24 + ops.length);
 
     const seen = [];
+    const seenMods = [];
     const root = {
       childNodes: [],
       listeners: new Map(),
@@ -2976,16 +3111,24 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
           const plen = dv.getUint32(14, true);
           assert.equal(plen, 33);
           seen.push(inp[18 + 9]);
+          seenMods.push(inp[18 + 16]);
         }
         return new Uint8Array(0);
       },
     }, 1, "ptr");
     const pad = root.childNodes[0];
+    const child = { nodeType: 1, tagName: "SPAN", parentNode: pad, childNodes: [] };
     const fire = root.listeners.get("pointerdown");
     for (const pt of ["mouse", undefined, "touch", "pen", "", "stylus-x"]) {
       fire({ target: pad, button: 0, clientX: 1, clientY: 2, pointerType: pt });
     }
     assert.deepEqual(seen, [0, 0, 1, 2, 3, 3]);
+    assert.deepEqual(seenMods, [16, 16, 16, 16, 16, 16]);
+    seenMods.length = 0;
+    // Direct hit sets is_self (bit 4 = 16) alongside modifier bits; bubbled child clears it.
+    fire({ target: pad, button: 0, clientX: 1, clientY: 2, pointerType: "mouse", shiftKey: true, metaKey: true });
+    fire({ target: child, button: 0, clientX: 1, clientY: 2, pointerType: "mouse", shiftKey: true, metaKey: true });
+    assert.deepEqual(seenMods, [1 | 8 | 16, 1 | 8]);
     inst.unmount();
   } finally {
     if (origDoc === undefined) delete globalThis.document;
@@ -7727,4 +7870,4998 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
   }
 }
 
-console.log("ok: test-v4.mjs (43/43 groups passed)");
+// 44. blood-boot: data-bw-key lazy shortcut-wake for .Interact islands (BW_REPLAY only).
+{
+  const { scheduleBoot } = await import("./blood-boot.js");
+  const { createNet } = await import("./blood-net.js");
+  const pure = await import("./blood-boot-slots-pure.min.js");
+
+  const mkTarget = () => {
+    const listeners = new Map();
+    return {
+      listeners,
+      addEventListener(type, fn) {
+        let s = listeners.get(type);
+        if (!s) { s = new Set(); listeners.set(type, s); }
+        s.add(fn);
+      },
+      removeEventListener(type, fn) {
+        const s = listeners.get(type);
+        if (s) { s.delete(fn); if (!s.size) listeners.delete(type); }
+      },
+      dispatchEvent(ev) {
+        const s = listeners.get(ev.type);
+        if (s) for (const fn of [...s]) fn(ev);
+        return !ev.defaultPrevented;
+      },
+    };
+  };
+  const mkRoot = (attrs = {}) => {
+    const t = mkTarget();
+    const map = new Map(Object.entries({ "data-bw-boot": "interact", ...attrs }));
+    return Object.assign(t, {
+      tagName: "DIV",
+      childNodes: [],
+      parentNode: null,
+      isConnected: true,
+      getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+      hasAttribute: (k) => map.has(k),
+      setAttribute: (k, v) => map.set(k, String(v)),
+      removeAttribute: (k) => map.delete(k),
+    });
+  };
+  const mkKey = (key, extra = {}) => ({
+    type: "keydown",
+    key,
+    code: extra.code ?? (key.length === 1 ? `Key${key.toUpperCase()}` : key),
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    repeat: false,
+    isComposing: false,
+    defaultPrevented: false,
+    propagationStopped: false,
+    target: { nodeType: 1, tagName: "BODY" },
+    preventDefault() { this.defaultPrevented = true; },
+    stopPropagation() { this.propagationStopped = true; },
+    ...extra,
+  });
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  const origDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const origWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const origKb = Object.getOwnPropertyDescriptor(globalThis, "KeyboardEvent");
+  const restore = (k, d) => {
+    if (d) Object.defineProperty(globalThis, k, d);
+    else delete globalThis[k];
+  };
+
+  class FakeKeyboardEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.bubbles = !!init.bubbles;
+      this.cancelable = !!init.cancelable;
+      this.key = init.key ?? "";
+      this.code = init.code ?? "";
+      this.ctrlKey = !!init.ctrlKey;
+      this.metaKey = !!init.metaKey;
+      this.altKey = !!init.altKey;
+      this.shiftKey = !!init.shiftKey;
+      this.defaultPrevented = false;
+    }
+    preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+  }
+
+  try {
+    Object.defineProperty(globalThis, "KeyboardEvent", { value: FakeKeyboardEvent, configurable: true, writable: true });
+
+    // 44a. mod+k (metaKey and ctrlKey) wakes, calls preventDefault, removes listener, and replays on window into blood-net setShortcuts.
+    for (const mod of ["metaKey", "ctrlKey"]) {
+      const doc = mkTarget();
+      const win = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+      const root = mkRoot({ "data-bw-key": "mod+k" });
+      const fired = [];
+      const replayed = [];
+      win.addEventListener("keydown", (e) => replayed.push(e));
+      const net = createNet({
+        root,
+        isCurrentGen: () => true,
+        sendShortcut: (id, e) => fired.push({ id, key: e.key, meta: e.metaKey, ctrl: e.ctrlKey }),
+      }, () => {});
+
+      let resolveBoot;
+      let starts = 0;
+      scheduleBoot(root, () => {
+        starts++;
+        return new Promise((r) => { resolveBoot = r; });
+      });
+      assert.equal(doc.listeners.get("keydown")?.size, 1);
+
+      // Extra modifiers (including Ctrl+Meta+K) do not match mod+k.
+      doc.dispatchEvent(mkKey("k", { [mod]: true, shiftKey: true }));
+      doc.dispatchEvent(mkKey("k", { [mod]: true, altKey: true }));
+      const both = mkKey("k", { ctrlKey: true, metaKey: true });
+      doc.dispatchEvent(both);
+      assert.equal(both.defaultPrevented, false, "Ctrl+Meta+K must not preventDefault for mod+k");
+      assert.equal(both.propagationStopped, false, "Ctrl+Meta+K must not stopPropagation for mod+k");
+      assert.equal(starts, 0);
+
+      // mod+k works even while focused inside an <input>.
+      const ev = mkKey("k", { [mod]: true, code: "KeyK", target: { nodeType: 1, tagName: "INPUT" } });
+      doc.dispatchEvent(ev);
+      assert.equal(ev.defaultPrevented, true, "wake key must preventDefault");
+      assert.equal(starts, 1, "wake key must trigger boot");
+      assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0, "listener removed immediately on match");
+      assert.equal(replayed.length, 0, "not replayed before hydration");
+
+      // Simulate mountIsland registering sub.shortcut synchronously (data-bw-feat="net" preloaded).
+      // flags: 8 = meta, 2 = ctrl, 16 = preventDefault, ignore_inputs: false (no 32).
+      net.setShortcuts([
+        { id: "k:24", key: "k", flags: 8 | 16 },
+        { id: "k:18", key: "k", flags: 2 | 16 },
+      ], 1);
+      root.setAttribute("data-bw-hydrated", "1");
+      resolveBoot({ unmount() {} });
+      await flush();
+
+      assert.equal(replayed.length, 1);
+      assert.equal(replayed[0] instanceof FakeKeyboardEvent, true);
+      assert.equal(replayed[0].bubbles, true);
+      assert.equal(replayed[0].cancelable, true);
+      assert.equal(replayed[0].code, "KeyK");
+      assert.equal(replayed[0].__bwReplayed, true);
+      assert.equal(fired.length, 1, "blood-net shortcut listener must receive synthetic replay");
+      assert.equal(fired[0].id, mod === "metaKey" ? "k:24" : "k:18");
+      net.setShortcuts([], 1);
+    }
+
+    // 44b. Bare "/" and comma-separated specs; ignored in editable elements and with modifiers.
+    {
+      const doc = mkTarget();
+      const win = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+      const root = mkRoot({ "data-bw-key": " Mod+K , / " });
+      let starts = 0;
+      scheduleBoot(root, () => { starts++; root.setAttribute("data-bw-hydrated", "1"); return Promise.resolve({}); });
+
+      for (const target of [
+        { nodeType: 1, tagName: "INPUT" },
+        { nodeType: 1, tagName: "TEXTAREA" },
+        { nodeType: 1, tagName: "SELECT" },
+        { nodeType: 1, tagName: "DIV", isContentEditable: true },
+      ]) {
+        const ev = mkKey("/", { code: "Slash", target });
+        doc.dispatchEvent(ev);
+        assert.equal(ev.defaultPrevented, false);
+        assert.equal(starts, 0, `bare / must be ignored in ${target.tagName}`);
+      }
+      for (const extra of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true }]) {
+        const ev = mkKey("/", { code: "Slash", ...extra });
+        doc.dispatchEvent(ev);
+        assert.equal(starts, 0, "bare / must be ignored with modifiers");
+      }
+      // defaultPrevented, repeat, isComposing ignored.
+      for (const extra of [{ defaultPrevented: true }, { repeat: true }, { isComposing: true }]) {
+        doc.dispatchEvent(mkKey("k", { metaKey: true, ...extra }));
+        assert.equal(starts, 0);
+      }
+      // Plain "/" on non-editable target wakes.
+      const ok = mkKey("/", { code: "Slash" });
+      doc.dispatchEvent(ok);
+      assert.equal(ok.defaultPrevented, true);
+      assert.equal(starts, 1);
+      await flush();
+    }
+
+    // 44c. Explicit ctrl+, meta+, alt+, shift+ modifiers and unknown modifier rejection.
+    {
+      const cases = [
+        ["ctrl+p", { ctrlKey: true }, { metaKey: true }],
+        ["meta+p", { metaKey: true }, { ctrlKey: true }],
+        ["alt+p", { altKey: true }, { ctrlKey: true }],
+        ["shift+p", { shiftKey: true }, { altKey: true }],
+        ["mod+shift+p", { metaKey: true, shiftKey: true }, { metaKey: true }],
+      ];
+      for (const [spec, good, bad] of cases) {
+        const doc = mkTarget();
+        const win = mkTarget();
+        Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+        Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+        const root = mkRoot({ "data-bw-key": `bogus+p,${spec}` });
+        let starts = 0;
+        scheduleBoot(root, () => { starts++; return Promise.resolve({}); });
+        doc.dispatchEvent(mkKey("p", bad));
+        doc.dispatchEvent(mkKey("p", {}));
+        assert.equal(starts, 0, `${spec} rejected mismatch`);
+        doc.dispatchEvent(mkKey("P", good));
+        assert.equal(starts, 1, `${spec} matched`);
+        await flush();
+      }
+    }
+
+    // 44d. Booting via click, pointerenter, or focusin cleans up the document keydown listener.
+    for (const evType of ["click", "pointerenter", "focusin"]) {
+      const doc = mkTarget();
+      const win = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+      const root = mkRoot({ "data-bw-key": "mod+k" });
+      let starts = 0;
+      scheduleBoot(root, () => { starts++; root.setAttribute("data-bw-hydrated", "1"); return Promise.resolve({}); });
+      assert.equal(doc.listeners.get("keydown")?.size, 1);
+      root.dispatchEvent({ type: evType, target: root, button: 0, bubbles: true });
+      await flush();
+      assert.equal(starts, 1);
+      assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0, `${evType} must clean up keydown listener`);
+    }
+
+    // 44e. Disconnected root cleans up without booting; disconnecting during boot skips replay.
+    {
+      const doc = mkTarget();
+      const win = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+      const root = mkRoot({ "data-bw-key": "mod+k" });
+      let starts = 0;
+      scheduleBoot(root, () => { starts++; return Promise.resolve({}); });
+      root.isConnected = false;
+      const ev = mkKey("k", { metaKey: true });
+      doc.dispatchEvent(ev);
+      assert.equal(starts, 0);
+      assert.equal(ev.defaultPrevented, false);
+      assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0);
+
+      const root2 = mkRoot({ "data-bw-key": "mod+k" });
+      let resolve2;
+      let replayed = 0;
+      win.addEventListener("keydown", () => replayed++);
+      scheduleBoot(root2, () => new Promise((r) => { resolve2 = r; }));
+      doc.dispatchEvent(mkKey("k", { metaKey: true }));
+      root2.isConnected = false;
+      resolve2({});
+      await flush();
+      assert.equal(replayed, 0, "disconnected root must not replay keydown");
+    }
+
+    // 44f. blood-boot-slots-pure.min.js (BW_REPLAY: false) ignores data-bw-key completely.
+    {
+      const doc = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      const root = mkRoot({ "data-bw-key": "mod+k" });
+      let starts = 0;
+      pure.scheduleBoot(root, () => { starts++; return Promise.resolve({}); });
+      assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0);
+      doc.dispatchEvent(mkKey("k", { metaKey: true }));
+      assert.equal(starts, 0);
+    }
+
+    // 44g. Matching wake key calls stopPropagation() so existing window listeners see it once (on replay).
+    {
+      const doc = mkTarget();
+      const win = mkTarget();
+      const dispatchBubbling = (ev) => {
+        doc.dispatchEvent(ev);
+        if (!ev.propagationStopped) win.dispatchEvent(ev);
+      };
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+      const seen = [];
+      win.addEventListener("keydown", (e) => seen.push({ key: e.key, replayed: !!e.__bwReplayed }));
+
+      const root = mkRoot({ "data-bw-key": "mod+k" });
+      let resolveBoot;
+      scheduleBoot(root, () => new Promise((r) => { resolveBoot = r; }));
+
+      // Non-matching key still bubbles to window.
+      const other = mkKey("j", { metaKey: true });
+      dispatchBubbling(other);
+      assert.equal(other.propagationStopped, false);
+      assert.deepEqual(seen, [{ key: "j", replayed: false }]);
+      seen.length = 0;
+
+      // Matching key stops propagation before reaching window, then replays once on window.
+      const ev = mkKey("k", { metaKey: true });
+      dispatchBubbling(ev);
+      assert.equal(ev.defaultPrevented, true);
+      assert.equal(ev.propagationStopped, true);
+      assert.equal(seen.length, 0, "original keydown must not bubble to window");
+
+      root.setAttribute("data-bw-hydrated", "1");
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.deepEqual(seen, [{ key: "k", replayed: true }], "window listener must see shortcut once on replay");
+    }
+
+    // 44h. Detached island root is not strongly retained by the document keydown listener.
+    if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
+      const doc = mkTarget();
+      const win = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+      const attachAndDrop = (n) => {
+        const refs = [];
+        for (let i = 0; i < n; i++) {
+          const root = mkRoot({ "data-bw-key": "mod+k" });
+          scheduleBoot(root, () => Promise.resolve({}));
+          root.isConnected = false;
+          refs.push(new WeakRef(root));
+        }
+        return refs;
+      };
+      const refs = attachAndDrop(16);
+      assert.equal(doc.listeners.get("keydown")?.size, 16);
+      // Run GC inside fresh timer turns without calling deref() first (TC39 WeakRef kept-alive-during-job
+      // and JSC conservative stack scanning can pin a single slot in a large async module frame).
+      for (let i = 0; i < 4; i++) {
+        await new Promise((r) => setTimeout(() => { Bun.gc(true); r(); }, 10));
+      }
+      await flush();
+      const alive = refs.filter((wr) => wr.deref() !== undefined).length;
+      assert.ok(alive < refs.length, `detached roots must be garbage-collectable (alive=${alive}/${refs.length})`);
+      assert.equal(doc.listeners.get("keydown")?.size ?? 0, alive, "FinalizationRegistry must remove collected wake listeners");
+      if (alive > 0) {
+        doc.dispatchEvent(mkKey("k", { metaKey: true }));
+        assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0);
+      }
+    }
+
+    // 44i. data-bw-key preloads blood-net before mountIsland even when data-bw-feat omits "net".
+    {
+      const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      // BWOP v4 OPEN frame with CMD_SHORTCUTS (31): [{ id: "k:24", key: "k", flags: 8 | 16 }].
+      const strs = new TextEncoder().encode("k:24k");
+      const body = new Uint8Array([31, 1, 0, 0, 4, 4, 1, 8 | 16]);
+      const openFrame = new Uint8Array(24 + body.length + strs.length);
+      const dv = new DataView(openFrame.buffer);
+      dv.setUint32(0, 0x504f5742, true);
+      dv.setUint16(4, 4, true);
+      dv.setUint16(6, 1, true);
+      dv.setUint32(8, 1, true);
+      dv.setUint32(12, 1, true);
+      dv.setUint32(16, body.length, true);
+      dv.setUint32(20, strs.length, true);
+      openFrame.set(body, 24);
+      openFrame.set(strs, 24 + body.length);
+
+      const mkWasmExports = (events) => {
+        const memory = new WebAssembly.Memory({ initial: 2 });
+        let bump = 256;
+        return {
+          memory,
+          blood_alloc(cap) { const p = bump; bump += (cap + 15) & ~15; return p; },
+          blood_free() {},
+          bw_call(op, _h, _arg, _inPtr, _inLen, outPtr) {
+            if (op === 0) return 1n;
+            if (op === 3) {
+              new Uint8Array(memory.buffer, outPtr, openFrame.length).set(openFrame);
+              return BigInt(openFrame.length);
+            }
+            if (op === 2) events.push(op);
+            return 0n;
+          },
+        };
+      };
+
+      const origFetch = globalThis.fetch;
+      const origInst = WebAssembly.instantiate;
+      try {
+        // Fresh bundle instances so module-scoped netMod starts null in each case.
+        for (const [tag, extraAttrs, viaPointerFirst] of [
+          ["no-feat", {}, false],
+          ["motion-only", { "data-bw-feat": "motion" }, false],
+          ["pointer-first", {}, true],
+        ]) {
+          delete globalThis.document;
+          delete globalThis.window;
+          const fresh = await import(`./blood-boot-prod.min.js?wake-net=${tag}`);
+          const doc = mkTarget();
+          const win = mkTarget();
+          Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+          Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+          const events = [];
+          let releaseFetch;
+          globalThis.fetch = () => new Promise((resolve) => {
+            const resp = {
+              ok: true, status: 200, headers: { get: () => "" },
+              arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+            };
+            if (viaPointerFirst) releaseFetch = () => resolve(resp);
+            else resolve(resp);
+          });
+          WebAssembly.instantiate = async () => ({ exports: mkWasmExports(events) });
+
+          const root = mkRoot({
+            "data-bw-island": "search",
+            "data-bw-src": `/wake-${tag}.wasm`,
+            "data-bw-key": "mod+k",
+            ...extraAttrs,
+          });
+          fresh.scheduleBoot(root);
+          if (viaPointerFirst) {
+            root.dispatchEvent({ type: "pointerenter", target: root, bubbles: true });
+            doc.dispatchEvent(mkKey("k", { metaKey: true }));
+            releaseFetch();
+          } else {
+            doc.dispatchEvent(mkKey("k", { metaKey: true }));
+          }
+          for (let i = 0; i < 20 && root.getAttribute("data-bw-hydrated") !== "1"; i++) {
+            await flush();
+          }
+          await flush();
+          assert.equal(root.getAttribute("data-bw-hydrated"), "1", `${tag}: island must hydrate`);
+          assert.equal(events.length, 1, `${tag}: first mod+k must reach setShortcuts without data-bw-feat="net"`);
+        }
+
+        // Control: without data-bw-key or data-bw-feat, net is NOT preloaded before mountIsland returns.
+        {
+          delete globalThis.document;
+          delete globalThis.window;
+          const fresh = await import("./blood-boot-prod.min.js?wake-net=ctrl");
+          const doc = mkTarget();
+          const win = mkTarget();
+          Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+          Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+          globalThis.fetch = async () => ({
+            ok: true, status: 200, headers: { get: () => "" },
+            arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+          });
+          WebAssembly.instantiate = async () => ({ exports: mkWasmExports([]) });
+          const root = mkRoot({ "data-bw-island": "search", "data-bw-src": "/wake-ctrl.wasm" });
+          const h = await fresh.bootIsland(root);
+          assert.ok(h);
+          assert.equal(win.listeners.get("keydown")?.size ?? 0, 0, "control: net loads lazily without data-bw-key");
+          await flush();
+          h.unmount();
+        }
+      } finally {
+        globalThis.fetch = origFetch;
+        WebAssembly.instantiate = origInst;
+      }
+    }
+  } finally {
+    restore("document", origDoc);
+    restore("window", origWin);
+    restore("KeyboardEvent", origKb);
+  }
+}
+
+// 45. blood-boot: pre-hydration dirty form-control sync, mismatch restore, all-mode click/focusin replay, and autofocus input wake.
+{
+  const { bootIsland, scheduleBoot } = await import("./blood-boot.js");
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { dirname, join } = await import("node:path");
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  const encPatch = (epoch, opsFn) => {
+    const body = [];
+    const strs = [];
+    let u16 = 0, count = 0;
+    const u8 = (v) => body.push(v & 255);
+    const u16le = (v) => { u8(v); u8(v >> 8); };
+    const u32le = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+    const u64le = (v) => { const b = BigInt(v); for (let i = 0; i < 8; i++) u8(Number((b >> BigInt(i * 8)) & 255n)); };
+    const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+    const sref = (s) => {
+      if (!s) { u8(0); u8(0); return; }
+      const b = te.encode(s);
+      const off = u16;
+      for (const x of b) strs.push(x);
+      u16 += s.length;
+      v32(off); v32(s.length);
+    };
+    opsFn({
+      adoptEl(h, parent, ci, tag, key = 0n) { count++; u8(13); u32le(h); u32le(parent); u32le(ci); sref(tag); u64le(key); },
+      createEl(h, tag, key = 0n) { count++; u8(1); u32le(h); sref(tag); u64le(key); },
+      append(p, c) { count++; u8(4); u32le(p); u32le(c); },
+      setAttr(h, k, v) { count++; u8(8); u32le(h); sref(k); sref(v); },
+      setHandlers(h, list) {
+        count++; u8(12); u32le(h); u16le(list.length);
+        for (const [evCode, flags, id] of list) { u8(evCode); u8(flags); u64le(id); }
+      },
+      clearRoot() { count++; u8(27); },
+    });
+    const out = new Uint8Array(24 + body.length + strs.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true); // FLAG_UTF16_OFFSETS
+    dv.setUint32(8, epoch, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, body.length, true);
+    dv.setUint32(20, strs.length, true);
+    out.set(body, 24);
+    out.set(strs, 24 + body.length);
+    return out;
+  };
+
+  class FNode {
+    constructor(tag, attrs = {}) {
+      this.nodeType = 1;
+      this.tagName = tag.toUpperCase();
+      this.attrs = new Map(Object.entries(attrs));
+      this.childNodes = [];
+      this.parentNode = null;
+      this.isConnected = true;
+      this.listeners = new Map();
+      this.focusCalls = [];
+      this.selCalls = [];
+      this.id = attrs.id != null ? String(attrs.id) : "";
+      this.name = attrs.name != null ? String(attrs.name) : "";
+      this.disabled = Boolean(attrs.disabled);
+      if (this.tagName === "INPUT" || this.tagName === "TEXTAREA") {
+        this.defaultValue = attrs.value != null ? String(attrs.value) : "";
+        this.value = this.defaultValue;
+        this.selectionStart = 0;
+        this.selectionEnd = 0;
+        this.selectionDirection = "none";
+      }
+      if (this.tagName === "INPUT") {
+        this.type = String(attrs.type || "text").toLowerCase();
+        this.defaultChecked = Boolean(attrs.checked);
+        this.checked = this.defaultChecked;
+        this._sanitizeInput();
+      }
+      if (this.tagName === "SELECT") {
+        this.options = [];
+        this.value = "";
+        this.multiple = Boolean(attrs.multiple);
+        this.size = attrs.size != null ? Number(attrs.size) : 0;
+      }
+      if (this.tagName === "OPTION") {
+        this.value = attrs.value != null ? String(attrs.value) : "";
+        this.defaultSelected = Boolean(attrs.selected);
+        this.selected = this.defaultSelected;
+      }
+    }
+    get parentElement() { return this.parentNode; }
+    get firstChild() { return this.childNodes[0] || null; }
+    _sanitizeInput() {
+      if (this.tagName !== "INPUT") return;
+      if (this.type === "color") {
+        this.value = /^#[0-9a-f]{6}$/i.test(this.value) ? this.value.toLowerCase() : "#000000";
+      } else if (this.type === "range") {
+        const minAttr = this.getAttribute("min");
+        const maxAttr = this.getAttribute("max");
+        const stepAttr = this.getAttribute("step");
+        const min = minAttr != null && minAttr !== "" && !Number.isNaN(Number(minAttr)) ? Number(minAttr) : 0;
+        const rawMax = maxAttr != null && maxAttr !== "" && !Number.isNaN(Number(maxAttr)) ? Number(maxAttr) : 100;
+        const max = Math.max(min, rawMax);
+        const step = stepAttr === "any" ? null : (stepAttr != null && Number(stepAttr) > 0 ? Number(stepAttr) : 1);
+        const raw = this.value;
+        let n = raw !== "" && !Number.isNaN(Number(raw)) ? Number(raw) : min + (max - min) / 2;
+        if (n < min) n = min;
+        if (n > max) n = max;
+        if (step !== null) {
+          const snapped = min + Math.floor((n - min) / step + 0.5) * step;
+          n = snapped <= max ? snapped : min + Math.floor((max - min) / step) * step;
+        }
+        this.value = String(n);
+      }
+    }
+    set textContent(v) {
+      if (v === "") {
+        const detach = (n) => {
+          n.isConnected = false;
+          for (const c of n.childNodes) detach(c);
+        };
+        for (const c of this.childNodes) { c.parentNode = null; detach(c); }
+        this.childNodes = [];
+      }
+    }
+    appendChild(c) {
+      c.parentNode = this;
+      c.isConnected = true;
+      this.childNodes.push(c);
+      if (this.tagName === "SELECT" && c.tagName === "OPTION") this.options.push(c);
+      return c;
+    }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    hasAttribute(k) { return this.attrs.has(k); }
+    setAttribute(k, v) {
+      const s = String(v);
+      this.attrs.set(k, s);
+      if (k === "id") this.id = s;
+      else if (k === "name") this.name = s;
+      else if (k === "disabled") this.disabled = true;
+      if (this.tagName === "INPUT") {
+        if (k === "type") { this.type = s.toLowerCase(); this._sanitizeInput(); }
+        else if (k === "value") { this.defaultValue = s; this.value = s; this._sanitizeInput(); }
+        else if (k === "min" || k === "max" || k === "step") this._sanitizeInput();
+      } else if (this.tagName === "SELECT") {
+        if (k === "multiple") this.multiple = true;
+        else if (k === "size") this.size = Number(s) || 0;
+      } else if (this.tagName === "OPTION") {
+        if (k === "value") this.value = s;
+        else if (k === "selected") { this.defaultSelected = true; this.selected = true; }
+      }
+    }
+    removeAttribute(k) { this.attrs.delete(k); }
+    querySelectorAll(sel) {
+      const want = new Set(sel.split(",").map((s) => s.trim().toUpperCase()));
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.childNodes) {
+          if (want.has(c.tagName)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    focus(opts) {
+      this.focusCalls.push(opts);
+      const prev = globalThis.document?.activeElement;
+      if (globalThis.document) globalThis.document.activeElement = this;
+      if (prev !== this) this.dispatchEvent({ type: "focusin", bubbles: true, cancelable: false });
+    }
+    setSelectionRange(s, e, d) {
+      this.selCalls.push([s, e, d]);
+      this.selectionStart = s;
+      this.selectionEnd = e;
+      this.selectionDirection = d;
+    }
+    addEventListener(n, fn) {
+      let set = this.listeners.get(n);
+      if (!set) { set = new Set(); this.listeners.set(n, set); }
+      set.add(fn);
+    }
+    removeEventListener(n, fn) {
+      const set = this.listeners.get(n);
+      if (set) { set.delete(fn); if (set.size === 0) this.listeners.delete(n); }
+    }
+    dispatchEvent(ev) {
+      if (!ev.target) {
+        try { Object.defineProperty(ev, "target", { value: this, configurable: true }); } catch {}
+      }
+      for (let cur = this; cur; cur = ev.bubbles ? cur.parentNode : null) {
+        const set = cur.listeners.get(ev.type);
+        if (set) for (const fn of [...set]) fn(ev);
+      }
+      return !ev.defaultPrevented;
+    }
+  }
+
+  const mkExports = ({ adopt = null, remount = null, onEvent = null } = {}) => {
+    const memory = new WebAssembly.Memory({ initial: 2 });
+    let bump = 256;
+    const write = (outPtr, buf) => {
+      if (!buf) return 0n;
+      new Uint8Array(memory.buffer, outPtr, buf.length).set(buf);
+      return BigInt(buf.length);
+    };
+    return {
+      memory,
+      blood_alloc(cap) { const p = bump; bump += (cap + 15) & ~15; return p; },
+      blood_free() {},
+      bw_call(op, _h, _arg, inPtr, inLen, outPtr) {
+        if (op === 0) return 1n;
+        if (op === 6) return write(outPtr, adopt);
+        if (op === 3) return write(outPtr, remount);
+        if (op === 2 && onEvent) {
+          onEvent(new Uint8Array(memory.buffer, inPtr, inLen).slice());
+        }
+        return 0n;
+      },
+    };
+  };
+
+  const origFetch = globalThis.fetch;
+  const origInst = WebAssembly.instantiate;
+  const origDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const origRIC = globalThis.requestIdleCallback;
+  const origIO = globalThis.IntersectionObserver;
+  const origWarn = console.warn;
+  let seq = 0;
+  const nextSrc = (tag) => `/hyd-sync-${tag}-${++seq}.wasm`;
+  const fakeDoc = {
+    activeElement: null,
+    createElement: (tag) => new FNode(tag),
+  };
+  const setWasm = (opts, gate = null) => {
+    globalThis.fetch = async () => {
+      if (gate) await gate;
+      return { ok: true, status: 200, headers: { get: () => "" }, arrayBuffer: async () => EMPTY_WASM.buffer.slice(0) };
+    };
+    WebAssembly.instantiate = async () => ({ exports: mkExports(opts) });
+  };
+
+  try {
+    Object.defineProperty(globalThis, "document", { value: fakeDoc, configurable: true, writable: true });
+    console.warn = () => {};
+
+    // 45a. Dirty <input> + <textarea> (typed/autofilled before listeners attach) sync once into Wasm BEFORE queued submit replay;
+    //      cursor is untouched on normal adopt when selection did not move.
+    {
+      const root = new FNode("div", { "data-bw-island": "search", "data-bw-src": nextSrc("a"), "data-bw-boot": "eager" });
+      const form = root.appendChild(new FNode("form"));
+      const inp = form.appendChild(new FNode("input", { type: "text", value: "" }));
+      const ta = form.appendChild(new FNode("textarea", { value: "init" }));
+      const btn = form.appendChild(new FNode("button", { type: "submit" }));
+      btn.form = form;
+
+      // Simulate typing/autofill BEFORE scheduleBoot/bootIsland runs.
+      inp.value = "blood-lang.org";
+      inp.selectionStart = 5;
+      inp.selectionEnd = 5;
+      ta.value = "hello\nworld";
+      fakeDoc.activeElement = inp;
+
+      const order = [];
+      const wasmEvents = [];
+      const adopt = encPatch(1, (o) => {
+        o.adoptEl(1, 0, 0, "form");
+        o.adoptEl(2, 1, 0, "input");
+        o.setHandlers(2, [[12, 0, 101n]]);
+        o.adoptEl(3, 1, 1, "textarea");
+        o.setHandlers(3, [[12, 0, 102n]]);
+        o.adoptEl(4, 1, 2, "button");
+      });
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      setWasm({
+        adopt,
+        onEvent(bytes) {
+          const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          const evCode = dv.getUint8(5);
+          const id = dv.getBigUint64(6, true);
+          wasmEvents.push({ evCode, id, raw: td.decode(bytes.subarray(14)) });
+          order.push(`wasm:${evCode}:${id}`);
+        },
+      }, gate);
+
+      root.addEventListener("input", (e) => {
+        if (e.__bwReplayed) {
+          assert.equal(e.bubbles, true);
+          assert.equal(e.cancelable, false);
+          order.push(`dom:input:${e.target.tagName}:${e.target.value}`);
+        }
+      });
+      root.addEventListener("submit", (e) => {
+        if (e.__bwReplayed) order.push("dom:submit");
+      });
+
+      const p = scheduleBoot(root);
+      // Queue a submit while Wasm is still fetching.
+      const sev = {
+        type: "submit", bubbles: true, cancelable: true, defaultPrevented: false, submitter: btn,
+        preventDefault() { this.defaultPrevented = true; },
+      };
+      form.dispatchEvent(sev);
+      assert.equal(sev.defaultPrevented, true);
+
+      release();
+      await p;
+      await flush();
+
+      assert.equal(inp.value, "blood-lang.org");
+      assert.equal(ta.value, "hello\nworld");
+      assert.equal(inp.selCalls.length, 0, "normal adopt must not call setSelectionRange when selection is unchanged");
+      assert.equal(wasmEvents.length, 2);
+      assert.equal(wasmEvents[0].evCode, 12);
+      assert.equal(wasmEvents[0].id, 101n);
+      assert.ok(wasmEvents[0].raw.includes("blood-lang.org"));
+      assert.equal(wasmEvents[1].evCode, 12);
+      assert.equal(wasmEvents[1].id, 102n);
+      assert.ok(wasmEvents[1].raw.includes("hello\nworld"));
+      const subIdx = order.indexOf("dom:submit");
+      assert.ok(subIdx > 0, "queued submit must replay");
+      assert.ok(order.indexOf("wasm:12:101") < subIdx, "input sync must run strictly before submit replay");
+      assert.ok(order.indexOf("wasm:12:102") < subIdx, "textarea sync must run strictly before submit replay");
+      assert.equal(order.filter((x) => x.startsWith("dom:input:INPUT:")).length, 1);
+      assert.equal(order.filter((x) => x.startsWith("dom:input:TEXTAREA:")).length, 1);
+      fakeDoc.activeElement = null;
+    }
+
+    // 45b. Clean <input value="abc"> does NOT fire a spurious input; cleared input ("" vs "abc") DOES fire.
+    {
+      const root = new FNode("div", { "data-bw-island": "clean", "data-bw-src": nextSrc("b") });
+      const clean = root.appendChild(new FNode("input", { type: "text", value: "abc" }));
+      const cleared = root.appendChild(new FNode("input", { type: "text", value: "abc" }));
+      cleared.value = "";
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push([e.target, e.target.value]));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          o.adoptEl(1, 0, 0, "input");
+          o.adoptEl(2, 0, 1, "input");
+        }),
+      });
+      await bootIsland(root);
+      assert.deepEqual(seen, [[cleared, ""]]);
+      assert.equal(clean.value, "abc");
+    }
+
+    // 45c. Dirty checkbox (check & uncheck), radio group (only newly checked fires), and <select> fire input + change.
+    {
+      const root = new FNode("div", { "data-bw-island": "controls", "data-bw-src": nextSrc("c") });
+      const cbOn = root.appendChild(new FNode("input", { type: "checkbox" }));
+      cbOn.checked = true;
+      const cbOff = root.appendChild(new FNode("input", { type: "checkbox", checked: true }));
+      cbOff.checked = false;
+      const cbClean = root.appendChild(new FNode("input", { type: "checkbox", checked: true }));
+      // Newly checked radio placed BEFORE previously checked radio to verify no trailing spurious event.
+      const rNew = root.appendChild(new FNode("input", { type: "radio", value: "new" }));
+      rNew.checked = true;
+      const rOld = root.appendChild(new FNode("input", { type: "radio", value: "old", checked: true }));
+      rOld.checked = false;
+      const sel = root.appendChild(new FNode("select"));
+      sel.options = [
+        { value: "a", selected: false, defaultSelected: true },
+        { value: "b", selected: true, defaultSelected: false },
+      ];
+      sel.value = "b";
+      const selClean = root.appendChild(new FNode("select"));
+      selClean.options = [
+        { value: "a", selected: true, defaultSelected: true },
+        { value: "b", selected: false, defaultSelected: false },
+      ];
+      selClean.value = "a";
+
+      const seen = [];
+      for (const type of ["input", "change"]) {
+        root.addEventListener(type, (e) => {
+          assert.equal(e.bubbles, true);
+          assert.equal(e.cancelable, false);
+          assert.equal(e.__bwReplayed, true);
+          seen.push([type, e.target, e.target.tagName === "SELECT" ? e.target.value : e.target.checked]);
+        });
+      }
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          for (let i = 0; i < 5; i++) o.adoptEl(i + 1, 0, i, "input");
+          o.adoptEl(6, 0, 5, "select");
+          o.adoptEl(7, 0, 6, "select");
+        }),
+      });
+      await bootIsland(root);
+      assert.equal(cbClean.checked, true);
+      assert.deepEqual(seen, [
+        ["input", cbOn, true], ["change", cbOn, true],
+        ["input", cbOff, false], ["change", cbOff, false],
+        ["input", rNew, true], ["change", rNew, true],
+        ["input", sel, "b"], ["change", sel, "b"],
+      ]);
+    }
+
+    // 45d. Skips file/hidden/submit/button/reset/image and controls inside a nested [data-bw-island].
+    {
+      const root = new FNode("div", { "data-bw-island": "outer", "data-bw-src": nextSrc("d") });
+      for (const type of ["file", "hidden", "submit", "button", "reset", "image"]) {
+        const el = root.appendChild(new FNode("input", { type, value: "orig" }));
+        el.value = "changed";
+      }
+      const nested = root.appendChild(new FNode("div", { "data-bw-island": "inner" }));
+      const nestedInp = nested.appendChild(new FNode("input", { type: "text", value: "" }));
+      nestedInp.value = "inner-typed";
+      fakeDoc.activeElement = nestedInp;
+
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push(e.target));
+      root.addEventListener("change", (e) => seen.push(e.target));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          for (let i = 0; i < 6; i++) o.adoptEl(i + 1, 0, i, "input");
+          o.adoptEl(7, 0, 6, "div");
+        }),
+      });
+      await bootIsland(root);
+      assert.equal(seen.length, 0);
+      assert.equal(nestedInp.focusCalls.length, 0);
+      fakeDoc.activeElement = null;
+    }
+
+    // 45e. <input type="email"> throwing InvalidStateError on selectionStart does not break hydration.
+    {
+      const root = new FNode("div", { "data-bw-island": "email", "data-bw-src": nextSrc("e") });
+      const email = root.appendChild(new FNode("input", { type: "email", value: "" }));
+      email.value = "user@example.com";
+      Object.defineProperty(email, "selectionStart", {
+        get() { const err = new Error("not supported"); err.name = "InvalidStateError"; throw err; },
+      });
+      fakeDoc.activeElement = email;
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push(e.target.value));
+      setWasm({ adopt: encPatch(1, (o) => o.adoptEl(1, 0, 0, "input")) });
+      const h = await bootIsland(root);
+      assert.ok(h, "hydration must succeed when selectionStart throws");
+      assert.deepEqual(seen, ["user@example.com"]);
+      assert.equal(email.selCalls.length, 0);
+      fakeDoc.activeElement = null;
+    }
+
+    // 45f. SSR-mismatch remount restores dirty <input> value, focus (preventScroll: true), selection, and dispatches input;
+    //      skips restoring when remounted <input> changed type.
+    {
+      const root = new FNode("div", { "data-bw-island": "mismatch", "data-bw-src": nextSrc("f") });
+      const oldInp = root.appendChild(new FNode("input", { type: "text", value: "" }));
+      const oldType = root.appendChild(new FNode("input", { type: "text", value: "" }));
+      root.appendChild(new FNode("span")); // causes mismatch when adopt expects <p>
+      oldInp.value = "hello world";
+      oldInp.selectionStart = 2;
+      oldInp.selectionEnd = 5;
+      oldInp.selectionDirection = "forward";
+      oldType.value = "secret-text";
+      fakeDoc.activeElement = oldInp;
+
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push([e.target, e.target.value, !!e.__bwReplayed]));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          o.adoptEl(1, 0, 0, "input");
+          o.adoptEl(2, 0, 1, "input");
+          o.adoptEl(3, 0, 2, "p"); // mismatch!
+        }),
+        remount: encPatch(2, (o) => {
+          o.clearRoot();
+          o.createEl(1, "input");
+          o.setAttr(1, "type", "text");
+          o.append(0, 1);
+          o.createEl(2, "input");
+          o.setAttr(2, "type", "password"); // changed type -> must not copy text value
+          o.append(0, 2);
+          o.createEl(3, "p");
+          o.append(0, 3);
+        }),
+      });
+      const h = await bootIsland(root);
+      assert.ok(h);
+      const newInp = root.childNodes[0];
+      const newType = root.childNodes[1];
+      assert.notEqual(newInp, oldInp);
+      assert.equal(newInp.value, "hello world");
+      assert.equal(newType.value, "", "must not restore value into an <input> of a different type");
+      assert.deepEqual(newInp.focusCalls, [{ preventScroll: true }]);
+      assert.deepEqual(newInp.selCalls, [[2, 5, "forward"]]);
+      assert.equal(newInp.selectionStart, 2);
+      assert.equal(newInp.selectionEnd, 5);
+      assert.deepEqual(seen, [[newInp, "hello world", true]]);
+      fakeDoc.activeElement = null;
+    }
+
+    // 45g. load/eager, idle, and visible capture & replay pre-hydration click + focusin, wake immediately, and clean up;
+    //      checkbox/radio/label-for-checkbox clicks wake without replaying click (no double-toggle).
+    {
+      const idleCbs = [];
+      const ios = [];
+      globalThis.requestIdleCallback = (fn) => idleCbs.push(fn);
+      globalThis.IntersectionObserver = class {
+        constructor(cb) { this.cb = cb; this.disconnected = false; ios.push(this); }
+        observe() {}
+        disconnect() { this.disconnected = true; }
+      };
+      const mkClick = () => ({
+        type: "click", bubbles: true, cancelable: true, button: 0, clientX: 3, clientY: 4,
+        defaultPrevented: false, preventDefault() { this.defaultPrevented = true; },
+      });
+
+      for (const mode of ["load", "eager", "idle", "visible"]) {
+        const root = new FNode("div", { "data-bw-boot": mode });
+        const inp = root.appendChild(new FNode("input"));
+        const btn = root.appendChild(new FNode("button", { type: "button" }));
+        let starts = 0;
+        let resolveBoot;
+        const seen = [];
+        scheduleBoot(root, () => {
+          starts++;
+          return new Promise((res) => { resolveBoot = res; });
+        });
+        assert.equal(starts, mode === "idle" || mode === "visible" ? 0 : 1, `${mode}: initial start`);
+        assert.equal(root.listeners.has("pointerenter"), false, `${mode}: must not attach pointerenter`);
+        assert.equal(root.listeners.has("input"), false, `${mode}: must not attach interact input wake`);
+        fakeDoc.activeElement = inp;
+        inp.dispatchEvent({ type: "focusin", bubbles: true });
+        assert.equal(starts, 1, `${mode}: focusin must wake immediately`);
+        btn.dispatchEvent(mkClick());
+        assert.equal(starts, 1);
+
+        root.setAttribute("data-bw-hydrated", "1");
+        const onF = (e) => { if (e.__bwReplayed) seen.push(["focusin", e.target]); };
+        const onC = (e) => { if (e.__bwReplayed) seen.push(["click", e.target]); };
+        root.addEventListener("focusin", onF);
+        root.addEventListener("click", onC);
+        resolveBoot({ unmount() {} });
+        await flush();
+        assert.deepEqual(seen, [["focusin", inp], ["click", btn]], `${mode}: must replay focusin + click once`);
+        root.removeEventListener("focusin", onF);
+        root.removeEventListener("click", onC);
+        assert.equal(root.listeners.size, 0, `${mode}: all pre-hydration listeners must be removed`);
+        fakeDoc.activeElement = null;
+      }
+      assert.equal(ios[0].disconnected, true, "visible IO must disconnect once woken early");
+
+      // Clicking an idle island's button directly (without prior focusin) wakes immediately.
+      {
+        const root = new FNode("div", { "data-bw-boot": "idle" });
+        const btn = root.appendChild(new FNode("button", { type: "button" }));
+        let starts = 0, resolveBoot;
+        scheduleBoot(root, () => { starts++; return new Promise((r) => { resolveBoot = r; }); });
+        assert.equal(starts, 0);
+        btn.dispatchEvent(mkClick());
+        assert.equal(starts, 1);
+        root.setAttribute("data-bw-hydrated", "1");
+        const seen = [];
+        root.addEventListener("click", (e) => { if (e.__bwReplayed) seen.push(e.target); });
+        resolveBoot({ unmount() {} });
+        await flush();
+        assert.deepEqual(seen, [btn]);
+      }
+
+      // Checkbox, radio, and <label> controlling a checkbox do NOT replay click (avoids double-toggle), but still wake.
+      for (const kind of ["checkbox", "radio", "label"]) {
+        const root = new FNode("div", { "data-bw-boot": "idle" });
+        const cb = root.appendChild(new FNode("input", { type: kind === "radio" ? "radio" : "checkbox" }));
+        const target = kind === "label" ? root.appendChild(new FNode("label")) : cb;
+        if (kind === "label") target.control = cb;
+        let starts = 0, resolveBoot;
+        scheduleBoot(root, () => { starts++; return new Promise((r) => { resolveBoot = r; }); });
+        target.dispatchEvent(mkClick());
+        assert.equal(starts, 1, `${kind}: click must still wake island`);
+        root.setAttribute("data-bw-hydrated", "1");
+        let replayed = 0;
+        root.addEventListener("click", (e) => { if (e.__bwReplayed) replayed++; });
+        resolveBoot({ unmount() {} });
+        await flush();
+        assert.equal(replayed, 0, `${kind}: click must not replay and double-toggle`);
+      }
+    }
+
+    // 45h. Autofocused interact island wakes on input even without a prior focusin, ignoring __bwReplayed.
+    {
+      const root = new FNode("div", { "data-bw-boot": "interact" });
+      const inp = root.appendChild(new FNode("input", { type: "search" }));
+      let starts = 0, resolveBoot;
+      scheduleBoot(root, () => { starts++; return new Promise((r) => { resolveBoot = r; }); });
+      inp.dispatchEvent({ type: "input", bubbles: true, __bwReplayed: true });
+      assert.equal(starts, 0, "replayed input must not wake interact island");
+      inp.dispatchEvent({ type: "input", bubbles: true });
+      assert.equal(starts, 1, "input on autofocused interact island must wake immediately");
+      assert.equal(root.listeners.has("input"), false);
+      root.setAttribute("data-bw-hydrated", "1");
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.equal(root.listeners.size, 0);
+    }
+
+    // 45i. P1-1: remount identity check skips restoring dirty value or focus when id, name, type, or select.multiple differs.
+    {
+      const root = new FNode("div", { "data-bw-island": "ident", "data-bw-src": nextSrc("i") });
+      const ok = root.appendChild(new FNode("input", { type: "text", id: "q", name: "q" }));
+      const diffId = root.appendChild(new FNode("input", { type: "text", id: "a", name: "x" }));
+      const diffName = root.appendChild(new FNode("input", { type: "text", id: "b", name: "old" }));
+      const diffSel = root.appendChild(new FNode("select", { id: "s", name: "s" }));
+      diffSel.appendChild(new FNode("option", { value: "1", selected: true }));
+      diffSel.appendChild(new FNode("option", { value: "2" }));
+      diffSel.options[0].selected = false;
+      diffSel.options[1].selected = true;
+      diffSel.value = "2";
+      root.appendChild(new FNode("span")); // mismatch trigger
+
+      ok.value = "keep";
+      diffId.value = "drop-id";
+      diffName.value = "drop-name";
+      fakeDoc.activeElement = diffName; // focus on control whose name changes -> must NOT refocus replacement
+
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push([e.target.id, e.target.value]));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          o.adoptEl(1, 0, 0, "input");
+          o.adoptEl(2, 0, 1, "input");
+          o.adoptEl(3, 0, 2, "input");
+          o.adoptEl(4, 0, 3, "select");
+          o.adoptEl(5, 0, 4, "p");
+        }),
+        remount: encPatch(2, (o) => {
+          o.clearRoot();
+          o.createEl(1, "input"); o.setAttr(1, "type", "text"); o.setAttr(1, "id", "q"); o.setAttr(1, "name", "q"); o.append(0, 1);
+          o.createEl(2, "input"); o.setAttr(2, "type", "text"); o.setAttr(2, "id", "a2"); o.setAttr(2, "name", "x"); o.append(0, 2);
+          o.createEl(3, "input"); o.setAttr(3, "type", "text"); o.setAttr(3, "id", "b"); o.setAttr(3, "name", "new"); o.append(0, 3);
+          o.createEl(4, "select"); o.setAttr(4, "id", "s"); o.setAttr(4, "name", "s"); o.setAttr(4, "multiple", "");
+          o.createEl(6, "option"); o.setAttr(6, "value", "1"); o.append(4, 6);
+          o.createEl(7, "option"); o.setAttr(7, "value", "2"); o.append(4, 7);
+          o.append(0, 4);
+          o.createEl(5, "p"); o.append(0, 5);
+        }),
+      });
+      await bootIsland(root);
+      const [nOk, nId, nName, nSel] = root.childNodes;
+      assert.equal(nOk.value, "keep");
+      assert.equal(nId.value, "", "must skip restore when id differs");
+      assert.equal(nName.value, "", "must skip restore when name differs");
+      assert.equal(nName.focusCalls.length, 0, "must skip focus restore when name differs");
+      assert.equal(nSel.options[1].selected, false, "must skip select restore when multiple differs");
+      assert.deepEqual(seen, [["q", "keep"]]);
+      fakeDoc.activeElement = null;
+    }
+
+    // 45j. P1-2: browser-normalized initial defaults for <select>, <input type="color">, and <input type="range">.
+    {
+      const root = new FNode("div", { "data-bw-island": "defaults", "data-bw-src": nextSrc("j") });
+      // Single-select without defaultSelected: browser implicitly selects first non-disabled option.
+      const sImplicitClean = root.appendChild(new FNode("select"));
+      sImplicitClean.options = [
+        { value: "d1", disabled: true, selected: false, defaultSelected: false },
+        { value: "d2", parentElement: { tagName: "OPTGROUP", disabled: true }, selected: false, defaultSelected: false },
+        { value: "ok", selected: true, defaultSelected: false },
+        { value: "other", selected: false, defaultSelected: false },
+      ];
+      sImplicitClean.value = "ok";
+
+      // Disabled <select> itself must NOT mark its own first option as disabled.
+      const sDisabledClean = root.appendChild(new FNode("select", { disabled: true }));
+      sDisabledClean.options = [
+        { value: "a", parentElement: sDisabledClean, selected: true, defaultSelected: false },
+        { value: "b", parentElement: sDisabledClean, selected: false, defaultSelected: false },
+      ];
+      sDisabledClean.value = "a";
+
+      // Single-select without defaultSelected where user picked the second enabled option -> dirty!
+      const sImplicitDirty = root.appendChild(new FNode("select"));
+      sImplicitDirty.options = [
+        { value: "a", selected: false, defaultSelected: false },
+        { value: "b", selected: true, defaultSelected: false },
+      ];
+      sImplicitDirty.value = "b";
+
+      // Single-select with multiple defaultSelected options: browser picks the LAST one.
+      const sLastDefClean = root.appendChild(new FNode("select"));
+      sLastDefClean.options = [
+        { value: "a", selected: false, defaultSelected: true },
+        { value: "b", selected: true, defaultSelected: true },
+      ];
+      sLastDefClean.value = "b";
+
+      const sLastDefDirty = root.appendChild(new FNode("select"));
+      sLastDefDirty.options = [
+        { value: "a", selected: true, defaultSelected: true },
+        { value: "b", selected: false, defaultSelected: true },
+      ];
+      sLastDefDirty.value = "a";
+
+      // Listbox (size > 1) and multiple compare every option against defaultSelected (no implicit first).
+      const sSizeDirty = root.appendChild(new FNode("select", { size: 3 }));
+      sSizeDirty.options = [
+        { value: "a", selected: true, defaultSelected: false },
+        { value: "b", selected: false, defaultSelected: false },
+      ];
+      sSizeDirty.value = "a";
+
+      // Color: unset -> "#000000", uppercase -> lowercased, changed -> dirty.
+      const cDefault = root.appendChild(new FNode("input", { type: "color" }));
+      assert.equal(cDefault.defaultValue, "");
+      assert.equal(cDefault.value, "#000000");
+      const cUpper = root.appendChild(new FNode("input", { type: "color", value: "#FF00AA" }));
+      assert.equal(cUpper.value, "#ff00aa");
+      const cDirty = root.appendChild(new FNode("input", { type: "color" }));
+      cDirty.value = "#123456";
+
+      // Range: unset -> "50", min=10 max=20 step=2 -> "16" (not clamped 20!), out-of-range value -> clamped, changed -> dirty.
+      const rDefault = root.appendChild(new FNode("input", { type: "range" }));
+      assert.equal(rDefault.defaultValue, "");
+      assert.equal(rDefault.value, "50");
+      const rStep = root.appendChild(new FNode("input", { type: "range", min: "10", max: "20", step: "2" }));
+      assert.equal(rStep.value, "16");
+      const rClamped = root.appendChild(new FNode("input", { type: "range", min: "0", max: "10", value: "99" }));
+      assert.equal(rClamped.value, "10");
+      const rDirty = root.appendChild(new FNode("input", { type: "range", min: "10", max: "20", step: "2" }));
+      rDirty.value = "18";
+
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push([e.target, e.target.value]));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          for (let i = 0; i < 6; i++) o.adoptEl(i + 1, 0, i, "select");
+          for (let i = 6; i < 13; i++) o.adoptEl(i + 1, 0, i, "input");
+        }),
+      });
+      await bootIsland(root);
+      assert.deepEqual(seen, [
+        [sImplicitDirty, "b"],
+        [sLastDefDirty, "a"],
+        [sSizeDirty, "a"],
+        [cDirty, "#123456"],
+        [rDirty, "18"],
+      ]);
+    }
+
+    // 45k. P1-3: nested-island ownership blocks capture, wake (including input), and replay of focusin/click/submit on outer island.
+    {
+      const outer = new FNode("div", { "data-bw-island": "outer", "data-bw-boot": "interact" });
+      const inner = outer.appendChild(new FNode("div", { "data-bw-island": "inner" }));
+      const iForm = inner.appendChild(new FNode("form"));
+      const iInp = iForm.appendChild(new FNode("input", { type: "text" }));
+      const iBtn = iForm.appendChild(new FNode("button", { type: "button" }));
+      const iSub = iForm.appendChild(new FNode("button", { type: "submit" }));
+      iSub.form = iForm;
+      const oBtn = outer.appendChild(new FNode("button", { type: "button" }));
+
+      let starts = 0, resolveBoot;
+      scheduleBoot(outer, () => { starts++; return new Promise((r) => { resolveBoot = r; }); });
+
+      // Events inside nested island must NOT wake or queue on outer, nor preventDefault inner's submit.
+      fakeDoc.activeElement = iInp;
+      iInp.dispatchEvent({ type: "focusin", bubbles: true });
+      iInp.dispatchEvent({ type: "input", bubbles: true });
+      const cEv = { type: "click", bubbles: true, cancelable: true, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      iBtn.dispatchEvent(cEv);
+      const sEv = { type: "submit", bubbles: true, cancelable: true, submitter: iSub, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      iForm.dispatchEvent(sEv);
+      assert.equal(starts, 0, "nested-island events must not wake outer interact island");
+      assert.equal(sEv.defaultPrevented, false, "outer island must not preventDefault nested-island form submit");
+
+      // Now wake outer via its own button; while booting, fire nested events again and confirm only oBtn replays.
+      oBtn.dispatchEvent({ type: "click", bubbles: true, cancelable: true, button: 0, defaultPrevented: false, preventDefault() {} });
+      assert.equal(starts, 1);
+      iBtn.dispatchEvent({ type: "click", bubbles: true, cancelable: true, button: 0, defaultPrevented: false, preventDefault() {} });
+      iInp.dispatchEvent({ type: "focusin", bubbles: true });
+      iForm.dispatchEvent({ type: "submit", bubbles: true, cancelable: true, submitter: iSub, defaultPrevented: false, preventDefault() {} });
+
+      const replayed = [];
+      for (const t of ["focusin", "click", "submit"]) {
+        outer.addEventListener(t, (e) => { if (e.__bwReplayed) replayed.push([t, e.target]); });
+      }
+      outer.setAttribute("data-bw-hydrated", "1");
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.deepEqual(replayed, [["click", oBtn]]);
+
+      // Replay-time ownership guard: if a queued target ends up inside a nested [data-bw-island] before settle, skip replay.
+      const outer2 = new FNode("div", { "data-bw-island": "outer2", "data-bw-boot": "eager" });
+      const wrap = outer2.appendChild(new FNode("div"));
+      const form2 = wrap.appendChild(new FNode("form"));
+      const inp2 = form2.appendChild(new FNode("input"));
+      const btn2 = form2.appendChild(new FNode("button", { type: "button" }));
+      let res2;
+      scheduleBoot(outer2, () => new Promise((r) => { res2 = r; }));
+      fakeDoc.activeElement = inp2;
+      inp2.dispatchEvent({ type: "focusin", bubbles: true });
+      btn2.dispatchEvent({ type: "click", bubbles: true, cancelable: true, button: 0, defaultPrevented: false, preventDefault() {} });
+      form2.dispatchEvent({ type: "submit", bubbles: true, cancelable: true, defaultPrevented: false, preventDefault() {} });
+      // Wrap becomes a nested island before replay runs.
+      wrap.setAttribute("data-bw-island", "late-inner");
+      const replayed2 = [];
+      for (const t of ["focusin", "click", "submit"]) {
+        outer2.addEventListener(t, (e) => { if (e.__bwReplayed) replayed2.push(t); });
+      }
+      outer2.setAttribute("data-bw-hydrated", "1");
+      res2({ unmount() {} });
+      await flush();
+      assert.deepEqual(replayed2, [], "must not replay into a node now owned by a nested island");
+      fakeDoc.activeElement = null;
+    }
+
+    // 45l. P2-1: SSR-mismatch remount focus() fires focusin once; scheduleBoot replay does NOT dispatch a duplicate focusin.
+    {
+      const root = new FNode("div", { "data-bw-island": "nofocusdup", "data-bw-src": nextSrc("l"), "data-bw-boot": "eager" });
+      const oldInp = root.appendChild(new FNode("input", { type: "text", id: "q" }));
+      root.appendChild(new FNode("span")); // mismatch trigger
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          o.adoptEl(1, 0, 0, "input");
+          o.adoptEl(2, 0, 1, "p");
+        }),
+        remount: encPatch(2, (o) => {
+          o.clearRoot();
+          o.createEl(1, "input"); o.setAttr(1, "type", "text"); o.setAttr(1, "id", "q"); o.append(0, 1);
+          o.createEl(2, "p"); o.append(0, 2);
+        }),
+      }, gate);
+
+      const postHydrationFocusin = [];
+      root.addEventListener("focusin", (e) => {
+        if (root.getAttribute("data-bw-hydrated") === "1") {
+          postHydrationFocusin.push([e.target, !!e.__bwReplayed]);
+        }
+      });
+
+      const p = scheduleBoot(root);
+      fakeDoc.activeElement = oldInp;
+      oldInp.dispatchEvent({ type: "focusin", bubbles: true });
+      release();
+      await p;
+      await flush();
+
+      const newInp = root.childNodes[0];
+      assert.notEqual(newInp, oldInp);
+      assert.equal(fakeDoc.activeElement, newInp);
+      assert.deepEqual(postHydrationFocusin, [[newInp, false]], "focusin must be delivered exactly once after remount focus()");
+      assert.equal("__bwRestoredFocus" in root, false, "__bwRestoredFocus must be cleared after replay");
+      fakeDoc.activeElement = null;
+    }
+
+    // 45m. P2-2: <select> remount matches options by value (reordered multiple), skips when a selected option is removed
+    //      or when duplicate values become ambiguous after the option-value list changes.
+    {
+      const root = new FNode("div", { "data-bw-island": "selremount", "data-bw-src": nextSrc("m") });
+      const mkSel = (id, vals, selIdx, multiple = true) => {
+        const s = new FNode("select", multiple ? { id, multiple: true } : { id });
+        vals.forEach((v, i) => {
+          const o = new FNode("option", { value: v });
+          o.selected = selIdx.includes(i);
+          s.appendChild(o);
+        });
+        if (!multiple && selIdx.length) s.value = vals[selIdx[0]];
+        return s;
+      };
+      // 1) Reordered <select multiple>: "a" and "c" selected from [a, b, c] -> remounted as [c, b, a].
+      root.appendChild(mkSel("reord", ["a", "b", "c"], [0, 2]));
+      // 2) Removed option: "a" and "c" selected from [a, b, c] -> remounted as [a, b] -> skip!
+      root.appendChild(mkSel("removed", ["a", "b", "c"], [0, 2]));
+      // 3) Duplicate selected value with changed option list: [a, a, b] (idx 1) -> [b, a, a] -> skip!
+      root.appendChild(mkSel("dupchg", ["a", "a", "b"], [1]));
+      // 4) Duplicate selected value with unchanged option list: [a, a, b] (idx 1) -> [a, a, b] -> exact index!
+      root.appendChild(mkSel("dupsame", ["a", "a", "b"], [1]));
+      root.appendChild(new FNode("span")); // mismatch trigger
+
+      const seen = [];
+      root.addEventListener("change", (e) => seen.push(e.target.id));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          for (let i = 0; i < 4; i++) o.adoptEl(i + 1, 0, i, "select");
+          o.adoptEl(5, 0, 4, "p");
+        }),
+        remount: encPatch(2, (o) => {
+          o.clearRoot();
+          let h = 1;
+          const addSel = (id, vals) => {
+            const sh = h++;
+            o.createEl(sh, "select"); o.setAttr(sh, "id", id); o.setAttr(sh, "multiple", "");
+            for (const v of vals) {
+              const oh = h++;
+              o.createEl(oh, "option"); o.setAttr(oh, "value", v); o.append(sh, oh);
+            }
+            o.append(0, sh);
+          };
+          addSel("reord", ["c", "b", "a"]);
+          addSel("removed", ["a", "b"]);
+          addSel("dupchg", ["b", "a", "a"]);
+          addSel("dupsame", ["a", "a", "b"]);
+          const ph = h++;
+          o.createEl(ph, "p"); o.append(0, ph);
+        }),
+      });
+      await bootIsland(root);
+      const [nReord, nRemoved, nDupChg, nDupSame] = root.childNodes;
+      assert.deepEqual(nReord.options.map((o) => [o.value, o.selected]), [["c", true], ["b", false], ["a", true]]);
+      assert.deepEqual(nRemoved.options.map((o) => o.selected), [false, false], "removed selected option must skip restore");
+      assert.deepEqual(nDupChg.options.map((o) => o.selected), [false, false, false], "ambiguous duplicate on changed list must skip restore");
+      assert.deepEqual(nDupSame.options.map((o) => o.selected), [false, true, false], "unchanged list preserves exact selected index");
+      assert.deepEqual(seen, ["reord", "dupsame"]);
+    }
+
+    // 45n. blood-boot-slots-pure.min.js stays 16,129 B raw with zero replay/dirty-sync code.
+    {
+      const dir = dirname(fileURLToPath(import.meta.url));
+      const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
+      assert.equal(pureBuf.byteLength, 16129, `expected slots-pure 16129 B raw, got ${pureBuf.byteLength}`);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    WebAssembly.instantiate = origInst;
+    console.warn = origWarn;
+    if (origDoc) Object.defineProperty(globalThis, "document", origDoc);
+    else delete globalThis.document;
+    if (origRIC === undefined) delete globalThis.requestIdleCallback;
+    else globalThis.requestIdleCallback = origRIC;
+    if (origIO === undefined) delete globalThis.IntersectionObserver;
+    else globalThis.IntersectionObserver = origIO;
+  }
+}
+
+// ── 46. Capture-phase LOAD/ERROR (42/43) and OP_CMD_FETCH_CACHE (49) ──
+{
+  const { readFileSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const te = new TextEncoder();
+
+  function mkBwop(ops, count, strBuf = new Uint8Array(0)) {
+    const out = new Uint8Array(24 + ops.length + strBuf.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true); // FLAG_UTF16_OFFSETS
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, strBuf.length, true);
+    out.set(ops, 24);
+    out.set(strBuf, 24 + ops.length);
+    return out;
+  }
+
+  function mkNode(tag) {
+    return {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      childNodes: [],
+      parentNode: null,
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; },
+      setAttribute() {},
+      removeAttribute() {},
+    };
+  }
+
+  // 46a. Capture-phase load (42) and error (43): owned target only, empty payload, no bubble/leak.
+  const origDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  try {
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: { createElement: (t) => mkNode(t), getSelection: () => null },
+    });
+    const sb = te.encode("divimg"); // "div" @ (0,3), "img" @ (3,3)
+    const ops = [
+      1, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 1 "div"
+      12, 1, 0, 0, 0, 2, 0,
+        42, 0, 10, 0, 0, 0, 0, 0, 0, 0, // ancestor load
+        43, 0, 11, 0, 0, 0, 0, 0, 0, 0, // ancestor error
+      1, 2, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 2 "img" (with handlers)
+      12, 2, 0, 0, 0, 2, 0,
+        42, 0, 20, 0, 0, 0, 0, 0, 0, 0, // img load
+        43, 0, 21, 0, 0, 0, 0, 0, 0, 0, // img error
+      1, 3, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 3 "img" (no handlers)
+      4, 0, 0, 0, 0, 1, 0, 0, 0, // APPEND 0 1
+      4, 1, 0, 0, 0, 2, 0, 0, 0, // APPEND 1 2
+      4, 1, 0, 0, 0, 3, 0, 0, 0, // APPEND 1 3
+    ];
+    const frame = mkBwop(ops, 8, sb);
+    const evs = [];
+    const rootListeners = new Map();
+    const root = {
+      ...mkNode("div"),
+      addEventListener(k, fn, cap) { rootListeners.set(k, { fn, cap: !!cap }); },
+      removeEventListener(k, _fn, cap) {
+        assert.equal(!!cap, rootListeners.get(k).cap);
+        rootListeners.delete(k);
+      },
+    };
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op, _id, inp) {
+        if (op === 3) return frame;
+        if (op === 2) evs.push(inp.slice());
+        return new Uint8Array(0);
+      },
+    }, 1, "le");
+
+    assert.equal(rootListeners.get("load").cap, true);
+    assert.equal(rootListeners.get("error").cap, true);
+
+    const div = root.childNodes[0];
+    const img = div.childNodes[0];
+    const plainImg = div.childNodes[1];
+    // Owned child without handler must NOT trigger ancestor div's load/error.
+    rootListeners.get("load").fn({ target: plainImg });
+    rootListeners.get("error").fn({ target: plainImg });
+    // Unowned child must NOT trigger ancestor.
+    rootListeners.get("load").fn({ target: { parentNode: div } });
+    // Nested island node sharing handle index __bh=2 must NOT trigger outer island's handler.
+    const nestedImg = { ...mkNode("img"), parentNode: div, __bh: 2, __bk: 42, __bf: 0, __bs: 99n };
+    rootListeners.get("load").fn({ target: nestedImg });
+    rootListeners.get("error").fn({ target: nestedImg });
+    assert.equal(evs.length, 0);
+
+    // Owned <img> fires strictly its own handler with an empty payload (18-byte IN_DOM frame).
+    rootListeners.get("load").fn({ target: img });
+    rootListeners.get("error").fn({ target: img });
+    assert.equal(evs.length, 2);
+    for (const [idx, code, hid] of [[0, 42, 20n], [1, 43, 21n]]) {
+      const m = evs[idx];
+      const dv = new DataView(m.buffer, m.byteOffset, m.byteLength);
+      assert.equal(m.byteLength, 18);
+      assert.equal(m[0], 1); // IN_DOM
+      assert.equal(m[5], code);
+      assert.equal(dv.getBigUint64(6, true), hid);
+      assert.equal(dv.getUint32(14, true), 0); // empty payload
+    }
+
+    inst.unmount();
+    assert.equal(rootListeners.size, 0);
+  } finally {
+    if (origDoc) Object.defineProperty(globalThis, "document", origDoc);
+    else delete globalThis.document;
+  }
+
+  // 46b. slots-pure bundle strips load/error event names, setFetchCache, and opcode 49.
+  {
+    const dir = dirname(fileURLToPath(import.meta.url));
+    const pureCode = readFileSync(join(dir, "blood-boot-slots-pure.min.js"), "utf8");
+    for (const tok of ['42:"load"', '43:"error"', "setFetchCache", "case 49"]) {
+      assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
+    }
+  }
+
+  // 46c. blood-net: cache modes, only-if-cached -> same-origin, unknown fallback, no leak.
+  const origFetch = globalThis.fetch;
+  try {
+    const seen = [];
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url, cache: init.cache, mode: init.mode });
+      return { status: 200, headers: { forEach() {} }, arrayBuffer: async () => new ArrayBuffer(0) };
+    };
+    const net = createNet({ sendFetch() {}, isMounted: () => true, isCurrentGen: () => true }, () => {});
+
+    await net.runFetch(1n, "GET", "/def", "", new Uint8Array(0), []);
+    const cases = [
+      [2n, 0, "no-store", undefined],
+      [3n, 1, "default", undefined],
+      [4n, 2, "reload", undefined],
+      [5n, 3, "no-cache", undefined],
+      [6n, 4, "force-cache", undefined],
+      [7n, 5, "only-if-cached", "same-origin"],
+      [8n, 99, "no-store", undefined],
+    ];
+    for (const [id, code] of cases) {
+      net.setFetchCache(id, code);
+      await net.runFetch(id, "GET", `/m${code}`, "", new Uint8Array(0), []);
+    }
+    assert.deepEqual(seen[0], { url: "/def", cache: "no-store", mode: undefined });
+    cases.forEach(([, code, cache, mode], i) => {
+      assert.deepEqual(seen[i + 1], { url: `/m${code}`, cache, mode });
+    });
+
+    // Consumed on runFetch (reusing id falls back to no-store).
+    await net.runFetch(6n, "GET", "/reuse", "", new Uint8Array(0), []);
+    assert.deepEqual(seen.at(-1), { url: "/reuse", cache: "no-store", mode: undefined });
+
+    // abortFetch clears pending cache mode without leaking.
+    net.setFetchCache(10n, 4);
+    net.abortFetch(10n);
+    await net.runFetch(10n, "GET", "/after-abort", "", new Uint8Array(0), []);
+    assert.deepEqual(seen.at(-1), { url: "/after-abort", cache: "no-store", mode: undefined });
+
+    // stopAll clears pending cache mode without leaking.
+    net.setFetchCache(11n, 5);
+    net.stopAll();
+    await net.runFetch(11n, "GET", "/after-stop", "", new Uint8Array(0), []);
+    assert.deepEqual(seen.at(-1), { url: "/after-stop", cache: "no-store", mode: undefined });
+
+    // 46d. blood-core OP_CMD_FETCH_CACHE (49) before OP_CMD_FETCH (18): pre-loaded and lazy blood-net.
+    function mkFetchFrame(reqIdByte, mode, url) {
+      const sb = te.encode("GET" + url);
+      const ops = [
+        49, reqIdByte, 0, 0, 0, 0, 0, 0, 0, mode, // OP_CMD_FETCH_CACHE
+        18, reqIdByte, 0, 0, 0, 0, 0, 0, 0,       // OP_CMD_FETCH reqId
+          0, 3,                                   // method "GET"
+          3, url.length,                          // url
+          0, 0,                                   // content-type ""
+          0, 0,                                   // body (empty bin)
+          0, 0,                                   // 0 headers
+      ];
+      return mkBwop(ops, 2, sb);
+    }
+
+    const mkRoot = () => ({
+      ...mkNode("div"),
+      addEventListener() {},
+      removeEventListener() {},
+    });
+
+    // Pre-loaded blood-net.
+    await preloadFeatures("net");
+    seen.length = 0;
+    const preInst = mountIsland(mkRoot(), {
+      wasmBytes: 0,
+      call(op) { return op === 3 ? mkFetchFrame(21, 4, "/pre") : new Uint8Array(0); },
+    }, 1, "fc-pre");
+    assert.deepEqual(seen, [{ url: "/pre", cache: "force-cache", mode: undefined }]);
+    preInst.unmount();
+
+    // Lazily-loaded blood-net (fresh blood-core module instance where netMod is null).
+    const { mountIsland: lazyMount } = await import("./blood-core.js?fetch-cache-lazy=1");
+    seen.length = 0;
+    let resolveLazy;
+    const lazyDone = new Promise((r) => { resolveLazy = r; });
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url, cache: init.cache, mode: init.mode });
+      resolveLazy();
+      return { status: 200, headers: { forEach() {} }, arrayBuffer: async () => new ArrayBuffer(0) };
+    };
+    const lazyInst = lazyMount(mkRoot(), {
+      wasmBytes: 0,
+      call(op) { return op === 3 ? mkFetchFrame(22, 5, "/lazy") : new Uint8Array(0); },
+    }, 1, "fc-lazy");
+    await lazyDone;
+    assert.deepEqual(seen, [{ url: "/lazy", cache: "only-if-cached", mode: "same-origin" }]);
+    lazyInst.unmount();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
+
+// 47. OP_FLIP (50): compositor WAAPI sampled-spring FLIP layout animation + fade_exit.
+{
+  const { createMotion } = await import("./blood-motion.js");
+  const te = new TextEncoder();
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCaf = globalThis.cancelAnimationFrame;
+  const origGcs = globalThis.getComputedStyle;
+
+  let nextRaf = 1;
+  let rafCalls = 0;
+  const rafs = new Map();
+  let reducedMotion = false;
+  let rwLog = null;
+
+  globalThis.requestAnimationFrame = (fn) => { rafCalls++; const id = nextRaf++; rafs.set(id, fn); return id; };
+  globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };
+  globalThis.getComputedStyle = (el) => ({
+    position: el?.style?.getPropertyValue?.("position") || el?._computedPos || "static",
+  });
+  globalThis.window = {
+    ...(origWin || {}),
+    matchMedia: (q) => ({ matches: q === "(prefers-reduced-motion: reduce)" && reducedMotion }),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+  };
+
+  function parseTranslate(val) {
+    if (!val) return [0, 0];
+    const parts = val.trim().split(/\s+/);
+    return [parseFloat(parts[0]) || 0, parseFloat(parts[1]) || 0];
+  }
+
+  function flipAnims(el) {
+    return el._anims.filter((a) => a.keyframes[0] && "translate" in a.keyframes[0]);
+  }
+  function opacityAnims(el) {
+    return el._anims.filter((a) => a.keyframes[0] && "opacity" in a.keyframes[0]);
+  }
+  function activeFlip(el) {
+    const list = flipAnims(el);
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].playState === "running") return list[i];
+    }
+    return null;
+  }
+  function sampleAnimTranslate(anim) {
+    const kfs = anim.keyframes;
+    const dur = anim.options?.duration || 1;
+    const p = Math.min(1, Math.max(0, (Number(anim.currentTime) || 0) / dur));
+    const f = p * (kfs.length - 1);
+    const i = Math.min(kfs.length - 2, Math.floor(f));
+    const frac = f - i;
+    const [x0, y0] = parseTranslate(kfs[i].translate);
+    const [x1, y1] = parseTranslate(kfs[i + 1].translate);
+    return [x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac];
+  }
+  // Exact critically-damped spring position (matches blood-motion.js omega/stepSpring for bounce=0).
+  function critPos(x0, v0, dur, t) {
+    const w = 6.2831855 / dur;
+    return (x0 + (v0 + w * x0) * t) * Math.exp(-w * t);
+  }
+
+  function mkFlipEl(tag, opts = {}) {
+    const styleMap = new Map();
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      parentNode: null,
+      childNodes: [],
+      isConnected: opts.connected ?? true,
+      scrollLeft: 0,
+      scrollTop: 0,
+      clientLeft: opts.clientLeft ?? 0,
+      clientTop: opts.clientTop ?? 0,
+      _left: opts.left ?? 0,
+      _top: opts.top ?? 0,
+      _w: opts.w ?? 100,
+      _h: opts.h ?? 40,
+      _stepX: opts.stepX ?? 0,
+      _stepY: opts.stepY ?? 40,
+      _label: opts.label ?? tag,
+      _computedPos: opts.computedPos ?? "static",
+      _translateWrites: 0,
+      listeners,
+      get children() { return this.childNodes.filter((c) => c.nodeType === 1); },
+      style: {
+        getPropertyValue(k) { return styleMap.get(k) || ""; },
+        setProperty(k, v) {
+          if (k === "translate") el._translateWrites++;
+          if (rwLog && (k === "translate" || k === "position")) rwLog.push(`W:${el._label}`);
+          styleMap.set(k, String(v));
+        },
+        removeProperty(k) {
+          if (k === "translate") el._translateWrites++;
+          if (rwLog && (k === "translate" || k === "position")) rwLog.push(`W:${el._label}`);
+          styleMap.delete(k);
+        },
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === "style") styleMap.clear();
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); if (k === "style") styleMap.clear(); },
+      hasAttribute(k) { return attrs.has(k); },
+      addEventListener(k, fn) { listeners.set(k, fn); },
+      removeEventListener(k) { listeners.delete(k); },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      cloneNode(deep) {
+        const copy = mkFlipEl(this.tagName, {
+          connected: false,
+          w: this._w,
+          h: this._h,
+          label: `${this._label}:clone`,
+        });
+        for (const [k, v] of attrs) copy.setAttribute(k, v);
+        for (const [k, v] of styleMap) copy.style.setProperty(k, v);
+        copy._translateWrites = 0;
+        if (this._noCloneAnimate) copy.animate = undefined;
+        if (deep) {
+          for (const c of this.childNodes) {
+            if (c.nodeType === 1) copy.appendChild(c.cloneNode(true));
+            else copy.childNodes.push({ nodeType: c.nodeType, nodeValue: c.nodeValue, parentNode: copy });
+          }
+        }
+        return copy;
+      },
+      appendChild(c) {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        c.isConnected = this.isConnected;
+        this.childNodes.push(c);
+        return c;
+      },
+      insertBefore(c, ref) {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        c.isConnected = this.isConnected;
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        if (idx < 0) this.childNodes.push(c);
+        else this.childNodes.splice(idx, 0, c);
+        return c;
+      },
+      removeChild(c) {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        c.parentNode = null;
+        c.isConnected = false;
+        return c;
+      },
+      _anims: [],
+      animate(keyframes, options) {
+        if (rwLog) rwLog.push(`W:${this._label}`);
+        const anim = {
+          keyframes,
+          options,
+          currentTime: 0,
+          playState: "running",
+          cancelled: false,
+          cancelCount: 0,
+          onfinish: null,
+          oncancel: null,
+          cancel() {
+            this.cancelled = true;
+            this.cancelCount++;
+            this.playState = "idle";
+            this.oncancel?.();
+          },
+          finish() {
+            this.playState = "finished";
+            this.currentTime = this.options?.duration ?? 0;
+            this.onfinish?.();
+          },
+        };
+        this._anims.push(anim);
+        return anim;
+      },
+      querySelectorAll(sel) {
+        const parts = sel.split(",").map((s) => s.trim());
+        for (const p of parts) {
+          if (!/^(\.?[a-zA-Z0-9_-]+|\[[a-zA-Z0-9_-]+\])$/.test(p)) throw new SyntaxError(`Invalid selector: ${sel}`);
+        }
+        const matches = (c, p) => {
+          if (p.startsWith("[")) return c.getAttribute(p.slice(1, -1)) != null;
+          if (p.startsWith(".")) return (c.getAttribute("class") || "").split(/\s+/).includes(p.slice(1));
+          return c.tagName === p.toUpperCase();
+        };
+        const out = [];
+        const visit = (node) => {
+          for (const c of node.childNodes) {
+            if (c.nodeType !== 1) continue;
+            if (parts.some((p) => matches(c, p))) out.push(c);
+            visit(c);
+          }
+        };
+        visit(this);
+        return out;
+      },
+      getBoundingClientRect() {
+        if (rwLog) rwLog.push(`R:${this._label}`);
+        if (this._w === 0 && this._h === 0) return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        const af = activeFlip(this);
+        const [tx, ty] = af ? sampleAnimTranslate(af) : parseTranslate(styleMap.get("translate"));
+        let lx = this._left, ly = this._top;
+        if (this.parentNode && this.parentNode._isList) {
+          const p = this.parentNode;
+          const idx = p.children.filter((c) => !c.__bwGhost).indexOf(this);
+          lx = p._left - (p.scrollLeft || 0) + idx * p._stepX;
+          ly = p._top - (p.scrollTop || 0) + idx * p._stepY;
+        }
+        return { left: lx + tx, top: ly + ty, right: lx + tx + this._w, bottom: ly + ty + this._h, width: this._w, height: this._h };
+      },
+    };
+    if (opts.cls) attrs.set("class", opts.cls);
+    if (opts.isList) el._isList = true;
+    return el;
+  }
+
+  function encFlipPatch(build) {
+    const ops = [];
+    const strs = [];
+    let strLen = 0;
+    let count = 0;
+    const fbuf = new ArrayBuffer(4);
+    const fdv = new DataView(fbuf);
+    const fu8 = new Uint8Array(fbuf);
+    const pushVar = (n) => {
+      while (n >= 128) { ops.push((n & 127) | 128); n >>>= 7; }
+      ops.push(n);
+    };
+    const o = {
+      u8(v) { ops.push(v & 255); },
+      u16(v) { ops.push(v & 255, (v >>> 8) & 255); },
+      u32(v) { ops.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255); },
+      u64(v) { o.u32(v); o.u32(0); },
+      f32(v) { fdv.setFloat32(0, v, true); ops.push(fu8[0], fu8[1], fu8[2], fu8[3]); },
+      str(s) {
+        const b = te.encode(s);
+        pushVar(strLen); pushVar(s.length);
+        strs.push(b); strLen += b.length;
+      },
+      inc() { count++; },
+      flip(parent, dur, bounce, flags, sel = "") {
+        const fl = sel ? (flags | 16) : flags;
+        o.u8(50); o.u32(parent); o.f32(dur); o.f32(bounce); o.u8(fl);
+        if (fl & 16) o.str(sel);
+        o.inc();
+      },
+    };
+    build(o);
+    const out = new Uint8Array(24 + ops.length + strLen);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true);
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, strLen, true);
+    out.set(ops, 24);
+    let off = 24 + ops.length;
+    for (const b of strs) { out.set(b, off); off += b.length; }
+    return out;
+  }
+
+  globalThis.document = {
+    createElement: (tag) => mkFlipEl(tag, { connected: false, isList: tag === "ul" || tag === "tbody" }),
+    createTextNode: (t) => ({ nodeType: 3, nodeValue: t, parentNode: null }),
+    getSelection: () => null,
+  };
+
+  try {
+    await preloadFeatures("motion");
+
+    // 47a. Synchronous pre-paint WAAPI invert via OP_FLIP (50), 0 rAFs, 0 inline style.translate writes.
+    {
+      const root = mkFlipEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const pMount = encFlipPatch((o) => {
+        o.u8(1); o.u32(1); o.str("ul"); o.u64(0); o.inc();
+        // Detached 0-child warm-up OP_FLIP must not animate or schedule rAF.
+        o.flip(1, 0.3, 0, 4);
+        o.u8(1); o.u32(2); o.str("li"); o.u64(1); o.inc();
+        o.u8(1); o.u32(3); o.str("li"); o.u64(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(3); o.inc();
+        o.u8(4); o.u32(0); o.u32(1); o.inc();
+        o.u8(12); o.u32(1); o.u16(1); o.u8(1); o.u8(0); o.u64(10); o.inc();
+      });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op) {
+          if (op === 3) return pMount;
+          if (op === 2) return nextPatch;
+          return new Uint8Array(0);
+        },
+      }, 1, "flip-a");
+      const ul = root.children[0];
+      const [a, b] = ul.children;
+      a.isConnected = true; b.isConnected = true;
+      assert.equal(rafCalls, 0, "detached mount warm-up schedules 0 rAFs");
+      assert.equal(a._anims.length, 0);
+      assert.equal(b._anims.length, 0);
+
+      // Author inline style.translate must never be touched by FLIP.
+      b.style.setProperty("translate", "3px 0px");
+      b._translateWrites = 0;
+
+      // Move b (y=40) before a (y=0) -> b is now y=0 (invert +40), a is now y=40 (invert -40).
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.u8(5); o.u32(1); o.u32(3); o.u32(2); o.inc();
+      });
+      root.listeners.get("click")({ target: ul });
+      // Synchronously before applyPatch returns:
+      const a0 = activeFlip(a);
+      const b0 = activeFlip(b);
+      assert.ok(a0 && b0, "t.animate called synchronously");
+      assert.equal(a0.keyframes.length, 33);
+      assert.equal(a0.keyframes[0].translate, "0.00px -40.00px");
+      assert.equal(a0.keyframes[32].translate, "0px 0px");
+      assert.equal(a0.options.easing, "linear");
+      assert.ok(a0.options.duration > 0);
+      assert.equal(b0.keyframes[0].translate, "0.00px 40.00px");
+      assert.equal(b0.keyframes[32].translate, "0px 0px");
+      assert.equal(rafCalls, 0, "0 rAFs scheduled");
+      assert.equal(a._translateWrites, 0, "0 inline style.translate writes on a");
+      assert.equal(b._translateWrites, 0, "0 inline style.translate writes on b");
+      assert.equal(b.style.getPropertyValue("translate"), "3px 0px", "author inline translate untouched");
+
+      // Finishing cleans up flipState without calling cancel() on the finished animation.
+      a0.finish();
+      b0.finish();
+      assert.equal(activeFlip(a), null);
+      assert.equal(activeFlip(b), null);
+      assert.equal(b.style.getPropertyValue("translate"), "3px 0px");
+      b.style.removeProperty("translate");
+      b._translateWrites = 0;
+
+      // 47b. Mid-flight interruption & reversal at currentTime = 80: exact cx - dx + velocity carry-over.
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.u8(5); o.u32(1); o.u32(2); o.u32(3); o.inc(); // a back to 0, b to 40
+      });
+      root.listeners.get("click")({ target: ul });
+      assert.equal(a0.cancelCount, 0, "already-finished anim was cleaned up from flipState");
+      const a1 = activeFlip(a);
+      const b1 = activeFlip(b);
+      assert.equal(a1.keyframes[0].translate, "0.00px 40.00px");
+      a1.currentTime = 80;
+      b1.currentTime = 80;
+      const aVisBefore = a.getBoundingClientRect().top;
+      const durF32 = Math.fround(0.3);
+      const wantCy = critPos(40, 0, durF32, 0.08);
+      assert.ok(wantCy > 0 && wantCy < 40);
+
+      // Reverse back: b before a (a goes 0 -> 40, dy = +40) while a is mid-flight with negative vy.
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.u8(5); o.u32(1); o.u32(3); o.u32(2); o.inc();
+      });
+      root.listeners.get("click")({ target: ul });
+      assert.equal(a1.cancelled, true, "old anim cancelled on interruption");
+      const a2 = activeFlip(a);
+      assert.ok(a2 && a2 !== a1);
+      const [, a2StartY] = parseTranslate(a2.keyframes[0].translate);
+      assert.ok(Math.abs(a2StartY - (wantCy - 40)) < 0.01, `expected exact cy - dy (${wantCy - 40}), got ${a2StartY}`);
+      const aVisAfter = a.getBoundingClientRect().top;
+      assert.ok(Math.abs(aVisAfter - aVisBefore) < 0.25, `visual jump: ${aVisBefore} -> ${aVisAfter}`);
+      // Because a had upward (negative) velocity, keyframe 1 continues moving upward (more negative).
+      const [, a2NextY] = parseTranslate(a2.keyframes[1].translate);
+      assert.ok(a2NextY < a2StartY, `expected velocity carry-over (upward): ${a2StartY} -> ${a2NextY}`);
+
+      // 47c. Mid-flight style attribute overwrite does not disturb WAAPI animation or cause a jump.
+      a2.currentTime = 0;
+      const aVisPreWipe = a.getBoundingClientRect().top;
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.u8(8); o.u32(2); o.str("style"); o.str("color:red"); o.inc();
+        o.u8(5); o.u32(1); o.u32(2); o.u32(3); o.inc();
+      });
+      root.listeners.get("click")({ target: ul });
+      const a3 = activeFlip(a);
+      const aVisPostWipe = a.getBoundingClientRect().top;
+      assert.ok(Math.abs(aVisPostWipe - aVisPreWipe) < 0.02, `style-wipe jump: ${aVisPreWipe} -> ${aVisPostWipe}`);
+
+      // 47d. setNeedFrame(false) does NOT cancel active FLIP; unmount() cancels active FLIP anims.
+      nextPatch = encFlipPatch((o) => {
+        o.u8(17); o.u8(0); o.inc(); // NEED_FRAME(false)
+      });
+      root.listeners.get("click")({ target: ul });
+      assert.equal(a3.playState, "running", "NEED_FRAME(false) must not cancel active FLIP");
+      inst.unmount();
+      assert.equal(a3.cancelled, true, "unmount cancels active FLIP anim");
+      assert.equal(activeFlip(b), null);
+      assert.equal(rafCalls, 0);
+      assert.equal(a._translateWrites, 0);
+      assert.equal(b._translateWrites, 0);
+    }
+
+    // 47e. Unchanged-slot fast path, axis locking (Y=1, X=2), reduced motion, insert/remove/hidden/scrollTop, damping regimes.
+    {
+      const m = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+      const list = mkFlipEl("ul", { isList: true, stepX: 50, stepY: 40 });
+      const c1 = mkFlipEl("li");
+      const c2 = mkFlipEl("li");
+      const c3 = mkFlipEl("li");
+      list.appendChild(c1);
+      list.appendChild(c2);
+      list.appendChild(c3);
+
+      // Axis Y (1): locks X to 0. Swap c1 and c2; c3 stays at index 2.
+      let cap = m.flipCapture(list, 0.3, 0, 1 | 4);
+      list.insertBefore(c2, c1); // [c2, c1, c3]
+      m.flipPlay([cap]);
+      const c1Anim = activeFlip(c1);
+      const c2Anim = activeFlip(c2);
+      assert.equal(c1Anim.keyframes[0].translate, "0.00px -40.00px");
+      assert.equal(c2Anim.keyframes[0].translate, "0.00px 40.00px");
+      assert.equal(activeFlip(c3), null);
+
+      // Unchanged-slot fast path: swap c1 and c3 while c2 stays at index 0 mid-flight.
+      c2Anim.currentTime = 50;
+      c1Anim.currentTime = 50;
+      cap = m.flipCapture(list, 0.3, 0, 1 | 4);
+      list.insertBefore(c3, c1); // [c2, c3, c1]
+      m.flipPlay([cap]);
+      assert.equal(c2Anim.cancelled, false, "unchanged-slot mid-flight anim must NOT be cancelled");
+      assert.strictEqual(activeFlip(c2), c2Anim, "same anim instance stays running");
+      assert.equal(c1Anim.cancelled, true, "moved row anim is replaced");
+      m.stop();
+      list.removeChild(c3); // [c2, c1]
+
+      // Axis X (2): locks Y to 0.
+      cap = m.flipCapture(list, 0.3, 0, 2 | 4);
+      list.insertBefore(c1, c2);
+      m.flipPlay([cap]);
+      const x1 = activeFlip(c1);
+      const x2 = activeFlip(c2);
+      assert.equal(x1.keyframes[0].translate, "50.00px 0.00px");
+      assert.equal(x2.keyframes[0].translate, "-50.00px 0.00px");
+
+      // prefers-reduced-motion: reduce cancels active FLIP and skips when flags & 4 (.Geometry).
+      reducedMotion = true;
+      assert.equal(m.flipCapture(list, 0.3, 0, 4), null);
+      assert.equal(x1.cancelled, true);
+      assert.equal(x2.cancelled, true);
+
+      // Still animates under reduced motion when !(flags & 4) (.Essential).
+      cap = m.flipCapture(list, 0.3, 0, 0);
+      list.insertBefore(c2, c1);
+      m.flipPlay([cap]);
+      assert.equal(activeFlip(c1).keyframes[0].translate, "-50.00px -40.00px");
+      reducedMotion = false;
+      m.stop();
+
+      // Newly inserted child, removed child, hidden (0x0) child, and scrollTop offset.
+      list._stepX = 0;
+      list.scrollTop = 100;
+      const hidden = mkFlipEl("li", { w: 0, h: 0 });
+      list.appendChild(hidden);
+      cap = m.flipCapture(list, 0.3, 0, 4);
+      list.scrollTop = 160; // scroll change alone must not produce a fake delta
+      const fresh = mkFlipEl("li");
+      list.insertBefore(fresh, c2); // [fresh, c2, c1, hidden]
+      list.removeChild(c1);         // [fresh, c2, hidden]
+      m.flipPlay([cap]);
+      assert.equal(activeFlip(fresh), null, "new child not inverted");
+      assert.equal(activeFlip(hidden), null, "hidden 0x0 child skipped");
+      assert.equal(activeFlip(c1), null, "removed child cleared");
+      const c2Scroll = activeFlip(c2);
+      assert.equal(c2Scroll.keyframes[0].translate, "0.00px -40.00px", "scrollTop-invariant delta");
+      // Hiding an in-flight child cancels its FLIP anim on next FLIP.
+      cap = m.flipCapture(list, 0.3, 0, 4);
+      c2._w = 0; c2._h = 0;
+      m.flipPlay([cap]);
+      assert.equal(c2Scroll.cancelled, true);
+      m.stop();
+
+      // Underdamped (0.4), critically damped (0), and overdamped (-0.4) stay finite and settle to 0px 0px.
+      for (const bounce of [0.4, 0, -0.4]) {
+        const l = mkFlipEl("ul", { isList: true, stepX: 0, stepY: 100 });
+        const x = mkFlipEl("li");
+        const y = mkFlipEl("li");
+        l.appendChild(x); l.appendChild(y);
+        const cp = m.flipCapture(l, 0.25, bounce, 4);
+        l.insertBefore(y, x);
+        m.flipPlay([cp]);
+        const xa = activeFlip(x);
+        assert.ok(xa, `expected anim for bounce=${bounce}`);
+        assert.equal(xa.keyframes.length, 33);
+        assert.equal(xa.keyframes[32].translate, "0px 0px");
+        let sawOvershoot = false;
+        for (const kf of xa.keyframes) {
+          const [tx, ty] = parseTranslate(kf.translate);
+          assert.ok(Number.isFinite(tx) && Number.isFinite(ty), `non-finite for bounce=${bounce}`);
+          if (ty > 0.25) sawOvershoot = true;
+        }
+        if (bounce === 0.4) assert.equal(sawOvershoot, true, "underdamped spring should overshoot");
+        else assert.equal(sawOvershoot, false, `bounce=${bounce} should not overshoot`);
+        xa.finish();
+      }
+      assert.equal(rafCalls, 0);
+      m.stop();
+    }
+
+    // 47f. Multiple OP_FLIP containers in one patch batch all post-mutation reads before writes.
+    {
+      const root = mkFlipEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const pMount = encFlipPatch((o) => {
+        o.u8(1); o.u32(1); o.str("ul"); o.u64(0); o.inc();
+        o.u8(1); o.u32(2); o.str("li"); o.u64(1); o.inc();
+        o.u8(1); o.u32(3); o.str("li"); o.u64(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(3); o.inc();
+        o.u8(4); o.u32(0); o.u32(1); o.inc();
+        o.u8(1); o.u32(4); o.str("ul"); o.u64(0); o.inc();
+        o.u8(1); o.u32(5); o.str("li"); o.u64(3); o.inc();
+        o.u8(1); o.u32(6); o.str("li"); o.u64(4); o.inc();
+        o.u8(4); o.u32(4); o.u32(5); o.inc();
+        o.u8(4); o.u32(4); o.u32(6); o.inc();
+        o.u8(4); o.u32(0); o.u32(4); o.inc();
+        o.u8(12); o.u32(1); o.u16(1); o.u8(1); o.u8(0); o.u64(11); o.inc();
+      });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? pMount : op === 2 ? nextPatch : new Uint8Array(0); },
+      }, 2, "flip-batch");
+      const [u1, u2] = root.children;
+      u1._label = "u1"; u2._label = "u2";
+      u1.children.forEach((c, i) => { c.isConnected = true; c._label = `u1c${i}`; });
+      u2.children.forEach((c, i) => { c.isConnected = true; c._label = `u2c${i}`; });
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.flip(4, 0.3, 0, 4);
+        o.u8(5); o.u32(1); o.u32(3); o.u32(2); o.inc();
+        o.u8(5); o.u32(4); o.u32(6); o.u32(5); o.inc();
+      });
+      rwLog = [];
+      root.listeners.get("click")({ target: u1 });
+      const log = rwLog;
+      rwLog = null;
+      const firstWrite = log.findIndex((e) => e.startsWith("W:"));
+      assert.ok(firstWrite > 0, `expected writes in log: ${log.join(",")}`);
+      assert.equal(log.slice(firstWrite).some((e) => e.startsWith("R:")), false, `read after write: ${log.join(",")}`);
+      inst.unmount();
+    }
+
+    // 47g. OP_FLIP when motion is not yet preloaded does not throw and triggers lazy load.
+    {
+      const { mountIsland: lazyMount } = await import("./blood-core.js?flip-lazy=1");
+      const root = mkFlipEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const pMount = encFlipPatch((o) => {
+        o.u8(1); o.u32(1); o.str("ul"); o.u64(0); o.inc();
+        o.flip(1, 0.3, 0, 4); // triggers lazy load of blood-motion.js without throwing
+        o.u8(1); o.u32(2); o.str("li"); o.u64(1); o.inc();
+        o.u8(1); o.u32(3); o.str("li"); o.u64(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(3); o.inc();
+        o.u8(4); o.u32(0); o.u32(1); o.inc();
+        o.u8(12); o.u32(1); o.u16(1); o.u8(1); o.u8(0); o.u64(12); o.inc();
+      });
+      const inst = lazyMount(root, {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? pMount : op === 2 ? nextPatch : new Uint8Array(0); },
+      }, 3, "flip-lazy");
+      const ul = root.children[0];
+      const [a, b] = ul.children;
+      a.isConnected = true; b.isConnected = true;
+      await new Promise((r) => setTimeout(r, 20));
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.u8(5); o.u32(1); o.u32(3); o.u32(2); o.inc();
+      });
+      root.listeners.get("click")({ target: ul });
+      assert.equal(activeFlip(a)?.keyframes[0].translate, "0.00px -40.00px");
+      inst.unmount();
+    }
+
+    // 47h. fade_enter (flags & 8): WAAPI opacity fade on newly inserted rows only, cleanup & cancellation.
+    {
+      const m = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+      const list = mkFlipEl("ul", { isList: true, stepX: 0, stepY: 40 });
+      const a = mkFlipEl("li");
+      const b = mkFlipEl("li");
+      list.appendChild(a);
+      list.appendChild(b);
+
+      let cap = m.flipCapture(list, 0.3, 0, 4 | 8);
+      const fresh = mkFlipEl("li");
+      const freshDone = mkFlipEl("li");
+      const hidden = mkFlipEl("li", { w: 0, h: 0 });
+      list.insertBefore(b, a);
+      list.insertBefore(fresh, b);
+      list.appendChild(freshDone);
+      list.appendChild(hidden);
+      m.flipPlay([cap]);
+
+      assert.equal(opacityAnims(a).length, 0, "reordered row must not fade in");
+      assert.equal(opacityAnims(b).length, 0, "reordered row must not fade in");
+      assert.equal(opacityAnims(hidden).length, 0, "hidden 0x0 entering row must not fade in");
+      assert.equal(opacityAnims(fresh).length, 1, "newly inserted row fades in");
+      assert.deepEqual(opacityAnims(fresh)[0].keyframes, [{ opacity: 0 }, { opacity: 1 }]);
+      assert.deepEqual(opacityAnims(fresh)[0].options, { duration: 180, easing: "ease-out" });
+      assert.equal(opacityAnims(freshDone).length, 1);
+
+      opacityAnims(freshDone)[0].finish();
+      m.stop();
+      assert.equal(opacityAnims(fresh)[0].cancelled, true, "stop() cancels running enter animation");
+      assert.equal(opacityAnims(freshDone)[0].cancelCount, 0, "finished enter animation already cleaned up");
+
+      cap = m.flipCapture(list, 0.3, 0, 4 | 8);
+      const transient = mkFlipEl("li");
+      list.appendChild(transient);
+      m.flipPlay([cap]);
+      assert.equal(opacityAnims(transient).length, 1);
+      cap = m.flipCapture(list, 0.3, 0, 4 | 8);
+      list.removeChild(transient);
+      m.flipPlay([cap]);
+      assert.equal(opacityAnims(transient)[0].cancelled, true, "removing row cancels its enter animation");
+
+      cap = m.flipCapture(list, 0.3, 0, 4);
+      const noFade = mkFlipEl("li");
+      list.appendChild(noFade);
+      m.flipPlay([cap]);
+      assert.equal(opacityAnims(noFade).length, 0, "fade_enter: false skips animate");
+
+      cap = m.flipCapture(list, 0.3, 0, 4 | 8);
+      const inFlight = mkFlipEl("li");
+      list.appendChild(inFlight);
+      m.flipPlay([cap]);
+      assert.equal(opacityAnims(inFlight).length, 1);
+      reducedMotion = true;
+      assert.equal(m.flipCapture(list, 0.3, 0, 4 | 8), null);
+      assert.equal(opacityAnims(inFlight)[0].cancelled, true, "reduced motion cancels running enter animation");
+      reducedMotion = false;
+      m.stop();
+    }
+
+    // 47i. target selector (flags & 16): shared keyframe cache, overlapping, selector change, mid-flight interrupt, invalid.
+    {
+      const root = mkFlipEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const pMount = encFlipPatch((o) => {
+        o.u8(1); o.u32(1); o.str("tbody"); o.u64(0); o.inc();
+        o.flip(1, 0.3, 0, 1 | 4 | 8, ".cell-inner");
+        o.u8(1); o.u32(2); o.str("tr"); o.u64(1); o.inc();
+        o.u8(1); o.u32(3); o.str("tr"); o.u64(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(3); o.inc();
+        o.u8(4); o.u32(0); o.u32(1); o.inc();
+        o.u8(12); o.u32(1); o.u16(1); o.u8(1); o.u8(0); o.u64(13); o.inc();
+      });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? pMount : op === 2 ? nextPatch : new Uint8Array(0); },
+      }, 4, "flip-target");
+      const tbody = root.children[0];
+      const [tr1, tr2] = tbody.children;
+      const populateRow = (tr) => {
+        tr.isConnected = true;
+        const rank = mkFlipEl("td", { cls: "rank", w: 40 });
+        const tdA = mkFlipEl("td", { w: 120 });
+        const cA = mkFlipEl("span", { cls: "cell-inner" });
+        const nested = mkFlipEl("span", { cls: "cell-inner" });
+        cA.appendChild(nested);
+        tdA.appendChild(cA);
+        const tdB = mkFlipEl("td", { w: 80 });
+        const cB = mkFlipEl("span", { cls: "cell-inner" });
+        tdB.appendChild(cB);
+        tr.appendChild(rank); tr.appendChild(tdA); tr.appendChild(tdB);
+        return { rank, cA, cB, nested };
+      };
+      const r1 = populateRow(tr1);
+      const r2 = populateRow(tr2);
+
+      // Move tr2 (y=40) before tr1 (y=0) via OP_FLIP with target ".cell-inner".
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 1 | 4 | 8, ".cell-inner");
+        o.u8(5); o.u32(1); o.u32(3); o.u32(2); o.inc();
+      });
+      root.listeners.get("click")({ target: tbody });
+      assert.equal(activeFlip(tr1), null, "<tr> itself stays untranslated");
+      assert.equal(activeFlip(tr2), null, "<tr> itself stays untranslated");
+      assert.equal(activeFlip(r1.rank), null, "unmatched cell stays pinned");
+      assert.equal(activeFlip(r1.nested), null, "overlapping nested match is excluded");
+      const r1A0 = activeFlip(r1.cA);
+      const r1B0 = activeFlip(r1.cB);
+      assert.equal(r1A0.keyframes[0].translate, "0.00px -40.00px");
+      assert.strictEqual(r1A0.keyframes, r1B0.keyframes, "cells in same <tr> share one cached keyframes array");
+      assert.equal(activeFlip(r2.cA).keyframes[0].translate, "0.00px 40.00px");
+      assert.strictEqual(activeFlip(r2.cA).keyframes, activeFlip(r2.cB).keyframes);
+
+      // Mid-flight interruption & reversal at currentTime = 80 (plus inline style overwrite on r1.cB).
+      r1A0.currentTime = 80;
+      r1B0.currentTime = 80;
+      const wantR1Cy = critPos(-40, 0, Math.fround(0.3), 0.08);
+      r1.cB.setAttribute("style", "color:red");
+
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 1 | 4 | 8, ".cell-inner");
+        o.u8(5); o.u32(1); o.u32(2); o.u32(3); o.inc(); // tr1 back to 0 (dy = -40)
+      });
+      root.listeners.get("click")({ target: tbody });
+      assert.equal(r1A0.cancelled, true);
+      assert.equal(r1B0.cancelled, true);
+      const r1A1 = activeFlip(r1.cA);
+      const r1B1 = activeFlip(r1.cB);
+      const [, r1AStartY] = parseTranslate(r1A1.keyframes[0].translate);
+      const [, r1BStartY] = parseTranslate(r1B1.keyframes[0].translate);
+      assert.ok(Math.abs(r1AStartY - (wantR1Cy + 40)) < 0.01);
+      assert.ok(Math.abs(r1BStartY - (wantR1Cy + 40)) < 0.01);
+      const [, r1ANextY] = parseTranslate(r1A1.keyframes[1].translate);
+      assert.ok(r1ANextY > r1AStartY, `expected downward velocity carry-over: ${r1AStartY} -> ${r1ANextY}`);
+      inst.unmount();
+      assert.equal(r1A1.cancelled, true);
+      assert.equal(r1B1.cancelled, true);
+
+      // Direct createMotion checks: fade_enter on target descendants, selector change, remove/hide/reduced-motion, invalid.
+      const m = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+      const tb = mkFlipEl("tbody", { isList: true, stepX: 0, stepY: 40 });
+      const rowA = mkFlipEl("tr"); const pA = populateRow(rowA);
+      const rowB = mkFlipEl("tr"); const pB = populateRow(rowB);
+      tb.appendChild(rowA); tb.appendChild(rowB);
+
+      let cap = m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, ".cell-inner");
+      const rowC = mkFlipEl("tr"); const pC = populateRow(rowC);
+      tb.insertBefore(rowB, rowA);
+      tb.appendChild(rowC);
+      m.flipPlay([cap]);
+      assert.equal(opacityAnims(rowC).length, 0, "<tr> itself does not fade when target is set");
+      assert.equal(opacityAnims(pC.cA).length, 1);
+      assert.equal(opacityAnims(pC.cB).length, 1);
+      assert.equal(opacityAnims(pC.nested).length, 0);
+
+      // Selector change cancels previously matched descendants and animates the new target.
+      const prevAC = activeFlip(pA.cA);
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 16, ".rank");
+      tb.insertBefore(rowA, rowB);
+      m.flipPlay([cap]);
+      assert.equal(prevAC.cancelled, true, "selector change cancels old target anim");
+      assert.ok(activeFlip(pA.rank), "new target animates");
+
+      // Removing rowA and hiding rowB cancels their active descendant anims.
+      const prevARank = activeFlip(pA.rank);
+      const prevBRank = activeFlip(pB.rank);
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, ".rank");
+      tb.removeChild(rowA);
+      rowB._w = 0; rowB._h = 0;
+      m.flipPlay([cap]);
+      assert.equal(prevARank.cancelled, true);
+      assert.equal(prevBRank.cancelled, true);
+
+      // Reduced motion cancels active enter anims on matched descendants.
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, ".cell-inner");
+      const rowD = mkFlipEl("tr"); const pD = populateRow(rowD);
+      tb.appendChild(rowD);
+      m.flipPlay([cap]);
+      assert.equal(opacityAnims(pD.cA).length, 1);
+      reducedMotion = true;
+      assert.equal(m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, ".cell-inner"), null);
+      assert.equal(opacityAnims(pD.cA)[0].cancelled, true);
+      assert.equal(opacityAnims(pD.cB)[0].cancelled, true);
+      reducedMotion = false;
+      m.stop();
+
+      // 0-match selector and invalid CSS selector: no throw, no anim, no rAF.
+      rowB._w = 100; rowB._h = 40;
+      for (const badSel of [".does-not-match", "[invalid"]) {
+        cap = m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, badSel);
+        tb.insertBefore(rowC, rowB);
+        m.flipPlay([cap]);
+        assert.equal(activeFlip(rowB), null);
+        assert.equal(activeFlip(rowC), null);
+        assert.equal(activeFlip(pB.cA), null);
+        assert.equal(activeFlip(pC.cA), null);
+        assert.equal(rafCalls, 0);
+        tb.insertBefore(rowB, rowC);
+      }
+      m.stop();
+    }
+
+    // 47j. fade_exit (flags & 32): inert ghost clone, TR cell widths, static parent pinning, skip, cleanup, reduced motion.
+    {
+      const m = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+      const list = mkFlipEl("ul", { isList: true, stepX: 0, stepY: 40, computedPos: "static", clientLeft: 2, clientTop: 4 });
+      const a = mkFlipEl("li", { w: 200, h: 40, label: "a" });
+      const b = mkFlipEl("li", { w: 200, h: 40, label: "b" });
+      const c = mkFlipEl("li", { w: 200, h: 40, label: "c" });
+      list.appendChild(a); list.appendChild(b); list.appendChild(c);
+
+      // Remove b with fade_exit: false -> no ghost, no position mutation.
+      let cap = m.flipCapture(list, 0.3, 0, 4);
+      list.removeChild(b);
+      m.flipPlay([cap]);
+      assert.equal(list.children.some((n) => n.__bwGhost), false, "fade_exit: false spawns no ghost");
+      assert.equal(list.style.getPropertyValue("position"), "");
+      m.stop();
+
+      // Remove c (at y=40) with fade_exit: true -> pinned inert ghost + parent position: relative.
+      cap = m.flipCapture(list, 0.3, 0, 4 | 8 | 32);
+      list.removeChild(c);
+      m.flipPlay([cap]);
+      const ghosts = list.children.filter((n) => n.__bwGhost);
+      assert.equal(ghosts.length, 1);
+      const g = ghosts[0];
+      assert.equal(g.inert, true);
+      assert.equal(g.getAttribute("aria-hidden"), "true");
+      assert.equal(g.style.getPropertyValue("position"), "absolute");
+      assert.equal(g.style.getPropertyValue("left"), "-2.00px");
+      assert.equal(g.style.getPropertyValue("top"), "36.00px");
+      assert.equal(g.style.getPropertyValue("width"), "200.00px");
+      assert.equal(g.style.getPropertyValue("height"), "40.00px");
+      assert.equal(g.style.getPropertyValue("pointer-events"), "none");
+      assert.equal(list.style.getPropertyValue("position"), "relative");
+      const gAnim = opacityAnims(g)[0];
+      assert.deepEqual(gAnim.keyframes, [{ opacity: 1 }, { opacity: 0 }]);
+      assert.deepEqual(gAnim.options, { duration: 180, easing: "ease-out", fill: "forwards" });
+
+      // Subsequent flipCapture/flipPlay skips the ghost (does not capture or fade_enter it).
+      const d = mkFlipEl("li", { w: 200, h: 40, label: "d" });
+      cap = m.flipCapture(list, 0.3, 0, 4 | 8 | 32);
+      assert.equal(cap.rects.has(g), false, "ghost skipped by flipCapture");
+      list.appendChild(d);
+      m.flipPlay([cap]);
+      assert.equal(g._anims.length, 1, "ghost skipped by fade_enter/flipPlay");
+      assert.equal(opacityAnims(d).length, 1);
+
+      // Finishing the exit animation removes the ghost and restores parent position.
+      gAnim.finish();
+      assert.equal(g.parentNode, null, "ghost removed on onfinish");
+      assert.equal(list.style.getPropertyValue("position"), "", "static parent position restored");
+
+      // stop() removes active ghosts and restores parent position.
+      cap = m.flipCapture(list, 0.3, 0, 4 | 32);
+      list.removeChild(d);
+      m.flipPlay([cap]);
+      const g2 = list.children.find((n) => n.__bwGhost);
+      assert.ok(g2);
+      assert.equal(list.style.getPropertyValue("position"), "relative");
+      m.stop();
+      assert.equal(g2.parentNode, null, "ghost removed on stop()");
+      assert.equal(opacityAnims(g2)[0].cancelled, true);
+      assert.equal(list.style.getPropertyValue("position"), "");
+
+      // No-arg drop() (called by OP_CLEAR_ROOT) also removes active ghosts and restores pinned parent position.
+      const d2 = mkFlipEl("li", { w: 200, h: 40, label: "d2" });
+      list.appendChild(d2);
+      cap = m.flipCapture(list, 0.3, 0, 4 | 32);
+      list.removeChild(d2);
+      m.flipPlay([cap]);
+      const g3 = list.children.find((n) => n.__bwGhost);
+      assert.ok(g3);
+      assert.equal(list.style.getPropertyValue("position"), "relative");
+      m.drop();
+      assert.equal(g3.parentNode, null, "ghost removed on no-arg drop()");
+      assert.equal(opacityAnims(g3)[0].cancelled, true);
+      assert.equal(list.style.getPropertyValue("position"), "", "pinned parent restored on no-arg drop()");
+
+      // Unavailable ghost.animate restores pinned parent position cleanly.
+      const e = mkFlipEl("li", { w: 200, h: 40, label: "e" });
+      e._noCloneAnimate = true;
+      list.appendChild(e);
+      cap = m.flipCapture(list, 0.3, 0, 4 | 32);
+      list.removeChild(e);
+      m.flipPlay([cap]);
+      assert.equal(list.children.some((n) => n.__bwGhost), false);
+      assert.equal(list.style.getPropertyValue("position"), "", "position restored when ghost.animate missing");
+
+      // TR ghost copies cell widths and sets display: table / table-layout: fixed, and snapshots mid-flight target pose.
+      const tb = mkFlipEl("tbody", { isList: true, stepX: 0, stepY: 40, computedPos: "relative" });
+      const mkTr = (lbl) => {
+        const tr = mkFlipEl("tr", { w: 240, h: 40, label: lbl });
+        const td1 = mkFlipEl("td", { w: 60 });
+        const s1 = mkFlipEl("span", { cls: "ci" });
+        td1.appendChild(s1);
+        const td2 = mkFlipEl("td", { w: 180 });
+        tr.appendChild(td1); tr.appendChild(td2);
+        return { tr, s1 };
+      };
+      const t1 = mkTr("t1");
+      const t2 = mkTr("t2");
+      tb.appendChild(t1.tr); tb.appendChild(t2.tr);
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 16 | 32, ".ci");
+      tb.insertBefore(t2.tr, t1.tr); // t1 moves 0 -> 40, s1 inverted to -40
+      m.flipPlay([cap]);
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 16 | 32, ".ci");
+      tb.removeChild(t1.tr);
+      m.flipPlay([cap]);
+      const tg = tb.children.find((n) => n.__bwGhost);
+      assert.ok(tg);
+      assert.equal(tg.style.getPropertyValue("display"), "table");
+      assert.equal(tg.style.getPropertyValue("table-layout"), "fixed");
+      assert.equal(tg.children[0].style.getPropertyValue("width"), "60.00px");
+      assert.equal(tg.children[1].style.getPropertyValue("width"), "180.00px");
+      assert.equal(tg.children[0].style.getPropertyValue("box-sizing"), "border-box");
+      assert.equal(tg.querySelectorAll(".ci")[0].style.getPropertyValue("translate"), "0.00px -40.00px");
+      assert.equal(tb.style.getPropertyValue("position"), "", "already-relative parent left untouched");
+
+      // prefers-reduced-motion: reduce clears active ghosts and skips creating new ones.
+      reducedMotion = true;
+      assert.equal(m.flipCapture(tb, 0.3, 0, 4 | 32), null);
+      assert.equal(tg.parentNode, null, "reduced motion clears active exit ghost");
+      reducedMotion = false;
+      m.stop();
+      assert.equal(rafCalls, 0);
+    }
+
+    // 47k. 2-keyframe WAAPI + CSS linear(...) easing when CSS.supports accepts linear(), plus fallbacks.
+    {
+      const origCSS = globalThis.CSS;
+      const parseLinear = (easing) => {
+        assert.ok(easing.startsWith("linear(0, ") && easing.endsWith(", 1)"), `unexpected easing: ${easing}`);
+        return easing.slice("linear(".length, -1).split(",").map((s) => Number(s.trim()));
+      };
+      const underdampedPos = (x0, v0, dur, bounce, t) => {
+        const w = 6.2831855 / dur;
+        const z = 1 - bounce;
+        const sigma = z * w;
+        const wd = w * Math.sqrt(1 - z * z);
+        const b = (v0 + sigma * x0) / wd;
+        return Math.exp(-sigma * t) * (x0 * Math.cos(wd * t) + b * Math.sin(wd * t));
+      };
+      try {
+        globalThis.CSS = {
+          supports: (p, v) => p === "animation-timing-function" && v.startsWith("linear("),
+        };
+        const m = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+        const box = mkFlipEl("div", { w: 400, h: 400 });
+        const el1 = mkFlipEl("div", { left: 0, top: 0, w: 40, h: 40 });
+        const el2 = mkFlipEl("div", { left: 0, top: 0, w: 40, h: 40 });
+        box.appendChild(el1);
+        box.appendChild(el2);
+
+        // Zero-velocity 1D and 2D moves (dur = 0.48 -> maxS = 1.44, step = 30ms exact integer).
+        let cap = m.flipCapture(box, 0.48, 0, 4);
+        el1._top = 80;
+        el2._left = 60; el2._top = 80;
+        m.flipPlay([cap]);
+        const a1 = activeFlip(el1);
+        const a2 = activeFlip(el2);
+        assert.deepEqual(a1.keyframes, [{ translate: "0.00px -80.00px" }, { translate: "0px 0px" }]);
+        assert.deepEqual(a2.keyframes, [{ translate: "-60.00px -80.00px" }, { translate: "0px 0px" }]);
+        assert.equal(a1.keyframes[1], a2.keyframes[1], "shared ZERO_KF sentinel");
+        const stops1 = parseLinear(a1.options.easing);
+        assert.equal(stops1.length, 21);
+        const totalS1 = a1.options.duration / 1000;
+        for (let i = 1; i < 20; i++) {
+          const want = 1 - critPos(1, 0, 0.48, (i / 20) * totalS1);
+          assert.ok(Math.abs(stops1[i] - want) <= 1e-4, `stop ${i}: got ${stops1[i]}, want ${want}`);
+        }
+        assert.equal(a1.options.easing, a2.options.easing, "1D and 2D with same dominant axis share cached easing");
+        m.stop();
+
+        // Overshoot (> 1) for bounce: 0.4 (dur = 0.48 -> z = 0.6, maxS = 1.44, step = 30ms exact).
+        cap = m.flipCapture(box, 0.48, 0.4, 4);
+        el1._top = 0;
+        m.flipPlay([cap]);
+        const ab = activeFlip(el1);
+        assert.equal(ab.keyframes.length, 2);
+        const stopsB = parseLinear(ab.options.easing);
+        assert.equal(stopsB.length, 21);
+        assert.ok(stopsB.some((v) => v > 1), `expected overshoot > 1 in ${ab.options.easing}`);
+        const totalSB = ab.options.duration / 1000;
+        for (let i = 1; i < 20; i++) {
+          const want = 1 - underdampedPos(1, 0, 0.48, 0.4, (i / 20) * totalSB);
+          assert.ok(Math.abs(stopsB[i] - want) <= 1e-4, `bounce stop ${i}: got ${stopsB[i]}, want ${want}`);
+        }
+        m.stop();
+
+        // Reversal (< 0) for 1D velocity pointing away from target (opposite direction of return).
+        el1._left = 0; el1._top = 0;
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._top = 100; // y0 = -100, moving toward 0 (vy > 0)
+        m.flipPlay([cap]);
+        activeFlip(el1).currentTime = 40;
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._top = 10; // dy = -90 -> ny = cy + 90 > 0 while vy > 0 (moves further away first)
+        m.flipPlay([cap]);
+        const ar = activeFlip(el1);
+        assert.equal(ar.keyframes.length, 2);
+        const stopsR = parseLinear(ar.options.easing);
+        assert.equal(stopsR.length, 21);
+        assert.ok(stopsR.some((v) => v < 0), `expected reversal < 0 in ${ar.options.easing}`);
+        m.stop();
+
+        // Same-row cells share exact keyframes array & easing; different-amplitude rows with same duration share easing.
+        const tb = mkFlipEl("tbody", { w: 400, h: 400 });
+        const mkRow = (top) => {
+          const tr = mkFlipEl("tr", { left: 0, top, w: 400, h: 40 });
+          const c1 = mkFlipEl("td", { cls: "cell", w: 100, h: 40 });
+          const c2 = mkFlipEl("td", { cls: "cell", w: 100, h: 40 });
+          tr.appendChild(c1); tr.appendChild(c2);
+          tb.appendChild(tr);
+          return { tr, c1, c2 };
+        };
+        const rA = mkRow(0);
+        const rB = mkRow(200);
+        cap = m.flipCapture(tb, 0.48, 0, 1 | 4 | 16, ".cell");
+        rA.tr._top = 100; // dy = 100
+        rB.tr._top = 302; // dy = 102 (different amplitude, same settle duration)
+        m.flipPlay([cap]);
+        const aA1 = activeFlip(rA.c1), aA2 = activeFlip(rA.c2), aB1 = activeFlip(rB.c1);
+        assert.equal(aA1.keyframes, aA2.keyframes, "same-row cells share exact keyframes array");
+        assert.equal(aA1.options.easing, aA2.options.easing, "same-row cells share exact easing string");
+        assert.notEqual(aA1.keyframes, aB1.keyframes, "different-amplitude rows have distinct keyframes");
+        assert.equal(aA1.options.duration, aB1.options.duration);
+        assert.equal(aA1.options.easing, aB1.options.easing, "different-amplitude rows share cached easing");
+        m.stop();
+
+        // Non-collinear 2D (x0 = 100, y0 = 0, vx0 = 0, vy0 != 0) falls back to 33 keyframes + "linear".
+        el1._left = 0; el1._top = 0;
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._top = 100;
+        m.flipPlay([cap]);
+        activeFlip(el1).currentTime = 40;
+        const cy40 = critPos(-100, 0, 0.3, 0.04);
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._left = -100; // nx = +100
+        el1._top = 100 + cy40; // ny = 0, vy > 0
+        m.flipPlay([cap]);
+        const anc = activeFlip(el1);
+        assert.equal(anc.keyframes.length, 33);
+        assert.equal(anc.options.easing, "linear");
+        m.stop();
+
+        // Near-zero q0 with non-zero velocity (x0 = 0.1, vx0 != 0) falls back to 33 keyframes + "linear".
+        el1._left = 0; el1._top = 0;
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._left = 100;
+        m.flipPlay([cap]);
+        activeFlip(el1).currentTime = 40;
+        const cx40 = critPos(-100, 0, 0.3, 0.04);
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._left = 100 + cx40 - 0.1; // nx = 0.1, vx > 0
+        m.flipPlay([cap]);
+        const anz = activeFlip(el1);
+        assert.equal(anz.keyframes.length, 33);
+        assert.equal(anz.options.easing, "linear");
+        m.stop();
+
+        // Extreme velocity on tiny q0 = 0.25 (|e| > 50) falls back to 33 keyframes + "linear".
+        el1._left = 0; el1._top = 0;
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._left = 5000;
+        m.flipPlay([cap]);
+        activeFlip(el1).currentTime = 40;
+        const cxBig = critPos(-5000, 0, 0.3, 0.04);
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._left = 5000 + cxBig - 0.25; // nx = 0.25, huge vx
+        m.flipPlay([cap]);
+        const aex = activeFlip(el1);
+        assert.equal(aex.keyframes.length, 33);
+        assert.equal(aex.options.easing, "linear");
+        m.stop();
+
+        // CSS.supports returning false uses 33 keyframes + "linear".
+        globalThis.CSS = { supports: () => false };
+        const mNo = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+        el1._left = 0; el1._top = 0;
+        cap = mNo.flipCapture(box, 0.3, 0, 4);
+        el1._top = 80;
+        mNo.flipPlay([cap]);
+        assert.equal(activeFlip(el1).keyframes.length, 33);
+        assert.equal(activeFlip(el1).options.easing, "linear");
+        mNo.stop();
+      } finally {
+        if (origCSS === undefined) delete globalThis.CSS;
+        else globalThis.CSS = origCSS;
+      }
+    }
+
+    // 47l. ownedBy index leaves zero stale entries after onfinish, oncancel, selector change, and stop().
+    {
+      const OrigMap = globalThis.Map;
+      const maps = [];
+      globalThis.Map = class extends OrigMap { constructor(...a) { super(...a); maps.push(this); } };
+      let m;
+      try {
+        m = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+      } finally {
+        globalThis.Map = OrigMap;
+      }
+      const tb = mkFlipEl("tbody", { isList: true, stepX: 0, stepY: 40 });
+      const mkRow = () => {
+        const tr = mkFlipEl("tr");
+        const c = mkFlipEl("td", { cls: "c" });
+        const r = mkFlipEl("td", { cls: "r" });
+        tr.appendChild(c); tr.appendChild(r);
+        return { tr, c, r };
+      };
+      const r1 = mkRow(), r2 = mkRow();
+      tb.appendChild(r1.tr); tb.appendChild(r2.tr);
+
+      // onfinish & oncancel clear ownedBy completely.
+      let cap = m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, ".c");
+      tb.insertBefore(r2.tr, r1.tr);
+      const r3 = mkRow();
+      tb.appendChild(r3.tr);
+      m.flipPlay([cap]);
+      const ownedBy = maps.find((mp) => [...mp.values()].some((v) => v instanceof Set));
+      assert.ok(ownedBy, "located ownedBy Map");
+      assert.equal(ownedBy.size, 3);
+      activeFlip(r1.c).finish();
+      activeFlip(r2.c).cancel();
+      assert.equal(ownedBy.size, 1, "only r3 enter anim remains");
+      opacityAnims(r3.c)[0].finish();
+      assert.equal(ownedBy.size, 0, "zero stale entries after onfinish/oncancel");
+
+      // Selector change replaces old target with new target (no stale old target in Set).
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 16, ".c");
+      tb.insertBefore(r1.tr, r2.tr);
+      m.flipPlay([cap]);
+      assert.deepEqual([...ownedBy.get(r1.tr)], [r1.c]);
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 16, ".r");
+      tb.insertBefore(r2.tr, r1.tr);
+      m.flipPlay([cap]);
+      assert.deepEqual([...ownedBy.get(r1.tr)], [r1.r]);
+      assert.deepEqual([...ownedBy.get(r2.tr)], [r2.r]);
+
+      // Target with BOTH active enter and flip stays tracked until both complete.
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, ".r");
+      const r4 = mkRow();
+      tb.appendChild(r4.tr);
+      m.flipPlay([cap]);
+      const r4Enter = opacityAnims(r4.r)[0];
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 16, ".r");
+      tb.insertBefore(r4.tr, r2.tr);
+      m.flipPlay([cap]);
+      const r4Flip = activeFlip(r4.r);
+      r4Flip.finish();
+      assert.equal(ownedBy.get(r4.tr)?.has(r4.r), true, "still tracked while enter anim is active");
+      r4Enter.finish();
+      assert.equal(ownedBy.has(r4.tr), false, "removed once both flip and enter finish");
+
+      // stop() clears all remaining ownedBy entries.
+      assert.ok(ownedBy.size > 0);
+      m.stop();
+      assert.equal(ownedBy.size, 0, "zero stale entries after stop()");
+    }
+  } finally {
+    rwLog = null;
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    if (origRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = origRaf;
+    if (origCaf === undefined) delete globalThis.cancelAnimationFrame;
+    else globalThis.cancelAnimationFrame = origCaf;
+    if (origGcs === undefined) delete globalThis.getComputedStyle;
+    else globalThis.getComputedStyle = origGcs;
+  }
+}
+
+// ── 48. blood-core: OP_CMD_CAP (38) lazy-load on first use ──
+{
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { basename, join } = await import("node:path");
+
+  // Keep temp modules under js/ so cap URLs start with "./" on Windows as well as POSIX.
+  const tmp = mkdtempSync(join(import.meta.dir, ".tmp-bw-cap-"));
+  const capUrl = (name) => `./${basename(tmp)}/${name}`;
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origWarn = console.warn;
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on("unhandledRejection", onUnhandled);
+
+  const mkFrame = (ops, count, strs = new Uint8Array(0), bins = new Uint8Array(0), epoch = 1) => {
+    const opBytes = new Uint8Array(ops);
+    const out = new Uint8Array(24 + opBytes.byteLength + strs.byteLength + bins.byteLength);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true);
+    dv.setUint32(8, epoch, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, opBytes.byteLength, true);
+    dv.setUint32(20, strs.byteLength, true);
+    out.set(opBytes, 24);
+    out.set(strs, 24 + opBytes.byteLength);
+    out.set(bins, 24 + opBytes.byteLength + strs.byteLength);
+    return out;
+  };
+  const mkAudioFrame = (payloads, epoch = 1) => {
+    const ops = [];
+    const bin = [];
+    for (const p of payloads) {
+      const off = bin.length;
+      for (const b of p) bin.push(b);
+      ops.push(38, 3, 0, 0, off, p.length);
+    }
+    return mkFrame(ops, payloads.length, new Uint8Array(0), new Uint8Array(bin), epoch);
+  };
+  const mkRoot = (attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const listeners = new Map();
+    return {
+      tagName: "DIV",
+      nodeType: 1,
+      childNodes: [],
+      parentNode: null,
+      listeners,
+      getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+      setAttribute: (k, v) => map.set(k, String(v)),
+      removeAttribute: (k) => map.delete(k),
+      addEventListener: (k, fn) => listeners.set(k, fn),
+      removeEventListener: (k) => listeners.delete(k),
+      contains: () => false,
+    };
+  };
+  const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
+  const waitFor = async (pred, tries = 50) => {
+    for (let i = 0; i < tries && !pred(); i++) await tick(5);
+  };
+
+  try {
+    const warns = [];
+    console.warn = (...a) => warns.push(a.join(" "));
+    globalThis.window = {
+      __bwTrace: false,
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+      scrollX: 0,
+      scrollY: 0,
+      scrollTo() {},
+    };
+    let metaMap = new Map();
+    globalThis.document = {
+      activeElement: null,
+      querySelector: (sel) => {
+        const m = /^meta\[name="([^"]+)"\]$/.exec(sel);
+        if (!m || !metaMap.has(m[1])) return null;
+        return { getAttribute: (k) => (k === "content" ? metaMap.get(m[1]) : null) };
+      },
+      createElement: (tag) => mkRoot({ _tag: tag }),
+    };
+
+    // 48a. Sync fast path when window.__bw_caps.audio is already registered.
+    {
+      const seen = [];
+      globalThis.window.__bw_caps = { audio: (d) => seen.push([...d]) };
+      const root = mkRoot({ "data-bw-cap-audio": "/should-not-be-imported.mjs" });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call: (op) => (op === 3 ? mkAudioFrame([[10, 20]]) : new Uint8Array(0)),
+      }, 1, "cap-sync");
+      assert.deepEqual(seen, [[10, 20]], "registered cap must run synchronously");
+      inst.unmount();
+      delete globalThis.window.__bw_caps;
+    }
+
+    // 48b. Lazy-load via data-bw-cap-audio preserves FIFO order across in-flight commands and wires callback.
+    {
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      const seen = [];
+      const hostEvents = [];
+      globalThis.__bwCapTestB = { gate, loads: 0, seen };
+      const modPath = join(tmp, "cap-b.mjs");
+      writeFileSync(modPath, [
+        "globalThis.__bwCapTestB.loads++;",
+        "await globalThis.__bwCapTestB.gate;",
+        "window.__bw_caps = window.__bw_caps || {};",
+        "window.__bw_caps.audio = (d, cb) => { globalThis.__bwCapTestB.seen.push([...d]); if (d[0] === 3) cb('done'); };",
+      ].join("\n"));
+
+      const root = mkRoot({ "data-bw-cap-audio": capUrl("cap-b.mjs") });
+      // Bind click on root (handle 0) + emit 2 audio commands on mount.
+      const mountOps = [
+        12, 0, 0, 0, 0, 1, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0,
+        38, 3, 0, 0, 0, 1,
+        38, 3, 0, 0, 1, 1,
+      ];
+      const mountFrame = mkFrame(mountOps, 3, new Uint8Array(0), new Uint8Array([1, 2]), 1);
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op, _id, inp) {
+          if (op === 3) return mountFrame;
+          if (op === 2) {
+            if (inp[0] === 1) return mkAudioFrame([[3]], 2);
+            if (inp[0] === 11 && inp[1] === 38) hostEvents.push(new TextDecoder().decode(inp.subarray(10)));
+          }
+          return new Uint8Array(0);
+        },
+      }, 2, "cap-fifo");
+
+      await waitFor(() => globalThis.__bwCapTestB.loads === 1);
+      // Emit a 3rd command while the single import() is still in flight.
+      root.listeners.get("click")({ target: root, button: 0 });
+      assert.deepEqual(seen, [], "commands stay queued until import resolves");
+      assert.equal(globalThis.__bwCapTestB.loads, 1, "single import() while in flight");
+
+      release();
+      await waitFor(() => seen.length === 3);
+      assert.deepEqual(seen, [[1], [2], [3]], "queued commands drain in FIFO order");
+      assert.deepEqual(hostEvents, ["done"], "lazy-loaded audio callback reaches sendHost(38)");
+      inst.unmount();
+      delete globalThis.window.__bw_caps;
+      delete globalThis.__bwCapTestB;
+    }
+
+    // 48c. Lazy-load via <meta name="bw-cap-audio"> when data-bw-cap-audio is absent.
+    {
+      const seen = [];
+      globalThis.__bwCapTestC = { seen };
+      const modPath = join(tmp, "cap-c.mjs");
+      writeFileSync(modPath, "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestC.seen.push([...d]) };\n");
+      metaMap.set("bw-cap-audio", capUrl("cap-c.mjs"));
+      const root = mkRoot();
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call: (op) => (op === 3 ? mkAudioFrame([[42]]) : new Uint8Array(0)),
+      }, 3, "cap-meta");
+      await waitFor(() => seen.length === 1);
+      assert.deepEqual(seen, [[42]]);
+      inst.unmount();
+      metaMap.clear();
+      delete globalThis.window.__bw_caps;
+      delete globalThis.__bwCapTestC;
+    }
+
+    // 48d. Fallback URL ./blood-audio.min.js loads the sibling bundle and accepts a 0-op BWAU v1 frame.
+    {
+      const emptyBwau = [0x42, 0x57, 0x41, 0x55, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      const root = mkRoot();
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call: (op) => (op === 3 ? mkAudioFrame([emptyBwau]) : new Uint8Array(0)),
+      }, 4, "cap-fallback");
+      await waitFor(() => typeof globalThis.window.__bw_caps?.audio === "function");
+      assert.equal(typeof globalThis.window.__bw_caps?.audio, "function", "fallback ./blood-audio.min.js registers cap");
+      inst.unmount();
+      delete globalThis.window.__bw_caps;
+    }
+
+    // 48e. Reject protocol-relative, cross-origin, scheme, bare, and control-char URLs (fail closed).
+    {
+      const badUrls = [
+        "//evil.example/audio.js",
+        "/\\evil.example/audio.js",
+        "https://evil.example/audio.js",
+        "http://evil.example/audio.js",
+        "data:text/javascript,globalThis.__bwCapPwn=1",
+        "javascript:void 0",
+        "file:///nonexistent.mjs",
+        "bare-module.js",
+        "./bad\nurl.js",
+        " /leading-space.js",
+      ];
+      warns.length = 0;
+      for (const bad of badUrls) {
+        const root = mkRoot({ "data-bw-cap-audio": bad });
+        const inst = mountIsland(root, {
+          wasmBytes: 0,
+          call: (op) => (op === 3 ? mkAudioFrame([[1]]) : new Uint8Array(0)),
+        }, 5, "cap-bad");
+        inst.unmount();
+      }
+      // Also via <meta>.
+      metaMap.set("bw-cap-audio", "https://evil.example/meta.js");
+      {
+        const root = mkRoot();
+        const inst = mountIsland(root, {
+          wasmBytes: 0,
+          call: (op) => (op === 3 ? mkAudioFrame([[1]]) : new Uint8Array(0)),
+        }, 6, "cap-bad-meta");
+        inst.unmount();
+      }
+      metaMap.clear();
+      await tick(20);
+      assert.equal(globalThis.__bwCapPwn, undefined);
+      assert.equal(globalThis.window.__bw_caps?.audio, undefined, "rejected URL must not import or fall back");
+      assert.equal(warns.filter((w) => w.includes("rejected cap URL")).length, badUrls.length + 1);
+    }
+
+    // 48f. Queued commands are dropped on unmount().
+    {
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      const seen = [];
+      globalThis.__bwCapTestF = { gate, loads: 0, seen };
+      const modPath = join(tmp, "cap-f.mjs");
+      writeFileSync(modPath, [
+        "globalThis.__bwCapTestF.loads++;",
+        "await globalThis.__bwCapTestF.gate;",
+        "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestF.seen.push([...d]) };",
+      ].join("\n"));
+      const root = mkRoot({ "data-bw-cap-audio": capUrl("cap-f.mjs") });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call: (op) => (op === 3 ? mkAudioFrame([[1], [2]]) : new Uint8Array(0)),
+      }, 7, "cap-unmount");
+      await waitFor(() => globalThis.__bwCapTestF.loads === 1);
+      inst.unmount();
+      release();
+      await waitFor(() => typeof globalThis.window.__bw_caps?.audio === "function");
+      await tick(10);
+      assert.deepEqual(seen, [], "unmount must drop queued cap commands");
+      delete globalThis.window.__bw_caps;
+      delete globalThis.__bwCapTestF;
+    }
+
+    // 48g. Queued commands are dropped on HMR swap().
+    {
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      const seen = [];
+      globalThis.__bwCapTestG = { gate, loads: 0, seen };
+      const modPath = join(tmp, "cap-g.mjs");
+      writeFileSync(modPath, [
+        "globalThis.__bwCapTestG.loads++;",
+        "await globalThis.__bwCapTestG.gate;",
+        "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestG.seen.push([...d]) };",
+      ].join("\n"));
+      const root = mkRoot({ "data-bw-cap-audio": capUrl("cap-g.mjs") });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call: (op) => (op === 3 ? mkAudioFrame([[99]]) : new Uint8Array(0)),
+      }, 8, "cap-swap");
+      await waitFor(() => globalThis.__bwCapTestG.loads === 1);
+
+      const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      const origFetch = globalThis.fetch;
+      const origInst = WebAssembly.instantiate;
+      globalThis.fetch = async () => ({
+        ok: true, status: 200, headers: { get: () => "" },
+        arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+      });
+      WebAssembly.instantiate = async () => {
+        const memory = new WebAssembly.Memory({ initial: 2 });
+        let bump = 64;
+        return {
+          exports: {
+            memory,
+            blood_alloc: (n) => { const p = bump; bump += (n + 15) & ~15; return p; },
+            blood_free: () => {},
+            bw_call: (op, _st, _id, _ip, _il, op_, _oc) => {
+              if (op === 8) { new Uint8Array(memory.buffer, op_, 1)[0] = 0; return 1n; }
+              return 0n;
+            },
+          },
+        };
+      };
+      try {
+        await inst.swap("/next.wasm");
+      } finally {
+        globalThis.fetch = origFetch;
+        WebAssembly.instantiate = origInst;
+      }
+      release();
+      await waitFor(() => typeof globalThis.window.__bw_caps?.audio === "function");
+      await tick(10);
+      assert.deepEqual(seen, [], "HMR swap must drop pre-swap queued cap commands");
+      inst.unmount();
+      delete globalThis.window.__bw_caps;
+      delete globalThis.__bwCapTestG;
+    }
+
+    // 48h. Failed import() produces no unhandled rejection and clears the queue for later retry.
+    {
+      warns.length = 0;
+      const missing = capUrl("does-not-exist.mjs");
+      const seen = [];
+      globalThis.__bwCapTestH = { seen };
+      writeFileSync(join(tmp, "cap-h.mjs"), "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestH.seen.push([...d]) };\n");
+      const good = capUrl("cap-h.mjs");
+
+      const root = mkRoot({ "data-bw-cap-audio": missing });
+      const mountOps = [
+        12, 0, 0, 0, 0, 1, 0, 1, 0, 9, 0, 0, 0, 0, 0, 0, 0,
+        38, 3, 0, 0, 0, 1,
+      ];
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op, _id, inp) {
+          if (op === 3) return mkFrame(mountOps, 2, new Uint8Array(0), new Uint8Array([1]), 1);
+          if (op === 2 && inp[0] === 1) return mkAudioFrame([[2]], 2);
+          return new Uint8Array(0);
+        },
+      }, 9, "cap-fail");
+      await waitFor(() => warns.some((w) => w.includes("failed to load cap audio")));
+      assert.equal(unhandled.length, 0, "failed cap import must not cause unhandledRejection");
+
+      // Subsequent command after fixing the URL succeeds (queue entry was dropped on failure).
+      root.setAttribute("data-bw-cap-audio", good);
+      root.listeners.get("click")({ target: root, button: 0 });
+      await waitFor(() => seen.length === 1);
+      assert.deepEqual(seen, [[2]]);
+      inst.unmount();
+      delete globalThis.window.__bw_caps;
+      delete globalThis.__bwCapTestH;
+    }
+
+    // 48i. Audio teardown hook runs on unmount and HMR swap only for islands that used audio.
+    {
+      let stops = 0;
+      const cbs = [];
+      const fakeAudio = (_d, cb) => { cbs.push(cb); };
+      fakeAudio.stop = () => { stops++; };
+      globalThis.window.__bw_caps = { audio: fakeAudio };
+
+      // Island that never emits CMD_CAP(audio) must not stop another island's audio.
+      const silent = mountIsland(mkRoot(), {
+        wasmBytes: 0,
+        call: () => new Uint8Array(0),
+      }, 10, "cap-silent");
+      silent.unmount();
+      assert.equal(stops, 0, "non-audio island unmount must not call audio.stop()");
+
+      // Island that emits CMD_CAP(audio) stops on HMR swap and on unmount.
+      const hostMsgs = [];
+      const inst = mountIsland(mkRoot(), {
+        wasmBytes: 0,
+        call: (op, _id, inp) => {
+          if (op === 3) return mkAudioFrame([[1]], 1);
+          if (op === 2 && inp[0] === 11 && inp[1] === 38) hostMsgs.push("old");
+          return new Uint8Array(0);
+        },
+      }, 11, "cap-audio-stop");
+      assert.equal(cbs.length, 1);
+
+      const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      const nextAudioFrame = mkAudioFrame([[2]], 2);
+      const origFetch = globalThis.fetch;
+      const origInst = WebAssembly.instantiate;
+      globalThis.fetch = async () => ({
+        ok: true, status: 200, headers: { get: () => "" },
+        arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+      });
+      WebAssembly.instantiate = async () => {
+        const memory = new WebAssembly.Memory({ initial: 2 });
+        let bump = 64;
+        return {
+          exports: {
+            memory,
+            blood_alloc: (n) => { const p = bump; bump += (n + 15) & ~15; return p; },
+            blood_free: () => {},
+            bw_call: (op, _st, _id, _ip, _il, op_, _oc) => {
+              if (op === 8) { new Uint8Array(memory.buffer, op_, 1)[0] = 0; return 1n; }
+              if (op === 3) {
+                new Uint8Array(memory.buffer, op_, nextAudioFrame.byteLength).set(nextAudioFrame);
+                return BigInt(nextAudioFrame.byteLength);
+              }
+              if (op === 2) hostMsgs.push("new");
+              return 0n;
+            },
+          },
+        };
+      };
+      try {
+        await inst.swap("/next-audio.wasm");
+      } finally {
+        globalThis.fetch = origFetch;
+        WebAssembly.instantiate = origInst;
+      }
+      assert.equal(stops, 1, "HMR swap must stop pre-swap audio");
+      assert.equal(cbs.length, 2, "post-swap commit may start audio again");
+      cbs[1]("fresh");
+      assert.deepEqual(hostMsgs, ["new"], "post-swap audio callback must reach new runtime");
+
+      inst.unmount();
+      assert.equal(stops, 2, "unmount must stop active audio");
+      inst.unmount();
+      assert.equal(stops, 2, "repeated unmount must not double-stop audio");
+      delete globalThis.window.__bw_caps;
+    }
+
+    // 48j. Real blood-audio.js stopAudio() stops voices, stops worklet, closes AudioContext, and unhooks visibility.
+    {
+      const ctxs = [];
+      const visListeners = new Set();
+      const workletMsgs = [];
+      let workletDisconnected = 0;
+      const prevAC = globalThis.window.AudioContext;
+      const prevAWN = globalThis.AudioWorkletNode;
+      const prevFetch = globalThis.fetch;
+      const prevAdd = globalThis.document.addEventListener;
+      const prevRem = globalThis.document.removeEventListener;
+      globalThis.document.addEventListener = (ev, fn) => { if (ev === "visibilitychange") visListeners.add(fn); };
+      globalThis.document.removeEventListener = (ev, fn) => { if (ev === "visibilitychange") visListeners.delete(fn); };
+      class FakeAudioContext {
+        constructor() {
+          this.state = "running";
+          this.sampleRate = 48000;
+          this.currentTime = 0;
+          this.destination = {};
+          this.closed = 0;
+          this.gains = [];
+          this.sources = [];
+          this.audioWorklet = { addModule: async () => {} };
+          ctxs.push(this);
+        }
+        createGain() {
+          const g = { gain: { value: 1 }, disconnected: 0, connect() {}, disconnect() { g.disconnected++; } };
+          this.gains.push(g);
+          return g;
+        }
+        createBuffer(ch, frames, sr) {
+          const data = Array.from({ length: ch }, () => new Float32Array(frames));
+          return { sampleRate: sr, getChannelData: (i) => data[i] };
+        }
+        createBufferSource() {
+          const s = {
+            buffer: null, loop: false, playbackRate: { value: 1 }, onended: null,
+            stopped: 0, disconnected: 0,
+            connect() {}, disconnect() { s.disconnected++; }, start() {}, stop() { s.stopped++; },
+          };
+          this.sources.push(s);
+          return s;
+        }
+        close() { this.closed++; this.state = "closed"; return Promise.resolve(); }
+      }
+      class FakeWorkletNode {
+        constructor() {
+          this.port = { onmessage: null, postMessage: (m) => workletMsgs.push(m) };
+          this.onprocessorerror = null;
+        }
+        connect() {}
+        disconnect() { workletDisconnected++; }
+      }
+      const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      globalThis.window.AudioContext = FakeAudioContext;
+      globalThis.AudioWorkletNode = FakeWorkletNode;
+      globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => EMPTY_WASM.buffer.slice(0) });
+      const mkBwau = (ops, data = []) => {
+        const out = new Uint8Array(16 + ops.length + data.length);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, 0x55415742, true);
+        dv.setUint16(4, 1, true);
+        dv.setUint32(8, ops.length, true);
+        dv.setUint32(12, data.length, true);
+        out.set(ops, 16);
+        out.set(data, 16 + ops.length);
+        return out;
+      };
+      const f32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, v, true); return [...b]; };
+      try {
+        const { applyAudio, stopAudio } = await import(`./blood-audio.js?stop=${Date.now()}`);
+        assert.equal(applyAudio.stop, stopAudio, "applyAudio.stop must expose stopAudio");
+        // load_pcm_f32(id=1, sr=8000 (varint 0xc0,0x3e), ch=1, n=1, off=0) + play(id=1, vid=7, 1, 1, 0, loop=1, 0)
+        const wUrl = [...new TextEncoder().encode("/w.js")];
+        const mUrl = [...new TextEncoder().encode("/s.wasm")];
+        const data = [...f32(0.5), ...wUrl, ...mUrl];
+        const ops = [
+          4, 1, 0xc0, 0x3e, 1, 1, 0,
+          5, 1, 7, ...f32(1), ...f32(1), ...f32(0), 1, ...f32(0),
+          11, 4, wUrl.length, 4 + wUrl.length, mUrl.length, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...f32(1),
+        ];
+        applyAudio(mkBwau(ops, data));
+        await waitFor(() => ctxs[0]?.gains.length === 3); // master + voice + worklet
+        assert.equal(ctxs.length, 1);
+        assert.equal(ctxs[0].sources.length, 1);
+        assert.equal(visListeners.size, 1);
+
+        stopAudio();
+        assert.equal(ctxs[0].sources[0].stopped, 1, "active voice must be stopped");
+        assert.equal(ctxs[0].sources[0].disconnected, 1, "active voice must be disconnected");
+        assert.deepEqual(workletMsgs, [{ type: "stop" }], "active worklet must receive stop");
+        assert.equal(workletDisconnected, 1, "active worklet must be disconnected");
+        assert.equal(ctxs[0].gains[0].disconnected, 1, "master gain must be disconnected");
+        assert.equal(ctxs[0].closed, 1, "AudioContext must be closed");
+        assert.equal(visListeners.size, 0, "visibilitychange listener must be removed");
+
+        // Subsequent unlock creates a fresh AudioContext cleanly.
+        applyAudio(mkBwau([1]));
+        assert.equal(ctxs.length, 2, "applyAudio after stopAudio creates a fresh AudioContext");
+        stopAudio();
+        assert.equal(ctxs[1].closed, 1);
+      } finally {
+        if (prevAC === undefined) delete globalThis.window.AudioContext;
+        else globalThis.window.AudioContext = prevAC;
+        if (prevAWN === undefined) delete globalThis.AudioWorkletNode;
+        else globalThis.AudioWorkletNode = prevAWN;
+        globalThis.fetch = prevFetch;
+        if (prevAdd === undefined) delete globalThis.document.addEventListener;
+        else globalThis.document.addEventListener = prevAdd;
+        if (prevRem === undefined) delete globalThis.document.removeEventListener;
+        else globalThis.document.removeEventListener = prevRem;
+        delete globalThis.window.__bw_caps;
+      }
+    }
+
+    assert.equal(unhandled.length, 0, `unexpected unhandled rejections: ${unhandled.join("; ")}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    console.warn = origWarn;
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    delete globalThis.__bwCapPwn;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// 49. OP_ANIMATE (51): compositor-first WAAPI View.animate (0 Wasm rAF, 0 Wasm round-trips on triggers).
+{
+  const { readFileSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const { mountIsland, preloadFeatures } = await import("./blood-core.js");
+  const { createMotion } = await import("./blood-motion.js");
+  const dir = dirname(fileURLToPath(import.meta.url));
+
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origCSS = globalThis.CSS;
+  const origKFE = globalThis.KeyframeEffect;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCaf = globalThis.cancelAnimationFrame;
+
+  let reduced = false;
+  let linearOk = true;
+  let rafCalls = 0;
+
+  function FakeKeyframeEffect() {}
+  FakeKeyframeEffect.prototype.composite = "replace";
+
+  globalThis.KeyframeEffect = FakeKeyframeEffect;
+  globalThis.CSS = {
+    supports: (_p, v) => linearOk && String(v).startsWith("linear("),
+  };
+  globalThis.requestAnimationFrame = () => { rafCalls++; return rafCalls; };
+  globalThis.cancelAnimationFrame = () => {};
+  const winListeners = new Map();
+  const winListenerOpts = [];
+  globalThis.window = {
+    matchMedia: () => ({ matches: reduced }),
+    addEventListener(name, fn, o) {
+      let set = winListeners.get(name);
+      if (!set) { set = new Set(); winListeners.set(name, set); }
+      set.add(fn);
+      winListenerOpts.push([name, o]);
+    },
+    removeEventListener(name, fn) {
+      const set = winListeners.get(name);
+      if (set) { set.delete(fn); if (!set.size) winListeners.delete(name); }
+    },
+    emit(name, ev = {}) {
+      const set = winListeners.get(name);
+      if (!set) return;
+      for (const fn of [...set]) fn(ev);
+    },
+  };
+
+  function mkEl(tag = "div", opts = {}) {
+    const attrs = new Map();
+    const styleMap = new Map();
+    const listeners = new Map();
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentNode: null,
+      childNodes: [],
+      isConnected: opts.connected ?? true,
+      scrollLeft: 0,
+      scrollTop: 0,
+      clientLeft: 0,
+      clientTop: 0,
+      _left: opts.left ?? 0,
+      _top: opts.top ?? 0,
+      _w: opts.w ?? 100,
+      _h: opts.h ?? 40,
+      _anims: [],
+      _listeners: listeners,
+      _listenerOpts: [],
+      get children() { return this.childNodes.filter((c) => c.nodeType === 1); },
+      get firstChild() { return this.childNodes[0] || null; },
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.childNodes.indexOf(this);
+        return i >= 0 ? this.parentNode.childNodes[i + 1] || null : null;
+      },
+      set textContent(v) {
+        if (v === "") {
+          for (const c of this.childNodes) { c.parentNode = null; c.isConnected = false; }
+          this.childNodes = [];
+        }
+      },
+      style: {
+        setProperty(k, v) { if (v === "") styleMap.delete(k); else styleMap.set(k, String(v)); },
+        removeProperty(k) { styleMap.delete(k); },
+        getPropertyValue(k) { return styleMap.get(k) || ""; },
+        getPropertyPriority() { return ""; },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      contains(node) {
+        let cur = node;
+        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+        return false;
+      },
+      addEventListener(name, fn, o) {
+        let set = listeners.get(name);
+        if (!set) { set = new Set(); listeners.set(name, set); }
+        set.add(fn);
+        this._listenerOpts.push([name, o]);
+      },
+      removeEventListener(name, fn) {
+        const set = listeners.get(name);
+        if (set) { set.delete(fn); if (!set.size) listeners.delete(name); }
+      },
+      emit(name, ev = {}) {
+        const set = listeners.get(name);
+        if (!set) return;
+        for (const fn of [...set]) fn({ target: this, ...ev });
+      },
+      appendChild(c) {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        c.isConnected = this.isConnected;
+        this.childNodes.push(c);
+        return c;
+      },
+      insertBefore(c, ref) {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        c.isConnected = this.isConnected;
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        if (idx < 0) this.childNodes.push(c);
+        else this.childNodes.splice(idx, 0, c);
+        return c;
+      },
+      removeChild(c) {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        c.parentNode = null;
+        c.isConnected = false;
+        return c;
+      },
+      animate(keyframes, options) {
+        const anim = {
+          keyframes,
+          options,
+          currentTime: 0,
+          playState: "running",
+          cancelled: false,
+          persisted: false,
+          onfinish: null,
+          oncancel: null,
+          persist() { this.persisted = true; },
+          cancel() { this.cancelled = true; this.playState = "idle"; this.oncancel?.(); },
+          finish() { this.playState = "finished"; this.currentTime = this.options?.duration ?? 0; this.onfinish?.(); },
+        };
+        this._anims.push(anim);
+        return anim;
+      },
+      getBoundingClientRect() {
+        return { left: this._left, top: this._top, right: this._left + this._w, bottom: this._top + this._h, width: this._w, height: this._h };
+      },
+    };
+    return el;
+  }
+
+  const te = new TextEncoder();
+  function mkPatch(build) {
+    const ops = [];
+    const strs = [];
+    let strLen = 0;
+    let count = 0;
+    const fbuf = new ArrayBuffer(4);
+    const fdv = new DataView(fbuf);
+    const fu8 = new Uint8Array(fbuf);
+    const pushVar = (n) => {
+      while (n >= 128) { ops.push((n & 127) | 128); n >>>= 7; }
+      ops.push(n);
+    };
+    const o = {
+      u8(v) { ops.push(v & 255); },
+      u16(v) { ops.push(v & 255, (v >>> 8) & 255); },
+      u32(v) { ops.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255); },
+      u64(v) {
+        const b = BigInt(v);
+        o.u32(Number(b & 0xffffffffn));
+        o.u32(Number((b >> 32n) & 0xffffffffn));
+      },
+      f32(v) { fdv.setFloat32(0, v, true); ops.push(fu8[0], fu8[1], fu8[2], fu8[3]); },
+      str(s) {
+        const b = te.encode(s);
+        pushVar(strLen); pushVar(s.length);
+        strs.push(b); strLen += b.length;
+      },
+      inc() { count++; },
+      createEl(h, tag) { o.u8(1); o.u32(h); o.str(tag); o.u64(0); o.inc(); },
+      append(p, c) { o.u8(4); o.u32(p); o.u32(c); o.inc(); },
+      remove(h) { o.u8(6); o.u32(h); o.inc(); },
+      clearRoot() { o.u8(27); o.inc(); },
+      flip(h, dur = 0.3, bounce = 0, flags = 0) { o.u8(50); o.u32(h); o.f32(dur); o.f32(bounce); o.u8(flags); o.inc(); },
+      setAttr(h, k, v) { o.u8(8); o.u32(h); o.str(k); o.str(v); o.inc(); },
+      handlers(h, list) {
+        o.u8(12); o.u32(h); o.u16(list.length);
+        for (const [ev, fl, id] of list) { o.u8(ev); o.u8(fl); o.u64(id); }
+        o.inc();
+      },
+      animate(h, specs) {
+        o.u8(51); o.u32(h); o.u16(specs.length);
+        for (const s of specs) {
+          o.u64(s.sid);
+          o.u8(s.prop); o.u8(s.unit ?? 0); o.u8(s.when ?? 0); o.u8(s.lane ?? 0); o.u8(s.flags ?? 0);
+          o.f32(s.to); o.f32(s.from ?? 0);
+          o.f32(s.enterDur ?? 0.3); o.f32(s.enterBounce ?? 0);
+          o.f32(s.exitDur ?? 0.2); o.f32(s.exitBounce ?? 0);
+        }
+        o.inc();
+      },
+    };
+    build(o);
+    const out = new Uint8Array(24 + ops.length + strLen);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true);
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, strLen, true);
+    out.set(ops, 24);
+    let off = 24 + ops.length;
+    for (const b of strs) { out.set(b, off); off += b.length; }
+    return out;
+  }
+
+  globalThis.document = {
+    createElement: (tag) => mkEl(tag, { connected: false }),
+    createTextNode: (t) => ({ nodeType: 3, nodeValue: t, parentNode: null }),
+    getSelection: () => null,
+  };
+
+  try {
+    await preloadFeatures("motion");
+
+    // 49a. OP_ANIMATE parse/apply, bit-4 skip with sibling on_hover coexistence (__bl and __bk),
+    //      no stopPropagation to ancestor, count==0 clear, OP_REMOVE drop(), and OP_CLEAR_ROOT drop().
+    {
+      const root = mkEl("div", { connected: true });
+      const seen = [];
+      let nextPatch = new Uint8Array(0);
+      const mountPatch = mkPatch((o) => {
+        o.createEl(1, "div"); // parent with user pointerenter (id=100)
+        o.handlers(1, [[6, 0, 100]]);
+        o.append(0, 1);
+        o.createEl(2, "button"); // __bl: sibling on_hover (id=10, flags=0) + motion (id=11, flags=4) + click (id=12)
+        o.handlers(2, [[6, 0, 10], [6, 4, 11], [7, 4, 13], [1, 0, 12]]);
+        o.animate(2, [{ sid: 1n, prop: 2, unit: 8, when: 1, lane: 0, flags: 0, to: 1.1 }]);
+        o.append(1, 2);
+        o.createEl(3, "span"); // __bk: single bit-4 handler (id=20, flags=4)
+        o.handlers(3, [[6, 4, 20]]);
+        o.animate(3, [{ sid: 2n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 8 }]);
+        o.append(1, 3);
+      });
+      const inst = mountIsland(root, {
+        call(op, _id, inp) {
+          if (op === 1) return new Uint8Array([1]);
+          if (op === 3) return mountPatch;
+          if (op === 2 && inp[0] === 1) {
+            const dv = new DataView(inp.buffer, inp.byteOffset, inp.byteLength);
+            seen.push(Number(dv.getBigUint64(6, true)));
+            const p = nextPatch;
+            nextPatch = new Uint8Array(0);
+            return p;
+          }
+          return new Uint8Array(0);
+        },
+      }, 1, "anim-test");
+
+      const parent = root.children[0];
+      const btn = parent.children[0];
+      const span = parent.children[1];
+
+      // Passive listeners installed on btn and span.
+      assert.ok(btn._listeners.has("pointerenter") && btn._listeners.has("pointerleave"));
+      assert.ok(btn._listenerOpts.every(([, o]) => o?.passive === true), "trigger listeners must be passive");
+
+      // Delegated pointerover on btn: sibling on_hover (10) and ancestor (100) fire; bit-4 (11) is skipped!
+      root.emit("pointerover", { target: btn, relatedTarget: null });
+      assert.deepEqual(seen, [10, 100], "bit-4 handler skipped, sibling and ancestor still route to Wasm");
+
+      // Delegated pointerover on span (__bk path): bit-4 (20) skipped, ancestor (100) still fires!
+      seen.length = 0;
+      root.emit("pointerover", { target: span, relatedTarget: null });
+      assert.deepEqual(seen, [100], "__bk bit-4 skipped without stopping propagation");
+
+      // Trigger hover directly: WAAPI runs, 0 Wasm calls, 0 rAF!
+      seen.length = 0;
+      btn.emit("pointerenter");
+      assert.equal(seen.length, 0);
+      assert.equal(rafCalls, 0);
+      assert.equal(btn._anims.length, 1);
+      assert.equal(btn._anims[0].options.fill, "forwards");
+      assert.equal(btn._anims[0].options.composite, undefined, "Scale uses replace on individual scale property");
+      assert.equal(btn._anims[0].keyframes.length, 2, "2-keyframe linear() when supported");
+      assert.ok(btn._anims[0].options.easing.startsWith("linear("));
+      assert.deepEqual(btn._anims[0].keyframes[0], { scale: "1" });
+      assert.deepEqual(btn._anims[0].keyframes[1], { scale: "1.1" });
+
+      // count == 0 clears btn's controller, cancels active fill:forwards anim, removes listeners,
+      // and lets bit-4 fall back to Wasm!
+      nextPatch = mkPatch((o) => { o.animate(2, []); });
+      root.emit("click", { target: btn });
+      assert.equal(btn._anims[0].cancelled, true, "count==0 cancels active animation");
+      assert.equal(btn._listeners.size, 0, "count==0 removes all listeners");
+      seen.length = 0;
+      root.emit("pointerover", { target: btn, relatedTarget: null });
+      assert.deepEqual(seen, [10, 11, 100], "after count==0, bit-4 handler routes to Wasm");
+
+      // OP_REMOVE drops span's controller and cancels its active animation.
+      span.emit("pointerenter");
+      assert.equal(span._anims.length, 1);
+      nextPatch = mkPatch((o) => { o.remove(3); });
+      root.emit("click", { target: btn });
+      assert.equal(span._anims[0].cancelled, true, "OP_REMOVE cancels detached element animation");
+      assert.equal(span._listeners.size, 0, "OP_REMOVE removes detached element listeners");
+
+      // Re-attach anim on btn, then OP_CLEAR_ROOT cleans it up.
+      nextPatch = mkPatch((o) => { o.animate(2, [{ sid: 9n, prop: 1, unit: 0, when: 2, to: 5 }]); });
+      root.emit("click", { target: btn });
+      btn.emit("pointerdown");
+      const pressAnim = btn._anims[btn._anims.length - 1];
+      assert.equal(pressAnim.cancelled, false);
+      nextPatch = mkPatch((o) => { o.clearRoot(); });
+      root.emit("click", { target: btn });
+      assert.equal(pressAnim.cancelled, true, "OP_CLEAR_ROOT cancels active animations");
+      assert.equal(btn._listeners.size, 0);
+      assert.equal(winListeners.size, 0, "OP_CLEAR_ROOT removes active window press-release listeners");
+
+      inst.unmount();
+    }
+
+    // 49b. Capability gate: missing KeyframeEffect.prototype.composite falls through to Wasm.
+    {
+      globalThis.KeyframeEffect = undefined;
+      const m = createMotion({ sendFrame: () => { throw new Error("no sendFrame"); } });
+      const el = mkEl("div");
+      m.setAnims([[el, [{ sid: 1n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 10, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }]]]);
+      assert.equal(m.handles(el, 6), false, "no controller installed without KeyframeEffect.prototype.composite");
+      assert.equal(el._listeners.size, 0);
+      globalThis.KeyframeEffect = FakeKeyframeEffect;
+
+      const noAnimEl = mkEl("div");
+      noAnimEl.animate = undefined;
+      m.setAnims([[noAnimEl, [{ sid: 1n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 10, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }]]]);
+      assert.equal(m.handles(noAnimEl, 6), false, "no controller installed without el.animate");
+      m.stop();
+    }
+
+    // 49c. Additive X + Y + Scale (base != 1) + Rotate + Opacity (replace), plus 33-keyframe fallback.
+    {
+      linearOk = false;
+      let frameCalls = 0;
+      const m = createMotion({ sendFrame: () => { frameCalls++; return false; } });
+      const el = mkEl("div");
+      m.setAnims([[el, [
+        { sid: 1n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 12, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 2n, prop: 1, unit: 2, when: 1, lane: 0, flags: 0, to: -1.5, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 3n, prop: 2, unit: 8, when: 1, lane: 0, flags: 1, to: 1.2, from: 0.8, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 4n, prop: 3, unit: 5, when: 1, lane: 0, flags: 0, to: 15, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 5n, prop: 4, unit: 8, when: 1, lane: 0, flags: 0, to: 0.6, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      el.emit("pointerenter");
+      assert.equal(el._anims.length, 5);
+      assert.equal(frameCalls, 0);
+      assert.equal(el._anims[0].keyframes.length, 33, "33-keyframe fallback when linear() unsupported");
+      assert.equal(el._anims[0].options.easing, "linear");
+      assert.equal(el._anims[0].options.composite, "add");
+      assert.equal(el._anims[0].persisted, true, "fill:forwards enter calls persist() so sibling translate slots are not auto-removed");
+      assert.deepEqual(el._anims[0].keyframes[32], { translate: "12px 0px" });
+      assert.equal(el._anims[1].options.composite, "add");
+      assert.equal(el._anims[1].persisted, true);
+      assert.deepEqual(el._anims[1].keyframes[32], { translate: "0px -1.5rem" });
+      assert.equal(el._anims[2].options.composite, undefined, "Scale uses replace, not add");
+      assert.deepEqual(el._anims[2].keyframes[0], { scale: "0.8" });
+      assert.deepEqual(el._anims[2].keyframes[32], { scale: "1.2" });
+      assert.equal(el._anims[3].options.composite, undefined, "Rotate uses replace, not add");
+      assert.deepEqual(el._anims[3].keyframes[32], { rotate: "15deg" });
+      assert.equal(el._anims[4].options.composite, undefined, "Opacity uses replace, not add");
+      assert.deepEqual(el._anims[4].keyframes[0], { opacity: 1 });
+      assert.deepEqual(el._anims[4].keyframes[32], { opacity: 0.6 });
+
+      // Exit cancels on finish (revealing base).
+      el._anims[0].finish();
+      el.emit("pointerleave");
+      const exitX = el._anims[5];
+      assert.deepEqual(exitX.keyframes[32], { translate: "0px 0px" });
+      assert.equal(exitX.cancelled, false);
+      exitX.finish();
+      assert.equal(exitX.cancelled, true, "exit animation cancels on finish to reveal base");
+      m.stop();
+      linearOk = true;
+    }
+
+    // 49d. Reduced-motion Lane matrix (checked live on every trigger).
+    {
+      const m = createMotion({ sendFrame: () => false });
+      const el = mkEl("div");
+      m.setAnims([[el, [
+        { sid: 1n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 20, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }, // Geometry X -> snap
+        { sid: 2n, prop: 4, unit: 8, when: 1, lane: 0, flags: 0, to: 0.5, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }, // Geometry Opacity -> snap
+        { sid: 3n, prop: 1, unit: 0, when: 1, lane: 1, flags: 0, to: 20, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }, // Fade Y -> snap
+        { sid: 4n, prop: 4, unit: 8, when: 3, lane: 1, flags: 0, to: 0.5, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }, // Fade Opacity -> animate
+        { sid: 5n, prop: 2, unit: 8, when: 2, lane: 2, flags: 0, to: 1.2, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }, // Essential Scale -> animate
+      ]]]);
+      reduced = true;
+      el.emit("pointerenter");
+      assert.equal(el._anims[0].options.duration, 0, "Geometry X snaps");
+      assert.equal(el._anims[0].options.fill, "forwards");
+      assert.equal(el._anims[0].persisted, true, "snapped fill:forwards hold calls persist()");
+      assert.equal(el._anims[1].options.duration, 0, "Geometry Opacity snaps");
+      assert.equal(el._anims[2].options.duration, 0, "Fade Y snaps");
+      assert.equal(el._anims[2].persisted, true);
+      el.emit("pointerleave");
+      assert.equal(el._anims[0].cancelled, true, "snapped Geometry cancels on exit");
+      assert.equal(el._anims[1].cancelled, true);
+      assert.equal(el._anims[2].cancelled, true);
+      assert.equal(el._anims.length, 3, "no exit animation created when snapped");
+
+      el.emit("focusin");
+      assert.ok(el._anims[3].options.duration > 0, "Fade Opacity still animates under reduced motion");
+      el.emit("pointerdown");
+      assert.ok(el._anims[4].options.duration > 0, "Essential Scale still animates under reduced motion");
+
+      // Flipping reduced motion back to false takes effect live.
+      reduced = false;
+      el.emit("pointerenter");
+      assert.ok(el._anims[5].options.duration > 0, "live toggle back to non-reduced animates Geometry");
+      m.stop();
+    }
+
+    // 49e. Interruption/retarget + Always (with from, without from, and to update on existing sid).
+    {
+      linearOk = false;
+      const m = createMotion({ sendFrame: () => false });
+      const el = mkEl("div");
+      const parseTx = (kf) => parseFloat(kf.translate);
+
+      // Always with from=0 -> to=100 (base=100, so delta -100 -> 0, fill: "none").
+      m.setAnims([[el, [
+        { sid: 10n, prop: 0, unit: 0, when: 0, lane: 0, flags: 1, to: 100, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 11n, prop: 1, unit: 0, when: 0, lane: 0, flags: 0, to: 50, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.equal(el._anims.length, 1, "Always without from does not animate on mount");
+      const a0 = el._anims[0];
+      assert.equal(a0.options.fill, "none");
+      assert.equal(parseTx(a0.keyframes[0]), -100);
+      assert.equal(parseTx(a0.keyframes[32]), 0);
+
+      // Re-emit unchanged -> does not replay.
+      m.setAnims([[el, [
+        { sid: 10n, prop: 0, unit: 0, when: 0, lane: 0, flags: 1, to: 100, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 11n, prop: 1, unit: 0, when: 0, lane: 0, flags: 0, to: 50, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.equal(el._anims.length, 1);
+
+      // Interrupt mid-flight at 100ms and retarget to=200 (and update sid 11 from 50 -> 80).
+      a0.currentTime = 100;
+      m.setAnims([[el, [
+        { sid: 10n, prop: 0, unit: 0, when: 0, lane: 0, flags: 1, to: 200, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 11n, prop: 1, unit: 0, when: 0, lane: 0, flags: 0, to: 80, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.equal(a0.cancelled, true, "previous Always anim canceled on retarget");
+      const a1 = el._anims[1];
+      const startDelta = parseTx(a1.keyframes[0]);
+      // At t=0.1s of a 0.4s critically damped spring from 0->100, cur is strictly between 0 and 100,
+      // so delta relative to new base 200 is strictly between -200 and -100!
+      assert.ok(startDelta > -200 && startDelta < -100, `expected mid-flight delta in (-200,-100), got ${startDelta}`);
+      assert.equal(parseTx(a1.keyframes[32]), 0);
+      assert.equal(a1.options.fill, "none");
+      // sid 11 animated from 50 -> 80 (delta -30 -> 0).
+      assert.deepEqual(el._anims[2].keyframes[0], { translate: "0px -30px" });
+      assert.deepEqual(el._anims[2].keyframes[32], { translate: "0px 0px" });
+      m.stop();
+      linearOk = true;
+    }
+
+    // 49f. FLIP + animate coexistence on the same element: flipPlay uses composite: "add".
+    {
+      const m = createMotion({ sendFrame: () => false });
+      const list = mkEl("ul");
+      const a = mkEl("li", { top: 0 });
+      const b = mkEl("li", { top: 40 });
+      list.appendChild(a);
+      list.appendChild(b);
+      m.setAnims([[a, [{ sid: 1n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 6, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }]]]);
+      const cap = m.flipCapture(list, 0.3, 0, 0);
+      assert.ok(cap);
+      a._top = 40;
+      b._top = 0;
+      m.flipPlay([cap]);
+      assert.equal(a._anims.length, 1);
+      assert.equal(a._anims[0].options.composite, "add", "FLIP uses composite:add when element has animate controller");
+      assert.equal(b._anims.length, 1);
+      assert.equal(b._anims[0].options.composite, undefined, "FLIP omits composite when element has no animate controller");
+      m.stop();
+    }
+
+    // 49g. slots-pure stays exact 16,129 B raw and strips OP_ANIMATE glue.
+    {
+      const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
+      assert.equal(pureBuf.byteLength, 16129, `expected slots-pure 16129 B raw, got ${pureBuf.byteLength}`);
+      const pureCode = pureBuf.toString("utf8");
+      for (const tok of ["setAnims", "enterDur", "exitBounce"]) {
+        assert.equal(pureCode.includes(tok), false, `slots-pure must strip ${tok}`);
+      }
+    }
+
+    // 49h. Order-independent X + Scale via individual CSS properties (translate/scale),
+    //      Scale with base === 0 (0 -> 1 and 1 -> 0), % unit translate, and non-finite guard.
+    {
+      const m = createMotion({ sendFrame: () => false });
+      const el = mkEl("div");
+      m.setAnims([[el, [
+        { sid: 1n, prop: 2, unit: 8, when: 1, lane: 0, flags: 0, to: 2, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 2n, prop: 0, unit: 0, when: 2, lane: 0, flags: 0, to: 10, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      el.emit("pointerenter"); // Scale starts first
+      el.emit("pointerdown");  // X starts after Scale
+      el.emit("pointerup");
+      el.emit("pointerdown");  // X restarts after Scale
+      const scaleAnim = el._anims[0];
+      const xAnim = el._anims[el._anims.length - 1];
+      assert.deepEqual(scaleAnim.keyframes[1], { scale: "2" });
+      assert.equal(scaleAnim.options.composite, undefined);
+      assert.deepEqual(xAnim.keyframes[xAnim.keyframes.length - 1], { translate: "10px 0px" });
+      assert.equal(xAnim.options.composite, "add");
+      assert.ok(el._anims.every((a) => a.keyframes.every((kf) => !("transform" in kf))), "never animates shorthand transform");
+
+      // Scale base === 0: Always 0 -> 1, then 1 -> 0, plus Hover 0 -> 1 and % translate.
+      const sEl = mkEl("div");
+      m.setAnims([[sEl, [
+        { sid: 10n, prop: 2, unit: 8, when: 0, lane: 0, flags: 1, to: 1, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 11n, prop: 0, unit: 4, when: 1, lane: 0, flags: 0, to: 10, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.deepEqual(sEl._anims[0].keyframes, [{ scale: "0" }, { scale: "1" }]);
+      assert.equal(sEl._anims[0].options.fill, "none");
+      assert.equal(sEl._anims[0].options.composite, undefined);
+      sEl._anims[0].finish();
+      m.setAnims([[sEl, [
+        { sid: 10n, prop: 2, unit: 8, when: 0, lane: 0, flags: 1, to: 0, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 11n, prop: 0, unit: 4, when: 1, lane: 0, flags: 0, to: 10, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.deepEqual(sEl._anims[1].keyframes, [{ scale: "1" }, { scale: "0" }]);
+      assert.equal(sEl._anims[1].options.fill, "none");
+      sEl.emit("pointerenter");
+      assert.deepEqual(sEl._anims[2].keyframes, [{ translate: "0% 0px" }, { translate: "10% 0px" }]);
+
+      const hEl = mkEl("div");
+      m.setAnims([[hEl, [
+        { sid: 12n, prop: 2, unit: 8, when: 1, lane: 0, flags: 1, to: 1, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      hEl.emit("pointerenter");
+      assert.deepEqual(hEl._anims[0].keyframes, [{ scale: "0" }, { scale: "1" }]);
+      hEl._anims[0].finish();
+      hEl.emit("pointerleave");
+      assert.deepEqual(hEl._anims[1].keyframes, [{ scale: "1" }, { scale: "0" }]);
+
+      // Defensive non-finite guard in makeKeyframe.
+      const nfEl = mkEl("div");
+      m.setAnims([[nfEl, [
+        { sid: 13n, prop: 2, unit: 8, when: 0, lane: 0, flags: 1, to: NaN, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      for (const a of nfEl._anims) {
+        for (const kf of a.keyframes) {
+          assert.ok(Number.isFinite(Number(kf.scale)), `expected finite scale, got ${kf.scale}`);
+        }
+      }
+      m.stop();
+    }
+
+    // 49i. When.Press outside-release on window (pointerup + pointercancel) and zero-leak cleanup.
+    {
+      winListeners.clear();
+      winListenerOpts.length = 0;
+      const m = createMotion({ sendFrame: () => false });
+      const el = mkEl("button");
+      m.setAnims([[el, [
+        { sid: 1n, prop: 2, unit: 8, when: 2, lane: 0, flags: 0, to: 0.9, from: 0, enterDur: 0.2, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.equal(winListeners.size, 0, "no window listeners before pointerdown");
+
+      // Outside pointerup releases press and detaches window listeners.
+      el.emit("pointerdown");
+      assert.ok(winListeners.has("pointerup") && winListeners.has("pointercancel"));
+      assert.ok(winListenerOpts.every(([, o]) => o?.passive === true), "window release listeners must be passive");
+      assert.equal(el._anims.length, 1);
+      el._anims[0].finish();
+      globalThis.window.emit("pointerup");
+      assert.equal(el._anims.length, 2, "outside pointerup triggers exit animation");
+      assert.deepEqual(el._anims[1].keyframes[1], { scale: "1" });
+      assert.equal(winListeners.size, 0, "window listeners removed on outside pointerup");
+
+      // Outside pointercancel releases press and detaches window listeners.
+      el.emit("pointerdown");
+      assert.equal(winListeners.size, 2);
+      globalThis.window.emit("pointercancel");
+      assert.equal(winListeners.size, 0, "window listeners removed on outside pointercancel");
+
+      // Inside pointerup detaches window listeners without double-firing.
+      el.emit("pointerdown");
+      const beforeUp = el._anims.length;
+      el._anims[beforeUp - 1].finish();
+      el.emit("pointerup");
+      assert.equal(winListeners.size, 0, "window listeners removed on inside pointerup");
+      assert.equal(el._anims.length, beforeUp + 1);
+      globalThis.window.emit("pointerup");
+      assert.equal(el._anims.length, beforeUp + 1, "no duplicate exit after inside release");
+
+      // drop() and stop() while pressed detach window listeners.
+      el.emit("pointerdown");
+      assert.equal(winListeners.size, 2);
+      m.drop(el);
+      assert.equal(winListeners.size, 0, "drop() removes window listeners");
+
+      m.setAnims([[el, [
+        { sid: 1n, prop: 2, unit: 8, when: 2, lane: 0, flags: 0, to: 0.9, from: 0, enterDur: 0.2, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      el.emit("pointerdown");
+      assert.equal(winListeners.size, 2);
+      m.stop();
+      assert.equal(winListeners.size, 0, "stop() removes window listeners");
+    }
+
+    // 49j. Same-batch OP_ANIMATE then count === 0 before motion loads must NOT discard the clear.
+    {
+      const fresh = await import(`./blood-core.js?fresh-anim-49=${Date.now()}`);
+      const root = mkEl("div", { connected: true });
+      const mountPatch = mkPatch((o) => {
+        o.createEl(1, "button");
+        o.append(0, 1);
+        o.animate(1, [{ sid: 1n, prop: 0, unit: 0, when: 1, to: 10 }]);
+        o.animate(1, []);
+        o.createEl(2, "span");
+        o.append(0, 2);
+        o.animate(2, [{ sid: 2n, prop: 0, unit: 0, when: 1, to: 10 }]);
+      });
+      const inst = fresh.mountIsland(root, {
+        call(op) {
+          if (op === 1) return new Uint8Array([1]);
+          if (op === 3) return mountPatch;
+          return new Uint8Array(0);
+        },
+      }, 1, "anim-fresh");
+      const cleared = root.children[0];
+      const kept = root.children[1];
+      assert.equal(kept._listeners.size, 0, "motion not loaded synchronously in fresh module");
+      await fresh.preloadFeatures("motion");
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.ok(kept._listeners.has("pointerenter"), "sibling received controller once motion loaded");
+      assert.equal(cleared._listeners.size, 0, "same-batch count==0 cleared controller before motion loaded");
+      inst.unmount();
+    }
+
+    // 49k. Same-batch OP_FLIP + first OP_ANIMATE applies setAnims before flipPlay (composite: "add").
+    {
+      const root = mkEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const mountPatch = mkPatch((o) => {
+        o.createEl(1, "ul");
+        o.append(0, 1);
+        o.createEl(2, "li");
+        o.handlers(2, [[1, 0, 1]]);
+        o.append(1, 2);
+        o.createEl(3, "li");
+        o.append(1, 3);
+      });
+      const inst = mountIsland(root, {
+        call(op) {
+          if (op === 1) return new Uint8Array([1]);
+          if (op === 3) return mountPatch;
+          if (op === 2) { const p = nextPatch; nextPatch = new Uint8Array(0); return p; }
+          return new Uint8Array(0);
+        },
+      }, 1, "anim-flip-order");
+      const list = root.children[0];
+      const a = list.children[0];
+      const b = list.children[1];
+      a._top = 0;
+      b._top = 40;
+      // Simulate layout move triggered by a DOM mutation after OP_FLIP capture in the same batch.
+      const origSetAttr = a.setAttribute.bind(a);
+      a.setAttribute = (k, v) => { origSetAttr(k, v); if (k === "data-moved") { a._top = 40; b._top = 0; } };
+      nextPatch = mkPatch((o) => {
+        o.flip(1, 0.3, 0, 0);
+        o.setAttr(2, "data-moved", "1");
+        o.animate(2, [{ sid: 1n, prop: 0, unit: 0, when: 1, to: 6 }]);
+      });
+      root.emit("click", { target: a });
+      assert.equal(a._anims.length, 1);
+      assert.equal(a._anims[0].options.composite, "add", "first-time OP_ANIMATE in same batch gives FLIP composite:add");
+      assert.equal(b._anims.length, 1);
+      assert.equal(b._anims[0].options.composite, undefined);
+      inst.unmount();
+    }
+
+    // 49l. Same-batch OP_ANIMATE + OP_REMOVE (and OP_CLEAR_ROOT) does not install controller/listeners.
+    {
+      const root = mkEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const mountPatch = mkPatch((o) => {
+        o.createEl(1, "button");
+        o.handlers(1, [[1, 0, 1]]);
+        o.append(0, 1);
+        o.createEl(2, "span");
+        o.append(0, 2);
+        o.createEl(3, "span");
+        o.append(0, 3);
+      });
+      const inst = mountIsland(root, {
+        call(op) {
+          if (op === 1) return new Uint8Array([1]);
+          if (op === 3) return mountPatch;
+          if (op === 2) { const p = nextPatch; nextPatch = new Uint8Array(0); return p; }
+          return new Uint8Array(0);
+        },
+      }, 1, "anim-detached");
+      const btn = root.children[0];
+      const s2 = root.children[1];
+      const s3 = root.children[2];
+      nextPatch = mkPatch((o) => {
+        o.animate(2, [{ sid: 1n, prop: 0, unit: 0, when: 1, to: 12 }]);
+        o.remove(2);
+      });
+      root.emit("click", { target: btn });
+      assert.equal(s2._listeners.size, 0, "removed element must not get animate listeners");
+      assert.equal(s2._anims.length, 0);
+
+      nextPatch = mkPatch((o) => {
+        o.animate(3, [{ sid: 2n, prop: 0, unit: 0, when: 1, to: 12 }]);
+        o.clearRoot();
+      });
+      root.emit("click", { target: btn });
+      assert.equal(s3._listeners.size, 0, "cleared-root element must not get animate listeners");
+      assert.equal(s3._anims.length, 0);
+      inst.unmount();
+    }
+
+    assert.equal(rafCalls, 0, "zero rAF calls across all compositor View.animate tests");
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    globalThis.CSS = origCSS;
+    globalThis.KeyframeEffect = origKFE;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCaf;
+  }
+}
+
+// 50. Runtime leaks/races & hot-path reuse: lazy chunk retry, same-patch lazy-net abort/close,
+//     dispatchDom scratch Writer reuse/reentrancy/cap, and per-event getBoundingClientRect reuse.
+{
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { dirname, join } = await import("node:path");
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const te = new TextEncoder();
+
+  function mkFrame(ops, count, strBytes = new Uint8Array(0), binBytes = new Uint8Array(0)) {
+    const out = new Uint8Array(24 + ops.length + strBytes.length + binBytes.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true);
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, strBytes.length, true);
+    out.set(ops, 24);
+    out.set(strBytes, 24 + ops.length);
+    out.set(binBytes, 24 + ops.length + strBytes.length);
+    return out;
+  }
+
+  function mkRoot() {
+    const listeners = new Map();
+    return {
+      tagName: "DIV",
+      nodeType: 1,
+      childNodes: [],
+      parentNode: null,
+      setAttribute() {},
+      removeAttribute() {},
+      addEventListener(name, fn) { listeners.set(name, fn); },
+      removeEventListener(name) { listeners.delete(name); },
+      emit(name, ev) { listeners.get(name)?.(ev); },
+    };
+  }
+
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  async function loadCoreWithHook(hookKey, file = "blood-core.js", ext = "js") {
+    const src = readFileSync(join(dir, file), "utf8")
+      .replaceAll(`import("./blood-motion.${ext}")`, `globalThis.${hookKey}("motion")`)
+      .replaceAll(`import("./blood-net.${ext}")`, `globalThis.${hookKey}("net")`)
+      .replaceAll(`import("./blood-host.${ext}")`, `globalThis.${hookKey}("host")`);
+    const url = `data:text/javascript;base64,${Buffer.from(src, "utf8").toString("base64")}`;
+    return import(url);
+  }
+
+  // 50a. Failed lazy chunk loads reset cached promise & loading flag, drop stale queued callbacks,
+  //      emit zero unhandled rejections, warn in dev only, and succeed on retry.
+  {
+    const hookKey = "__bwTestLazyImport50a";
+    const unhandled = [];
+    const onUnhandled = (e) => unhandled.push(e);
+    const origWarn = console.warn;
+    const warns = [];
+    console.warn = (...args) => warns.push(args);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const calls = { motion: 0, net: 0, host: 0 };
+      const log = [];
+      let fail = true;
+      const fakeMods = {
+        motion: {
+          createMotion: () => ({
+            setNeedFrame(on) { log.push(["motion", on]); },
+            clearAims() {},
+            drop() {},
+            stop() {},
+          }),
+        },
+        net: {
+          createNet: () => ({
+            setTimer(k, ms) { log.push(["net", k, ms]); },
+            cancelTimer(k) { log.push(["cancelTimer", k]); },
+            stopAll() {},
+            stopSubs() {},
+          }),
+        },
+        host: {
+          createHost: () => ({
+            exec(sub) { log.push(["host", sub]); },
+            stop() {},
+            stopSubs() {},
+          }),
+        },
+      };
+      globalThis[hookKey] = (name) => {
+        calls[name]++;
+        return fail ? Promise.reject(new Error(`boom:${name}`)) : Promise.resolve(fakeMods[name]);
+      };
+
+      const core = await loadCoreWithHook(hookKey);
+
+      // preloadFeatures rejects on failure and clears the cached promise so retry works.
+      await assert.rejects(() => core.preloadFeatures("motion,net,host"), /boom:/);
+      assert.deepEqual(calls, { motion: 1, net: 1, host: 1 });
+
+      // Mount an island that binds click on root (handle 0) and triggers all 3 lazy chunks.
+      const sb = te.encode("t1t2");
+      const mountPatch = mkFrame([
+        12, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, // SET_HANDLERS root click id=1
+        17, 1,                                              // NEED_FRAME true (motion)
+        22, 0, 2, 10, 0, 0, 0,                              // setTimer("t1", 10) (net)
+        47, 1, 0, 0,                                        // CMD_HOST sub=1 (host)
+      ], 4, sb);
+      const retryPatch = mkFrame([
+        17, 1,                                              // NEED_FRAME true (motion)
+        22, 2, 2, 20, 0, 0, 0,                              // setTimer("t2", 20) (net)
+        47, 3, 0, 0,                                        // CMD_HOST sub=3 (host)
+      ], 3, sb);
+
+      const root = mkRoot();
+      let nextEv = retryPatch;
+      const inst = core.mountIsland(root, {
+        wasmBytes: 0,
+        call(op) {
+          if (op === 3) return mountPatch;
+          if (op === 2) return nextEv;
+          return new Uint8Array(0);
+        },
+      }, 1, "lazy-retry");
+
+      await flush();
+      assert.deepEqual(calls, { motion: 2, net: 2, host: 2 });
+      assert.equal(log.length, 0, "failed attempt must not invoke callbacks");
+      assert.equal(warns.length, 3, "dev build warns once per failed lazy chunk");
+      assert.equal(unhandled.length, 0, "failed lazy chunk must not cause unhandledRejection");
+
+      // Retry succeeds and must NOT replay the dropped callbacks from the failed attempt (t1 / sub=1).
+      fail = false;
+      root.emit("click", { target: root });
+      await flush();
+      assert.deepEqual(calls, { motion: 3, net: 3, host: 3 });
+      assert.deepEqual(log, [["motion", true], ["net", "t2", 20], ["host", 3]]);
+      assert.equal(unhandled.length, 0);
+      inst.unmount();
+
+      // Prod bundle strips the warning string.
+      const prodCode = readFileSync(join(dir, "blood-boot-prod.min.js"), "utf8");
+      assert.equal(prodCode.includes("failed to load"), false, "prod bundle must strip lazy-load warn");
+    } finally {
+      delete globalThis[hookKey];
+      console.warn = origWarn;
+      process.off("unhandledRejection", onUnhandled);
+    }
+  }
+
+  // 50b. First lazy-net patch preserves same-patch abort/close/cancel ops;
+  //      standalone abort when net is unloaded does not trigger loading blood-net.
+  {
+    const hookKey = "__bwTestLazyImport50b";
+    try {
+      let loads = 0;
+      const events = [];
+      let resolveNet;
+      globalThis[hookKey] = (name) => {
+        assert.equal(name, "net");
+        loads++;
+        return new Promise((r) => { resolveNet = r; });
+      };
+      const core = await loadCoreWithHook(hookKey);
+
+      // Standalone CMD_ABORT (19) must not load blood-net.
+      const abortOnly = mkFrame([19, 9, 0, 0, 0, 0, 0, 0, 0], 1);
+      const i0 = core.mountIsland(mkRoot(), {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? abortOnly : new Uint8Array(0); },
+      }, 1, "net-noop");
+      await flush();
+      assert.equal(loads, 0, "standalone CMD_ABORT must not trigger lazy blood-net load");
+      i0.unmount();
+
+      // Same-patch FETCH+ABORT, openSse+closeSse, setTimer+cancelTimer while net is still unloaded.
+      const sb = te.encode("GET/a" + "s1/e" + "k1");
+      const samePatch = mkFrame([
+        18, 7, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 2, 0, 0, 0, 0, 0, 0, // CMD_FETCH 7 GET /a
+        19, 7, 0, 0, 0, 0, 0, 0, 0,                               // CMD_ABORT 7
+        20, 5, 2, 7, 2, 0, 0,                                     // openSse("s1", "/e", [])
+        21, 5, 2,                                                 // closeSse("s1")
+        22, 9, 2, 50, 0, 0, 0,                                    // setTimer("k1", 50)
+        23, 9, 2,                                                 // cancelTimer("k1")
+      ], 6, sb);
+      const i1 = core.mountIsland(mkRoot(), {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? samePatch : new Uint8Array(0); },
+      }, 2, "net-same-patch");
+      assert.equal(loads, 1);
+      resolveNet({
+        createNet: () => ({
+          runFetch(id) { events.push(["fetch", id]); },
+          abortFetch(id) { events.push(["abort", id]); },
+          openSse(k) { events.push(["openSse", k]); },
+          closeSse(k) { events.push(["closeSse", k]); },
+          setTimer(k) { events.push(["setTimer", k]); },
+          cancelTimer(k) { events.push(["cancelTimer", k]); },
+          stopAll() {},
+          stopSubs() {},
+        }),
+      });
+      await flush();
+      assert.deepEqual(events, [
+        ["fetch", 7n],
+        ["abort", 7n],
+        ["openSse", "s1"],
+        ["closeSse", "s1"],
+        ["setTimer", "k1"],
+        ["cancelTimer", "k1"],
+      ]);
+      i1.unmount();
+    } finally {
+      delete globalThis[hookKey];
+    }
+  }
+
+  // 50c. dispatchDom reuses per-island scratch Writer, stays safe on reentrancy,
+  //      and discards buffers grown past 64 KB.
+  {
+    const root = mkRoot();
+    const bindInput = mkFrame([
+      12, 0, 0, 0, 0, 1, 0, 12, 0, 5, 0, 0, 0, 0, 0, 0, 0, // SET_HANDLERS root input id=5
+    ], 1);
+    const bufs = [];
+    const caps = [];
+    let reenter = false;
+    let outerBefore = null;
+    let outerAfter = null;
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op, _id, inp) {
+        if (op === 3) return bindInput;
+        if (op === 2) {
+          bufs.push(inp.buffer);
+          caps.push(inp.buffer.byteLength);
+          if (reenter) {
+            reenter = false;
+            outerBefore = inp.slice();
+            root.emit("input", { target: Object.assign(root, { value: "inner-value" }) });
+            outerAfter = inp.slice();
+          }
+        }
+        return new Uint8Array(0);
+      },
+    }, 1, "scratch-writer");
+
+    root.value = "a";
+    root.emit("input", { target: root });
+    root.value = "b";
+    root.emit("input", { target: root });
+    assert.equal(bufs[0], bufs[1], "sequential DOM events reuse the same scratch Writer buffer");
+
+    // Reentrant dispatch must allocate a distinct buffer and not clobber the outer slice.
+    reenter = true;
+    root.value = "outer";
+    root.emit("input", { target: root });
+    assert.notEqual(bufs[2], bufs[3], "reentrant dispatchDom allocates a fresh Writer");
+    assert.deepEqual(outerAfter, outerBefore, "reentrant dispatchDom must not clobber outer payload");
+
+    // Huge input (> 64 KB) must not be retained for subsequent small events.
+    root.value = "x".repeat(70_000);
+    root.emit("input", { target: root });
+    assert.ok(caps[4] > 65536, "huge input grows Writer past 64 KB");
+    root.value = "tiny";
+    root.emit("input", { target: root });
+    assert.notEqual(bufs[4], bufs[5], "oversized Writer buffer is discarded");
+    assert.ok(caps[5] <= 65536, `expected fresh small buffer, got ${caps[5]}`);
+    inst.unmount();
+  }
+
+  // 50d. fireOn calls getBoundingClientRect() once per element+event across multiple matching
+  //      pointer bindings, and refreshes on the next event.
+  {
+    const root = mkRoot();
+    let rectCalls = 0;
+    let curLeft = 10;
+    root.getBoundingClientRect = () => {
+      rectCalls++;
+      return { left: curLeft, top: 20, width: 100, height: 50 };
+    };
+    const bindTwo = mkFrame([
+      12, 0, 0, 0, 0, 2, 0,
+      3, 0, 11, 0, 0, 0, 0, 0, 0, 0, // pointermove id=11
+      3, 0, 12, 0, 0, 0, 0, 0, 0, 0, // pointermove id=12
+    ], 1);
+    const localXs = [];
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op, _id, inp) {
+        if (op === 3) return bindTwo;
+        if (op === 2) {
+          // Header: 18 B; payload: button(1) cx(4) cy(4) pk(1) buttons(2) pid(4) mods(1) -> localX at 18+17=35
+          const dv = new DataView(inp.buffer, inp.byteOffset, inp.byteLength);
+          localXs.push(dv.getFloat32(35, true));
+        }
+        return new Uint8Array(0);
+      },
+    }, 1, "rect-memo");
+
+    root.emit("pointermove", { target: root, clientX: 25, clientY: 30, pointerType: "mouse" });
+    assert.equal(rectCalls, 1, "two pointermove bindings on the same element share one getBoundingClientRect()");
+    assert.deepEqual(localXs, [15, 15]);
+
+    curLeft = 40;
+    root.emit("pointermove", { target: root, clientX: 50, clientY: 30, pointerType: "mouse" });
+    assert.equal(rectCalls, 2, "next event reads a fresh getBoundingClientRect()");
+    assert.deepEqual(localXs, [15, 15, 10, 10]);
+    inst.unmount();
+  }
+}
+
+// 51. Regression tests: tap missing clipboard, net timeout/SSE/navigate, motion drop/measureNow, boot detached, core setKey, prod label stripping.
+{
+  const { readFileSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const dir = dirname(fileURLToPath(import.meta.url));
+
+  // 51a. Prod and slots-pure strip ABI object, debug labels/reasons, and unused Reader/Writer helpers.
+  {
+    const prodCode = readFileSync(join(dir, "blood-boot-prod.min.js"), "utf8");
+    const pureCode = readFileSync(join(dir, "blood-boot-slots-pure.min.js"), "utf8");
+    for (const tok of ["SNAPSHOT", "RESTORE", "ALLOC", "FREE", "COMMIT:", "EVENT:", "FETCH:", "SSE:", "TIMER:", "SHORTCUT:", "HOST:", "LAYOUT", "FRAME", "op_"]) {
+      assert.equal(prodCode.includes(tok), false, `boot-prod must strip ${tok}`);
+      assert.equal(pureCode.includes(tok), false, `slots-pure must strip ${tok}`);
+    }
+    for (const tok of ["setUint16", "getBigUint64", "getFloat32"]) {
+      assert.equal(pureCode.includes(tok), false, `slots-pure must strip ${tok}`);
+    }
+  }
+
+  // 51b. blood-tap.js copy does not throw synchronously when navigator.clipboard or writeText is missing.
+  {
+    const origDoc = globalThis.document, origWin = globalThis.window;
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const listeners = new Map();
+    const doc = {
+      querySelectorAll: () => [],
+      addEventListener: (k, fn) => listeners.set(k, fn),
+    };
+    const win = { addEventListener() {}, location: { search: "" } };
+    globalThis.document = doc;
+    globalThis.window = win;
+    try {
+      await import(`./blood-tap.js?g51=${Date.now()}`);
+      const btn = {
+        textContent: "Copy",
+        firstElementChild: null,
+        getAttribute: (k) => (k === "data-bw-tap" ? "copy" : k === "data-bw-copy" ? "hi" : null),
+        setAttribute() {},
+        removeAttribute() {},
+        closest: () => btn,
+      };
+      Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
+      assert.doesNotThrow(() => listeners.get("click")({ defaultPrevented: false, target: btn }));
+      Object.defineProperty(globalThis, "navigator", { value: { clipboard: {} }, configurable: true });
+      assert.doesNotThrow(() => listeners.get("click")({ defaultPrevented: false, target: btn }));
+    } finally {
+      globalThis.document = origDoc;
+      globalThis.window = origWin;
+      if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+    }
+  }
+
+  // 51c. blood-net.js: setFetchTimeout(id, 0) clears existing timer; openSse guards sync throw & stale gen; navigate rejects cross-origin/javascript:/malformed.
+  {
+    const origFetch = globalThis.fetch, origES = globalThis.EventSource;
+    const origLoc = globalThis.location, origHist = globalThis.history;
+    const origST = globalThis.setTimeout, origCT = globalThis.clearTimeout;
+    const activeTimers = new Map();
+    let tid = 1;
+    globalThis.setTimeout = (fn, ms) => { const id = tid++; activeTimers.set(id, { fn, ms }); return id; };
+    globalThis.clearTimeout = (id) => { activeTimers.delete(id); };
+    let resolveFetch;
+    globalThis.fetch = (_u, init) => new Promise((res, rej) => {
+      resolveFetch = res;
+      init.signal.addEventListener("abort", () => rej(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    });
+    let esCalls = 0;
+    globalThis.EventSource = function () { esCalls++; throw new Error("bad sse url"); };
+    const pushed = [];
+    globalThis.location = { origin: "https://example.test", pathname: "/", search: "" };
+    globalThis.history = {
+      pushState: (_s, _t, u) => { if (u === "/throw") throw new Error("SecurityError"); pushed.push(["push", u]); },
+      replaceState: (_s, _t, u) => pushed.push(["replace", u]),
+    };
+    try {
+      const routes = [];
+      const fetches = [];
+      const net = createNet({
+        root: { contains: () => true },
+        isCurrentGen: (g) => g === 2,
+        sendFetch: (...a) => fetches.push(a),
+        sendSse() {},
+        sendRoute: (p) => routes.push(p),
+      }, () => {});
+
+      const fp = net.runFetch(9n, "GET", "/slow", "", new Uint8Array(0), [], 500);
+      assert.equal(activeTimers.size, 1, "initial timeout scheduled");
+      net.setFetchTimeout(9n, 0);
+      assert.equal(activeTimers.size, 0, "setFetchTimeout(0) must clear existing timer");
+      resolveFetch({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(0) });
+      await fp;
+      assert.equal(fetches.length, 1);
+      assert.equal(fetches[0][1], 1, "fetch completes cleanly after clearing timeout");
+
+      // Stale gen does not construct EventSource; sync throw does not escape.
+      assert.doesNotThrow(() => net.openSse("stale", "/e", [], 1));
+      assert.equal(esCalls, 0);
+      assert.doesNotThrow(() => net.openSse("bad", "http://[bad", [], 2));
+      assert.equal(esCalls, 1);
+      // Re-opening same key after failure works and stopAll does not throw.
+      let closed = 0;
+      globalThis.EventSource = function () { this.addEventListener = () => {}; this.close = () => { closed++; }; };
+      net.openSse("bad", "/ok", [], 2);
+      net.closeSse("bad");
+      assert.equal(closed, 1);
+
+      // navigate: blocks cross-origin, javascript:, malformed, and throwing pushState.
+      for (const bad of ["https://evil.test/x", "//evil.test/x", "javascript:alert(1)", "data:text/html,hi", "http://[bad", "/throw"]) {
+        assert.doesNotThrow(() => net.navigate(bad, false));
+      }
+      assert.deepEqual(pushed, []);
+      assert.deepEqual(routes, []);
+      net.navigate("/ok?a=1#frag", false);
+      assert.deepEqual(pushed, [["push", "/ok?a=1#frag"]]);
+      assert.deepEqual(routes, ["/ok?a=1"]);
+      // Opaque origin ("null") must also reject javascript:.
+      globalThis.location = { origin: "null", pathname: "/", search: "" };
+      assert.doesNotThrow(() => net.navigate("javascript:alert(1)", false));
+      assert.equal(routes.length, 1);
+
+      // setTimer and setFetchTimeout never pass > 0x7fffffff to setTimeout and re-arm for the remainder.
+      const MAX_MS = 0x7fffffff;
+      const firedTimers = [];
+      const net2 = createNet({
+        root: { contains: () => true },
+        isCurrentGen: (g) => g === 2,
+        sendFetch: (...a) => fetches.push(a),
+        sendSse() {},
+        sendRoute() {},
+        sendTimer: (k) => firedTimers.push(k),
+      }, () => {});
+      net2.setTimer("long", MAX_MS + 500, 2);
+      assert.equal(activeTimers.size, 1);
+      let [ltId, lt] = [...activeTimers.entries()][0];
+      assert.equal(lt.ms, MAX_MS, "first hop clamped to 0x7fffffff");
+      activeTimers.delete(ltId);
+      lt.fn();
+      assert.deepEqual(firedTimers, [], "must not fire before remainder elapses");
+      assert.equal(activeTimers.size, 1);
+      [ltId, lt] = [...activeTimers.entries()][0];
+      assert.equal(lt.ms, 500, "second hop arms exact remainder");
+      activeTimers.delete(ltId);
+      lt.fn();
+      assert.deepEqual(firedTimers, ["long"]);
+      assert.equal(activeTimers.size, 0);
+
+      // Cancelling mid-way through a multi-hop timer clears the re-armed handle.
+      net2.setTimer("u32max", 0xffffffff, 2);
+      [ltId, lt] = [...activeTimers.entries()][0];
+      assert.equal(lt.ms, MAX_MS);
+      activeTimers.delete(ltId);
+      lt.fn();
+      assert.equal(activeTimers.size, 1);
+      assert.equal([...activeTimers.values()][0].ms, MAX_MS);
+      net2.cancelTimer("u32max");
+      assert.equal(activeTimers.size, 0);
+
+      // setFetchTimeout also clamps and re-arms without overflowing 32-bit signed delay.
+      const fp2 = net2.runFetch(10n, "GET", "/very-slow", "", new Uint8Array(0), [], MAX_MS + 250);
+      assert.equal(activeTimers.size, 1);
+      [ltId, lt] = [...activeTimers.entries()][0];
+      assert.equal(lt.ms, MAX_MS);
+      activeTimers.delete(ltId);
+      lt.fn();
+      assert.equal(fetches.length, 1, "fetch must not time out after first hop");
+      [ltId, lt] = [...activeTimers.entries()][0];
+      assert.equal(lt.ms, 250);
+      activeTimers.delete(ltId);
+      lt.fn();
+      await fp2;
+      assert.equal(fetches.length, 2);
+      assert.equal(fetches[1][1], 3, "fetch times out (ok=3) once remainder elapses");
+      assert.equal(activeTimers.size, 0);
+      net2.stopAll();
+      net.stopAll();
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.EventSource = origES;
+      globalThis.location = origLoc;
+      globalThis.history = origHist;
+      globalThis.setTimeout = origST;
+      globalThis.clearTimeout = origCT;
+    }
+  }
+
+  // 51d. blood-motion.js: drop(el) cancels FLIP/enter/ownedBy animations; drop() clears all; measureNow caches rects.
+  {
+    const { createMotion } = await import("./blood-motion.js");
+    const mkAnimEl = (y) => {
+      const el = {
+        nodeType: 1, tagName: "DIV", isConnected: true, parentNode: null, _y: y, _anims: [],
+        getBoundingClientRect() { return { left: 0, top: this._y, right: 100, bottom: this._y + 20, width: 100, height: 20 }; },
+        animate() {
+          const a = { currentTime: 0, canceled: false, cancel() { this.canceled = true; } };
+          this._anims.push(a);
+          return a;
+        },
+      };
+      return el;
+    };
+    const a = mkAnimEl(0), b = mkAnimEl(20), c = mkAnimEl(40);
+    const list = {
+      nodeType: 1, tagName: "DIV", isConnected: true, children: [a, b],
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 }),
+    };
+    a.parentNode = list; b.parentNode = list; c.parentNode = list;
+    let rectReads = 0;
+    const target = { getBoundingClientRect() { rectReads++; return { left: 10, top: 20, right: 60, bottom: 40, width: 50, height: 20 }; } };
+    const layouts = [];
+    const m = createMotion({
+      nodeByKey: (k) => (k === 1n ? target : null),
+      sendLayout: (buf) => layouts.push(new Uint8Array(buf)),
+      sendFrame: () => false,
+    });
+    // Two aims referencing the same element in one measure() call read getBoundingClientRect once.
+    m.measure([
+      { springId: 1n, targetKey: 1n, containerKey: 0n, edge: 0 },
+      { springId: 2n, targetKey: 1n, containerKey: 0n, edge: 6 },
+    ]);
+    assert.equal(rectReads, 1, "measureNow must cache getBoundingClientRect per element");
+    assert.equal(layouts.length, 1);
+    assert.equal(new DataView(layouts[0].buffer).getUint32(0, true), 2);
+
+    const cap = m.flipCapture(list, 0.3, 0, 8);
+    a._y = 20; b._y = 0;
+    list.children = [b, a, c];
+    m.flipPlay([cap]);
+    assert.equal(a._anims.length, 1);
+    assert.equal(b._anims.length, 1);
+    assert.equal(c._anims.length, 1);
+    // setAnims with empty specs on a live element must NOT cancel its FLIP animation.
+    m.setAnims([[a, []]]);
+    assert.equal(a._anims[0].canceled, false, "setAnims([]) must preserve live FLIP");
+    m.drop(a);
+    assert.equal(a._anims[0].canceled, true, "drop(el) must cancel FLIP");
+    assert.equal(b._anims[0].canceled, false);
+    m.drop();
+    assert.equal(b._anims[0].canceled, true, "drop() must cancel remaining FLIP");
+    assert.equal(c._anims[0].canceled, true, "drop() must cancel enter animations");
+    m.stop();
+  }
+
+  // 51e. blood-boot.js: bootIsland skips fetch/compile when root.isConnected === false.
+  {
+    const { bootIsland } = await import("./blood-boot.js");
+    const origFetch = globalThis.fetch;
+    let fetches = 0;
+    globalThis.fetch = () => { fetches++; throw new Error("should not fetch detached island"); };
+    try {
+      const root = {
+        isConnected: false,
+        getAttribute: (k) => (k === "data-bw-island" ? "x" : k === "data-bw-src" ? "/detached-51e.wasm" : null),
+        hasAttribute: () => false,
+      };
+      const res = await bootIsland(root);
+      assert.equal(res, null);
+      assert.equal(fetches, 0, "detached island must not trigger Wasm fetch");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  // 51f. blood-core.js: re-keying a node deletes its old key mapping only if it still points to that node.
+  {
+    const mkFrame = (ops, count, strs = "") => {
+      const sb = new TextEncoder().encode(strs);
+      const out = new Uint8Array(24 + ops.length + sb.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, 0x504f5742, true);
+      dv.setUint16(4, 4, true);
+      dv.setUint16(6, 1, true);
+      dv.setUint32(8, 1, true);
+      dv.setUint32(12, count, true);
+      dv.setUint32(16, ops.length, true);
+      dv.setUint32(20, sb.length, true);
+      out.set(ops, 24);
+      out.set(sb, 24 + ops.length);
+      return out;
+    };
+    const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+    const u64 = (v) => [...u32(v), 0, 0, 0, 0];
+    let focused = 0;
+    const child = { nodeType: 1, tagName: "INPUT", childNodes: [], focus() { focused++; } };
+    const root = {
+      nodeType: 1, tagName: "DIV", childNodes: [child],
+      setAttribute() {}, removeAttribute() {},
+      addEventListener() {}, removeEventListener() {},
+    };
+    child.parentNode = root;
+    // Adopt child with key 10, then re-adopt same child with key 20, then focus(10) -> must be a no-op, focus(20) -> focuses.
+    const adopt = mkFrame([
+      13, ...u32(1), ...u32(0), ...u32(0), 0, 5, ...u64(10),
+      13, ...u32(1), ...u32(0), ...u32(0), 0, 5, ...u64(20),
+      24, ...u64(10),
+    ], 3, "input");
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op) { return op === 6 ? adopt : new Uint8Array(0); },
+    }, 1, "rekey");
+    assert.equal(focused, 0, "old key 10 must be deleted when node is re-keyed to 20");
+    inst.unmount();
+
+    const adopt2 = mkFrame([
+      13, ...u32(1), ...u32(0), ...u32(0), 0, 5, ...u64(10),
+      13, ...u32(1), ...u32(0), ...u32(0), 0, 5, ...u64(20),
+      24, ...u64(20),
+    ], 3, "input");
+    const inst2 = mountIsland(root, {
+      wasmBytes: 0,
+      call(op) { return op === 6 ? adopt2 : new Uint8Array(0); },
+    }, 2, "rekey2");
+    assert.equal(focused, 1, "new key 20 must resolve to the re-keyed node");
+    inst2.unmount();
+  }
+}
+
+// 52. BWOP v4 bounds regressions (DEF_SLOTS/SET_HANDLERS/CMD_FETCH/ANIMATE), empty ChildSlot adoption clear,
+//     and deterministic xorshift32 fuzz test (1,000 frames).
+{
+  const mkFrame = (ops, count, strs = new Uint8Array(0), bins = new Uint8Array(0), flags = 1) => {
+    const out = new Uint8Array(24 + ops.length + strs.length + bins.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, flags, true);
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, strs.length, true);
+    out.set(ops, 24);
+    out.set(strs, 24 + ops.length);
+    out.set(bins, 24 + ops.length + strs.length);
+    return out;
+  };
+  const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+  const noop = () => {};
+  const mkNode = (tag = "DIV", nodeType = 1, text = "") => {
+    const attrs = new Map();
+    const styles = new Map();
+    const n = {
+      nodeType,
+      tagName: nodeType === 1 ? String(tag || "DIV").toUpperCase() : undefined,
+      nodeValue: nodeType === 3 ? text : null,
+      className: "",
+      parentNode: null,
+      childNodes: [],
+      offsetHeight: 10,
+      scrollHeight: 10,
+      get firstChild() { return this.childNodes[0] || null; },
+      get firstElementChild() { return this.childNodes.find((c) => c.nodeType === 1) || null; },
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        return idx >= 0 ? (this.parentNode.childNodes[idx + 1] || null) : null;
+      },
+      set textContent(v) {
+        for (const c of this.childNodes) c.parentNode = null;
+        this.childNodes = v ? [mkNode("", 3, String(v))] : [];
+        for (const c of this.childNodes) c.parentNode = this;
+      },
+      set innerHTML(html) {
+        this.childNodes = [];
+        const s = String(html || "");
+        if (s.startsWith("<")) {
+          const m = /^<([a-zA-Z][a-zA-Z0-9-]*)/.exec(s);
+          const el = mkNode(m ? m[1] : "DIV", 1);
+          el.parentNode = this;
+          this.childNodes.push(el);
+        }
+      },
+      style: {
+        height: "", overflow: "",
+        getPropertyValue: (k) => styles.get(k) || "",
+        setProperty: (k, v) => { styles.set(k, v); },
+        removeProperty: (k) => { styles.delete(k); },
+      },
+      appendChild(c) {
+        if (!c || c === this) return c;
+        if (c.nodeType === 11) {
+          for (const ch of [...c.childNodes]) this.appendChild(ch);
+          c.childNodes = [];
+          return c;
+        }
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        this.childNodes.push(c);
+        return c;
+      },
+      insertBefore(c, ref) {
+        if (!c || c === this || c === ref) return c;
+        if (c.parentNode) c.parentNode.removeChild(c);
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        c.parentNode = this;
+        if (idx >= 0) this.childNodes.splice(idx, 0, c);
+        else this.childNodes.push(c);
+        return c;
+      },
+      removeChild(c) {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) { this.childNodes.splice(idx, 1); c.parentNode = null; }
+        return c;
+      },
+      cloneNode(deep) {
+        const cp = mkNode(this.tagName || "DIV", this.nodeType, this.nodeValue || "");
+        if (deep) for (const ch of this.childNodes) cp.appendChild(ch.cloneNode(true));
+        return cp;
+      },
+      setAttribute: (k, v) => { attrs.set(k, String(v)); },
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      removeAttribute: (k) => { attrs.delete(k); },
+      addEventListener: noop,
+      removeEventListener: noop,
+      querySelector: () => null,
+      focus: noop,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10, right: 10, bottom: 10 }),
+    };
+    return n;
+  };
+
+  // 52a. Truncated count-prefixed ops throw RangeError immediately (no 4B-iter DEF_SLOTS hang/OOM).
+  for (const [label, ops] of [
+    ["DEF_SLOTS n=0xffffffff", [35, ...u32(1), 0, 0xff, 0xff, 0xff, 0xff]],
+    ["SET_HANDLERS n=65535", [12, ...u32(0), 0xff, 0xff]],
+    ["CMD_FETCH nh=65535", [18, ...u32(1), ...u32(0), 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]],
+    ["CMD_SHORTCUTS n=65535", [31, 0xff, 0xff]],
+    ["ANIMATE n=65535", [51, ...u32(0), 0xff, 0xff]],
+  ]) {
+    const frame = mkFrame(ops, 1);
+    assert.throws(
+      () => mountIsland(mkNode("DIV"), {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? frame : new Uint8Array(0); },
+      }, 1, "trunc"),
+      (e) => e instanceof RangeError,
+      `${label} must throw RangeError`,
+    );
+  }
+
+  // 52b. OP_CLEAR_CHILDREN during HOST_ADOPT clears stale SSR rows inside an adopted ChildSlot without mismatch.
+  {
+    const origDoc = globalThis.document;
+    const origWarn = console.warn;
+    let warns = 0;
+    console.warn = () => { warns++; };
+    globalThis.document = {
+      createElement: (t) => {
+        const el = mkNode(t);
+        if (String(t).toLowerCase() === "template") {
+          const shell = mkNode("DIV");
+          shell.appendChild(mkNode("UL"));
+          el.content = { firstChild: shell };
+        }
+        return el;
+      },
+      createTextNode: (s) => mkNode("", 3, s),
+    };
+    try {
+      const root = mkNode("DIV");
+      const liveShell = mkNode("DIV");
+      const liveUl = mkNode("UL");
+      liveUl.appendChild(mkNode("LI"));
+      liveUl.appendChild(mkNode("LI"));
+      liveShell.appendChild(liveUl);
+      root.appendChild(liveShell);
+
+      const html = new TextEncoder().encode("<div><ul></ul></div>");
+      const adopt = mkFrame([
+        33, ...u32(1), 0, html.length, // DEF_TEMPLATE 1
+        35, ...u32(1), 0, ...u32(1), 1, 0, // DEF_SLOTS 1 (non-leaf, 1 slot at [0])
+        39, ...u32(1), ...u32(1), ...u32(1), 0, 0, // ADOPT_SLOTS tpl=1 attach=root+1 base=1
+        32, ...u32(2), // CLEAR_CHILDREN on slot 1 (base+1 = 2, the <ul>)
+      ], 4, html);
+      let remounts = 0;
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op) {
+          if (op === 6) return adopt;
+          if (op === 3) { remounts++; return new Uint8Array(0); }
+          return new Uint8Array(0);
+        },
+      }, 1, "empty-list-adopt");
+      assert.equal(remounts, 0, "empty ChildSlot clear must not trigger SSR mismatch remount");
+      assert.equal(warns, 0, "no mismatch warning");
+      assert.equal(liveUl.childNodes.length, 0, "stale SSR <li> rows must be cleared");
+      assert.equal(root.childNodes[0], liveShell, "shell element stays adopted in place");
+      inst.unmount();
+    } finally {
+      globalThis.document = origDoc;
+      console.warn = origWarn;
+    }
+  }
+
+  // 52c. Deterministic xorshift32 fuzz test (1,000 BWOP v4 frames).
+  {
+    const origDoc = globalThis.document;
+    const origWin = globalThis.window;
+    const origFetch = globalThis.fetch;
+    const origES = globalThis.EventSource;
+    const origLoc = globalThis.location;
+    const origWarn = console.warn;
+    const origST = globalThis.setTimeout;
+    const origCT = globalThis.clearTimeout;
+    const rejections = [];
+    const onRej = (r) => rejections.push(r);
+    process.on("unhandledRejection", onRej);
+    console.warn = noop;
+    globalThis.setTimeout = () => 1;
+    globalThis.clearTimeout = noop;
+    globalThis.fetch = () => Promise.resolve({ ok: false, status: 500, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) });
+    globalThis.EventSource = function () { this.addEventListener = noop; this.close = noop; };
+    globalThis.location = { pathname: "/", search: "", hash: "", href: "http://localhost/", assign: noop, reload: noop };
+    globalThis.document = {
+      createElement: (t) => mkNode(t),
+      createElementNS: (_ns, t) => mkNode(t),
+      createTextNode: (s) => mkNode("", 3, s),
+      createDocumentFragment: () => mkNode("", 11),
+      querySelector: () => null,
+      addEventListener: noop,
+      removeEventListener: noop,
+      getSelection: () => null,
+    };
+    globalThis.window = {
+      __bw_caps: { canvas2d: noop, gpu: noop, audio: noop },
+      addEventListener: noop,
+      removeEventListener: noop,
+      matchMedia: () => ({ matches: false }),
+      history: { pushState: noop, replaceState: noop },
+      location: globalThis.location,
+    };
+    try {
+      let seed = 0x13579bdf;
+      const rnd = () => {
+        seed ^= seed << 13;
+        seed ^= seed >>> 17;
+        seed ^= seed << 5;
+        return seed >>> 0;
+      };
+      const t0 = performance.now();
+      for (let i = 0; i < 1000; i++) {
+        const mode = i % 6;
+        let frame;
+        if (mode === 0) {
+          const len = rnd() % 32;
+          frame = new Uint8Array(len);
+          for (let k = 0; k < len; k++) frame[k] = rnd() & 255;
+        } else {
+          const opsLen = rnd() % 64;
+          const strLen = rnd() % 32;
+          const binLen = (rnd() & 1) ? (rnd() % 24) : 0;
+          frame = new Uint8Array(24 + opsLen + strLen + binLen);
+          const dv = new DataView(frame.buffer);
+          dv.setUint32(0, mode === 1 && (rnd() & 3) === 0 ? rnd() : 0x504f5742, true);
+          dv.setUint16(4, mode === 1 && (rnd() & 3) === 0 ? (rnd() & 7) : 4, true);
+          dv.setUint16(6, mode === 1 ? (rnd() & 0x1f) : (1 | (rnd() & 0x0e)), true);
+          dv.setUint32(8, rnd(), true);
+          dv.setUint32(12, mode === 2 ? (0xffffffff - (rnd() % 8)) : (rnd() % 12), true);
+          if (mode === 3) {
+            dv.setUint32(16, (rnd() & 1) ? 0xffffffff : (rnd() % 128), true);
+            dv.setUint32(20, (rnd() & 1) ? 0xffffffff : (rnd() % 128), true);
+          } else {
+            dv.setUint32(16, opsLen, true);
+            dv.setUint32(20, strLen, true);
+          }
+          for (let k = 24; k < frame.length; k++) {
+            const r = rnd();
+            frame[k] = (mode === 4 && (r & 3) === 0) ? 0xff : (mode === 5 && (r & 1) === 0) ? (r % 6) : (r & 255);
+          }
+          if (opsLen > 0) frame[24] = rnd() % 61;
+        }
+        const root = mkNode("DIV");
+        if (i & 1) root.appendChild(mkNode("SPAN"));
+        let served = false;
+        try {
+          const inst = mountIsland(root, {
+            wasmBytes: 0,
+            call(op) {
+              if (!served && (op === 3 || op === 6)) { served = true; return frame; }
+              return new Uint8Array(0);
+            },
+          }, i + 1, "fuzz");
+          inst.unmount();
+        } catch (e) {
+          const ok = e instanceof RangeError ||
+            (e && e.constructor === Error && /^(bad BWOP header|truncated BWOP frame|unknown BWOP opcode )/.test(e.message));
+          assert.equal(ok, true, `BWOP fuzz #${i}: unexpected error: ${e?.stack || e}`);
+        }
+      }
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+      const ms = performance.now() - t0;
+      assert.equal(rejections.length, 0, `BWOP fuzz produced unhandled rejections: ${rejections}`);
+      assert.ok(ms < 5000, `BWOP fuzz too slow: ${ms.toFixed(1)} ms`);
+    } finally {
+      process.off("unhandledRejection", onRej);
+      console.warn = origWarn;
+      globalThis.setTimeout = origST;
+      globalThis.clearTimeout = origCT;
+      globalThis.document = origDoc;
+      globalThis.window = origWin;
+      globalThis.fetch = origFetch;
+      globalThis.EventSource = origES;
+      globalThis.location = origLoc;
+    }
+  }
+}
+
+console.log("ok: test-v4.mjs (52/52 groups passed)");

@@ -1,0 +1,79 @@
+/// Shared strict `Content-Security-Policy` builder for `web.http` and `web.build`.
+///
+/// Lives in `web.runtime` (`caps: []`, zero dependencies) so servers and static site builders
+/// share one implementation while browser WASM islands depending only on `web` pay zero bytes.
+namespace web.runtime
+
+/// Runtime tier selecting which directives `build_csp` emits.
+@derive(Copy, Eq, Show)
+pub enum CspTier {
+    /// Pure HTML/CSS (no `script-src`, no `connect-src`).
+    Static
+    /// Tier 1 declarative `blood-tap.js` (`script-src 'self'`, `connect-src 'self'`).
+    Tap
+    /// Tier 2 hydrated WASM island (`script-src 'self' 'wasm-unsafe-eval'`, `connect-src 'self'`).
+    Island
+}
+
+/// Returns `true` when `s` is a single safe ASCII CSP source-expression token.
+/// Rejects empty strings, ASCII whitespace and control bytes (`<= 0x20`, `>= 0x7f`), `;`, and `,`.
+pub fn is_valid_csp_source(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 || b == 0x3bu8 || b == 0x2cu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn append_csp_sources(mut out: std.bytes.Bytes, extras: [str], skip_data: bool) {
+    let seen: Vec<str> = []
+    for i in 0..extras.len() {
+        let src = extras[i]
+        if !is_valid_csp_source(src) { continue }
+        if src == "'self'" || (skip_data && src == "data:") { continue }
+        let dup = for j in 0..seen.len() {
+            if seen[j] == src { break true }
+        } else { false }
+        if dup { continue }
+        seen.push(src.clone())
+        out.push_byte(' ')
+        out.push_str(src)
+    }
+}
+
+/// Builds the strict `Content-Security-Policy` header value for `tier`.
+///
+/// `inline_style` adds `'unsafe-inline'` to `style-src` only on `CspTier.Island`.
+/// `img_src` entries are appended to `img-src 'self' data:` and `connect_src` entries to
+/// `connect-src 'self'` (ignored on `CspTier.Static`). Invalid and duplicate entries are dropped.
+pub fn build_csp(
+    tier: CspTier,
+    inline_style: bool,
+    img_src: [str],
+    connect_src: [str],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("default-src 'none'; style-src 'self'")
+    match tier {
+        .Static => (),
+        .Tap => out.push_str("; script-src 'self'"),
+        .Island => {
+            if inline_style {
+                out.push_str(" 'unsafe-inline'")
+            }
+            out.push_str("; script-src 'self' 'wasm-unsafe-eval'")
+        }
+    }
+    out.push_str("; img-src 'self' data:")
+    append_csp_sources(mut out, img_src, true)
+    out.push_str("; font-src 'self'; manifest-src 'self'")
+    if !(tier is .Static) {
+        out.push_str("; connect-src 'self'")
+        append_csp_sources(mut out, connect_src, false)
+    }
+    out.push_str("; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+    std.text.from_utf8_lossy(out.view_of())
+}

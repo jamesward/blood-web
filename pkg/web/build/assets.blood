@@ -169,6 +169,9 @@ priv struct EmittedBoot {
 }
 
 priv struct EmittedRuntimes {
+    pub theme_emitted: bool
+    pub theme_url: str
+    pub theme_size: ByteSize
     pub tap_emitted: bool
     pub tap_url: str
     pub tap_size: ByteSize
@@ -280,18 +283,40 @@ priv fn emit_one_boot(
     .Some(EmittedBoot { url, size, lazy_size: boot_lazy })
 }
 
-/// Emits Tier 1 (`blood-tap`) and every distinct Tier 2 boot bundle referenced by `page_boot_files`,
-/// deduplicating both boot bundles and shared lazy sibling chunks.
+/// Optional non-WASM runtime bundles requested across a site's pages.
+@derive(Copy)
+priv struct RuntimeNeeds {
+    pub theme: bool
+    pub tap: bool
+}
+
+/// Emits the pre-paint `blood-theme` bootstrap, Tier 1 (`blood-tap`), and every distinct Tier 2
+/// boot bundle referenced by `page_boot_files`, deduplicating boot bundles and shared lazy chunks.
 priv fn emit_runtimes(
     mut s: Site,
-    needs_tap: bool,
+    req: RuntimeNeeds,
     page_boot_files: [str],
     mut warnings: Vec<str>,
 ) -> EmittedRuntimes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let theme_emitted = false
+    let theme_url = ""
+    let theme_size = ByteSize {}
+    if req.theme && !s.theme_file.is_empty() {
+        let theme_src = resolve_tap_file(s.theme_file)?
+        if read_runtime_bytes(theme_src, s.theme_file, asset_leaf_name(s.theme_file), mut warnings)? is .Some((thb, _)) {
+            theme_size = ByteSize.of(thb)
+            let (u, _h) = push_asset(mut s, "blood-theme.js", move thb, true)
+            theme_url = u
+            theme_emitted = true
+        } else {
+            warnings.push("theme_file \"${s.theme_file}\" not found (no matching unhashed embedded web.runtime bundle); skipped blood-theme")
+        }
+    }
+
     let tap_emitted = false
     let tap_url = ""
     let tap_size = ByteSize {}
-    if needs_tap && !s.tap_file.is_empty() {
+    if req.tap && !s.tap_file.is_empty() {
         let tap_src = resolve_tap_file(s.tap_file)?
         if read_runtime_bytes(tap_src, s.tap_file, asset_leaf_name(s.tap_file), mut warnings)? is .Some((tb, _)) {
             tap_size = ByteSize.of(tb)
@@ -328,6 +353,9 @@ priv fn emit_runtimes(
     if !default_boot_url.is_empty() { primary_boot_url = default_boot_url }
 
     EmittedRuntimes {
+        theme_emitted,
+        theme_url,
+        theme_size,
         tap_emitted,
         tap_url,
         tap_size,
@@ -362,18 +390,28 @@ priv fn has_preload_for(html: str, href: str) -> bool {
 priv struct PageScripts {
     pub include_tap: bool
     pub boot_src: str
+    pub theme_src: str = ""
+    pub theme_attrs: Vec<str> = []
 }
 
 priv fn inject_head_assets(html: str, preload_wasm: str, scripts: PageScripts, tap_url: str) -> str {
+    let want_theme = !scripts.theme_src.is_empty() && !scripts.theme_attrs.is_empty() && !html.contains("data-bw-theme=")
     let want_preload = !preload_wasm.is_empty() && !has_preload_for(html, preload_wasm)
     let want_tap = scripts.include_tap && !tap_url.is_empty()
     let want_boot = !scripts.boot_src.is_empty()
-    if !want_preload && !want_tap && !want_boot { return html.clone() }
+    if !want_theme && !want_preload && !want_tap && !want_boot { return html.clone() }
     let n = html.len()
     let at = head_insert_at(html)
-    let extra = preload_wasm.len() + tap_url.len() + scripts.boot_src.len() + 160u64
+    let extra = scripts.theme_src.len() + preload_wasm.len() + tap_url.len() + scripts.boot_src.len() + 240u64
     let out = std.bytes.Bytes.with_capacity(n + extra)
-    if at > 0u64 { out.push_str(html[0u64..at]) }
+    if want_theme {
+        let early = web.theme_head_insert_at(html, at)
+        if early > 0u64 { out.push_str(html[0u64..early]) }
+        web.push_theme_script(mut out, scripts.theme_src, scripts.theme_attrs.view_of())
+        if at > early { out.push_str(html[early..at]) }
+    } else if at > 0u64 {
+        out.push_str(html[0u64..at])
+    }
     if want_preload { push_wasm_preload(mut out, preload_wasm) }
     if want_tap { push_module_script(mut out, tap_url) }
     if want_boot { push_module_script(mut out, scripts.boot_src) }
@@ -458,4 +496,69 @@ priv fn copy_dir_recursive(
         }
     }
     count
+}
+
+priv const PRECOMPRESS_MIN_BYTES: u64 = 256u64
+priv const PRECOMPRESS_GZIP_LEVEL: u8 = 9u8
+priv const PRECOMPRESS_BROTLI_QUALITY: u8 = 6u8
+
+priv fn is_compressible_rel(rel: str) -> bool {
+    let lc = std.text.ascii_lower_str(rel)
+    lc.ends_with(".html")
+        || lc.ends_with(".css")
+        || lc.ends_with(".js")
+        || lc.ends_with(".mjs")
+        || lc.ends_with(".wasm")
+        || lc.ends_with(".json")
+        || lc.ends_with(".svg")
+        || lc.ends_with(".xml")
+        || lc.ends_with(".txt")
+}
+
+/// Writes strictly-smaller `<path>.gz` (gzip level 9) and `<path>.br` (Brotli quality 6) sidecars
+/// for every emitted compressible file larger than 256 bytes, matching `web.http.precompress_file`,
+/// and records each written sidecar in `emitted` so `prune` keeps it and drops stale ones.
+priv fn precompress_emitted(
+    flavor: std.path.PathFlavor,
+    write_dir: str,
+    mut emitted: std.BTreeSet<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rels = emitted.to_vec_cloned()
+    // Case-folded identity set avoids clobbering an explicit sidecar (e.g. `app.js.GZ`)
+    // on case-insensitive filesystems.
+    let lower: std.Set<str> = std.Set.with_capacity(rels.len())
+    for i in 0..rels.len() {
+        let _ = lower.insert(std.text.ascii_lower_str(rels[i]))
+    }
+    for i in 0..rels.len() {
+        let rel = rels[i]
+        if !is_compressible_rel(rel) { continue }
+        let src = join_host_rel(flavor, write_dir, rel)
+        let data = std.sys.Fs.read(src)?
+        if data.len() <= PRECOMPRESS_MIN_BYTES { continue }
+
+        let gz_rel = "${rel}.gz"
+        let gz_lc = std.text.ascii_lower_str(gz_rel)
+        if !lower.contains_str(gz_lc) {
+            let gz = std.compress.gzip.compress_level(data, PRECOMPRESS_GZIP_LEVEL)
+            if gz.len() < data.len() {
+                write_file("${src}.gz", gz)?
+                let _ = lower.insert(move gz_lc)
+                let _ = emitted.insert(move gz_rel)
+            }
+        }
+
+        let br_rel = "${rel}.br"
+        let br_lc = std.text.ascii_lower_str(br_rel)
+        if !lower.contains_str(br_lc) {
+            let br = brotli.compress_with(data, brotli.EncodeOptions { quality: PRECOMPRESS_BROTLI_QUALITY }) catch {
+                brotli.EncodeError.InvalidQuality | brotli.EncodeError.InvalidWindowLog => brotli.compress(data),
+            }
+            if br.len() < data.len() {
+                write_file("${src}.br", br)?
+                let _ = lower.insert(move br_lc)
+                let _ = emitted.insert(move br_rel)
+            }
+        }
+    }
 }

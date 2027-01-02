@@ -8,18 +8,17 @@ priv fn is_transform_prop(p: Prop) -> bool {
     }
 }
 
+
 /// Evaluates one spring term under the reduced-motion `Lane` policy:
 /// - `.Essential` always uses the live `val.x` for every property.
-/// - `.Fade` uses the live `val.x` for opacity (`allow_fade`) and snaps to `val.to` otherwise.
+/// - `.Fade` uses the live `val.x` for opacity (`.Allow`) and snaps to `val.to` otherwise.
 /// - `.Geometry` snaps to `val.to` whenever `store.reduced_motion` is true.
-priv fn lookup_spring_for_prop(store: Store, id: u64, allow_fade: bool) -> Option<f32> {
-    let .Some(i) = store.spring_idx.lookup(id) else { return .None }
-    let slot = store.springs[i]
+priv fn spring_slot_val(slot: SpringSlot, reduced_motion: bool, fade: FadePolicy) -> Option<f32> {
     if !slot.initialized { return .None }
-    if store.reduced_motion {
+    if reduced_motion {
         match slot.lane {
             .Essential => .Some(slot.val.x),
-            .Fade => if allow_fade { .Some(slot.val.x) } else { .Some(slot.val.to) },
+            .Fade => match fade { .Allow => .Some(slot.val.x), .Deny => .Some(slot.val.to) },
             .Geometry => .Some(slot.val.to),
         }
     } else {
@@ -27,36 +26,71 @@ priv fn lookup_spring_for_prop(store: Store, id: u64, allow_fade: bool) -> Optio
     }
 }
 
-priv fn eval_num_for_prop(store: Store, n: Num, allow_fade: bool) -> Option<f32> {
+priv fn lookup_spring_for_prop(store: Store, id: u64, fade: FadePolicy) -> Option<f32> {
+    let .Some(i) = store.spring_idx.lookup(id) else { return .None }
+    spring_slot_val(store.springs[i], store.reduced_motion, fade)
+}
+
+/// Evaluates `n` only when `force_all` or at least one referenced spring is dirty,
+/// fusing the dirty check and value lookup into one `spring_idx` probe for single-spring `Num`s.
+priv fn eval_num_if_dirty(store: Store, n: Num, fade: FadePolicy, force_all: bool) -> Option<f32> {
+    if !force_all && n.extra.is_empty() {
+        if n.spring_id == 0u64 || store.dirty_ids.is_empty() { return .None }
+        if store.dirty_ids.len() <= 4u64 && !Store.is_spring_dirty(store, n.spring_id) {
+            return .None
+        }
+        let .Some(i) = store.spring_idx.lookup(n.spring_id) else { return .None }
+        let slot = store.springs[i]
+        if !slot.dirty { return .None }
+        let .Some(x) = spring_slot_val(slot, store.reduced_motion, fade) else { return .None }
+        return .Some(n.offset + x * n.scale)
+    }
+    if !force_all && !Store.num_is_dirty(store, n) { return .None }
+    eval_num_for_prop(store, n, fade)
+}
+
+priv fn eval_num_for_prop(store: Store, n: Num, fade: FadePolicy) -> Option<f32> {
     let acc = n.offset
     if n.spring_id != 0u64 {
-        let .Some(x) = lookup_spring_for_prop(store, n.spring_id, allow_fade) else { return .None }
+        let .Some(x) = lookup_spring_for_prop(store, n.spring_id, fade) else { return .None }
         acc += x * n.scale
     }
     for i in 0..n.extra.len() {
         let t = n.extra[i]
-        let .Some(x) = lookup_spring_for_prop(store, t.spring_id, allow_fade) else { return .None }
+        let .Some(x) = lookup_spring_for_prop(store, t.spring_id, fade) else { return .None }
         acc += x * t.scale
     }
     .Some(acc)
 }
 
-/// Emits `OP_SET_STYLE` with `prefix + f32 + suffix` (pure ASCII) directly into `ops.strs`
-/// with zero temporary `Bytes` allocation and no UTF-8 re-validation.
-priv fn set_style_f32(mut ops: OpBuffer, dom_id: u32, prop: str, prefix: str, val: f32, three: bool, suffix: str) {
+priv fn begin_ascii_style(mut ops: OpBuffer, dom_id: u32, prop: str) -> (u32, u64) {
     ops.body.push_byte(web.internal.OP_SET_STYLE)
     ops.body.push_u32_le(dom_id)
     ops.push_str(prop)
-    let off = ops.utf16_len
-    let start = ops.strs.len()
+    (ops.utf16_len, ops.strs.len())
+}
+
+priv fn finish_ascii_style(mut ops: OpBuffer, off: u32, start: u64) {
+    let len = (ops.strs.len() - start).to_u32()
+    if len == 0u32 {
+        ops.body.push_byte(0u8)
+        ops.body.push_byte(0u8)
+    } else {
+        ops.utf16_len = off + len
+        ops.push_var(off)
+        ops.push_var(len)
+    }
+    ops.count += 1u32
+}
+
+/// Emits `OP_SET_STYLE` with `prefix + f32 + suffix` (pure ASCII) directly into `ops.strs`
+/// with zero temporary `Bytes` allocation and no UTF-8 re-validation.
+priv fn set_style_f32(mut ops: OpBuffer, dom_id: u32, prop: str, prefix: str, val: f32, three: bool, suffix: str) {
+    let (off, start) = begin_ascii_style(mut ops, dom_id, prop)
     if !prefix.is_empty() { ops.strs.push_str(prefix) }
     if three { push_f32_3(mut ops.strs, val) } else { push_f32_2(mut ops.strs, val) }
     if !suffix.is_empty() { ops.strs.push_str(suffix) }
-    let len = (ops.strs.len() - start).to_u32()
-    ops.utf16_len = off + len
-    ops.push_var(off)
-    ops.push_var(len)
-    ops.count += 1u32
+    finish_ascii_style(mut ops, off, start)
 }
 
 /// Emits one non-transform `Prop` binding directly into `ops` (shared by springs and `Cell`s).
@@ -142,55 +176,143 @@ priv fn push_transform_term(mut out: std.bytes.Bytes, prop: Prop, val: f32, mut 
     }
 }
 
-priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_all: bool, mut ops: OpBuffer) {
-    let tf_dirty = force_all
-    if !tf_dirty {
-        for j in 0..bindings.len() {
-            let b = bindings[j]
-            if is_transform_prop(b.prop) && Store.num_is_dirty(store, b.num) {
-                tf_dirty = true
-                break
+priv fn tf_style_mask(bindings: [BindSpec]) -> u8 {
+    let m: u8 = 0u8
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        if b.compositor {
+            match b.prop {
+                .X(_) | .Y(_) => m = m | 2u8,
+                .Scale => m = m | 4u8,
+                .Rotate(_) => m = m | 8u8,
+                _ => (),
             }
+        } else if is_transform_prop(b.prop) {
+            m = m | 1u8
         }
     }
-    let touches_tf = false
+    m
+}
+
+/// Clears inline `transform` or compositor longhands (`translate`, `scale`, `rotate`)
+/// owned by `old_b` that are no longer owned by `new_b` (for example when a node migrates
+/// between Wasm fallback and compositor, or drops a transform binding).
+@inline(never)
+priv fn clear_dropped_tf_styles(dom_id: u32, old_b: [BindSpec], new_b: [BindSpec], mut ops: OpBuffer) {
+    let dropped = tf_style_mask(old_b) & (255u8 ^ tf_style_mask(new_b))
+    if dropped == 0u8 { return }
+    if (dropped & 1u8) != 0u8 { ops.set_style(dom_id, "transform", "") }
+    if (dropped & 2u8) != 0u8 { ops.set_style(dom_id, "translate", "") }
+    if (dropped & 4u8) != 0u8 { ops.set_style(dom_id, "scale", "") }
+    if (dropped & 8u8) != 0u8 { ops.set_style(dom_id, "rotate", "") }
+}
+
+/// Emits compositor `View.animate` base transform state into individual CSS longhands
+/// (`translate`, `scale`, `rotate`) so `v.bind` keeps owning `transform` and WAAPI
+/// animates `translate` (additive) and `scale`/`rotate` (replace) in canonical order.
+@inline(never)
+priv fn emit_comp_transforms(dom_id: u32, bindings: [BindSpec], store: Store, force_all: bool, mut ops: OpBuffer) {
+    let tr_dirty = force_all
+    let any_init = false
+    let xv: f32 = 0.0
+    let xu: Unit = .Px
+    let yv: f32 = 0.0
+    let yu: Unit = .Px
+    for j in 0..bindings.len() {
+        let b = bindings[j]
+        if !b.compositor { continue }
+        match b.prop {
+            .X(u) => {
+                if !tr_dirty && Store.num_is_dirty(store, b.num) { tr_dirty = true }
+                if eval_num_for_prop(store, b.num, .Deny) is .Some(v) { xv = v; xu = u; any_init = true }
+            },
+            .Y(u) => {
+                if !tr_dirty && Store.num_is_dirty(store, b.num) { tr_dirty = true }
+                if eval_num_for_prop(store, b.num, .Deny) is .Some(v) { yv = v; yu = u; any_init = true }
+            },
+            .Scale => {
+                let .Some(val) = eval_num_if_dirty(store, b.num, .Deny, force_all) else { continue }
+                let ds = if val < 1.0 { 1.0 - val } else { val - 1.0 }
+                if ds <= 0.001 {
+                    ops.set_style(dom_id, "scale", "")
+                } else {
+                    set_style_f32(mut ops, dom_id, "scale", "", val, true, "")
+                }
+            },
+            .Rotate(u) => {
+                let .Some(val) = eval_num_if_dirty(store, b.num, .Deny, force_all) else { continue }
+                let ar = if val < 0.0 { 0.0 - val } else { val }
+                if ar <= 0.02 {
+                    ops.set_style(dom_id, "rotate", "")
+                } else {
+                    set_style_f32(mut ops, dom_id, "rotate", "", val, false, u.suffix())
+                }
+            },
+            _ => (),
+        }
+    }
+    if !tr_dirty || !any_init { return }
+    let x0 = (if xv < 0.0 { 0.0 - xv } else { xv }) <= 0.02
+    let y0 = (if yv < 0.0 { 0.0 - yv } else { yv }) <= 0.02
+    if x0 && y0 {
+        ops.set_style(dom_id, "translate", "")
+    } else if y0 {
+        set_style_f32(mut ops, dom_id, "translate", "", xv, false, xu.suffix())
+    } else if x0 {
+        set_style_f32(mut ops, dom_id, "translate", "0px ", yv, false, yu.suffix())
+    } else {
+        let (off, start) = begin_ascii_style(mut ops, dom_id, "translate")
+        push_f32_2(mut ops.strs, xv)
+        ops.strs.push_str(xu.suffix())
+        ops.strs.push_byte(' ')
+        push_f32_2(mut ops.strs, yv)
+        ops.strs.push_str(yu.suffix())
+        finish_ascii_style(mut ops, off, start)
+    }
+}
+
+priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_all: bool, mut ops: OpBuffer) {
+    let has_tf_binding = false
+    let has_comp_tf = false
+    let tf_dirty = force_all
     for j in 0..bindings.len() {
         let b = bindings[j]
         if is_transform_prop(b.prop) {
-            if tf_dirty && !touches_tf && eval_num_for_prop(store, b.num, false) is .Some(_) {
-                touches_tf = true
+            if b.compositor {
+                has_comp_tf = true
+            } else {
+                has_tf_binding = true
+                if !tf_dirty && Store.num_is_dirty(store, b.num) {
+                    tf_dirty = true
+                }
             }
             continue
         }
-        if !force_all && !Store.num_is_dirty(store, b.num) { continue }
-        let allow_fade = b.prop is .Opacity
-        let .Some(val) = eval_num_for_prop(store, b.num, allow_fade) else { continue }
+        let fade: FadePolicy = if b.prop is .Opacity { .Allow } else { .Deny }
+        let .Some(val) = eval_num_if_dirty(store, b.num, fade, force_all) else { continue }
         emit_scalar_prop(mut ops, n.dom_id, b.prop, val)
     }
-    if touches_tf {
-        ops.body.push_byte(web.internal.OP_SET_STYLE)
-        ops.body.push_u32_le(n.dom_id)
-        ops.push_str("transform")
-        let off = ops.utf16_len
-        let start = ops.strs.len()
-        let has_tf = false
-        for j in 0..bindings.len() {
-            let b = bindings[j]
-            if !is_transform_prop(b.prop) { continue }
-            let .Some(val) = eval_num_for_prop(store, b.num, false) else { continue }
-            push_transform_term(mut ops.strs, b.prop, val, mut has_tf)
+    if has_comp_tf { emit_comp_transforms(n.dom_id, bindings, store, force_all, mut ops) }
+    if !has_tf_binding || !tf_dirty { return }
+    // Evaluate each transform binding at most once; emit the OP_SET_STYLE header lazily on the
+    // first initialized term so uninitialized springs emit nothing and all-identity clears to "".
+    let started_tf = false
+    let has_tf = false
+    let off: u32 = 0u32
+    let start: u64 = 0u64
+    for j in 0..bindings.len() {
+        let b = bindings[j]
+        if b.compositor || !is_transform_prop(b.prop) { continue }
+        let .Some(val) = eval_num_for_prop(store, b.num, .Deny) else { continue }
+        if !started_tf {
+            let (o, s) = begin_ascii_style(mut ops, n.dom_id, "transform")
+            off = o
+            start = s
+            started_tf = true
         }
-        let len = (ops.strs.len() - start).to_u32()
-        if len == 0u32 {
-            ops.body.push_byte(0u8)
-            ops.body.push_byte(0u8)
-        } else {
-            ops.utf16_len = off + len
-            ops.push_var(off)
-            ops.push_var(len)
-        }
-        ops.count += 1u32
+        push_transform_term(mut ops.strs, b.prop, val, mut has_tf)
     }
+    if started_tf { finish_ascii_style(mut ops, off, start) }
 }
 
 /// Emits bound spring CSS styles only for dirty springs (and, when `include_new_nodes` is true,
@@ -200,23 +322,19 @@ priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_al
 priv fn emit_bindings(tree: Tree, mut store: Store, mut ops: OpBuffer, include_new_nodes: bool = true) {
     let has_dirty = !store.dirty_ids.is_empty()
     if !has_dirty && !include_new_nodes { return }
-    for bi in 0..tree.bound_nodes.len() {
-        let idx = tree.bound_nodes[bi].to_u64()
-        let n = tree.nodes[idx]
-        if n.dom_id == 0u32 || n.extra_idx == NO_NODE { continue }
-        let bindings = tree.extras[n.extra_idx.to_u64()].bindings
-        if bindings.is_empty() { continue }
-        let force_all = include_new_nodes && n.bindings_dirty
-        if !force_all && !has_dirty { continue }
-        if !force_all {
-            let hit = for j in 0..bindings.len() {
-                if Store.num_is_dirty(store, bindings[j].num) { break true }
-            } else { false }
-            if !hit { continue }
+    if !tree.bound_nodes.is_empty() {
+        for bi in 0..tree.bound_nodes.len() {
+            let idx = tree.bound_nodes[bi].to_u64()
+            let n = tree.nodes[idx]
+            if n.dom_id == 0u32 || n.extra_idx == NO_NODE { continue }
+            let force_all = include_new_nodes && n.bindings_dirty
+            if !force_all && !has_dirty { continue }
+            let bindings = tree.extras[n.extra_idx.to_u64()].bindings
+            if bindings.is_empty() { continue }
+            emit_node_bindings(n, bindings, store, force_all, mut ops)
         }
-        emit_node_bindings(n, bindings, store, force_all, mut ops)
     }
-    Store.clear_dirty_springs(mut store)
+    if has_dirty { Store.clear_dirty_springs(mut store) }
 }
 
 /// Diffs declared SSE/timer/route/load subscriptions and emits host commands.
@@ -292,6 +410,9 @@ priv fn emit_effects(
     for i in 0..cmds.len() {
         let c = cmds[i]
         if c.kind == 1u8 {
+            if c.cache != .NoStore {
+                ops.cmd_fetch_cache(c.id, c.cache.code())
+            }
             ops.cmd_fetch(c.id, c.method, c.url, c.content_type, c.body, c.headers)
         } else if c.kind == 2u8 {
             ops.cmd_abort(c.id)

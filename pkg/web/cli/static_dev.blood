@@ -1,0 +1,679 @@
+/// Pure-Blood static-site dev server for `blood-web dev`: optional `blood pkg lock`, initial
+/// `--dev` island + site build, loopback HTTP server with strict path safety and SSE live reload,
+/// and 500 ms mtime/size/inode snapshot polling over source assets and `public/` files.
+namespace web.cli
+
+pub const STATIC_DEV_TOPIC: str = "__bw_static_dev"
+
+priv const R_SDEV_EVENTS: u32 = 1u32
+priv const R_SDEV_ROOT: u32 = 2u32
+priv const R_SDEV_ANY: u32 = 3u32
+
+/// Validated configuration for `blood-web dev` static-site mode.
+@derive(Eq, Show)
+pub struct StaticDevConfig {
+    pub port: u16
+    pub root_disp: str
+    pub abs_root: str
+    pub abs_cwd: str
+    pub blood_bin: str
+    pub out_disp: str
+    pub abs_out: str
+    pub site_out_disp: str
+    pub abs_site_out: str
+    pub expected_root: str
+    pub expected_out: str
+    pub expected_site_out: str
+    pub site_entry: str
+    pub islands: Vec<str>
+}
+
+/// Outcome of resolving a validated relative candidate under `abs_site_out`.
+@derive(Eq, Show)
+pub enum StaticLookup {
+    Found(str)
+    Missing
+    Forbidden
+}
+
+
+priv fn matches_ascii3_ci(s: str, a: u8, b: u8, c: u8) -> bool {
+    ascii_lower(s.byte(0u64)) == a
+        && ascii_lower(s.byte(1u64)) == b
+        && ascii_lower(s.byte(2u64)) == c
+}
+
+/// Returns `true` when `seg` is a reserved Windows DOS device name (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`-`COM9`, `LPT1`-`LPT9`, or UTF-8 superscript 1/2/3 variants), ignoring case, any
+/// extension after the first `.` or `:`, and trailing spaces/dots before it.
+pub fn is_dos_device_segment(seg: str) -> bool {
+    let end: u64 = seg.len()
+    for i in 0u64..seg.len() {
+        let b = seg.byte(i)
+        if b == '.' || b == ':' {
+            end = i
+            break
+        }
+    }
+    while end > 0u64 {
+        let b = seg.byte(end - 1u64)
+        if b == ' ' || b == '.' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 3u64 {
+        return matches_ascii3_ci(seg, 'c', 'o', 'n')
+            || matches_ascii3_ci(seg, 'p', 'r', 'n')
+            || matches_ascii3_ci(seg, 'a', 'u', 'x')
+            || matches_ascii3_ci(seg, 'n', 'u', 'l')
+    }
+    if end == 4u64 {
+        let d = seg.byte(3u64)
+        if d >= '1' && d <= '9' {
+            return matches_ascii3_ci(seg, 'c', 'o', 'm')
+                || matches_ascii3_ci(seg, 'l', 'p', 't')
+        }
+        return false
+    }
+    if end == 5u64 && seg.byte(3u64) == 0xc2u8 {
+        let d = seg.byte(4u64)
+        if d == 0xb9u8 || d == 0xb2u8 || d == 0xb3u8 {
+            return matches_ascii3_ci(seg, 'c', 'o', 'm')
+                || matches_ascii3_ci(seg, 'l', 'p', 't')
+        }
+    }
+    false
+}
+
+priv fn is_safe_static_segment(seg: str) -> bool {
+    if seg.is_empty() || seg.byte(0u64) == '.' { return false }
+    let last = seg.byte(seg.len() - 1u64)
+    if last == '.' || last == ' ' { return false }
+    for i in 0u64..seg.len() {
+        let b = seg.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+        if b == '/' || b == '\\' || b == '%' || b == ':' || b == '<' || b == '>'
+            || b == '"' || b == '|' || b == '?' || b == '*'
+        {
+            return false
+        }
+    }
+    !is_dos_device_segment(seg)
+}
+
+/// Validates a relative `/`-separated static path, rejecting empty segments, `.` / `..`,
+/// dot-prefixed hidden segments, `%` escapes, `\`, control/whitespace/Windows-forbidden bytes,
+/// trailing dots/spaces, and reserved Windows DOS device names.
+pub fn is_safe_static_rel_path(rel: str) -> bool {
+    if rel.is_empty() { return false }
+    if rel.byte(0u64) == '/' || rel.byte(0u64) == '\\' { return false }
+    let parts = rel.split("/")
+    for i in 0u64..parts.len() {
+        if !is_safe_static_segment(parts[i]) { return false }
+    }
+    true
+}
+
+/// Maps a raw HTTP URL path (without query string) to ordered relative file candidates under the
+/// static output directory, or `.None` when the path fails strict safety validation.
+///
+/// - `/` -> `["index.html"]`
+/// - `/foo/` -> `["foo/index.html", "foo.html"]`
+/// - `/foo` -> `["foo", "foo/index.html", "foo.html"]`
+pub fn static_path_candidates(url_path: str) -> Option<Vec<str>> {
+    if url_path.is_empty() || url_path.byte(0u64) != '/' { return .None }
+    if url_path == "/" {
+        return .Some(["index.html"])
+    }
+    let trailing = url_path.byte(url_path.len() - 1u64) == '/'
+    let end = if trailing { url_path.len() - 1u64 } else { url_path.len() }
+    let rel = url_path[1u64..end].clone()
+    if !is_safe_static_rel_path(rel) { return .None }
+    if trailing {
+        .Some(["${rel}/index.html", "${rel}.html"])
+    } else {
+        .Some([rel.clone(), "${rel}/index.html", "${rel}.html"])
+    }
+}
+
+
+
+/// Resolves a relative candidate under `resolved_root`, ensuring symlinks cannot escape
+/// `resolved_root` and only regular files match.
+pub fn resolve_contained_file(resolved_root: str, rel: str) -> StaticLookup needs { std.sys.Fs } {
+    if !is_safe_static_rel_path(rel) { return .Forbidden }
+    let full = join_path(resolved_root, rel)
+    let exists = try { std.sys.Fs.exists(full)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return .Missing }
+    let resolved = std.sys.Fs.resolve(full) catch {
+        std.sys.IoError { .. } => return .Forbidden,
+    }
+    let flavor = std.path.host_flavor()
+    if !std.path.is_under_in(flavor, resolved, resolved_root) {
+        return .Forbidden
+    }
+    let st = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { .. } => return .Missing,
+    }
+    if st.kind is .File { .Found(resolved) } else { .Missing }
+}
+
+priv fn make_static_response(status: u16, ct: str, move data: Vec<u8>, is_head: bool) -> http.Response {
+    let body = if is_head {
+        if data.is_empty() { http.Body.Empty } else { http.Body.SizedEmpty(data.len()) }
+    } else {
+        http.Body.Bytes(move data)
+    }
+    http.Response { status, content_type: "", headers: "", body: move body }
+        .with_content_type(ct)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv const MAX_STATIC_MANIFEST_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+priv fn normalize_static_base_path(raw: str) -> str {
+    let t = raw.trim()
+    let end = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+    let trimmed = t[0u64..end]
+    if trimmed.byte(0u64) == '/' { trimmed.clone() } else { "/${trimmed}" }
+}
+
+/// Strips `base_path` from `url_path` on an exact `/` segment boundary (e.g. `"/news"` matches
+/// `"/news"` and `"/news/a"`, not `"/newsletter"`). Returns `.None` when `base_path` is non-empty
+/// and `url_path` lies outside it.
+pub fn strip_static_base_path(url_path: str, base_path: str) -> Option<str> {
+    let base = normalize_static_base_path(base_path)
+    if base.is_empty() { return .Some(url_path.clone()) }
+    if url_path == base { return .Some("/") }
+    if url_path.len() > base.len()
+        && url_path.starts_with(base)
+        && url_path.byte(base.len()) == '/'
+    {
+        return .Some(url_path[base.len()..url_path.len()].clone())
+    }
+    .None
+}
+
+/// Reads and normalizes `base_path` from `<resolved_root>/build-manifest.json` when present,
+/// contained inside `resolved_root`, and within `MAX_STATIC_MANIFEST_BYTES`.
+priv fn read_manifest_base_path(resolved_root: str) -> str needs { std.sys.Fs } {
+    let .Found(path) = resolve_contained_file(resolved_root, "build-manifest.json") else {
+        return ""
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if !(st.kind is .File) || st.len > MAX_STATIC_MANIFEST_BYTES { return "" }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return "",
+    }
+    let doc = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return "",
+    }
+    match doc.get_view("base_path") {
+        .Some(.Str { value }) => normalize_static_base_path(value),
+        _ => "",
+    }
+}
+
+priv fn make_text_response(status: u16, msg: str, is_head: bool) -> http.Response {
+    let data = Vec.with_capacity<u8>(msg.len())
+    data.push_str(msg)
+    make_static_response(status, "text/plain; charset=utf-8", move data, is_head)
+}
+
+priv fn make_not_found_response(resolved_root: str, is_head: bool) -> http.Response needs { std.sys.Fs } {
+    if resolve_contained_file(resolved_root, "404.html") is .Found(nf_path) {
+        let nf_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(nf_path)? }
+        if nf_res is .Ok(data) {
+            return make_static_response(404u16, "text/html; charset=utf-8", move data, is_head)
+        }
+    }
+    make_text_response(404u16, "404 Not Found\n", is_head)
+}
+
+/// Serves one HTTP request against `site_out_dir` with strict path validation, symlink containment,
+/// `404.html` fallback, `HEAD` support, `405` on non-`GET`/`HEAD`, `nosniff`, `no-store`, and
+/// optional live-reload script injection on `200 OK` `text/html` responses. When `expected_site_out`
+/// is non-empty, returns `403` if `site_out_dir` resolves to a different canonical path (e.g.
+/// symlink-swapped), while still allowing atomic directory renames at the same canonical path.
+pub fn serve_static_request(
+    site_out_dir: str,
+    req: http.Request,
+    live_reload: bool = true,
+    expected_site_out: str = "",
+) -> http.Response needs { std.sys.Fs } {
+    let is_head = match req.method() {
+        .Get => false,
+        .Head => true,
+        _ => {
+            return http.Response.wrong_method("GET, HEAD")
+                .with_header("X-Content-Type-Options", "nosniff")
+                .with_header("Cache-Control", "no-store")
+        },
+    }
+
+    let url_path = std.text.from_utf8_slice(req.path()) catch {
+        std.Malformed { .. } => return make_text_response(400u16, "400 Bad Request\n", is_head),
+    }
+    let .Some(raw_candidates) = static_path_candidates(url_path) else {
+        return make_text_response(400u16, "400 Bad Request\n", is_head)
+    }
+
+    let resolved_root = std.sys.Fs.resolve(site_out_dir) catch {
+        std.sys.IoError { .. } => return make_text_response(404u16, "404 Not Found\n", is_head),
+    }
+    let canonical_root = clean_norm(std.path.host_flavor(), resolved_root)
+    if !expected_site_out.is_empty() && canonical_root != expected_site_out {
+        return make_text_response(403u16, "403 Forbidden\n", is_head)
+    }
+
+    let base_path = read_manifest_base_path(resolved_root)
+    let candidates = if base_path.is_empty() {
+        raw_candidates
+    } else {
+        let .Some(stripped) = strip_static_base_path(url_path, base_path) else {
+            return make_not_found_response(resolved_root, is_head)
+        }
+        let .Some(mapped) = static_path_candidates(stripped) else {
+            return make_text_response(400u16, "400 Bad Request\n", is_head)
+        }
+        mapped
+    }
+
+    for i in 0u64..candidates.len() {
+        match resolve_contained_file(resolved_root, candidates[i]) {
+            .Forbidden => return make_text_response(403u16, "403 Forbidden\n", is_head),
+            .Missing => (),
+            .Found(path) => {
+                let raw = std.sys.Fs.read(path) catch {
+                    std.sys.IoError { .. } => return make_text_response(404u16, "404 Not Found\n", is_head),
+                }
+                let ct = static_mime_for(path)
+                let data = if live_reload && ct == "text/html; charset=utf-8" {
+                    inject_live_reload(raw.view_of())
+                } else {
+                    raw
+                }
+                return make_static_response(200u16, ct, move data, is_head)
+            },
+        }
+    }
+
+    make_not_found_response(resolved_root, is_head)
+}
+
+priv fn make_static_build_args(cfg: StaticDevConfig) -> BuildArgs {
+    BuildArgs {
+        islands: cfg.islands.clone(),
+        site: cfg.site_entry.clone(),
+        server: "",
+        worker: "",
+        out: cfg.out_disp.clone(),
+        site_out: cfg.site_out_disp.clone(),
+        dev: true,
+        bare: false,
+        motion: true,
+        blood: cfg.blood_bin.clone(),
+        root: cfg.root_disp.clone(),
+    }
+}
+
+priv fn ensure_dir_if_present(label: str, disp: str, path: str)
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let st = std.sys.Fs.lstat(path) catch {
+        e => {
+            if e.kind is .NotFound { return }
+            fail e
+        },
+    }
+    if !(st.kind is .Dir) {
+        fail Error {
+            message: "refusing rebuild: ${label} '${disp}' ('${path}') was replaced by a symlink or non-directory",
+        }
+    }
+}
+
+/// Re-discovers the workspace, re-validates `--out` and `--site-out`, and verifies that
+/// `abs_root`, `abs_out`, and `abs_site_out` still resolve to the pinned canonical paths in `config`.
+pub fn revalidate_static_dev_paths(config: StaticDevConfig) -> (WorkspaceInfo, str, str)
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    if !std.sys.Fs.exists(config.abs_root)? {
+        fail Error {
+            message: "refusing rebuild: project root '${config.root_disp}' ('${config.abs_root}') no longer exists",
+        }
+    }
+    let cur_root = resolve_path_for_check(config.abs_root)
+    if cur_root != config.expected_root {
+        fail Error {
+            message: "refusing rebuild: project root '${config.root_disp}' changed from '${config.expected_root}' to '${cur_root}'",
+        }
+    }
+    ensure_dir_if_present("project root", config.root_disp, config.abs_root)?
+
+    let ws = discover_workspace(config.abs_root)?
+    let out_dir = resolve_under(config.abs_root, config.out_disp)
+    let validated_out = validate_out_dir(config.abs_root, out_dir, config.out_disp)?
+    let pkg_dirs: Vec<str> = []
+    for i in 0u64..ws.packages.len() {
+        pkg_dirs.push(ws.packages[i].rel_dir.clone())
+    }
+    let validated_site_out = validate_site_out(
+        config.site_out_disp,
+        config.abs_root,
+        config.abs_cwd,
+        validated_out,
+        pkg_dirs.view_of(),
+    )?
+
+    let cur_out = resolve_path_for_check(config.abs_out)
+    if cur_out != config.expected_out || validated_out != config.expected_out {
+        let actual = if cur_out != config.expected_out { cur_out } else { validated_out }
+        fail Error {
+            message: "refusing rebuild: --out '${config.out_disp}' changed from '${config.expected_out}' to '${actual}'",
+        }
+    }
+    ensure_dir_if_present("--out", config.out_disp, config.abs_out)?
+
+    let cur_site_out = resolve_path_for_check(config.abs_site_out)
+    if cur_site_out != config.expected_site_out || validated_site_out != config.expected_site_out {
+        let actual = if cur_site_out != config.expected_site_out { cur_site_out } else { validated_site_out }
+        fail Error {
+            message: "refusing rebuild: --site-out '${config.site_out_disp}' changed from '${config.expected_site_out}' to '${actual}'",
+        }
+    }
+    ensure_dir_if_present("--site-out", config.site_out_disp, config.abs_site_out)?
+
+    (ws, validated_out, validated_site_out)
+}
+
+/// Captures a source snapshot for `config`, skipping `config.abs_out` and `config.abs_site_out`.
+pub fn capture_static_snapshot(config: StaticDevConfig) -> Vec<FileStamp> needs { std.sys.Fs } {
+    let skip: [str; 2] = [config.abs_out.clone(), config.abs_site_out.clone()]
+    snapshot_sources(config.abs_root, skip)
+}
+
+priv fn run_static_build(cfg: StaticDevConfig, rebuild_islands: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Error, std.sys.IoError }
+{
+    let (ws, abs_out, abs_site_out) = revalidate_static_dev_paths(cfg)?
+    let out_dir = resolve_under(cfg.abs_root, cfg.out_disp)
+    std.sys.Fs.make_dir_all(out_dir)?
+    let post_out = resolve_path_for_check(out_dir)
+    if post_out != cfg.expected_out {
+        fail Error {
+            message: "refusing rebuild: --out '${cfg.out_disp}' changed from '${cfg.expected_out}' to '${post_out}'",
+        }
+    }
+    let bargs = make_static_build_args(cfg)
+    if rebuild_islands && !cfg.islands.is_empty() {
+        for i in 0u64..cfg.islands.len() {
+            build_one_island(bargs, cfg.blood_bin, cfg.abs_root, abs_out, ws, cfg.islands[i])?
+        }
+    }
+    let paths = BuildPaths {
+        blood_bin: cfg.blood_bin.clone(),
+        abs_root: cfg.abs_root.clone(),
+        abs_out: abs_out.clone(),
+    }
+    let site_out = SiteOutPaths {
+        disp: cfg.site_out_disp.clone(),
+        abs: abs_site_out.clone(),
+    }
+    build_one_site(bargs, paths, site_out, cfg.site_entry)?
+}
+
+priv struct StaticDevState {
+    pub build_seq: u64
+    pub stop: bool
+    pub server_error: str
+}
+
+pub shareable service StaticDevContext {
+    fn site_out() -> str
+    fn expected_site_out() -> str
+    fn build_seq() -> u64
+    fn next_seq() -> u64
+    fn should_stop() -> bool
+    fn request_stop()
+    fn set_server_error(msg: str)
+    fn server_error() -> str
+}
+
+pub layer StaticDevContext.Live(
+    site_out_dir: str,
+    expected_site_out_dir: str,
+    state: Shared<Mutex<StaticDevState>>,
+): StaticDevContext {
+    fn site_out() -> str { site_out_dir.clone() }
+    fn expected_site_out() -> str { expected_site_out_dir.clone() }
+    fn build_seq() -> u64 { state.with_mutex { s => s.build_seq } }
+    fn next_seq() -> u64 {
+        state.with_mutex { s =>
+            s.build_seq += 1u64
+            s.build_seq
+        }
+    }
+    fn should_stop() -> bool { state.with_mutex { s => s.stop } }
+    fn request_stop() { state.with_mutex { s => s.stop = true } }
+    fn set_server_error(msg: str) {
+        state.with_mutex { s =>
+            s.server_error = msg.clone()
+            s.stop = true
+        }
+    }
+    fn server_error() -> str { state.with_mutex { s => s.server_error.clone() } }
+}
+
+pub layer StaticDevExchange: http.Exchange needs { StaticDevContext, http.SseHub, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_stream(.Get, "/__bw_dev/events", R_SDEV_EVENTS)?
+        b.add(.Get, "/", R_SDEV_ROOT)?
+        b.add(.Get, "/*rest", R_SDEV_ANY)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == R_SDEV_EVENTS && req.method() is .Get {
+            let out = web.http.sse_subscribe(meta.conn_id, STATIC_DEV_TOPIC, 15_000u64)
+            if out is .Sse { .. } {
+                let seq = StaticDevContext.build_seq()
+                let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
+                    event: "hello",
+                    id: "${seq}",
+                    data: "${seq}",
+                })
+            }
+            return out
+        }
+        if req.match_status == 405u16 {
+            let allow = if req.allow.is_empty() { "GET, HEAD" } else { req.allow }
+            return .Reply(http.Response.wrong_method(allow)
+                .with_header("X-Content-Type-Options", "nosniff")
+                .with_header("Cache-Control", "no-store"))
+        }
+        .Reply(serve_static_request(
+            StaticDevContext.site_out(),
+            req,
+            true,
+            StaticDevContext.expected_site_out(),
+        ))
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+priv fn static_watch_loop(
+    cfg: StaticDevConfig,
+    signals: std.sys.SignalWatcher,
+    move initial_snapshot: Vec<FileStamp>,
+)
+    needs {
+        StaticDevContext, http.SseHub,
+        std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals
+    }
+{
+    let prev = move initial_snapshot
+    let pending = PendingRebuild {}
+    loop {
+        for _tick in 0u64..5u64 {
+            if StaticDevContext.should_stop() { return }
+            let sig = std.sys.Signals.try_recv(signals) ?? .None
+            if sig is .Some(_) {
+                std.sys.Stdio.eprintln("[blood-web] shutting down…")
+                StaticDevContext.request_stop()
+                return
+            }
+            std.sys.Clock.sleep(std.time.millis(100i64))
+        }
+        if StaticDevContext.should_stop() { return }
+
+        let next = capture_static_snapshot(cfg)
+        let ch = diff_snapshots(prev.view_of(), next.view_of())
+        prev = next
+        if !ch.any() { continue }
+
+        let need_islands = pending.begin(ch)
+        let scope_label = if need_islands && !cfg.islands.is_empty() {
+            "islands + site"
+        } else {
+            "site"
+        }
+        std.sys.Stdio.eprintln("[blood-web] change detected; rebuilding ${scope_label}…")
+        let t0 = std.perf.now_ns()
+        let ok = try {
+            run_static_build(cfg, need_islands)?
+            true
+        } catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("[blood-web] rebuild failed (serving last good build):\n${message}")
+                false
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("[blood-web] rebuild failed (serving last good build): ${path}: ${kind}")
+                false
+            },
+        }
+        pending.finish(ok)
+        if ok {
+            let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            let seq = StaticDevContext.next_seq()
+            let _ = http.SseHub.publish(STATIC_DEV_TOPIC, http.SseFrame {
+                event: "reload",
+                id: "${seq}",
+                data: "${seq}",
+            })
+            std.sys.Stdio.eprintln("[blood-web] rebuilt in ${ms} ms (live reload sent)")
+        }
+    }
+}
+
+/// Runs `blood-web dev` in static-site mode: locks `.Git` deps if `package.lock` is missing,
+/// performs the initial `--dev` build, serves `cfg.abs_site_out` on `127.0.0.1:<cfg.port>`, and
+/// watches source assets and `public/` files for rebuild + SSE live reload.
+pub fn run_static_dev(config: StaticDevConfig)
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+        std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.SseHub
+    }
+    fails { Error, std.sys.IoError }
+{
+    let ws = discover_workspace(config.abs_root)?
+    if needs_pkg_lock(config.abs_root, ws)? {
+        std.sys.Stdio.eprintln("[blood-web] package.lock missing; running `${config.blood_bin} pkg lock`…")
+        let lock_argv: [str; 2] = ["pkg", "lock"]
+        let _ = run_cmd(config.blood_bin, lock_argv, config.abs_root)?
+    }
+
+    // Capture the baseline before the initial build so edits made while it runs are caught on the
+    // first watch tick.
+    let initial_snapshot = capture_static_snapshot(config)
+
+    std.sys.Stdio.eprintln("[blood-web] building ${config.site_entry} (--dev)…")
+    let t0 = std.perf.now_ns()
+    run_static_build(config, true)?
+    let init_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    std.sys.Stdio.eprintln("[blood-web] initial build ready in ${init_ms} ms")
+
+    std.sys.Process.ignore_sigpipe()
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+
+    let state = Shared.new_mutex<StaticDevState>(StaticDevState {
+        build_seq: 1u64,
+        stop: false,
+        server_error: "",
+    })
+    defer state.release_mutex()
+
+    let port = config.port
+    let site_out = config.abs_site_out.clone()
+    let expected_site_out = config.expected_site_out.clone()
+    let site_out_disp = config.site_out_disp.clone()
+    let cfg_watch = config.clone()
+
+    let err_msg = provide {
+        StaticDevContext.Live(site_out, expected_site_out, state),
+    } {
+        scope {
+            let t_srv = fork {
+                let _ran = try {
+                    let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+                        addr: http.LOOPBACK,
+                        port,
+                        drain_ms: 250u64,
+                    })?
+                    defer handle.release()
+                    let bp = read_manifest_base_path(StaticDevContext.expected_site_out())
+                    std.sys.Stdio.eprintln("[blood-web] serving ${site_out_disp} on http://127.0.0.1:${srv.port()}${bp} (watching sources and public/)")
+                    provide {
+                        http.Ticker.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                        StaticDevExchange,
+                    } {
+                        srv.run()?
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { path, kind } => {
+                        StaticDevContext.set_server_error("HTTP server error on 127.0.0.1:${port}: ${path}: ${kind}")
+                        false
+                    },
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                        StaticDevContext.set_server_error("HTTP server route conflict on 127.0.0.1:${port}")
+                        false
+                    },
+                }
+                StaticDevContext.request_stop()
+            }
+            static_watch_loop(cfg_watch, signals, move initial_snapshot)
+            t_srv.cancel()
+        }
+        StaticDevContext.server_error()
+    }
+
+    if !err_msg.is_empty() {
+        fail Error { message: err_msg }
+    }
+}

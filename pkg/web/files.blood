@@ -249,33 +249,73 @@ priv fn hex_u64(v: u64) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-@overflow(wrap)
-priv fn hash_bytes(seed: u64, data: [u8]) -> u64 {
-    let h = seed
-    for i in 0..data.len() {
-        h = (h ^ data[i].to_u64()) * FNV_PRIME
+priv const BOUNDARY_PREFIX: str = "----bloodweb-"
+
+priv fn has_boundary_prefix_at(data: [u8], i: u64) -> bool {
+    let plen = BOUNDARY_PREFIX.len()
+    if data.len() - i < plen || data[i + 4u64] != 'b' { return false }
+    for j in 1u64..plen {
+        if data[i + j] != BOUNDARY_PREFIX.byte(j) { return false }
     }
+    true
+}
+
+@overflow(wrap)
+priv fn hash_bytes_check(seed: u64, data: [u8], mut saw_prefix: bool) -> u64 {
+    let h = seed
+    let seen = saw_prefix
+    for i in 0..data.len() {
+        let b = data[i]
+        h = (h ^ b.to_u64()) * FNV_PRIME
+        if b == '-' && !seen && has_boundary_prefix_at(data, i) {
+            seen = true
+        }
+    }
+    saw_prefix = seen
     h
 }
 
-priv fn hash_multipart(m: Multipart) -> u64 {
+@overflow(wrap)
+priv fn hash_str_check(seed: u64, s: str, mut saw_prefix: bool) -> u64 {
+    let h = seed
+    let n = s.len()
+    let plen = BOUNDARY_PREFIX.len()
+    let seen = saw_prefix
+    for i in 0..n {
+        let b = s.byte(i)
+        h = (h ^ b.to_u64()) * FNV_PRIME
+        if b == '-' && !seen && n - i >= plen && s.byte(i + 4u64) == 'b' {
+            let matched = for j in 1u64..plen {
+                if s.byte(i + j) != BOUNDARY_PREFIX.byte(j) { break false }
+            } else { true }
+            if matched { seen = true }
+        }
+    }
+    saw_prefix = seen
+    h
+}
+
+/// Hashes `m` deterministically and reports whether `BOUNDARY_PREFIX` appears in any
+/// field or file input, so `resolve_boundary` can skip the second full-body scan when absent.
+priv fn hash_multipart(m: Multipart) -> (u64, bool) {
+    let saw_prefix = false
     let h = wire_hash(FNV_OFFSET, m.boundary)
     h = wire_mix(h, m.fields.len())
     for i in 0..m.fields.len() {
-        h = wire_hash(h, m.fields[i].0)
+        h = hash_str_check(h, m.fields[i].0, mut saw_prefix)
         h = wire_mix(h, m.fields[i].1.len())
-        h = wire_hash(h, m.fields[i].1)
+        h = hash_str_check(h, m.fields[i].1, mut saw_prefix)
     }
     h = wire_mix(h, m.files.len())
     for i in 0..m.files.len() {
         let f = m.files[i]
-        h = wire_hash(h, f.field_name)
-        h = wire_hash(h, f.filename)
-        h = wire_hash(h, f.mime)
+        h = hash_str_check(h, f.field_name, mut saw_prefix)
+        h = hash_str_check(h, f.filename, mut saw_prefix)
+        h = hash_str_check(h, f.mime, mut saw_prefix)
         h = wire_mix(h, f.bytes.len())
-        h = hash_bytes(h, f.bytes)
+        h = hash_bytes_check(h, f.bytes, mut saw_prefix)
     }
-    h
+    (h, saw_prefix)
 }
 
 priv fn bytes_contains_str(hay: [u8], needle: str) -> bool {
@@ -316,19 +356,27 @@ priv fn multipart_contains(m: Multipart, cand: str) -> bool {
 /// contain raw CRLF, so only `\r\n--<boundary>` can delimit parts.
 priv fn resolve_boundary(m: Multipart) -> str {
     let has_custom = is_safe_boundary(m.boundary)
-    let seed = hash_multipart(m)
-    let cand = if has_custom { m.boundary.clone() } else { "----bloodweb-${hex_u64(seed)}" }
     let attempt: u64 = 0u64
+    if has_custom {
+        if !multipart_contains(m, m.boundary) { return m.boundary.clone() }
+        attempt = 1u64
+        while attempt <= 4u64 {
+            let next = "${m.boundary}-${attempt}"
+            if next.len() > 70u64 { break }
+            if !multipart_contains(m, next) { return next }
+            attempt += 1u64
+        }
+    }
+    let (seed, saw_prefix) = hash_multipart(m)
+    let cand = if attempt == 0u64 {
+        "${BOUNDARY_PREFIX}${hex_u64(seed)}"
+    } else {
+        "${BOUNDARY_PREFIX}${hex_u64(wire_mix(seed, attempt))}"
+    }
+    if !saw_prefix { return cand }
     while multipart_contains(m, cand) {
         attempt += 1u64
-        if has_custom && attempt <= 4u64 {
-            let next = "${m.boundary}-${attempt}"
-            if next.len() <= 70u64 {
-                cand = move next
-                continue
-            }
-        }
-        cand = "----bloodweb-${hex_u64(wire_mix(seed, attempt))}"
+        cand = "${BOUNDARY_PREFIX}${hex_u64(wire_mix(seed, attempt))}"
     }
     cand
 }

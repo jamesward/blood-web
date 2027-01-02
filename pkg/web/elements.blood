@@ -4,21 +4,52 @@ namespace web
 // ── Zero-`Attrs` fast paths ──────────────────────────────────────────────────
 
 @inline(never)
+priv fn open_cls_keyed(mut c: ViewCore, tag: str, class: str, key_id: u64) -> u64 {
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let tsp = Tree.intern(mut c.tree, tag)
+    let ao = c.tree.attrs.len().to_u32()
+    let ho = c.tree.handlers.len().to_u32()
+    let idx = Tree.push_node(mut c.tree, parent, Node.new(.Elem, tsp, key_id, ao, ho))
+    c.open_stack.push(idx)
+    let iu = idx.to_u64()
+    if !class.is_empty() {
+        Tree.push_attr_unchecked(mut c.tree, iu, "class", class)
+    }
+    iu
+}
+
+@inline(never)
 priv fn open_cls(mut c: ViewCore, tag: str, class: str) {
     if use_ssr_sink(c) {
         SsrSink.open_cls(mut c.ssr, tag, class)
         return
     }
     if ViewCore.is_route(c) { return }
-    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
-    let tsp = Tree.intern(mut c.tree, tag)
-    let ao = c.tree.attrs.len().to_u32()
-    let ho = c.tree.handlers.len().to_u32()
-    let idx = Tree.push_node(mut c.tree, parent, Node.new(.Elem, tsp, 0u64, ao, ho))
-    c.open_stack.push(idx)
-    if !class.is_empty() {
-        Tree.push_attr_unchecked(mut c.tree, idx.to_u64(), "class", class)
+    let _ = open_cls_keyed(mut c, tag, class, 0u64)
+}
+
+@inline(never)
+priv fn open_button(mut c: ViewCore, key: str, o: ButtonOptions) -> (bool, bool) {
+    let has_key = !key.is_empty()
+    let key_id: u64 = if has_key { c.push_scope(key).raw() } else { 0u64 }
+    if use_ssr_sink(c) {
+        SsrSink.open_el(mut c.ssr, "button", Attrs {
+            key,
+            class: o.class,
+            label: o.label,
+            title: o.title,
+            disabled: o.disabled,
+        })
+        SsrSink.set_attr(mut c.ssr, "type", "button")
+    } else if !ViewCore.is_route(c) {
+        let iu = open_cls_keyed(mut c, "button", o.class, key_id)
+        if !o.label.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "aria-label", o.label) }
+        if !o.title.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "title", o.title) }
+        if o.disabled { Tree.push_attr_unchecked(mut c.tree, iu, "disabled", "") }
+        Tree.push_attr_unchecked(mut c.tree, iu, "type", "button")
     }
+    let flags: u8 = if o.stop { 2u8 } else { 0u8 }
+    (has_key, ViewCore.register_handler(mut c, EV_CLICK, flags))
 }
 
 @inline(never)
@@ -28,14 +59,15 @@ priv fn open_bare(mut c: ViewCore, tag: str) {
 
 @inline(never)
 priv fn emit_cls_text(mut c: ViewCore, tag: str, class: str, text: str) {
-    if use_ssr_sink(c) {
-        SsrSink.push_cls_text(mut c.ssr, tag, class, text)
-        return
-    }
     if ViewCore.is_route(c) { return }
-    open_cls(mut c, tag, class)
-    ViewCore.push_text(mut c, text)
-    ViewCore.close_el(mut c, false)
+    if std.os.target() is .Wasm {
+        open_cls(mut c, tag, class)
+        ViewCore.push_text(mut c, text)
+        ViewCore.close_el(mut c, false)
+    } else {
+        let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+        Tree.push_elem_text(mut c.tree, parent, tag, class, text)
+    }
 }
 
 @inline(never)
@@ -77,7 +109,12 @@ pub fn View.cls<M>(mut v: View<M>, tag: str, class: str, body: (mut View<M>) -> 
 
 /// Opens `tag`, sets `class` when non-empty, emits `text`, and closes it.
 /// Avoids constructing a default `Attrs` value or closure at each call site for smaller `wasm32` code size.
+@inline(always)
 pub fn View.cls_text<M>(mut v: View<M>, tag: str, class: str, text: str) {
+    if !(std.os.target() is .Wasm) && (v.core.mode is .Ssr) {
+        SsrSink.push_cls_text(mut v.core.ssr, tag, class, text)
+        return
+    }
     emit_cls_text(mut v.core, tag, class, text)
 }
 
@@ -92,15 +129,22 @@ pub fn View.void_tag<M>(mut v: View<M>, tag: str, class: str = "") {
 /// Emits `<table>`. Inside hydrated islands, wrap rows in explicit `View.thead`, `View.tbody`, or
 /// `View.tfoot` so the HTML parser does not insert an unexpected `<tbody>` during hydration.
 pub fn View.table<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("table", a, body) }
+/// Emits `<thead>`.
 pub fn View.thead<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("thead", a, body) }
+/// Emits `<tbody>`.
 pub fn View.tbody<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("tbody", a, body) }
+/// Emits `<tfoot>`.
 pub fn View.tfoot<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("tfoot", a, body) }
+/// Emits `<tr>`.
 pub fn View.tr<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("tr", a, body) }
+/// Emits `<th>`.
 pub fn View.th<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("th", a, body) }
+/// Emits `<td>`.
 pub fn View.td<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("td", a, body) }
 
 // ── Forms & controls ─────────────────────────────────────────────────────────
 
+/// Emits `<select>`.
 pub fn View.select<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("select", a, body) }
 
 /// Emits `<option value="...">label</option>`, setting the `selected` property (and SSR `selected`
@@ -134,27 +178,46 @@ pub fn View.details<M>(mut v: View<M>, a: Attrs = Attrs {}, open: bool = false, 
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits `<summary>`.
 pub fn View.summary<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("summary", a, body) }
+/// Emits `<dl>`.
 pub fn View.dl<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("dl", a, body) }
+/// Emits `<dt>`.
 pub fn View.dt<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("dt", a, body) }
+/// Emits `<dd>`.
 pub fn View.dd<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("dd", a, body) }
+/// Emits `<ol>`.
 pub fn View.ol<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("ol", a, body) }
 
 // ── Typography & structure ───────────────────────────────────────────────────
 
+/// Emits `<h4>`.
 pub fn View.h4<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h4", a, body) }
+/// Emits `<h5>`.
 pub fn View.h5<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h5", a, body) }
+/// Emits `<h6>`.
 pub fn View.h6<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h6", a, body) }
+/// Emits `<kbd>`.
 pub fn View.kbd<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("kbd", a, body) }
+/// Emits `<blockquote>`.
 pub fn View.blockquote<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("blockquote", a, body) }
+/// Emits `<figure>`.
 pub fn View.figure<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("figure", a, body) }
+/// Emits `<figcaption>`.
 pub fn View.figcaption<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("figcaption", a, body) }
+/// Emits `<small>`.
 pub fn View.small<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("small", a, body) }
+/// Emits `<strong>`.
 pub fn View.strong<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("strong", a, body) }
+/// Emits `<em>`.
 pub fn View.em<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("em", a, body) }
+/// Emits `<mark>`.
 pub fn View.mark<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("mark", a, body) }
+/// Emits `<time>`.
 pub fn View.time<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("time", a, body) }
+/// Emits a void `<hr>` element.
 pub fn View.hr<M>(mut v: View<M>, a: Attrs = Attrs {}) { v.leaf("hr", a) }
+/// Emits a void `<br>` element.
 pub fn View.br<M>(mut v: View<M>, a: Attrs = Attrs {}) { v.leaf("br", a) }
 
 // ── Buttons ──────────────────────────────────────────────────────────────────
@@ -169,16 +232,8 @@ pub fn View.button_with<M>(
     body: (mut View<M>) -> (),
 ) {
     if v.route_done() { return }
-    let had_key = ViewCore.open_el(mut v.core, "button", Attrs {
-        key,
-        class: o.class,
-        label: o.label,
-        title: o.title,
-        disabled: o.disabled,
-    })
-    ViewCore.set_attr_known(mut v.core, "type", "button")
-    let flags: u8 = if o.stop { 2u8 } else { 0u8 }
-    if ViewCore.register_handler(mut v.core, EV_CLICK, flags) {
+    let (had_key, matched) = open_button(mut v.core, key, o)
+    if matched {
         v.routed.push(move msg)
         ViewCore.close_el(mut v.core, had_key)
         return

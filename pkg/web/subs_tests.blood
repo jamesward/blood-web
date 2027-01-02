@@ -457,6 +457,22 @@ test "Response.headers bounds, Response.header case-insensitivity, and Query ide
     let rb = decode_fetch_payload(wb.into_vec())
     assert rb is .Ok(r2) && r2.headers.len() == 1u64
 
+    // Truncated and invalid-UTF-8 headers stop cleanly and keep earlier valid pairs.
+    let wt_buf = WireOut.new()
+    wt_buf.u8(1u8); wt_buf.u16(200u16); wt_buf.bytes(empty); wt_buf.u16(2u16)
+    wt_buf.str("x-ok"); wt_buf.str("1")
+    wt_buf.u32(0xffff_ffffu32)
+    let rt = decode_fetch_payload(wt_buf.into_vec())
+    assert rt is .Ok(r3) && r3.headers == [("x-ok", "1")]
+
+    let wu = WireOut.new()
+    let bad_utf8: [u8; 2] = [0xffu8, 0xfeu8]
+    wu.u8(1u8); wu.u16(200u16); wu.bytes(empty); wu.u16(2u16)
+    wu.str("x-ok"); wu.str("1")
+    wu.str("x-bad"); wu.bytes(bad_utf8)
+    let ru = decode_fetch_payload(wu.into_vec())
+    assert ru is .Ok(r4) && r4.headers == [("x-ok", "1")]
+
     // Request.with_timeout clamps negative to 0 and huge to u32::MAX; Query identity ignores timeout_ms.
     assert Request.get("/a").with_timeout(std.time.seconds(-1)).timeout_ms == 0u32
     assert Request.get("/a").with_timeout(std.time.seconds(5_000_000)).timeout_ms == 0xffff_ffffu32
@@ -538,4 +554,138 @@ test "a message that skips the draw sends listen changes, and nothing when liste
     assert moving.len() > hdr && moving[hdr] == web.internal.OP_CMD_TIMER
 
     let _ = call_quiet(web.internal.HOST_CLOSE, h, empty)
+}
+
+@derive(Copy, Default, Eq, Show, Wire)
+priv struct ModState { hits: u32 = 0u32 }
+@derive(Copy)
+priv enum ModMsg { Open }
+priv fn mod_on(mut s: ModState, move m: ModMsg, mut _c: Cmds<ModMsg>) {
+    match m { .Open => { s.hits += 1u32 } }
+}
+priv fn mod_listen(_s: ModState, mut sub: Subs<ModMsg>) {
+    sub.shortcut("k", .Open, mod: true, ignore_inputs: false)
+}
+priv fn mod_draw(_s: ModState, mut v: View<ModMsg>) { v.div { _v => () } }
+
+test "ShortcutOptions.mod expands to meta XOR ctrl and skips SSR" {
+    let ssr = subs_collect<str>(true)
+    ssr.shortcut("k", "open", mod: true, ignore_inputs: false)
+    assert ssr.core.wants_net
+    assert ssr.core.shortcut_decls.is_empty()
+
+    let sub = subs_collect<str>(false)
+    sub.shortcut("k", "open", mod: true, shift: true, ignore_inputs: false)
+    assert sub.core.wants_net
+    assert sub.core.shortcut_decls.len() == 2u64
+    // shift (1) | meta (8) | prevent (16) = 25; shift (1) | ctrl (2) | prevent (16) = 19
+    assert sub.core.shortcut_decls[0u64].flags == 25u8
+    assert sub.core.shortcut_decls[1u64].flags == 19u8
+    assert sub.core.shortcut_decls[0u64].id == "k:25"
+    assert sub.core.shortcut_decls[1u64].id == "k:19"
+
+    // mod overrides explicit ctrl/meta so Ctrl+Meta is never emitted.
+    let ov = subs_collect<str>(false)
+    ov.shortcut("k", "open", mod: true, ctrl: true, meta: true)
+    assert ov.core.shortcut_decls.len() == 2u64
+    assert ov.core.shortcut_decls[0u64].flags == 56u8
+    assert ov.core.shortcut_decls[1u64].flags == 50u8
+
+    // Routes meta-only and ctrl-only, rejects bare and ctrl+meta.
+    let r_meta = subs_route<str>(.Shortcut { id: "k:25" }, [])
+    r_meta.shortcut("k", "hit", mod: true, shift: true, ignore_inputs: false)
+    assert r_meta.routed == ["hit"]
+
+    let r_ctrl = subs_route<str>(.Shortcut { id: "k:19" }, [])
+    r_ctrl.shortcut("k", "hit", mod: true, shift: true, ignore_inputs: false)
+    assert r_ctrl.routed == ["hit"]
+
+    let r_both = subs_route<str>(.Shortcut { id: "k:27" }, [])
+    r_both.shortcut("k", "hit", mod: true, shift: true, ignore_inputs: false)
+    assert r_both.routed.is_empty()
+
+    let r_bare = subs_route<str>(.Shortcut { id: "k:17" }, [])
+    r_bare.shortcut("k", "hit", mod: true, shift: true, ignore_inputs: false)
+    assert r_bare.routed.is_empty()
+
+    // TestApp.shortcut matches mod, meta, and ctrl, and ignores ctrl+meta.
+    let app = TestApp.new(App.new("mod", mod_draw, mod_on).listen(mod_listen), ())?
+    app.shortcut("k", mod: true, ignore_inputs: false)
+    app.shortcut("k", meta: true, ignore_inputs: false)
+    app.shortcut("k", ctrl: true, ignore_inputs: false)
+    app.shortcut("k", meta: true, ctrl: true, ignore_inputs: false)
+    assert app.state().hits == 3u32
+}
+
+@derive(Copy, Default, Eq, Show, Wire)
+priv struct CacheState {}
+@derive(Copy)
+priv enum CacheMsg { Go }
+priv fn cache_on(mut _s: CacheState, move m: CacheMsg, mut c: Cmds<CacheMsg>) {
+    match m {
+        .Go => {
+            let _ = c.fetch(Request.get("/default"))
+            let _ = c.fetch(Request.get("/cached").with_cache(.OnlyIfCached))
+        },
+    }
+}
+priv fn cache_draw(_s: CacheState, mut v: View<CacheMsg>) { v.div { _v => () } }
+
+test "Request.cache, OP_CMD_FETCH_CACHE ordering, Query identity/refresh, and TestApp.fetches" {
+    let def_mode: CacheMode = Default.default()
+    assert def_mode == .NoStore
+    assert CacheMode.NoStore.code() == 0u8 && CacheMode.NoStore.as_str() == "no-store"
+    assert CacheMode.Default.code() == 1u8 && CacheMode.Default.as_str() == "default"
+    assert CacheMode.Reload.code() == 2u8 && CacheMode.Reload.as_str() == "reload"
+    assert CacheMode.NoCache.code() == 3u8 && CacheMode.NoCache.as_str() == "no-cache"
+    assert CacheMode.ForceCache.code() == 4u8 && CacheMode.ForceCache.as_str() == "force-cache"
+    assert CacheMode.OnlyIfCached.code() == 5u8 && CacheMode.OnlyIfCached.as_str() == "only-if-cached"
+
+    let r0 = Request.get("/a")
+    assert r0.cache == .NoStore
+    let r1 = Request.get("/a").with_cache(.ForceCache)
+    assert r1.cache == .ForceCache
+    assert "${r1}".contains("cache: ") && "${r1}".contains("ForceCache")
+
+    // Default .NoStore does NOT emit OP_CMD_FETCH_CACHE.
+    let no_aims: [AimReq; 0] = []
+    let no_sse: [SseDecl; 0] = []
+    let no_tm: [TimerDecl; 0] = []
+    let no_sc: [ShortcutDecl; 0] = []
+    let c0 = Cmds.new<()>()
+    let _ = c0.fetch(r0)
+    let st0 = Store.new()
+    let ops0 = OpBuffer.new()
+    emit_effects(mut st0, no_aims, no_sse, no_tm, no_sc, false, c0.host, mut ops0)
+    let p0 = ops0.encode()
+    assert p0[24u64] == web.internal.OP_CMD_FETCH
+
+    // Non-default cache emits OP_CMD_FETCH_CACHE(req_id, mode) immediately before OP_CMD_FETCH.
+    let c1 = Cmds.new<()>()
+    let id1 = c1.fetch(r1)
+    let st1 = Store.new()
+    let ops1 = OpBuffer.new()
+    emit_effects(mut st1, no_aims, no_sse, no_tm, no_sc, false, c1.host, mut ops1)
+    let p1 = ops1.encode()
+    let wr = WireIn.new(p1[24u64..35u64])
+    assert wr.u8()? == web.internal.OP_CMD_FETCH_CACHE
+    assert wr.u64()? == id1.raw()
+    assert wr.u8()? == 4u8
+    assert wr.u8()? == web.internal.OP_CMD_FETCH
+
+    // Query identity ignores cache, while refresh forwards the updated cache mode.
+    let qc = Cmds.new<()>()
+    let q: Query<u64, NetError> = Query.seeded<u64, NetError>(7u64, Request.get("/q").with_cache(.Default))
+    q.load(Request.get("/q").with_cache(.Reload), mut qc)
+    assert qc.host.is_empty() && !q.is_waiting()
+    q.refresh(mut qc)
+    assert qc.host.len() == 1u64 && qc.host[0u64].cache == .Reload
+
+    // TestApp.fetches preserves Request.cache.
+    let ta = TestApp.new(App.new("cache", cache_draw, cache_on), ())?
+    ta.send(.Go)
+    let fs = ta.fetches()
+    assert fs.len() == 2u64
+    assert fs[0u64].1.cache == .NoStore
+    assert fs[1u64].1.cache == .OnlyIfCached
 }

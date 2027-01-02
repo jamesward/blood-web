@@ -29,6 +29,10 @@ blood run site.main
 
 It also writes `robots.txt` and `_headers`, removes files from earlier builds and returns a table with the size of every page. Once `origin` is set, you get a `sitemap.xml` as well.
 
+`Site.add_css_bundle` joins stylesheets and minifies them before hashing (`Site.minify_css` defaults to `true`; set it to `false` to keep the input as is). For CSS you build in memory, `Site.add_css_bytes` applies the same minification and hashing, while `add_asset` and `add_asset_bytes` keep bytes verbatim.
+
+Set `site.precompress = true` (default `false`) to write `.gz` (gzip level 9) and `.br` (Brotli quality 6) sidecars next to emitted compressible files (`.html`, `.css`, `.js`, `.mjs`, `.wasm`, `.json`, `.svg`, `.xml`, `.txt`) larger than 256 bytes, keeping only copies that are strictly smaller. When `prune` is on, the sidecars are tracked in `.bw-manifest` so stale ones are removed on later builds.
+
 ### Load an island's code early
 
 ```blood sample=samples/server/site.blood#routes
@@ -38,7 +42,7 @@ It also writes `robots.txt` and `_headers`, removes files from earlier builds an
 
 ### Security headers
 
-The builder doesn't add a [content security policy](/auth/#content-security-policy). Add one before you call `build`:
+The builder leaves out a [content security policy](/auth/#content-security-policy) by default so external CDNs don't break on upgrade. Set `site.emit_csp = true` (and configure `site.csp` with `CspOptions` for extra `img_src`, `connect_src` or `inline_style`) to write a tier-matched rule in `_headers` using the same `web.runtime.build_csp` builder as `web.http.csp_for`, including `manifest-src 'self'`. You can also add or override the header directly with `web.build.csp_for_tier` or `web.http.csp_for`:
 
 ```blood sample=samples/server/site.blood#headers
 ```
@@ -62,7 +66,9 @@ Those two files are all you copy to the server. The framework's own scripts are 
 ```blood sample=samples/server/serve.blood#release title=server.blood
 ```
 
-`precompress_file` writes a Brotli and a gzip copy next to the file. With `false` as its last argument, `serve_file_request` sends the smallest one the browser accepts and tells it to keep the file for a year. That's only safe when the address changes with the contents, which is what `content_hash` is for. The tutorial passes `true`, which always sends the current file.
+`precompress_file` writes a Brotli and a gzip copy next to the file. With `false` as its last argument, `serve_file_request` sends the smallest one the browser accepts; content-hashed files (from `content_hash`) and fonts are cached as immutable for a year, while other files send `max-age=0, must-revalidate`. The tutorial passes `true`, which always sends the current file.
+
+For the framework's embedded scripts, build a `web.http.RuntimeCache` once at startup with `RuntimeCache.new()` and share it across handlers. It is immutable and lock-free, pre-compresses each embedded bundle over 256 bytes with Brotli and gzip once, and serves them with `cache.serve(req, name)` or `cache.serve_prefix(req)` (default prefix `"/assets/"`). Responses match `serve_runtime` and `serve_runtime_prefix` without re-compressing on every request. When serving embedded scripts and a disk folder under one prefix, call `web.http.serve_assets_cached(req, cache, dir: "dist")` instead of `serve_assets` to get the same cached runtime responses with the same `AssetsOptions` (`prefix`, `dir`, `dev`).
 
 ### HTTPS
 
@@ -108,7 +114,7 @@ database_name = "links"
 database_id = "your-database-id"
 ```
 
-WebAssembly can't wait in the middle of a function. Instead, `on_fetch` returns a question for Cloudflare, and `on_resume` gets the answer. If you need several, keep your place in the struct that both functions share.
+WebAssembly can't wait in the middle of a function. Instead, `on_fetch` returns a question for Cloudflare, and `on_resume` gets the answer. If you need several in a row, keep your place in the struct that both functions share. To run calls at the same time, return `Step.all` (resumes with `Outcome.All` in input order) or `Step.race` (aborts losing `Fetch`, `Sleep` and `Custom` calls and resumes with `Outcome.Race { index, outcome }`).
 
 Build it with the same flags as an [island](/islands/#build-the-webassembly-file), but name `bw_worker_call` instead of `bw_call`. Then copy `js/blood-worker.min.js` from the repository next to the result. `worker.js` is the only JavaScript you write in blood-web, and it's always these lines.
 

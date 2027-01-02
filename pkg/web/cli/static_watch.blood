@@ -1,0 +1,213 @@
+/// Source-file snapshot polling and diffing for `blood-web dev` static-site mode.
+namespace web.cli
+
+/// Metadata stamp for one watched source file.
+@derive(Eq, Show)
+pub struct FileStamp {
+    pub path: str
+    pub len: u64
+    pub mtime_ns: i64
+    pub inode: u64
+}
+
+/// Summary of changes detected between two source snapshots.
+@derive(Copy, Eq, Show, Default)
+pub struct WatchChange {
+    pub blood_changed: bool = false
+    pub asset_changed: bool = false
+}
+
+pub fn WatchChange.any(c: WatchChange) -> bool {
+    c.blood_changed || c.asset_changed
+}
+
+/// Tracks whether a failed rebuild still owes an island (`.blood`) rebuild on the next change.
+@derive(Copy, Eq, Show, Default)
+pub struct PendingRebuild {
+    pub blood: bool = false
+}
+
+/// Records `ch` and returns whether the rebuild must include islands, combining any retained
+/// `.blood` failure with the new snapshot diff.
+pub fn PendingRebuild.begin(mut p: PendingRebuild, ch: WatchChange) -> bool {
+    if ch.blood_changed { p.blood = true }
+    p.blood
+}
+
+/// Clears the retained `.blood` flag after a successful rebuild; leaves it set on failure so a
+/// subsequent asset-only edit still retries rebuilding islands instead of serving stale `.wasm`.
+pub fn PendingRebuild.finish(mut p: PendingRebuild, ok: bool) {
+    if ok { p.blood = false }
+}
+
+/// Returns `true` when `name` is a watched static-site source or asset file (`.blood`, `.css`,
+/// `.md`, `.html`, `.js`, `.mjs`, `.json`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.woff2`,
+/// `.ico`, `.txt`, `.xml`, or `.toml`), ignoring dot-prefixed hidden files.
+pub fn is_watched_source_file(name: str) -> bool {
+    if name.is_empty() || name.byte(0u64) == '.' { return false }
+    name.ends_with(".blood")
+        || ends_with_ascii_ci(name, ".css")
+        || ends_with_ascii_ci(name, ".md")
+        || ends_with_ascii_ci(name, ".html")
+        || ends_with_ascii_ci(name, ".js")
+        || ends_with_ascii_ci(name, ".mjs")
+        || ends_with_ascii_ci(name, ".json")
+        || ends_with_ascii_ci(name, ".svg")
+        || ends_with_ascii_ci(name, ".png")
+        || ends_with_ascii_ci(name, ".jpg")
+        || ends_with_ascii_ci(name, ".jpeg")
+        || ends_with_ascii_ci(name, ".webp")
+        || ends_with_ascii_ci(name, ".woff2")
+        || ends_with_ascii_ci(name, ".ico")
+        || ends_with_ascii_ci(name, ".txt")
+        || ends_with_ascii_ci(name, ".xml")
+        || ends_with_ascii_ci(name, ".toml")
+}
+
+priv fn is_ignored_public_file(name: str) -> bool {
+    name == ".bw-manifest" || name == ".DS_Store"
+}
+
+priv fn should_skip_watch_dir(flavor: std.path.PathFlavor, full: str, skip_dirs: [str]) -> bool {
+    if skip_dirs.is_empty() { return false }
+    let norm = clean_norm(flavor, full)
+    for i in 0u64..skip_dirs.len() {
+        if !skip_dirs[i].is_empty() && norm == skip_dirs[i] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_snapshot(
+    flavor: std.path.PathFlavor,
+    dir: str,
+    skip_dirs: [str],
+    in_public: bool,
+    mut out: Vec<FileStamp>,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return,
+    }
+    let names: Vec<str> = []
+    let dirs: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        match e.kind {
+            .Dir => {
+                if !is_ignored_dir(e.name) {
+                    dirs.push(e.name.clone())
+                }
+            },
+            .File => {
+                let keep = if in_public {
+                    !is_ignored_public_file(e.name)
+                } else {
+                    is_watched_source_file(e.name)
+                }
+                if keep {
+                    names.push(e.name.clone())
+                }
+            },
+            _ => (),
+        }
+    }
+    names.sort()
+    dirs.sort()
+    for i in 0u64..names.len() {
+        let full = join_path(dir, names[i])
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.stat(full)? }
+        if st_res is .Ok(st) {
+            out.push(FileStamp {
+                path: full,
+                len: st.len,
+                mtime_ns: st.modified.ns,
+                inode: st.inode,
+            })
+        }
+    }
+    for i in 0u64..dirs.len() {
+        let full = join_path(dir, dirs[i])
+        if !should_skip_watch_dir(flavor, full, skip_dirs) {
+            let child_in_public = in_public || dirs[i] == "public"
+            collect_snapshot(flavor, full, skip_dirs, child_in_public, mut out)
+        }
+    }
+}
+
+/// Captures a deterministic snapshot of watched source/asset files and regular files under any
+/// `public/` directory inside `root`, skipping `target`, `.git`, `.blood`, `node_modules`, and any
+/// directory path in `skip_dirs`.
+pub fn snapshot_sources(root: str, skip_dirs: [str] = []) -> Vec<FileStamp> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let norm_skip: Vec<str> = Vec.with_capacity<str>(skip_dirs.len())
+    for i in 0u64..skip_dirs.len() {
+        if !skip_dirs[i].is_empty() {
+            norm_skip.push(clean_norm(flavor, skip_dirs[i]))
+        }
+    }
+    let out: Vec<FileStamp> = []
+    collect_snapshot(flavor, root, norm_skip.view_of(), false, mut out)
+    out
+}
+
+priv fn sorted_stamp_indices(items: [FileStamp]) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity<u64>(items.len())
+    for i in 0u64..items.len() { idx.push(i) }
+    let i: u64 = 1u64
+    while i < idx.len() {
+        let cur = idx[i]
+        let j = i
+        while j > 0u64 && items[idx[j - 1u64]].path > items[cur].path {
+            idx[j] = idx[j - 1u64]
+            j -= 1u64
+        }
+        idx[j] = cur
+        i += 1u64
+    }
+    idx
+}
+
+priv fn mark_changed_path(mut ch: WatchChange, path: str) {
+    if path.ends_with(".blood") {
+        ch.blood_changed = true
+    } else {
+        ch.asset_changed = true
+    }
+}
+
+/// Compares two source snapshots (in any order) and reports whether `.blood` files and/or
+/// non-`.blood` asset files were added, removed, or modified.
+pub fn diff_snapshots(prev: [FileStamp], next: [FileStamp]) -> WatchChange {
+    let pi = sorted_stamp_indices(prev)
+    let ni = sorted_stamp_indices(next)
+    let ch = WatchChange {}
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < pi.len() && j < ni.len() {
+        let a = prev[pi[i]]
+        let b = next[ni[j]]
+        if a.path < b.path {
+            mark_changed_path(mut ch, a.path)
+            i += 1u64
+        } else if b.path < a.path {
+            mark_changed_path(mut ch, b.path)
+            j += 1u64
+        } else {
+            if a.len != b.len || a.mtime_ns != b.mtime_ns || a.inode != b.inode {
+                mark_changed_path(mut ch, a.path)
+            }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    while i < pi.len() {
+        mark_changed_path(mut ch, prev[pi[i]].path)
+        i += 1u64
+    }
+    while j < ni.len() {
+        mark_changed_path(mut ch, next[ni[j]].path)
+        j += 1u64
+    }
+    ch
+}

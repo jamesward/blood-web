@@ -68,4 +68,121 @@ test "tabbed fences join, plain fences do not" {
 
 test "tables keep code cells whole" {
     assert shapes("| a | b |\n|---|--:|\n| `x` | 1 |\n| y | 2 |\n")? == "table(2x2)"
+    let css = stylesheet()
+    assert css.contains("overflow-wrap: break-word;")
+    assert !css.contains("overflow-wrap: anywhere;")
+    assert css.contains(".table td code, .table th code { overflow-wrap: normal; word-break: normal; }")
+}
+
+test "draw_code emits data-lang when non-empty" {
+    let p = parse("t", "---\ntitle: T\ndescription: D\n---\n```sh\nls\n```\n\n```\nplain\n```\n\n```blood tab=A\nx\n```\n\n```sh tab=B\ny\n```\n")?
+    let html = web.render_html { v =>
+        for b in p.blocks {
+            if b is .Code(tabs) { draw_code(tabs, mut v) }
+        }
+    }
+    assert html.contains("class=\"code\" data-lang=\"sh\"")
+    assert html.contains("class=\"code\">")
+    assert html.contains("data-lang=\"blood\"")
+}
+
+test "draw_blocks emits start on ordered lists only when not 1" {
+    let p = parse("t", "---\ntitle: T\ndescription: D\n---\n1. one\n2. two\n\n---\n\n3. three\n4. four\n\n---\n\n0. zero\n\n- bullet\n")?
+    let site = Site { name: "T", figure: noop_figure }
+    let html = web.render_html { v => draw_blocks(site, p.blocks, mut v) }
+    assert html.contains("<ol><li>one</li><li>two</li></ol>")
+    assert html.contains("<ol start=\"3\"><li>three</li><li>four</li></ol>")
+    assert html.contains("<ol start=\"0\"><li>zero</li></ol>")
+    assert html.contains("<ul><li>bullet</li></ul>")
+}
+
+test "draw_blocks maps heading levels 1..6 to h2..h6" {
+    let p = parse("t", "---\ntitle: T\ndescription: D\n---\n# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n")?
+    let site = Site { name: "T", figure: noop_figure }
+    let html = web.render_html { v => draw_blocks(site, p.blocks, mut v) }
+    assert !html.contains("<h1")
+    assert html.contains("<h2 id=\"one\">")
+    assert html.contains("<h2 id=\"two\">")
+    assert html.contains("<h3 id=\"three\">")
+    assert html.contains("<h4 id=\"four\">")
+    assert html.contains("<h5 id=\"five\">")
+    assert html.contains("<h6 id=\"six\">")
+}
+
+test "stylesheet restores focus-visible outline on search input" {
+    let css = stylesheet()
+    assert css.contains(".search input:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }")
+}
+
+test "hl supports line ranges, ignores reversed ranges, and caps huge ranges" {
+    let p = parse("t", "---\ntitle: T\ndescription: D\n---\n```sh hl=2,4-6,9-7,0,bad\na\n```\n\n```sh hl=1-999999999\na\n```\n")?
+    let .Code(first) = p.blocks[0] else { assert false; return }
+    assert first[0].marks == [2u64, 4u64, 5u64, 6u64]
+    let .Code(huge) = p.blocks[1] else { assert false; return }
+    assert huge[0].marks.len() == MAX_HL_MARKS
+    assert huge[0].marks[0] == 1u64 && huge[0].marks[MAX_HL_MARKS - 1] == MAX_HL_MARKS
+}
+
+test "draw_blocks keeps code-tab IDs and panel IDs unique on colliding slugs and groups" {
+    let site = Site { name: "T", figure: noop_figure }
+    let blocks: Vec<Block> = [
+        .Code([
+            Listing { lang: "c", tab: "C++", text: "1\n" },
+            Listing { lang: "c", tab: "C#", text: "2\n" },
+            Listing { lang: "text", tab: "+++", text: "3\n" },
+        ]),
+        .Code([
+            Listing { lang: "c", tab: "C++", text: "4\n" },
+            Listing { lang: "c", tab: "C#", text: "5\n" },
+        ]),
+    ]
+    let html = web.render_html { v => draw_blocks(site, blocks, mut v) }
+    // Group 0 tabs have distinct panel IDs (and non-empty fallback for punctuation-only tab).
+    assert html.contains("data-bw-group=\"g0-code\"")
+    assert html.contains("data-bw-panel=\"c\"")
+    assert html.contains("data-bw-panel=\"c-2\"")
+    assert html.contains("data-bw-panel=\"tab-2\"")
+    assert html.contains("aria-controls=\"g0-code--0-c\"") && html.contains("id=\"g0-code--0-c\"")
+    assert html.contains("aria-controls=\"g0-code--1-c-2\"") && html.contains("id=\"g0-code--1-c-2\"")
+    assert html.contains("aria-controls=\"g0-code--2-tab-2\"") && html.contains("id=\"g0-code--2-tab-2\"")
+    // Group 1 does not collide with group 0 even with identical empty Listing.id and tab labels.
+    assert html.contains("data-bw-group=\"g1-code\"")
+    assert html.contains("aria-controls=\"g1-code--0-c\"") && html.contains("id=\"g1-code--0-c\"")
+    assert html.contains("aria-controls=\"g1-code--1-c-2\"") && html.contains("id=\"g1-code--1-c-2\"")
+    assert html.contains("data-bw-panel-group=\"g1-code\" data-bw-panel-id=\"c-2\"")
+}
+
+test "FenceInfo.parse splits on all ASCII whitespace including form feed" {
+    let ff = std.text.from_utf8_lossy([0x0cu8])
+    let raw = "\tblood\ttitle=\"a\tb c\"\n${ff}tab=App\rhl=1,2${ff}"
+    let info = FenceInfo.parse(raw)
+    assert info.lang == "blood"
+    assert info.get("title") == "a\tb c"
+    assert info.get("tab") == "App"
+    assert info.get("hl") == "1,2"
+}
+
+test "rebase respects tilde fences, fence lengths, and matching fence chars" {
+    let src = "[a](/one)\n~~~\n[b](/two)\n```\n[c](/three)\n~~~\n[d](/four)\n````md\n```\n[e](/five)\n```\n````\n[f](/six)\n```inline``` [g](/seven)\n"
+    let got = rebase(src, "/docs")
+    assert got.contains("[a](/docs/one)")
+    assert got.contains("[b](/two)")
+    assert got.contains("[c](/three)")
+    assert got.contains("[d](/docs/four)")
+    assert got.contains("[e](/five)")
+    assert got.contains("[f](/docs/six)")
+    assert got.contains("[g](/docs/seven)")
+}
+
+test "Index.find splits queries on form feed whitespace" {
+    let p = parse("guide", "---\ntitle: Quick Start\ndescription: Boot islands fast.\n---\nHello world.\n")?
+    let ix = Index.build([p])
+    let ff = std.text.from_utf8_lossy([0x0cu8])
+    let hits = ix.find("quick${ff}start", 8)
+    assert hits.len() == 1u64
+}
+
+test "callout slices UTF-8 body after newline and handles empty callout" {
+    assert shapes("> [!NOTE]\n> Café *naïve* — ok.\n")? == "note[p(Café naïve — ok.)]"
+    assert shapes("> [!TIP]\n")? == "tip[]"
 }

@@ -40,6 +40,21 @@ pub struct Config {
     /// Directories to watch for source changes (relative paths resolve under `root_dir`).
     /// When empty, watches `root_dir`.
     pub watch_dirs: Vec<str> = []
+    /// Client source directories for change classification (relative to `root_dir` or absolute).
+    /// When empty, falls back to paths containing `/ui/` or `/pkg/web/`.
+    pub client_dirs: Vec<str> = []
+    /// Server source directories for change classification (relative to `root_dir` or absolute).
+    /// When empty, falls back to paths containing `/server/` or `/pkg/web/http/`.
+    pub server_dirs: Vec<str> = []
+    /// Shared contract `.blood` files hashed into `contract_hash` and classified as contract edits.
+    /// When empty, hashes `examples/fullstack-todo/contract/{todos,api}.blood` and classifies `/contract/`.
+    pub contract_files: Vec<str> = []
+    /// URL path serving the rebuilt dev WASM bundle and announced in `wasm`/`swap` SSE events.
+    /// When empty, defaults to `"/__bw_dev/todo.wasm"`.
+    pub wasm_url: str = ""
+    /// Filename prefix for staged server binaries under `server_out_dir` (`<prefix>.dev`, `<prefix>.<seq>`).
+    /// When empty, defaults to `"todo-server"`.
+    pub server_bin_prefix: str = ""
     pub demo_edits_enabled: bool = false
     pub demo_edits: Vec<DemoEdit> = []
     pub use_x64_backend: bool = false
@@ -150,6 +165,7 @@ pub shareable service Context {
     fn status() -> Status
     fn js_dir() -> str
     fn wasm_out() -> str
+    fn wasm_url() -> str
     fn root_dir() -> str
     fn demo_enabled() -> bool
     fn demo_edits() -> Vec<DemoEdit>
@@ -185,6 +201,7 @@ pub layer Context.Live(config: Config, state: Shared<Mutex<SharedState>>): Conte
     }
     fn js_dir() -> str { resolve_under(config.root_dir, config.js_dir) }
     fn wasm_out() -> str { resolve_under(config.root_dir, config.wasm_out) }
+    fn wasm_url() -> str { effective_wasm_url(config) }
     fn root_dir() -> str { config.root_dir.clone() }
     fn demo_enabled() -> bool { config.demo_edits_enabled }
     fn demo_edits() -> Vec<DemoEdit> { config.demo_edits.clone() }
@@ -453,7 +470,7 @@ pub layer DevExchange: http.Exchange needs { Context, http.SseHub, std.sys.Fs } 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_stream(.Get, "/__bw_dev/events", R_DEV_EVENTS)?
         b.add(.Get, "/__bw_dev/blood-dev.js", R_DEV_JS)?
-        b.add(.Get, "/__bw_dev/todo.wasm", R_DEV_WASM)?
+        b.add(.Get, Context.wasm_url(), R_DEV_WASM)?
         b.add(.Get, "/__bw_dev/status", R_DEV_STATUS)?
         b.add(.Post, "/__bw_dev/demo-edit", R_DEV_DEMO)?
         b.add_stream(.Get, "/api/events", R_APP_SSE)?
@@ -535,7 +552,14 @@ test "Config requires only wasm_entry and server_entry and populates defaults" {
     assert cfg.obj_cache == ""
     assert cfg.js_dir == "js"
     assert cfg.watch_dirs.is_empty()
+    assert cfg.client_dirs.is_empty()
+    assert cfg.server_dirs.is_empty()
+    assert cfg.contract_files.is_empty()
+    assert cfg.wasm_url == ""
+    assert cfg.server_bin_prefix == ""
     assert effective_watch_dirs(cfg) == ["."]
+    assert effective_wasm_url(cfg) == "/__bw_dev/todo.wasm"
+    assert effective_server_bin_prefix(cfg) == "todo-server"
     assert !cfg.demo_edits_enabled
     assert cfg.demo_edits.is_empty()
     assert !cfg.use_x64_backend

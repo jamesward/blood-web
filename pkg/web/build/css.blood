@@ -1,4 +1,4 @@
-/// CSS `url(...)` rebasing for stylesheets that are bundled into a different directory.
+/// CSS `url(...)` rebasing and conservative minification for bundled stylesheets.
 namespace web.build
 
 /// Rewrites the leading `from_prefix` of every CSS `url(...)` target to `to_prefix`.
@@ -43,6 +43,262 @@ pub fn rewrite_css_urls(css: str, from_prefix: str, to_prefix: str) -> str {
         }
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Conservatively minifies a UTF-8 CSS stylesheet in a single byte pass.
+///
+/// Strips `/* ... */` comments (preserving `/*! ... */` license comments and inserting a single
+/// space when removing a comment would merge adjacent tokens), preserves quoted strings, backslash
+/// escapes, and `url(...)` contents verbatim, collapses ASCII whitespace runs, removes redundant
+/// whitespace around `{`, `}`, `;`, `,`, top-level `>` and `~`, and after `:` inside blocks or
+/// parentheses, collapses redundant `;;`, and drops trailing `;` before `}`.
+///
+/// Never strips whitespace before `:` (keeping `div :hover` and `a ::before`), around `+` or `-`
+/// (keeping `calc(100% - 1rem)` and `calc(1px + 2px)`), around `(` or `)` (keeping
+/// `@media (...) and (...)`), or in whitespace-only values such as `--space: ;` and `var(--a, )`.
+pub fn minify_css(src: str) -> str {
+    let n = src.len()
+    let st = MinState {
+        out: std.bytes.Bytes.with_capacity(n),
+        pending_space: false,
+        had_comment: false,
+        pending_semi: false,
+        at_stmt_start: true,
+        last_was_bang: false,
+        last_delim: 0u8,
+        last_code_byte: 0u8,
+        brace_depth: 0u64,
+        paren_depth: 0u64,
+        bracket_depth: 0u64,
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if is_css_space(b) {
+            st.pending_space = true
+            i += 1u64
+        } else if b == '/' && css_at(src, i, "/*") {
+            let end = css_comment_end(src, i)
+            if i + 2u64 < n && src.byte(i + 2u64) == '!' {
+                min_emit_bang(mut st, src[i..end])
+            } else {
+                st.had_comment = true
+            }
+            i = end
+        } else if b == '"' || b == '\'' {
+            let end = css_string_end(src, i)
+            min_flush_before(mut st, b)
+            st.out.push_str(src[i..end])
+            st.last_code_byte = 0u8
+            i = end
+        } else if css_at_ci(src, i, "url(") && (i == 0u64 || !is_css_ident(src.byte(i - 1u64))) {
+            let end = css_url_end(src, i)
+            min_flush_before(mut st, b)
+            st.out.push_str(src[i..end])
+            st.last_code_byte = 0u8
+            i = end
+        } else if b == '\\' && i + 1u64 < n {
+            min_flush_before(mut st, b)
+            st.out.push_byte(b)
+            let j = i + 1u64
+            let hd = 0u64
+            while j < n && hd < 6u64 {
+                let c = src.byte(j)
+                let is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+                if !is_hex { break }
+                st.out.push_byte(c)
+                j += 1u64
+                hd += 1u64
+            }
+            if hd > 0u64 {
+                // CSS hex escapes consume one optional trailing whitespace (or CRLF); keep it
+                // verbatim so a following space stays a descendant combinator (e.g. `.\31  a`).
+                if j < n {
+                    let w = src.byte(j)
+                    if w == ' ' || w == '\t' || w == '\n' || w == '\r' || w == 0x0cu8 {
+                        st.out.push_byte(' ')
+                        j += 1u64
+                        if w == '\r' && j < n && src.byte(j) == '\n' { j += 1u64 }
+                    }
+                }
+                i = j
+            } else {
+                st.out.push_byte(src.byte(j))
+                i = j + 1u64
+            }
+            st.last_code_byte = 'a'
+        } else if b == ';' {
+            if st.last_delim == ':' && st.pending_space {
+                st.out.push_byte(' ')
+            }
+            st.pending_space = false
+            st.had_comment = false
+            if !st.pending_semi && st.last_delim != '{' {
+                st.pending_semi = true
+                st.last_delim = ';'
+                st.last_code_byte = ';'
+                st.at_stmt_start = true
+                st.last_was_bang = false
+            }
+            i += 1u64
+        } else if b == '}' {
+            if st.last_delim == ':' && st.pending_space {
+                st.out.push_byte(' ')
+            }
+            st.pending_space = false
+            st.had_comment = false
+            st.pending_semi = false
+            st.out.push_byte('}')
+            if st.brace_depth > 0u64 { st.brace_depth -= 1u64 }
+            st.last_delim = '}'
+            st.last_code_byte = '}'
+            st.at_stmt_start = true
+            st.last_was_bang = false
+            i += 1u64
+        } else if b == '{' || b == ',' || ((b == '>' || b == '~') && st.paren_depth == 0u64 && st.bracket_depth == 0u64) {
+            if st.pending_semi {
+                st.out.push_byte(';')
+                st.pending_semi = false
+            }
+            st.pending_space = false
+            st.had_comment = false
+            st.out.push_byte(b)
+            if b == '{' {
+                st.brace_depth += 1u64
+                st.at_stmt_start = true
+            } else {
+                st.at_stmt_start = false
+            }
+            st.last_delim = b
+            st.last_code_byte = b
+            st.last_was_bang = false
+            i += 1u64
+        } else if b == ':' {
+            min_flush_before(mut st, ':')
+            st.out.push_byte(':')
+            st.last_delim = ':'
+            st.last_code_byte = ':'
+            i += 1u64
+        } else {
+            min_flush_before(mut st, b)
+            st.out.push_byte(b)
+            if b == '(' {
+                st.paren_depth += 1u64
+            } else if b == ')' && st.paren_depth > 0u64 {
+                st.paren_depth -= 1u64
+            } else if b == '[' {
+                st.bracket_depth += 1u64
+            } else if b == ']' && st.bracket_depth > 0u64 {
+                st.bracket_depth -= 1u64
+            }
+            st.last_code_byte = b
+            i += 1u64
+        }
+    }
+    if st.pending_semi {
+        st.out.push_byte(';')
+    }
+    std.text.from_utf8_lossy(st.out.view_of())
+}
+
+priv struct MinState {
+    pub out: std.bytes.Bytes
+    pub pending_space: bool
+    pub had_comment: bool
+    pub pending_semi: bool
+    pub at_stmt_start: bool
+    pub last_was_bang: bool
+    pub last_delim: u8
+    pub last_code_byte: u8
+    pub brace_depth: u64
+    pub paren_depth: u64
+    pub bracket_depth: u64
+}
+
+priv fn min_emit_bang(mut st: MinState, comment: str) {
+    if st.pending_semi {
+        st.out.push_byte(';')
+        st.pending_semi = false
+    }
+    if st.out.len() > 0u64 && st.pending_space && !st.at_stmt_start && !drops_space_after(st, '/') {
+        st.out.push_byte(' ')
+    }
+    st.out.push_str(comment)
+    st.pending_space = false
+    st.had_comment = false
+    st.last_delim = 0u8
+    st.last_code_byte = 0u8
+    st.last_was_bang = true
+}
+
+priv fn min_flush_before(mut st: MinState, next_b: u8) {
+    if st.pending_semi {
+        st.out.push_byte(';')
+        st.pending_semi = false
+    }
+    if st.out.len() > 0u64 {
+        if st.pending_space {
+            if !drops_space_after(st, next_b) {
+                st.out.push_byte(' ')
+            }
+        } else if st.had_comment && st.last_code_byte != 0u8 && needs_comment_sep(st.last_code_byte, next_b) {
+            st.out.push_byte(' ')
+        }
+    }
+    st.pending_space = false
+    st.had_comment = false
+    st.at_stmt_start = false
+    st.last_was_bang = false
+    st.last_delim = 0u8
+}
+
+priv fn drops_space_after(st: MinState, next_b: u8) -> bool {
+    if st.last_was_bang && st.at_stmt_start { return true }
+    let d = st.last_delim
+    if d == '{' || d == '}' || d == ';' || d == '>' || d == '~' { return true }
+    if d == ',' { return next_b != ')' }
+    if d == ':' { return (st.brace_depth > 0u64 || st.paren_depth > 0u64) && next_b != ':' }
+    false
+}
+
+/// Returns `true` when removing a `/* ... */` comment between `prev` and `next` could merge two
+/// CSS tokens into one (for example `a/*x*/b` -> `ab`, `1/*x*/px` -> `1px`, or `foo/*x*/(`).
+priv fn needs_comment_sep(prev: u8, next: u8) -> bool {
+    if is_css_ident(prev) && (is_css_ident(next) || next == '(') { return true }
+    if (prev == '#' || prev == '@' || prev == '.' || prev == '+' || prev == '-') && is_css_ident(next) {
+        return true
+    }
+    if prev >= '0' && prev <= '9' && (next == '.' || next == '%') { return true }
+    if (prev == '/' && next == '*') || (prev == '*' && next == '/') { return true }
+    if prev == '|' && next == '|' { return true }
+    if (prev == '~' || prev == '|' || prev == '^' || prev == '$' || prev == '*') && next == '=' {
+        return true
+    }
+    false
+}
+
+/// Index just past the `url(...)` token opening at `at`, or the end of `css`.
+priv fn css_url_end(css: str, at: u64) -> u64 {
+    let n = css.len()
+    let i: u64 = at + 4u64
+    while i < n && is_css_space(css.byte(i)) { i += 1u64 }
+    if i < n && (css.byte(i) == '"' || css.byte(i) == '\'') {
+        i = css_string_end(css, i)
+        while i < n && is_css_space(css.byte(i)) { i += 1u64 }
+        if i < n && css.byte(i) == ')' { return i + 1u64 }
+        return i
+    }
+    while i < n {
+        let b = css.byte(i)
+        if b == '\\' {
+            i += 2u64
+        } else if b == ')' {
+            return i + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    n
 }
 
 priv fn is_external_css_url(css: str, at: u64) -> bool {

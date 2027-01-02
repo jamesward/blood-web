@@ -9,5 +9,6 @@ Package {
     deps: [
         Dep { name: "web" }
         Dep { name: "web.runtime" }
+        Dep { name: "brotli", source: .Blood }
     ]
 }

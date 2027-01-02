@@ -67,7 +67,10 @@ priv const DOCS_CSS: str = r##"/* web.docs default stylesheet. Tokens first, the
 
 *, *::before, *::after { box-sizing: border-box; }
 html {
-  -webkit-text-size-adjust: 100%; scroll-padding-top: calc(var(--top) + 1.5rem);
+  background: var(--bg);
+  -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
+  scroll-padding-block-start: calc(var(--top) + 1.5rem);
+  scrollbar-gutter: stable;
   scrollbar-color: color-mix(in oklch, var(--ink) 18%, transparent) transparent;
 }
 body {
@@ -75,13 +78,15 @@ body {
   background: var(--bg);
   color: var(--ink);
   font: 400 1rem/1.65 var(--sans);
+  overflow-x: clip;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
 a { color: inherit; text-decoration: none; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+:where(a, button, input, select, textarea, summary, [role="tab"]) { touch-action: manipulation; }
 ul, ol { margin: 0; padding: 0; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 ::selection { background: oklch(0.6 0.2 22 / 0.35); }
 [hidden] { display: none; }
 .skip { position: fixed; left: 1rem; top: -4rem; z-index: 30; padding: 0.5rem 0.75rem; background: var(--raise); border-radius: 6px; }
@@ -124,7 +129,7 @@ ul, ol { margin: 0; padding: 0; }
 }
 .side, .side[hidden] {
   display: block; position: sticky; top: var(--top); align-self: start;
-  height: calc(100dvh - var(--top)); overflow-y: auto; overscroll-behavior: contain;
+  max-height: calc(100dvh - var(--top)); overflow-y: auto;
   margin-left: -0.75rem; padding: 2rem 0.5rem 3rem 0.75rem; scrollbar-width: thin; scrollbar-color: transparent transparent; font-size: 0.875rem;
 }
 .side:hover, .side:focus-within, .toc:hover, .toc:focus-within { scrollbar-color: color-mix(in oklch, var(--ink) 18%, transparent) transparent; }
@@ -169,7 +174,7 @@ article li::marker { color: var(--ink-3); }
 article li > ul { margin-top: 0.375rem; padding-left: 1.125rem; }
 strong { font-weight: 650; }
 code { font-family: var(--mono); font-size: 0.875em; font-variant-ligatures: none; }
-:not(pre) > code { padding: 0.125em 0.3em; background: var(--raise); border-radius: 4px; font-size: 0.84em; overflow-wrap: anywhere; }
+:not(pre) > code { padding: 0.125em 0.3em; background: var(--raise); border-radius: 4px; font-size: 0.84em; overflow-wrap: break-word; word-break: normal; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0; }
 
 .callout { margin: 1.5rem 0; padding: 0.875rem 1.125rem; background: var(--panel); border-radius: 10px; font-size: 0.9375rem; }
@@ -185,6 +190,7 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0; }
 .table table { width: 100%; border-collapse: collapse; font-size: 0.9063rem; line-height: 1.5; }
 .table th { text-align: left; font-weight: 600; color: var(--ink-2); padding: 0 1.25rem 0.5rem 0; border-bottom: 1px solid var(--line-2); vertical-align: bottom; white-space: nowrap; }
 .table td { padding: 0.5625rem 1.25rem 0.5625rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+.table td code, .table th code { overflow-wrap: normal; word-break: normal; }
 .table tr > :last-child { padding-right: 0; }
 .table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .table .mid { text-align: center; }
@@ -236,6 +242,7 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0; }
 .search:popover-open { display: flex; flex-direction: column; }
 .search::backdrop { background: oklch(0.1 0.005 25 / 0.55); }
 .search input { width: 100%; padding: 1rem 1.125rem; font: 400 1rem/1.4 var(--sans); color: var(--ink); background: none; border: 0; border-bottom: 1px solid var(--line); outline: 0; }
+.search input:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .search input::placeholder { color: var(--ink-3); }
 .hits { list-style: none; overflow-y: auto; padding: 0.375rem; }
 .hits:empty { display: none; }
@@ -264,7 +271,7 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0; }
   .find kbd, .top-links a, .sections { display: none; }
   .side-sections { display: flex; flex-wrap: wrap; gap: 0.25rem; margin: 0 0 1.25rem; padding-bottom: 0.875rem; border-bottom: 1px solid var(--line); font-size: 0.875rem; }
   .shell { display: block; padding: 0 1rem; }
-  .side { position: fixed; inset: var(--top) 0 0; align-self: stretch; z-index: 15; height: auto; margin: 0; padding: 1.25rem 1.75rem 3rem; background: var(--bg); font-size: 1rem; }
+  .side { position: fixed; inset: var(--top) 0 0; align-self: stretch; z-index: 15; height: auto; max-height: none; overscroll-behavior: contain; margin: 0; padding: 1.25rem 1.75rem 3rem; background: var(--bg); font-size: 1rem; }
   .side[hidden] { display: none; }
   .side li a { padding-block: 0.5rem; }
   main { padding-top: 1.5rem; }
@@ -272,7 +279,37 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0; }
   .anchor::before { content: none; }
   .fig { padding: 1rem; }
 }
-@media print { .top, .side, .toc, .pager, .copy { display: none; } .shell { display: block; } }
+@media (pointer: coarse) {
+  input, select, textarea, .search input { font-size: max(1rem, 16px); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition { navigation: auto; }
+  ::view-transition,
+  ::view-transition-group(*),
+  ::view-transition-image-pair(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) { pointer-events: none; }
+  ::view-transition-group(*) { animation-duration: 180ms; }
+}
+@media (forced-colors: active) {
+  :focus-visible { outline-color: Highlight; }
+  .search input:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
+  .top { backdrop-filter: none; background: Canvas; }
+  .side li a[aria-current]:not(:focus-visible),
+  .sections [aria-current="true"]:not(:focus-visible),
+  .side-sections [aria-current="true"]:not(:focus-visible),
+  .hit[aria-selected="true"] a:not(:focus-visible) { outline: 1px solid Highlight; outline-offset: -1px; }
+  .code-tabs { border-bottom: 1px solid ButtonBorder; }
+  .code-tabs button[aria-selected="true"]::after { background: Highlight; }
+  .callout { border: 1px solid CanvasText; }
+}
+@media print {
+  .top, .side, .side[hidden], .toc, .pager, .copy, .pause, .skip { display: none; }
+  .shell { display: block; max-width: none; padding: 0; }
+  main { padding: 0; }
+  article { max-width: none; }
+  .code, .callout, .fig { break-inside: avoid; }
+}
 }
 "##
 
@@ -288,6 +325,23 @@ test "stylesheet is layered, non-empty, and brace-balanced" {
     assert css.contains("@layer docs {")
     assert css.contains(":root[data-theme=\"light\"]")
     assert css.contains(".search:popover-open")
+    assert css.contains("scrollbar-gutter: stable;")
+    assert css.contains("overflow-x: clip;")
+    assert css.contains("scrollbar-color: color-mix(in oklch, var(--ink) 18%, transparent) transparent;\n}")
+    assert !css.contains("overflow-x: hidden")
+    assert css.contains("scroll-padding-block-start: calc(var(--top) + 1.5rem);")
+    assert css.contains("touch-action: manipulation;")
+    assert css.contains(":focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }")
+    assert css.contains("@media (pointer: coarse)")
+    assert css.contains("input, select, textarea, .search input { font-size: max(1rem, 16px); }")
+    assert css.contains("@media (prefers-reduced-motion: no-preference)")
+    assert css.contains("@view-transition { navigation: auto; }")
+    assert css.contains("::view-transition-group(*)")
+    assert css.contains("pointer-events: none;")
+    assert css.contains("@media (forced-colors: active)")
+    assert css.contains("@media print")
+    assert css.contains(".pause")
+    assert css.contains(".side[hidden]")
     assert !css.contains(".demo-kit")
     assert !css.contains(".demo-tasks")
     let depth: i64 = 0

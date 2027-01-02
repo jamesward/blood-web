@@ -1,4 +1,4 @@
-/// Public value types, options, events, and motion descriptors for `blood-web` v4.
+/// Public value types, options, and motion descriptors for `blood-web` v4.
 namespace web
 
 impl Wire for () {
@@ -13,31 +13,41 @@ pub struct Id {
     priv bits: u64
 }
 
+/// Returns the deterministic root scope `Id`.
 pub fn Id.root() -> Id { Id { bits: 0x9e37_79b9_7f4a_7c15u64 } }
+/// Returns the zero sentinel `Id` representing no element.
 pub fn Id.none() -> Id { Id { bits: 0u64 } }
+/// Wraps a raw 64-bit integer as an `Id`.
 pub fn Id.from_bits(bits: u64) -> Id { Id { bits } }
+/// Returns the raw 64-bit value of `id`.
 pub fn Id.raw(id: Id) -> u64 { id.bits }
+/// Returns `true` when `id` is the zero sentinel `Id.none()`.
 pub fn Id.is_none(id: Id) -> bool { id.bits == 0u64 }
 /// Formats this `Id` as the HTML `id` referenced by `View.aria` and `FieldOptions.hint`.
 pub fn Id.dom_id(id: Id) -> str { "bw-${id.bits}" }
 
+/// Derives a deterministic child `Id` from `parent` and string `key`.
 pub fn Id.child(parent: Id, key: str) -> Id {
     let h = wire_hash(wire_mix(parent.bits, 0x2fu64), key)
     Id { bits: if h == 0u64 { 1u64 } else { h } }
 }
 
+/// Derives a deterministic child `Id` from `parent` and numeric index `at`.
 pub fn Id.index(parent: Id, at: u64) -> Id {
     let h = wire_mix(wire_mix(parent.bits, 0x23u64), at)
     Id { bits: if h == 0u64 { 1u64 } else { h } }
 }
 
+/// Creates a layout `Aim` targeting `edge` of element `id`.
 pub fn Id.edge(id: Id, edge: Edge) -> Aim {
     Aim { target: id, container: Id.none(), edge }
 }
 
+/// Measurable bounding-box edge, center, or dimension for `View.follow`.
 @derive(Copy, Eq, Show)
 pub enum Edge { Left, Top, Right, Bottom, Start, End, Width, Height, CenterX, CenterY }
 
+/// Encodes an `Edge` as its wire tag byte.
 pub fn Edge.code(e: Edge) -> u8 {
     match e {
         .Left => 0u8,
@@ -53,6 +63,7 @@ pub fn Edge.code(e: Edge) -> u8 {
     }
 }
 
+/// Layout measurement target and optional reference container for `View.follow`.
 @derive(Copy, Eq, Show)
 pub struct Aim {
     pub target: Id
@@ -60,13 +71,16 @@ pub struct Aim {
     pub edge: Edge
 }
 
+/// Measures `a` relative to `container` instead of the viewport.
 pub fn Aim.within(a: Aim, container: Id) -> Aim {
     Aim { target: a.target, container, edge: a.edge }
 }
 
+/// Keyboard `tabindex` policy for `Attrs`.
 @derive(Copy, Eq, Show)
 pub enum TabStop { Natural, Yes, Skip }
 
+/// HTML text directionality (`dir`) attribute value.
 @derive(Copy, Eq, Show)
 pub enum Dir { Inherit, Auto, Ltr, Rtl }
 
@@ -88,6 +102,7 @@ pub struct Attrs {
     pub lang: view str = ""
 }
 
+/// Optional styling, accessibility, and state fields for `View.button`.
 @derive(Copy)
 pub struct ButtonOptions {
     pub class: view str = ""
@@ -97,9 +112,11 @@ pub struct ButtonOptions {
     pub stop: bool = false
 }
 
+/// Input control type rendered by `View.field`.
 @derive(Copy, Eq, Show)
 pub enum FieldKind { Text, Area, Email, Password, Number, Search, Tel, Url, Date }
 
+/// Optional configuration for `View.field`.
 pub struct FieldOptions {
     pub kind: FieldKind = .Text
     pub name: view str = ""
@@ -119,9 +136,11 @@ pub struct FieldOptions {
     pub attrs: Vec<(str, str)> = []
 }
 
+/// Politeness level for ARIA live regions.
 @derive(Copy, Eq, Show)
 pub enum Urgency { Polite, Assertive }
 
+/// Typed ARIA state and relationship attributes for `View.aria`.
 @derive(Eq, Show)
 pub enum Aria {
     Label(str)
@@ -150,22 +169,28 @@ pub enum Tap {
     DocAttr { name: str, value: str, remember: bool = false }
 }
 
+/// Hydration trigger strategy for a mounted island.
 @derive(Copy, Eq, Show)
 pub enum Boot { Eager, Visible, Idle, Interact, Manual }
 
+/// Options for mounting a hydrated island via `View.mount`.
 pub struct MountOptions {
     pub key: view str = ""
     pub boot: Boot = .Eager
+    pub wake_key: view str = ""
     pub tag: view str = "div"
     pub class: view str = ""
     pub src: view str = ""
     pub build_id: view str = "1"
     pub client_only: bool = false
+    pub motion: bool = false
 }
 
+/// User motion preference reported in `Env`.
 @derive(Copy, Eq, Show)
 pub enum MotionPref { Full, Reduced, Instant }
 
+/// Client mount environment (clock, theme, URL, motion preference, and RNG seed).
 @derive(Eq, Show)
 pub struct Env {
     pub now_ms: i64 = 0
@@ -185,8 +210,10 @@ pub struct Env {
     pub tz_offset_min: i32 = 0i32
 }
 
+/// Returns the default `(0, 0)` seed used in SSR and `Env {}`.
 pub fn web.internal.zero_seed() -> (u64, u64) { (0u64, 0u64) }
 
+/// Non-fatal runtime or validation diagnostic recorded during rendering.
 @derive(Eq, Show)
 pub struct Fault {
     pub what: str
@@ -194,9 +221,11 @@ pub struct Fault {
     pub part: str
 }
 
+/// Social preview card variant selector.
 @derive(Copy, Eq, Show)
 pub enum Card { Auto, Summary, LargeImage, App, Player }
 
+/// Arbitrary `<head>` element with attributes and optional trusted raw body.
 @derive(Eq, Show)
 pub struct Head.Tag {
     pub kind: str
@@ -207,15 +236,18 @@ pub struct Head.Tag {
     pub body: str = ""
 }
 
+/// Builds a `<meta>` tag, using `property` for `og:`/`article:` and `name` otherwise.
 pub fn Head.Tag.meta(name: str, content: str) -> Head.Tag {
     let key = if name.starts_with("og:") || name.starts_with("article:") { "property" } else { "name" }
     Head.Tag { kind: "meta", attrs: [(key.clone(), name.clone()), ("content", content.clone())], body: "" }
 }
 
+/// Builds a `<link rel="..." href="...">` tag.
 pub fn Head.Tag.link(rel: str, href: str) -> Head.Tag {
     Head.Tag { kind: "link", attrs: [("rel", rel.clone()), ("href", href.clone())], body: "" }
 }
 
+/// Builds a `<script src="...">` tag (`type="module"` by default).
 pub fn Head.Tag.script(src: str, module: bool = true) -> Head.Tag {
     let attrs: Vec<(str, str)> = []
     if module { attrs.push(("type", "module")) }
@@ -223,11 +255,13 @@ pub fn Head.Tag.script(src: str, module: bool = true) -> Head.Tag {
     Head.Tag { kind: "script", attrs, body: "" }
 }
 
+/// Returns `t` with an extra `(name, value)` attribute appended.
 pub fn Head.Tag.attr(move t: Head.Tag, name: str, value: str) -> Head.Tag {
     t.attrs.push((name.clone(), value.clone()))
     t
 }
 
+/// Document `<head>` metadata rendered in deterministic Capo.js order.
 pub struct Head {
     pub title: view str = ""
     pub description: view str = ""
@@ -247,6 +281,9 @@ pub struct Head {
     pub hold: Option<PaintHold> = .None
     pub noindex: bool = false
     pub include_tap: bool = false
+    /// Remembered `data-*` attribute names (e.g. `["data-theme"]`) restored on `<html>` before
+    /// first paint by the external blocking `blood-theme` script (CSP-safe under `script-src 'self'`).
+    pub theme: Vec<str> = []
     pub body_style: view str = ""
     pub more: Vec<Head.Tag> = []
 }
@@ -257,8 +294,10 @@ pub struct Form {
     priv items: Vec<(str, str)>
 }
 
+/// Creates an empty `Form` preserving field order and duplicates.
 pub fn Form.new() -> Form { Form { items: [] } }
 
+/// Returns the first value associated with `name`, if present.
 pub fn Form.get(f: Form, name: str) -> Option<str> {
     for i in 0..f.items.len() {
         let (k, v) = f.items[i]
@@ -267,6 +306,7 @@ pub fn Form.get(f: Form, name: str) -> Option<str> {
     .None
 }
 
+/// Returns all values associated with `name` in insertion order.
 pub fn Form.all(f: Form, name: str) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..f.items.len() {
@@ -276,6 +316,7 @@ pub fn Form.all(f: Form, name: str) -> Vec<str> {
     out
 }
 
+/// Replaces the first entry for `name`, or appends it if absent.
 pub fn Form.set(mut f: Form, name: str, value: str) {
     for i in 0..f.items.len() {
         if f.items[i].0 == name {
@@ -286,10 +327,12 @@ pub fn Form.set(mut f: Form, name: str, value: str) {
     f.items.push((name.clone(), value.clone()))
 }
 
+/// Appends a `(name, value)` entry without replacing existing entries.
 pub fn Form.add(mut f: Form, name: str, value: str) {
     f.items.push((name.clone(), value.clone()))
 }
 
+/// Parses an `application/x-www-form-urlencoded` string into a `Form`.
 pub fn Form.from_urlencoded(raw: str) -> Form {
     let f = Form.new()
     let n = raw.len()
@@ -326,14 +369,17 @@ pub fn Form.to_urlencoded(f: Form) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+/// Options for client-side history navigation via `Cmds.navigate`.
 @derive(Copy)
 pub struct NavigateOptions {
     pub replace: bool = false
 }
 
+/// HTTP request method.
 @derive(Copy, Eq, Show, Wire)
 pub enum Method { Get, Head, Post, Put, Patch, Delete, Options }
 
+/// Returns the uppercase HTTP method name.
 pub fn Method.as_str(m: Method) -> str {
     match m {
         .Get => "GET",
@@ -346,6 +392,7 @@ pub fn Method.as_str(m: Method) -> str {
     }
 }
 
+/// HTTP request body payload.
 @derive(Eq, Show, Wire)
 pub enum Body {
     None
@@ -355,6 +402,7 @@ pub enum Body {
     Form(Form)
 }
 
+/// HTTP response returned by `Cmds.fetch`.
 @derive(Eq, Show)
 pub struct Response {
     pub status: u16 = 200u16
@@ -372,6 +420,7 @@ pub fn Response.header(r: Response, name: str) -> Option<str> {
     .None
 }
 
+/// Decodes the response body as lossy UTF-8 text.
 pub fn Response.text(r: Response) -> str {
     std.text.from_utf8_lossy(r.body)
 }
@@ -387,6 +436,7 @@ pub fn Response.json<T: std.Json>(r: Response) -> Result<T, NetError> {
     }
 }
 
+/// Failure kinds produced by `Cmds.fetch` and response decoding.
 @derive(Eq, Show, Wire)
 pub enum NetError {
     Offline
@@ -398,6 +448,7 @@ pub enum NetError {
     Decode(str)
 }
 
+/// Returns `true` when the request may have reached the server (`.Offline` or `.Timeout`).
 pub fn NetError.is_ambiguous(e: NetError) -> bool {
     match e {
         .Offline | .Timeout => true,
@@ -405,236 +456,18 @@ pub fn NetError.is_ambiguous(e: NetError) -> bool {
     }
 }
 
+/// Handle to scoped, HMR-persisted local widget state and its current value.
 @derive(Copy)
 pub struct Local<T> {
     pub id: Id
     pub value: T
 }
 
-/// Typed DOM event descriptor.
-@derive(Copy, Eq, Show)
-pub struct On<E> {
-    pub code: u8
-}
-
-@derive(Copy)
-pub struct Listen {
-    pub prevent: bool = false
-    pub stop: bool = false
-}
-
-pub fn Listen.flags(l: Listen) -> u8 {
-    let f: u8 = 0u8
-    if l.prevent { f = f | 1u8 }
-    if l.stop { f = f | 2u8 }
-    f
-}
-
-@derive(Copy, Eq, Show)
-pub enum PointerKind { Mouse, Touch, Pen, Unknown }
-
-pub fn PointerKind.code(k: PointerKind) -> u8 {
-    match k {
-        .Mouse => 0u8,
-        .Touch => 1u8,
-        .Pen => 2u8,
-        .Unknown => 3u8,
-    }
-}
-
-pub fn PointerKind.from_code(b: u8) -> PointerKind {
-    match b {
-        0u8 => .Mouse,
-        1u8 => .Touch,
-        2u8 => .Pen,
-        _ => .Unknown,
-    }
-}
-
-/// Pointer/mouse event payload. `x`/`y` are viewport (`clientX`/`clientY`);
-/// `local_x`/`local_y` and `width`/`height` are relative to the bound element's bounding rect.
-@derive(Copy, Eq, Show)
-pub struct PointerEvent {
-    pub button: u8 = 0u8
-    pub x: f32 = 0.0
-    pub y: f32 = 0.0
-    pub kind: PointerKind = .Mouse
-    pub buttons: u16 = 0u16
-    pub pointer_id: i32 = 0i32
-    pub local_x: f32 = 0.0
-    pub local_y: f32 = 0.0
-    pub width: f32 = 0.0
-    pub height: f32 = 0.0
-    pub shift: bool = false
-    pub ctrl: bool = false
-    pub alt: bool = false
-    pub meta: bool = false
-}
-
-impl Wire for PointerEvent {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.PointerEvent:v3") }
-    fn put(x: Self, mut out: WireOut) {
-        out.u8(x.button); out.f32(x.x); out.f32(x.y); out.u8(x.kind.code())
-        let m: u8 = (if x.shift { 1u8 } else { 0u8 }) | (if x.ctrl { 2u8 } else { 0u8 })
-            | (if x.alt { 4u8 } else { 0u8 }) | (if x.meta { 8u8 } else { 0u8 })
-        out.u16(x.buttons); out.i32(x.pointer_id); out.u8(m)
-        out.f32(x.local_x); out.f32(x.local_y); out.f32(x.width); out.f32(x.height)
-    }
-    fn take(mut src: WireIn) -> Self fails { WireError } {
-        if src.remaining() == 0u64 { return PointerEvent {} }
-        let button = src.u8()?
-        if src.remaining() < 8u64 { return PointerEvent { button } }
-        let x = src.f32()?; let y = src.f32()?
-        let kind = if src.remaining() > 0u64 { PointerKind.from_code(src.u8()?) } else { PointerKind.Mouse }
-        if src.remaining() < 7u64 { return PointerEvent { button, x, y, kind } }
-        let buttons = src.u16()?; let pointer_id = src.i32()?; let m = src.u8()?
-        let (local_x, local_y, width, height): (f32, f32, f32, f32) = if src.remaining() >= 16u64 {
-            (src.f32()?, src.f32()?, src.f32()?, src.f32()?)
-        } else { (0.0, 0.0, 0.0, 0.0) }
-        PointerEvent {
-            button, x, y, kind, buttons, pointer_id, local_x, local_y, width, height,
-            shift: (m & 1u8) != 0u8, ctrl: (m & 2u8) != 0u8, alt: (m & 4u8) != 0u8, meta: (m & 8u8) != 0u8,
-        }
-    }
-}
-
-/// Options for a declarative global `window` keyboard shortcut (`Subs.shortcut`).
-/// Filtering and `preventDefault()` run synchronously in JS before crossing into WASM;
-/// IME composition events (`isComposing` / `keyCode === 229`) are always ignored.
-@derive(Copy)
-pub struct ShortcutOptions {
-    pub shift: bool = false
-    pub ctrl: bool = false
-    pub alt: bool = false
-    pub meta: bool = false
-    /// Call `preventDefault()` synchronously in JS when the shortcut matches.
-    pub prevent: bool = true
-    /// Ignore keystrokes while focus is inside `input`, `textarea`, `select`, or `contenteditable`.
-    pub ignore_inputs: bool = true
-    /// Fire on held-key auto-repeat events.
-    pub repeat: bool = false
-    /// Listen on `keyup` instead of `keydown`.
-    pub keyup: bool = false
-}
-
-pub fn ShortcutOptions.flags(o: ShortcutOptions) -> u8 {
-    (if o.shift { 1u8 } else { 0u8 })
-        | (if o.ctrl { 2u8 } else { 0u8 })
-        | (if o.alt { 4u8 } else { 0u8 })
-        | (if o.meta { 8u8 } else { 0u8 })
-        | (if o.prevent { 16u8 } else { 0u8 })
-        | (if o.ignore_inputs { 32u8 } else { 0u8 })
-        | (if o.repeat { 64u8 } else { 0u8 })
-        | (if o.keyup { 128u8 } else { 0u8 })
-}
-
-@derive(Eq, Show)
-pub struct KeyEvent {
-    pub key: str = ""
-    pub shift: bool = false
-    pub ctrl: bool = false
-    pub alt: bool = false
-    pub meta: bool = false
-    pub composing: bool = false
-    pub repeat: bool = false
-}
-
-impl Wire for KeyEvent {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.KeyEvent:v2") }
-    fn put(x: Self, mut out: WireOut) {
-        out.str(x.key)
-        let m: u8 = (if x.shift { 1u8 } else { 0u8 })
-            | (if x.ctrl { 2u8 } else { 0u8 })
-            | (if x.alt { 4u8 } else { 0u8 })
-            | (if x.meta { 8u8 } else { 0u8 })
-            | (if x.composing { 16u8 } else { 0u8 })
-            | (if x.repeat { 32u8 } else { 0u8 })
-        out.u8(m)
-    }
-    fn take(mut src: WireIn) -> Self fails { WireError } {
-        let key = src.str()?
-        let m = if src.remaining() > 0u64 { src.u8()? } else { 0u8 }
-        KeyEvent {
-            key,
-            shift: (m & 1u8) != 0u8,
-            ctrl: (m & 2u8) != 0u8,
-            alt: (m & 4u8) != 0u8,
-            meta: (m & 8u8) != 0u8,
-            composing: (m & 16u8) != 0u8,
-            repeat: (m & 32u8) != 0u8,
-        }
-    }
-}
-
-@derive(Eq, Show)
-pub struct InputEvent {
-    pub value: str = ""
-    pub checked: bool = false
-    pub composing: bool = false
-}
-
-impl Wire for InputEvent {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.InputEvent:v2") }
-    fn put(x: Self, mut out: WireOut) {
-        out.str(x.value)
-        out.bool(x.checked)
-        out.bool(x.composing)
-    }
-    fn take(mut src: WireIn) -> Self fails { WireError } {
-        let value = src.str()?
-        let checked = if src.remaining() > 0u64 { src.bool()? } else { false }
-        let composing = if src.remaining() > 0u64 { src.bool()? } else { false }
-        InputEvent { value, checked, composing }
-    }
-}
-
-@derive(Copy, Eq, Show)
-pub struct FocusEvent {}
-
-impl Wire for FocusEvent {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.FocusEvent") }
-    fn put(_x: Self, mut _out: WireOut) {}
-    fn take(mut _src: WireIn) -> Self fails { WireError } { FocusEvent {} }
-}
-
-pub const EV_CLICK: u8 = 1u8
-pub const EV_POINTER_DOWN: u8 = 2u8
-pub const EV_POINTER_MOVE: u8 = 3u8
-pub const EV_POINTER_UP: u8 = 4u8
-pub const EV_POINTER_CANCEL: u8 = 5u8
-pub const EV_POINTER_ENTER: u8 = 6u8
-pub const EV_POINTER_LEAVE: u8 = 7u8
-pub const EV_KEY_DOWN: u8 = 10u8
-pub const EV_KEY_UP: u8 = 11u8
-pub const EV_INPUT: u8 = 12u8
-pub const EV_CHANGE: u8 = 13u8
-pub const EV_FOCUS_IN: u8 = 14u8
-pub const EV_FOCUS_OUT: u8 = 15u8
-pub const EV_SUBMIT: u8 = 36u8
-pub const EV_DBL_CLICK: u8 = 37u8
-
-pub const CLICK: On<PointerEvent> = On { code: 1u8 }
-pub const POINTER_DOWN: On<PointerEvent> = On { code: 2u8 }
-pub const POINTER_MOVE: On<PointerEvent> = On { code: 3u8 }
-pub const POINTER_UP: On<PointerEvent> = On { code: 4u8 }
-pub const POINTER_CANCEL: On<PointerEvent> = On { code: 5u8 }
-pub const POINTER_ENTER: On<PointerEvent> = On { code: 6u8 }
-pub const POINTER_LEAVE: On<PointerEvent> = On { code: 7u8 }
-/// Element `keydown` event. `Listen { prevent: true }` runs unconditionally in JS before Wasm
-/// sees the key (so it cannot selectively block e.g. arrow keys while keeping typing); use
-/// `Subs.shortcut` with `ignore_inputs: false` to `preventDefault()` specific keys inside inputs.
-pub const KEY_DOWN: On<KeyEvent> = On { code: 10u8 }
-pub const KEY_UP: On<KeyEvent> = On { code: 11u8 }
-pub const INPUT: On<InputEvent> = On { code: 12u8 }
-pub const CHANGE: On<InputEvent> = On { code: 13u8 }
-pub const FOCUS_IN: On<FocusEvent> = On { code: 14u8 }
-pub const FOCUS_OUT: On<FocusEvent> = On { code: 15u8 }
-pub const DOUBLE_CLICK: On<PointerEvent> = On { code: 37u8 }
-
 /// Motion units and bindable CSS properties.
 @derive(Copy, Eq, Show)
 pub enum Unit { Px, Em, Rem, Ch, Pct, Deg, Vw, Vh, Raw }
 
+/// Returns the CSS unit suffix string (empty for `.Raw`).
 pub fn Unit.suffix(u: Unit) -> str {
     match u {
         .Px => "px",
@@ -649,6 +482,7 @@ pub fn Unit.suffix(u: Unit) -> str {
     }
 }
 
+/// Bindable CSS property for `View.bind` and `View.animate`.
 @derive(Eq, Show)
 pub enum Prop {
     X(Unit)
@@ -663,12 +497,15 @@ pub enum Prop {
     Style(str, Unit)
 }
 
+/// Reduced-motion policy lane for springs and animations.
 @derive(Copy, Eq, Show)
 pub enum Lane { Geometry, Fade, Essential }
 
+/// Interaction trigger controlling when a `View.animate` target activates.
 @derive(Copy, Eq, Show)
 pub enum When { Always, Hover, Press, Focus }
 
+/// Spring token, lane, initial value, and delay for `View.spring` and `View.follow`.
 @derive(Copy)
 pub struct MoveOptions {
     pub token: motion.Token = motion.SETTLE
@@ -677,6 +514,7 @@ pub struct MoveOptions {
     pub delay: std.time.Duration = std.time.millis(0)
 }
 
+/// Trigger, spring token, lane, and initial value for `View.animate`.
 @derive(Copy)
 pub struct AnimateOptions {
     pub when: When = .Always
@@ -685,6 +523,7 @@ pub struct AnimateOptions {
     pub from: Option<f32> = .None
 }
 
+/// Options for animated enter/exit presence containers.
 @derive(Copy)
 pub struct PresenceOptions {
     pub token: motion.Token = motion.SETTLE
@@ -695,6 +534,7 @@ pub struct PresenceOptions {
     pub stagger: std.time.Duration = std.time.millis(0)
 }
 
+/// Single `(spring_id, scale)` overflow term inside a `Num`.
 @derive(Copy, Eq, Show)
 pub struct NumTerm {
     pub spring_id: u64
@@ -712,10 +552,12 @@ pub struct Num {
     pub extra: Vec<NumTerm> = []
 }
 
+/// Creates a constant `Num` equal to `x`.
 pub fn Num.of(x: f32) -> Num {
     Num { spring_id: 0u64, scale: 0.0, offset: x }
 }
 
+/// Creates a `Num` referencing spring `id` with scale `1` and offset `0`.
 pub fn Num.spring(id: u64) -> Num {
     Num { spring_id: id, scale: 1.0, offset: 0.0 }
 }
@@ -752,6 +594,7 @@ priv fn push_num_term(mut out: Num, id: u64, delta: f32) {
     }
 }
 
+/// Linearly maps `t` from `[0, 1]` onto `[lo, hi]`.
 pub fn Num.lerp(t: Num, lo: f32, hi: f32) -> Num {
     let span = hi - lo
     if span == 0.0 { return Num.of(lo) }
@@ -792,6 +635,7 @@ pub fn Num.term_count(n: Num) -> u64 {
     (if n.spring_id == 0u64 { 0u64 } else { 1u64 }) + n.extra.len()
 }
 
+/// Enter/exit progress handles and leaving state passed to presence builders.
 @derive(Eq, Show)
 pub struct Presence {
     pub progress: Num

@@ -217,7 +217,7 @@ pub fn resolve_blood_bin(blood: str, cwd: str) -> str {
 }
 
 priv fn clean_norm(flavor: std.path.PathFlavor, p: str) -> str {
-    trim_trailing_slashes(std.path.normalize_in(flavor, p))
+    std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, p))
 }
 
 /// Resolves `path` for safety comparisons: expands symlinks on the deepest existing ancestor via
@@ -255,7 +255,29 @@ pub fn resolve_path_for_check(path: str) -> str needs { std.sys.Fs } {
     clean_norm(flavor, cur)
 }
 
-/// Validates `--out` so build artifacts cannot be written directly into the project root or `.git`.
+/// Returns `true` when `path` contains `.git` as any `/` or `\`-separated path segment.
+priv fn has_git_segment(path: str) -> bool {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= path.len() {
+        let is_sep = i == path.len() || path.byte(i) == '/' || path.byte(i) == '\\'
+        if is_sep {
+            if i - start == 4u64 && path[start..i] == ".git" {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_same_or_ancestor_in(flavor: std.path.PathFlavor, target: str, root: str) -> bool {
+    target == root || std.path.is_under_in(flavor, root, target)
+}
+
+/// Validates `--out` so build artifacts cannot be written directly into the project root, an
+/// ancestor of it, or any `.git` directory (including an enclosing repository's `.git`).
 pub fn validate_out_dir(abs_root: str, out_dir: str, out_disp: str) -> str
     needs { std.sys.Fs }
     fails { Error }
@@ -263,13 +285,17 @@ pub fn validate_out_dir(abs_root: str, out_dir: str, out_disp: str) -> str
     let flavor = std.path.host_flavor()
     let root = resolve_path_for_check(abs_root)
     let target = resolve_path_for_check(out_dir)
-    if target == root {
+    if is_same_or_ancestor_in(flavor, target, root) {
         fail Error {
-            message: "refusing --out '${out_disp}': resolves to project root '${target}'",
+            message: "refusing --out '${out_disp}': resolves to '${target}', which is the project root or an ancestor of it",
         }
     }
     let git_dir = resolve_path_for_check(join_path(root, ".git"))
-    if target == git_dir || std.path.is_under_in(flavor, target, git_dir) {
+    if has_git_segment(target)
+        || has_git_segment(clean_norm(flavor, out_dir))
+        || target == git_dir
+        || std.path.is_under_in(flavor, target, git_dir)
+    {
         fail Error {
             message: "refusing --out '${out_disp}': resolves inside .git ('${target}')",
         }
@@ -281,7 +307,7 @@ pub fn validate_out_dir(abs_root: str, out_dir: str, out_disp: str) -> str
 ///
 /// Refuses paths that:
 /// - equal or are an ancestor of `abs_root`, caller `abs_cwd`, or `abs_out`;
-/// - equal or lie inside `<abs_root>/.git`;
+/// - contain `.git` as any path segment, or equal/lie inside `<abs_root>/.git`;
 /// - equal, contain, or lie inside any discovered package directory (exempting a root package at
 ///   `.` from the "inside" check so `<root>/target/dist` remains allowed);
 /// - already exist as a directory containing `.git`, `workspace.blood`, or `package.blood`.
@@ -323,7 +349,11 @@ pub fn validate_site_out(
     }
 
     let git_dir = resolve_path_for_check(join_path(root, ".git"))
-    if target == git_dir || std.path.is_under_in(flavor, target, git_dir) {
+    if has_git_segment(target)
+        || has_git_segment(clean_norm(flavor, raw))
+        || target == git_dir
+        || std.path.is_under_in(flavor, target, git_dir)
+    {
         fail Error {
             message: "refusing --site-out '${site_out_disp}': resolves to '${target}', which is inside .git",
         }

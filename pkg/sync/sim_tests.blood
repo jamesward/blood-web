@@ -2,308 +2,6 @@
 /// per-user privacy filtering, server-trimmed titles & timestamps, `ReachTracker`, heal & quiesce).
 namespace sync
 
-@derive(Eq, std.Show, std.Json)
-priv struct TodoItem {
-    priv id: EntityId,
-    priv owner: UserId,
-    priv is_private: bool,
-    priv title: str,
-    priv done: bool,
-    priv created_at: u64,
-    priv author: UserId,
-}
-
-@derive(Eq, std.Show, std.Json)
-priv struct TodoState {
-    priv items: Vec<TodoItem>,
-}
-
-priv fn TodoState.empty() -> TodoState {
-    TodoState { items: [] }
-}
-
-priv fn TodoState.find(s: TodoState, id: EntityId) -> Option<u64> {
-    for i in 0u64..s.items.len() {
-        if s.items[i].id == id {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-/// Client-submitted operation (`Op`).
-@derive(Eq, std.Show, std.Json)
-priv enum TodoOp {
-    Create { id: EntityId, owner_hint: UserId, title: str, is_private: bool },
-    Rename { id: EntityId, title: str },
-    SetDone { id: EntityId, done: bool },
-    Delete { id: EntityId },
-}
-
-/// Server-authoritative event (`Event != Op`): carries trimmed title, `created_at`, `author`, and
-/// canonical `owner`/`is_private` for per-user filtering.
-@derive(Eq, std.Show, std.Json)
-priv enum TodoEvent {
-    Created {
-        id: EntityId,
-        owner: UserId,
-        is_private: bool,
-        title: str,
-        created_at: u64,
-        author: UserId,
-    },
-    Renamed { id: EntityId, owner: UserId, is_private: bool, title: str },
-    DoneSet { id: EntityId, owner: UserId, is_private: bool, done: bool },
-    Deleted { id: EntityId, owner: UserId, is_private: bool },
-}
-
-/// Optimistic client prediction (`Apply<TodoState>` for `TodoOp`).
-impl Apply<TodoState> for TodoOp {
-    fn apply(op: TodoOp, mut s: TodoState) {
-        match op {
-            .Create { id, owner_hint, title, is_private } => {
-                // Insert-only: never overwrite an existing row.
-                if s.find(id).is_none() {
-                    s.items.push(TodoItem {
-                        id,
-                        owner: owner_hint,
-                        is_private,
-                        title: title.clone(),
-                        done: false,
-                        created_at: 0u64,
-                        author: owner_hint,
-                    })
-                }
-            },
-            .Rename { id, title } => {
-                if s.find(id) is .Some(i) {
-                    s.items[i].title = title.clone()
-                }
-            },
-            .SetDone { id, done } => {
-                if s.find(id) is .Some(i) {
-                    s.items[i].done = done
-                }
-            },
-            .Delete { id } => {
-                s.items.retain { it => it.id != id }
-            },
-        }
-    }
-}
-
-/// Authoritative event fold (`Apply<TodoState>` for `TodoEvent`).
-impl Apply<TodoState> for TodoEvent {
-    fn apply(ev: TodoEvent, mut s: TodoState) {
-        match ev {
-            .Created { id, owner, is_private, title, created_at, author } => {
-                if s.find(id).is_none() {
-                    s.items.push(TodoItem {
-                        id,
-                        owner,
-                        is_private,
-                        title: title.clone(),
-                        done: false,
-                        created_at,
-                        author,
-                    })
-                }
-            },
-            .Renamed { id, title, .. } => {
-                if s.find(id) is .Some(i) {
-                    s.items[i].title = title.clone()
-                }
-            },
-            .DoneSet { id, done, .. } => {
-                if s.find(id) is .Some(i) {
-                    s.items[i].done = done
-                }
-            },
-            .Deleted { id, .. } => {
-                s.items.retain { it => it.id != id }
-            },
-        }
-    }
-}
-
-@derive(Copy, Eq, std.Show)
-priv struct TodoPolicy {}
-
-impl ServerPolicy<TodoState, TodoOp, TodoEvent> for TodoPolicy {
-    fn execute(_p: Self, user: UserId, state: TodoState, op: TodoOp, next_seq: u64) -> Result<Vec<TodoEvent>, str> {
-        match op {
-            .Create { id, title, is_private, .. } => {
-                let trimmed: str = title.trim()
-                if trimmed.is_empty() {
-                    return .Err("empty title")
-                }
-                if state.find(id).is_some() {
-                    // Insert-only idempotent no-op.
-                    return .Ok([])
-                }
-                .Ok([TodoEvent.Created {
-                    id,
-                    owner: user,
-                    is_private,
-                    title: move trimmed,
-                    created_at: next_seq * 100u64,
-                    author: user,
-                }])
-            },
-            .Rename { id, title } => {
-                let trimmed: str = title.trim()
-                if trimmed.is_empty() {
-                    return .Err("empty title")
-                }
-                let .Some(i) = state.find(id) else {
-                    return .Ok([]) // Total: missing row is a harmless no-op.
-                }
-                if state.items[i].is_private && state.items[i].owner != user {
-                    return .Err("forbidden")
-                }
-                .Ok([TodoEvent.Renamed {
-                    id,
-                    owner: state.items[i].owner,
-                    is_private: state.items[i].is_private,
-                    title: move trimmed,
-                }])
-            },
-            .SetDone { id, done } => {
-                let .Some(i) = state.find(id) else {
-                    return .Ok([]) // e.g. SetDone(x) after rejected Create(x)!
-                }
-                if state.items[i].is_private && state.items[i].owner != user {
-                    return .Err("forbidden")
-                }
-                .Ok([TodoEvent.DoneSet {
-                    id,
-                    owner: state.items[i].owner,
-                    is_private: state.items[i].is_private,
-                    done,
-                }])
-            },
-            .Delete { id } => {
-                let .Some(i) = state.find(id) else {
-                    return .Ok([])
-                }
-                if state.items[i].is_private && state.items[i].owner != user {
-                    return .Err("forbidden")
-                }
-                .Ok([TodoEvent.Deleted {
-                    id,
-                    owner: state.items[i].owner,
-                    is_private: state.items[i].is_private,
-                }])
-            },
-        }
-    }
-
-    fn visible(_p: Self, user: UserId, ev: TodoEvent) -> bool {
-        match ev {
-            .Created { owner, is_private, .. } => !is_private || owner == user,
-            .Renamed { owner, is_private, .. } => !is_private || owner == user,
-            .DoneSet { owner, is_private, .. } => !is_private || owner == user,
-            .Deleted { owner, is_private, .. } => !is_private || owner == user,
-        }
-    }
-
-    fn project(_p: Self, user: UserId, state: TodoState) -> TodoState {
-        let out: Vec<TodoItem> = []
-        for i in 0u64..state.items.len() {
-            if !state.items[i].is_private || state.items[i].owner == user {
-                out.push(state.items[i].clone())
-            }
-        }
-        TodoState { items: move out }
-    }
-}
-
-priv fn has_private_leak(user: UserId, s: view TodoState) -> bool {
-    for i in 0u64..s.items.len() {
-        if s.items[i].is_private && s.items[i].owner != user {
-            return true
-        }
-    }
-    false
-}
-
-priv enum Packet {
-    PushReq { ci: u64, attempt: AttemptId, req: PushRequest<TodoOp> },
-    PushResp { ci: u64, attempt: AttemptId, resp: PushResponse },
-    PushErr { ci: u64, attempt: AttemptId, err: Error },
-    PullReq { ci: u64, attempt: AttemptId, req: PullRequest },
-    PullResp { ci: u64, attempt: AttemptId, resp: PullResponse<TodoState, TodoEvent> },
-    PullErr { ci: u64, attempt: AttemptId, err: Error },
-    PokeMsg { ci: u64, poke: Poke },
-}
-
-priv fn swap_remove_pkt(mut v: Vec<Packet>, idx: u64) -> Packet {
-    let last: u64 = v.len() - 1u64
-    if idx != last {
-        let tail: Packet = try { v.pop()? } catch { std.NotFound {} => return .PokeMsg { ci: 0u64, poke: Poke { seq: 0u64 } } }
-        std.mem.replace(mut v[idx], move tail)
-    } else {
-        try { v.pop()? } catch { std.NotFound {} => .PokeMsg { ci: 0u64, poke: Poke { seq: 0u64 } } }
-    }
-}
-
-priv struct SimClient {
-    priv user: UserId,
-    priv room: Room<TodoState, TodoOp, TodoEvent>,
-    priv reported_rej: Vec<u64>,
-    priv known_ids: Vec<EntityId>,
-}
-
-priv fn enqueue_step(
-    ci: u64,
-    mut sc: SimClient,
-    move st: Step<TodoOp>,
-    mut net: Vec<Packet>,
-    mut rt: verify.ReachTracker,
-) -> Option<str> {
-    let Step { effects, outcomes } = move st
-    for ef in move effects {
-        match ef {
-            .Push { attempt, request } => {
-                net.push(.PushReq { ci, attempt, req: move request })
-            },
-            .Pull { attempt, request } => {
-                net.push(.PullReq { ci, attempt, req: request })
-            },
-            _ => {},
-        }
-    }
-    for oc in move outcomes {
-        match oc {
-            .Rejected { id, .. } => {
-                if sc.reported_rej.contains(id.raw) {
-                    return .Some("duplicate Outcome.Rejected for id=${id.raw}")
-                }
-                sc.reported_rej.push(id.raw)
-                rt.reachable("outcome_rejected")
-            },
-            .SnapshotApplied { .. } => {
-                rt.reachable("snapshot_applied")
-            },
-            .Discarded { .. } => {},
-        }
-    }
-    .None
-}
-
-priv fn pick_transient_err(mut t: std.Tape) -> Error {
-    match t.pick(8u64) {
-        0u64 => .RateLimited,
-        1u64 => .Conflict,
-        2u64 => .ServerError { status: 500u16 },
-        3u64 => .ServerError { status: 502u16 },
-        4u64 => .ServerError { status: 503u16 },
-        5u64 => .Offline,
-        6u64 => .Timeout,
-        _ => .Aborted,
-    }
-}
-
 priv fn run_one_sim(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
     let mask: verify.SwarmMask = verify.swarm_fault_mask(mut t, 10u64)
     let sse_dead: bool = t.bool()
@@ -311,7 +9,7 @@ priv fn run_one_sim(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Chec
     let max_tail: u64 = t.uint_span(1u64, 4u64)
     let srv_schema: u32 = 1u32
     let srv: ServerCore<TodoState, TodoOp, TodoEvent> = ServerCore.new(
-        TodoState.empty(),
+        todo_state_empty(),
         ServerConfig { schema: srv_schema, max_tail },
     )
     let next_cid: u64 = 1u64
@@ -324,7 +22,7 @@ priv fn run_one_sim(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Chec
         let cid: ClientId = ClientId.new(0xabcd_0000u64 + ci, next_cid)
         next_cid += 1u64
         let cfg: RoomConfig = RoomConfig { schema: 1u32, max_batch: 3u64, stall_after: 3u32 }
-        let room: Room<TodoState, TodoOp, TodoEvent> = Room.new(cid, TodoState.empty(), cfg)
+        let room: Room<TodoState, TodoOp, TodoEvent> = Room.new(cid, todo_state_empty(), cfg)
         let st: Step<TodoOp> = room.start()
         let sc: SimClient = SimClient { user, room: move room, reported_rej: [], known_ids: [] }
         if enqueue_step(ci, mut sc, move st, mut net, mut rt) is .Some(msg) {
@@ -586,7 +284,7 @@ priv fn run_one_sim(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Chec
                 next_cid += 1u64
                 let cfg: RoomConfig = RoomConfig { schema: srv_schema, max_batch: 3u64, stall_after: 3u32 }
                 let st: Step<TodoOp> = try {
-                    clients[ci].room.reset_with_config(new_cid, TodoState.empty(), cfg)?
+                    clients[ci].room.reset_with_config(new_cid, todo_state_empty(), cfg)?
                 } catch {
                     SameClientId {} => return verify.Check.fail("reset", .Custom("same_cid"), "unexpected"),
                 }
@@ -627,7 +325,7 @@ priv fn run_one_sim(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Chec
             next_cid += 1u64
             let cfg: RoomConfig = RoomConfig { schema: srv_schema, max_batch: 3u64, stall_after: 3u32 }
             let st: Step<TodoOp> = try {
-                clients[ci].room.reset_with_config(new_cid, TodoState.empty(), cfg)?
+                clients[ci].room.reset_with_config(new_cid, todo_state_empty(), cfg)?
             } catch {
                 SameClientId {} => return verify.Check.fail("heal", .Custom("same_cid"), "unexpected"),
             }

@@ -1,0 +1,191 @@
+/// Deterministic BWOP v4 DOM-replay fuzz tests for `web.slots.List`.
+namespace web.slots
+
+// ── Deterministic BWOP v4 DOM-Replay Fuzz Test ──────────────────────────────
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13u64); x = x ^ (x >> 7u64); x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+priv fn rng_bound(mut state: u64, bound: u64) -> u64 {
+    if bound == 0u64 { 0u64 } else { rng_next(mut state) % bound }
+}
+
+priv fn vec_insert<T>(mut v: Vec<T>, at: u64, move val: T) {
+    v.push(move val)
+    let i = v.len() - 1u64
+    while i > at { v.swap(i - 1u64, i); i -= 1u64 }
+}
+
+priv fn dom_remove(mut dom: Vec<u32>, node_id: u32) {
+    for i in 0..dom.len() {
+        if dom[i] == node_id {
+            let _ = try { dom.remove(i)? }
+            return
+        }
+    }
+}
+
+priv fn dom_insert_before(mut dom: Vec<u32>, child: u32, before: u32) {
+    dom_remove(mut dom, child)
+    for i in 0..dom.len() {
+        if dom[i] == before { vec_insert(mut dom, i, child); return }
+    }
+    assert false
+}
+
+priv fn replay_bwop(frame: [u8], parent_node_id: u32, mut dom: Vec<u32>) {
+    assert frame.len() >= web.internal.BWOP_HEADER_LEN
+    let end = web.internal.BWOP_HEADER_LEN + read_u32_le(frame, 16u64).to_u64()
+    let p: u64 = web.internal.BWOP_HEADER_LEN
+    while p < end {
+        let op = frame[p]
+        p += 1u64
+        if op == web.internal.OP_SPAWN_SLOTS {
+            let attach = read_u32_le(frame, p + 4u64)
+            let base = read_u32_le(frame, p + 8u64)
+            if attach != 0u32 {
+                assert attach - 1u32 == parent_node_id
+                dom_remove(mut dom, base); dom.push(base)
+            }
+        } else if op == web.internal.OP_APPEND {
+            assert read_u32_le(frame, p) == parent_node_id
+            let child = read_u32_le(frame, p + 4u64)
+            dom_remove(mut dom, child); dom.push(child)
+        } else if op == web.internal.OP_INSERT_BEFORE {
+            assert read_u32_le(frame, p) == parent_node_id
+            dom_insert_before(mut dom, read_u32_le(frame, p + 4u64), read_u32_le(frame, p + 8u64))
+        } else if op == web.internal.OP_REMOVE {
+            dom_remove(mut dom, read_u32_le(frame, p))
+        } else if op == web.internal.OP_CLEAR_CHILDREN {
+            assert read_u32_le(frame, p) == parent_node_id
+            dom.clear()
+        }
+        skip_op_payload(frame, op, mut p)
+    }
+    assert p == end
+}
+
+priv fn mutate_rows(mut src: Vec<RowSrc>, mut rng: u64, mut next_id: u64) {
+    let kind = rng_bound(mut rng, 11u64)
+    let max_len: u64 = 60u64
+    if kind == 0u64 {
+        let i = src.len()
+        while i > 1u64 { i -= 1u64; let j = rng_bound(mut rng, i + 1u64); src.swap(i, j) }
+    } else if kind == 1u64 || kind == 2u64 {
+        let n = 1u64 + rng_bound(mut rng, if kind == 1u64 { 5u64 } else { 4u64 })
+        for _ in 0..n {
+            if src.len() >= max_len { break }
+            let at = if kind == 1u64 { rng_bound(mut rng, src.len() + 1u64) } else { 0u64 }
+            vec_insert(mut src, at, RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64
+        }
+    } else if kind == 3u64 {
+        let n = 1u64 + rng_bound(mut rng, 6u64)
+        for _ in 0..n {
+            if src.len() >= max_len { break }
+            src.push(RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64
+        }
+    } else if kind == 4u64 || kind == 5u64 {
+        if !src.is_empty() {
+            let raw = if kind == 4u64 { 1u64 + rng_bound(mut rng, src.len()) } else { 1u64 }
+            let cap = if raw > 8u64 { 8u64 } else { raw }
+            for _ in 0..cap {
+                if src.is_empty() { break }
+                let at = rng_bound(mut rng, src.len())
+                let _ = try { src.remove(at)? }
+            }
+        }
+    } else if kind == 6u64 {
+        if src.len() >= 2u64 {
+            let a = rng_bound(mut rng, src.len())
+            let b = rng_bound(mut rng, src.len())
+            src.swap(a, b)
+        }
+    } else if kind == 7u64 {
+        let keep: Vec<RowSrc> = []
+        for i in 0..src.len() { if rng_bound(mut rng, 2u64) == 0u64 { keep.push(src[i]) } }
+        let add = 1u64 + rng_bound(mut rng, 15u64)
+        for _ in 0..add {
+            if keep.len() >= max_len { break }
+            let at = rng_bound(mut rng, keep.len() + 1u64)
+            vec_insert(mut keep, at, RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64
+        }
+        src = move keep
+    } else if kind == 8u64 {
+        src.clear()
+        let n = 1u64 + rng_bound(mut rng, 25u64)
+        for _ in 0..n { src.push(RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64 }
+    } else if kind == 9u64 {
+        if !src.is_empty() {
+            let n = 1u64 + rng_bound(mut rng, 5u64)
+            for _ in 0..n { let at = rng_bound(mut rng, src.len()); src[at].rev += 1u64 }
+        }
+    } else {
+        src.clear()
+    }
+}
+
+priv fn run_fuzz_seed(seed: u64, steps: u64) {
+    let parent_node_id: u32 = 1u32
+    let (tpl, rs) = make_row_tpl()
+    let arena = Arena.new<Msg>()
+    arena.set_next_node_id(2u32)
+    let list = List.new<RowItem>(parent_node_id)
+    let src: Vec<RowSrc> = []
+    let dom: Vec<u32> = []
+    let rng: u64 = seed
+    let next_id: u64 = 1u64
+
+    for _ in 0..steps {
+        let prev_keys = Vec.with_capacity<u64>(list.entries.len())
+        let prev_slots = Vec.with_capacity<u32>(list.entries.len())
+        let prev_dids = Vec.with_capacity<u32>(list.entries.len())
+        for i in 0..list.entries.len() {
+            prev_keys.push(list.entries[i].key)
+            prev_slots.push(list.entries[i].item.slot)
+            prev_dids.push(list.entries[i].base_node_id)
+        }
+
+        mutate_rows(mut src, mut rng, mut next_id)
+        arena.begin()
+        sync_rows_spawn(mut list, src.view_of(), tpl, rs, mut arena)
+
+        let frame = arena.ops.encode()
+        replay_bwop(frame.view_of(), parent_node_id, mut dom)
+
+        assert dom.len() == src.len() && list.entries.len() == src.len()
+        for i in 0..src.len() {
+            let k = src[i].id
+            assert list.entries[i].key == k && list.entries[i].item.rev == src[i].rev
+            assert dom[i] == list.entries[i].base_node_id
+            assert arena.binding_at(list.entries[i].item.slot) == .Some((.Pick(k), web.EV_CLICK))
+            for pi in 0..prev_keys.len() {
+                if prev_keys[pi] == k { assert list.entries[i].base_node_id == prev_dids[pi]; break }
+            }
+        }
+
+        let dropped: Vec<u32> = []
+        for pi in 0..prev_keys.len() {
+            let pk = prev_keys[pi]
+            let alive = false
+            for i in 0..src.len() { if src[i].id == pk { alive = true; break } }
+            if !alive {
+                let ds = prev_slots[pi]
+                assert arena.binding_at(ds) is .None
+                for i in 0..list.entries.len() { assert list.entries[i].item.slot != ds }
+                dropped.push(ds)
+            }
+        }
+        arena.drain_pending()
+        for di in 0..dropped.len() { assert arena.binding_at(dropped[di]) is .None }
+    }
+}
+
+test "List randomized BWOP v4 DOM-replay fuzz (500 steps across 2 seeds)" {
+    run_fuzz_seed(0x9e37_79b9_7f4a_7c15u64, 250u64)
+    run_fuzz_seed(0x243f_6a88_85a3_08d3u64, 250u64)
+}

@@ -1,27 +1,82 @@
-/// Unit tests for `web.http.speculation_rules_json` and `web.http.speculation_rules_response`.
+/// Unit tests for `web.http` `Speculation-Rules`, `Sec-Purpose`, `No-Vary-Search`, and
+/// prefetch-cache invalidation helpers.
 namespace web.http
+
+priv fn parse_prefetch_req(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 4096u64) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}
 
 test "speculation_rules_json emits valid JSON with default and escaped custom exclusions" {
     let def = speculation_rules_json()
     let _ = std.json.Value.parse(def)?
     assert def.contains("\"source\":\"document\"")
     assert def.contains("\"href_matches\":\"/*\"")
-    assert def.contains("\"href_matches\":[\"/api/*\",\"/auth/*\",\"/logout*\"]")
-    assert def.contains("\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch]\"")
+    assert def.contains("\"href_matches\":[\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/checkout/*\"]")
+    assert def.contains("\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch], [target=_blank], [data-bw-no-prefetch], [href^=\\\"#\\\"]\"")
     assert def.contains("\"eagerness\":\"moderate\"")
 
-    let extra: [str; 3] = ["/admin/*", "/q\"\\r\n\t\x01", ""]
+    let extra: [str; 3] = ["/billing/*", "/q\"\\r\n\t\x01", ""]
     let custom = speculation_rules_json(extra)
     let _ = std.json.Value.parse(custom)?
-    assert custom.contains("\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/q\\\"\\\\r\\n\\t\\u0001\"")
+    assert custom.contains("\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/checkout/*\",\"/billing/*\",\"/q\\\"\\\\r\\n\\t\\u0001\"")
 }
 
 test "speculation_rules_response sets content type, nosniff, and cache headers" {
-    let resp = speculation_rules_response(["/checkout/*"])
+    let resp = speculation_rules_response(["/billing/*"])
     assert resp.status == 200u16
     assert resp.content_type == "application/speculationrules+json"
     assert resp.header("X-Content-Type-Options") == .Some("nosniff")
     assert resp.header("Cache-Control") == .Some("public, max-age=300")
-    let expected = speculation_rules_json(["/checkout/*"])
+    let expected = speculation_rules_json(["/billing/*"])
     assert std.bytes.eq(resp.body.as_bytes(), expected)
+}
+
+test "is_prefetch and is_prerender parse Sec-Purpose tokens and parameters case-insensitively" {
+    let .Some(none_req) = parse_prefetch_req("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert !is_prefetch(none_req)
+    assert !is_prerender(none_req)
+
+    let cases: [(str, bool, bool); 11] = [
+        ("Sec-Purpose: prefetch", true, false),
+        ("sec-purpose:   PREFETCH  ", true, false),
+        ("Sec-Purpose: prefetch;prerender", true, true),
+        ("SEC-PURPOSE: Prefetch ; Prerender ", true, true),
+        ("Sec-Purpose: prefetch;anonymous-client-ip", true, false),
+        ("Sec-Purpose: prefetch; anonymous-client-ip; prerender", true, true),
+        ("Sec-Purpose: prefetch;prerender-extra", true, false),
+        ("Sec-Purpose: prerender", false, false),
+        ("Sec-Purpose: preview;prerender", false, false),
+        ("Sec-Purpose: prefetch-only", false, false),
+        ("Sec-Purpose: ", false, false),
+    ]
+    for i in 0..cases.len() {
+        let (hdr, want_pf, want_pr) = cases[i]
+        let .Some(req) = parse_prefetch_req("GET / HTTP/1.1\r\nHost: example.com\r\n${hdr}\r\n\r\n") else {
+            assert false; return
+        }
+        assert is_prefetch(req) == want_pf
+        assert is_prerender(req) == want_pr
+    }
+}
+
+test "no_vary_search_campaign returns RFC 8941 campaign params list" {
+    assert no_vary_search_campaign() == "params=(\"utm_source\" \"utm_medium\" \"utm_campaign\" \"utm_term\" \"utm_content\" \"ref\")"
+}
+
+test "with_clear_prefetch_cache appends Clear-Site-Data without dropping existing headers" {
+    let base = http.Response.text(200u16, "ok")
+        .with_added_header("Clear-Site-Data", "\"cookies\"")
+    let cleared = with_clear_prefetch_cache(move base)
+    assert cleared.headers == "Clear-Site-Data: \"cookies\"\r\nClear-Site-Data: \"prefetchCache\", \"prerenderCache\"\r\n"
+
+    let fresh = with_clear_prefetch_cache(http.Response.text(204u16, ""))
+    assert fresh.header("Clear-Site-Data") == .Some("\"prefetchCache\", \"prerenderCache\"")
 }

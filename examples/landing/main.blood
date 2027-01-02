@@ -237,7 +237,6 @@ priv fn add_demo_page(mut site: web.build.Site, page: DemoPage) {
                         v.attr("data-bw-build", "1")
                         v.attr("data-bw-src", todo_wasm)
                         v.attr("data-bw-boot", "visible")
-                        v.p(class: "demo-card__meta") { v => v.text("Loading todo-mini.wasm...") }
                     }
                 }
             }
@@ -317,20 +316,22 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
         require_file("js/blood-tap.js", "run from the repository root")?
     }
     let has_boot = require_file("js/blood-boot-prod.min.js", "run bun scripts/build-js.mjs")?
-    let has_counter = require_file("target/counter.wasm", "blood build counter.bw_call -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z")?
-    let has_todo = require_file("target/todo-mini.wasm", "blood build todo_mini.bw_call -o target/todo-mini.wasm --emit cdylib --target wasm32-unknown-unknown --opt z")?
+    let has_counter = require_file("target/counter.wasm", "blood build counter.bw_call -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full")?
+    let has_todo = require_file("target/todo-mini.wasm", "blood build todo_mini.bw_call -o target/todo-mini.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full")?
     if !has_css || !has_tap || !has_boot || !has_counter || !has_todo {
         return false
     }
 
     let site = web.build.Site.new(out_dir)
     site.clean = true
+    site.check_html = true
+    site.emit_csp = true
     site.origin = "https://anoma.ly"
     site.public_dir = "examples/landing/public"
     site.tap_file = "js/blood-tap.min.js"
     site.runtime_file = "js/blood-boot-prod.min.js"
 
-    let css_url = site.add_asset("styles.css", "examples/landing/styles.css")?
+    let css_url = site.add_css_bundle("styles.css", ["examples/landing/styles.css"])?
     let counter_url = site.add_asset("counter.wasm", "target/counter.wasm")?
     let todo_url = site.add_asset("todo-mini.wasm", "target/todo-mini.wasm")?
 
@@ -352,7 +353,7 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
 
     let rep = site.build()?
     std.sys.Stdio.write_out(rep.format_table())?
-    true
+    rep.warnings.is_empty()
 }
 
 pub fn main() -> u8 {

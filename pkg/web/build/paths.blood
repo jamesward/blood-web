@@ -26,8 +26,41 @@ pub fn content_hash(bytes: [u8]) -> str {
 
 /// Default Cloudflare Pages `_headers` rules for static sites built by `web.build`.
 pub fn cloudflare_headers() -> str {
-    // Emit only `/*.wasm`: Cloudflare's `*` crosses `/` and comma-joins duplicate Content-Type rules (breaking compileStreaming); single-segment hosts can add `/assets/*.wasm` via `Site.header`.
-    "/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n  X-Frame-Options: DENY\n\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n\n/*.wasm\n  Content-Type: application/wasm\n"
+    let empty: [HeaderRule; 0] = []
+    render_headers(true, empty)
+}
+
+/// Options for `csp_for_tier` and `Site.emit_csp`.
+@derive(Eq, Show, Default)
+pub struct CspOptions {
+    /// Allow `'unsafe-inline'` in `style-src` on `Tier.Island` (default `true`).
+    /// Ignored on `Tier.Static` and `Tier.Tap`, which never allow `'unsafe-inline'`.
+    pub inline_style: bool = true
+    /// Extra source expressions appended to `img-src 'self' data:` (e.g. `"https://cdn.example.com"`).
+    /// Invalid entries (empty, whitespace, `;`, `,`, ASCII control bytes, or non-ASCII) are dropped.
+    pub img_src: Vec<str> = []
+    /// Extra source expressions appended to `connect-src 'self'` on `Tier.Tap` and `Tier.Island`.
+    /// Ignored on `Tier.Static` (which emits no `connect-src`). Invalid entries are dropped.
+    pub connect_src: Vec<str> = []
+}
+
+/// Returns the strict `Content-Security-Policy` value for `tier`, matching `web.http.csp_for`
+/// verbatim via `web.runtime.build_csp`. `'wasm-unsafe-eval'` is included only on `Tier.Island`.
+pub fn csp_for_tier(tier: Tier, options: CspOptions = CspOptions {}) -> str {
+    let rt_tier: web.runtime.CspTier = match tier {
+        .Static => .Static,
+        .Tap => .Tap,
+        .Island => .Island,
+    }
+    web.runtime.build_csp(rt_tier, options.inline_style, options.img_src, options.connect_src)
+}
+
+/// Returns a site-wide `Content-Security-Policy` value matching `web.http.csp_for`:
+/// `Tier.Island` (with `'wasm-unsafe-eval'`) when `has_island` is `true`, and `Tier.Tap`
+/// (`script-src 'self'`, no `'wasm-unsafe-eval'`) otherwise. For pure Tier 0 sites with no
+/// scripts, use `csp_for_tier(.Static)` (which `Site.emit_csp` selects automatically).
+pub fn csp_for_site(has_island: bool) -> str {
+    csp_for_tier(if has_island { .Island } else { .Tap })
 }
 
 /// Maps a URL route (e.g. `"/"`, `"/privacy"`, `"/404.html"`) to its output-relative HTML file.

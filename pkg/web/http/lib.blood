@@ -21,50 +21,92 @@ pub struct AssetSize {
     pub brotli: u64
 }
 
+/// Options for `csp_for`.
+@derive(Eq, Show, Default)
+pub struct CspOptions {
+    /// Allow `'unsafe-inline'` in `style-src` on `Tier.Island` (default `true`).
+    /// Set to `false` when islands emit no inline `style=` attributes or `<style>` elements.
+    /// Ignored on `Tier.Static` and `Tier.Tap`, which never allow `'unsafe-inline'`.
+    pub inline_style: bool = true
+    /// Extra source expressions appended to `img-src 'self' data:` (e.g. `"https://cdn.example.com"`).
+    /// Invalid entries (empty, whitespace, `;`, `,`, ASCII control bytes, or non-ASCII) are dropped.
+    pub img_src: Vec<str> = []
+    /// Extra source expressions appended to `connect-src 'self'` on `Tier.Tap` and `Tier.Island`.
+    /// Ignored on `Tier.Static` (which emits no `connect-src`). Invalid entries are dropped.
+    pub connect_src: Vec<str> = []
+}
+
+/// Security header options for `html_bytes_response`, `html_response`, and `page`.
+///
+/// Empty, whitespace-only, or invalid header overrides (such as values containing CR/LF) fail
+/// closed to their strict default (`same-origin` or `csp_for(tier, CspOptions { inline_style })`),
+/// matching `StreamOptions`.
+@derive(Eq, Show)
+pub struct HtmlOptions {
+    /// `Referrer-Policy` header value (default `"same-origin"`).
+    pub referrer_policy: str = "same-origin"
+    /// Allow `'unsafe-inline'` in `style-src` on `Tier.Island` when `csp` is empty.
+    pub inline_style: bool = true
+    /// Optional explicit `Content-Security-Policy`; when empty,
+    /// `csp_for(tier, CspOptions { inline_style })` is used.
+    pub csp: str = ""
+}
+
 /// Returns the Content-Security-Policy string for `tier`.
-/// `'wasm-unsafe-eval'` is included only on `Tier.Island`.
-pub fn csp_for(tier: Tier) -> str {
-    match tier {
-        .Static => "default-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-        .Tap => "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-        .Island => "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+/// `'wasm-unsafe-eval'` is included only on `Tier.Island`; pass
+/// `CspOptions { inline_style: false }` to omit `'unsafe-inline'` from `style-src`.
+pub fn csp_for(tier: Tier, options: CspOptions = CspOptions {}) -> str {
+    let rt_tier: web.runtime.CspTier = match tier {
+        .Static => .Static,
+        .Tap => .Tap,
+        .Island => .Island,
     }
+    web.runtime.build_csp(rt_tier, options.inline_style, options.img_src, options.connect_src)
+}
+
+priv fn qvalue_is_zero(rest: str) -> bool {
+    let params = rest.split(";")
+    for j in 0..params.len() {
+        let p = params[j].trim()
+        if p.len() >= 2u64 && (p.byte(0u64) == 'q' || p.byte(0u64) == 'Q') {
+            let eq = p.find("=") ?? p.len()
+            if eq < p.len() && p[0u64..eq].trim().len() == 1u64 {
+                let qv = p[(eq + 1u64)..p.len()].trim()
+                let has_nonzero = for k in 0..qv.len() {
+                    let b = qv.byte(k)
+                    if b >= '1' && b <= '9' { break true }
+                } else { false }
+                if !has_nonzero { return true }
+            }
+        }
+    }
+    false
 }
 
 /// Returns true if an `Accept-Encoding` header value allows `enc` (e.g. `"br"` or `"gzip"`),
-/// respecting explicit `;q=0` rejections.
+/// respecting wildcard `*` and explicit `;q=0` rejections per RFC 9110 §12.5.3 (an explicit `enc`
+/// entry takes precedence over `*` regardless of order).
 pub fn accepts_encoding(accept_encoding: str, enc: str) -> bool {
-    if accept_encoding.is_empty() { return false }
+    if accept_encoding.is_empty() || enc.is_empty() { return false }
     let parts = accept_encoding.split(",")
+    let wildcard: Option<bool> = .None
     for i in 0..parts.len() {
         let item = parts[i].trim()
         if item.is_empty() { continue }
         let semi = item.find(";") ?? item.len()
         let tok = item[0u64..semi].trim()
-        if !web.eq_ci(tok, enc) { continue }
-        if semi < item.len() {
-            let rest = item[(semi + 1u64)..item.len()].clone()
-            let params = rest.split(";")
-            let zero = false
-            for j in 0..params.len() {
-                let p = params[j].trim()
-                if p.len() >= 2u64 && (p.byte(0u64) == 'q' || p.byte(0u64) == 'Q') {
-                    let eq = p.find("=") ?? p.len()
-                    if eq < p.len() && p[0u64..eq].trim().len() == 1u64 {
-                        let qv = p[(eq + 1u64)..p.len()].trim()
-                        let has_nonzero = for k in 0..qv.len() {
-                            let b = qv.byte(k)
-                            if b >= '1' && b <= '9' { break true }
-                        } else { false }
-                        if !has_nonzero { zero = true }
-                    }
-                }
-            }
-            if zero { return false }
+        let is_exact = web.eq_ci(tok, enc)
+        let is_star = !is_exact && tok == "*"
+        if !is_exact && !is_star { continue }
+        let allowed = if semi < item.len() {
+            !qvalue_is_zero(item[(semi + 1u64)..item.len()])
+        } else {
+            true
         }
-        return true
+        if is_exact { return allowed }
+        if wildcard is .None { wildcard = .Some(allowed) }
     }
-    false
+    wildcard ?? false
 }
 
 /// Returns true if the request's `Accept-Encoding` header advertises `br`.
@@ -77,9 +119,36 @@ pub fn accepts_gzip(req: http.Request) -> bool {
     accepts_encoding(req.header("Accept-Encoding") ?? "", "gzip")
 }
 
+priv fn with_header_or_default(move resp: http.Response, name: str, value: str, fallback: str) -> http.Response {
+    // Validate the untrimmed value so trailing CR/LF fails closed instead of being stripped.
+    let raw = std.bytes.of_str(value)
+    let trimmed = value.trim()
+    if !trimmed.is_empty() && http.field_value_end(raw, 0u64, raw.len()) == raw.len() {
+        return resp.with_header(name, trimmed)
+    }
+    resp.with_header(name, fallback)
+}
+
+priv fn apply_html_headers(move base: http.Response, tier: Tier, options: HtmlOptions) -> http.Response {
+    let resp = base.with_content_type("text/html; charset=utf-8")
+        .with_header("Vary", "Accept-Encoding")
+        .with_header("Cache-Control", DEFAULT_CACHE_CONTROL)
+        .with_header("X-Content-Type-Options", "nosniff")
+    let resp = with_header_or_default(move resp, "Referrer-Policy", options.referrer_policy, DEFAULT_REFERRER_POLICY)
+        .with_header("X-Frame-Options", "DENY")
+    let default_csp = csp_for(tier, CspOptions { inline_style: options.inline_style })
+    with_header_or_default(move resp, "Content-Security-Policy", options.csp, default_csp)
+}
+
 /// Wraps UTF-8 SSR HTML bytes into an `http.Response` with security headers, per-tier CSP,
 /// and optional gzip compression (level 4) when `gzip` is true and the body exceeds 1 KiB.
-pub fn html_bytes_response(status: u16, move markup: Vec<u8>, tier: Tier, gzip: bool = false) -> http.Response {
+pub fn html_bytes_response(
+    status: u16,
+    move markup: Vec<u8>,
+    tier: Tier,
+    gzip: bool = false,
+    options: HtmlOptions = HtmlOptions {},
+) -> http.Response {
     let base = if gzip && markup.len() > 1024u64 {
         let gz = std.compress.gzip.compress_level(markup, 4u8)
         http.Response.bytes(status, move gz)
@@ -87,18 +156,18 @@ pub fn html_bytes_response(status: u16, move markup: Vec<u8>, tier: Tier, gzip: 
     } else {
         http.Response.bytes(status, move markup)
     }
-    base.with_content_type("text/html; charset=utf-8")
-        .with_header("Vary", "Accept-Encoding")
-        .with_header("Cache-Control", "private, no-store")
-        .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Referrer-Policy", "same-origin")
-        .with_header("X-Frame-Options", "DENY")
-        .with_header("Content-Security-Policy", csp_for(tier))
+    apply_html_headers(move base, tier, options)
 }
 
 /// Wraps an SSR HTML string into an `http.Response` with security headers, per-tier CSP,
 /// and optional gzip compression (level 4) when `gzip` is true and the body exceeds 1 KiB.
-pub fn html_response(status: u16, move markup: str, tier: Tier, gzip: bool = false) -> http.Response {
+pub fn html_response(
+    status: u16,
+    move markup: str,
+    tier: Tier,
+    gzip: bool = false,
+    options: HtmlOptions = HtmlOptions {},
+) -> http.Response {
     let base = if gzip && markup.len() > 1024u64 {
         let raw = std.bytes.of_str(markup)
         let gz = std.compress.gzip.compress_level(raw, 4u8)
@@ -107,20 +176,20 @@ pub fn html_response(status: u16, move markup: str, tier: Tier, gzip: bool = fal
     } else {
         http.Response.text(status, move markup)
     }
-    base.with_content_type("text/html; charset=utf-8")
-        .with_header("Vary", "Accept-Encoding")
-        .with_header("Cache-Control", "private, no-store")
-        .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Referrer-Policy", "same-origin")
-        .with_header("X-Frame-Options", "DENY")
-        .with_header("Content-Security-Policy", csp_for(tier))
+    apply_html_headers(move base, tier, options)
 }
 
 /// Renders a `web.page_bytes` directly into an `http.Response` without an extra UTF-8 copy,
 /// gzip-compressing it when `gzip` is true and the body exceeds 1 KiB.
-pub fn page(head: web.Head, tier: Tier, gzip: bool = false, body: (mut web.View<()>) -> ()) -> http.Response {
+pub fn page(
+    head: web.Head,
+    tier: Tier,
+    gzip: bool = false,
+    options: HtmlOptions = HtmlOptions {},
+    body: (mut web.View<()>) -> (),
+) -> http.Response {
     let markup = web.page_bytes(head, body)
-    html_bytes_response(200u16, move markup, tier, gzip)
+    html_bytes_response(200u16, move markup, tier, gzip, options)
 }
 
 /// Builds a `303 See Other` redirect to a validated local path.
@@ -175,17 +244,33 @@ pub fn check_csrf(req: http.Request, allowed_origin: str = "", trust_forwarded_h
     web.check_csrf(origin, sfs, "https://${h}") || web.check_csrf(origin, sfs, "http://${h}")
 }
 
-/// Maps a file path or extension to its HTTP `Content-Type`.
+/// Maps a file path or extension (case-insensitively) to its HTTP `Content-Type`.
 pub fn mime_for(path: str) -> str {
-    if path.ends_with(".wasm") { return "application/wasm" }
-    if path.ends_with(".js") || path.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
-    if path.ends_with(".css") { return "text/css; charset=utf-8" }
-    if path.ends_with(".html") { return "text/html; charset=utf-8" }
-    if path.ends_with(".json") { return "application/json; charset=utf-8" }
-    if path.ends_with(".svg") { return "image/svg+xml" }
-    if path.ends_with(".png") { return "image/png" }
-    if path.ends_with(".ico") { return "image/x-icon" }
-    if path.ends_with(".woff2") { return "font/woff2" }
+    if ends_with_ci(path, ".wasm") { return "application/wasm" }
+    if ends_with_ci(path, ".js") || ends_with_ci(path, ".mjs") { return "text/javascript; charset=utf-8" }
+    if ends_with_ci(path, ".css") { return "text/css; charset=utf-8" }
+    if ends_with_ci(path, ".html") { return "text/html; charset=utf-8" }
+    if ends_with_ci(path, ".json") || ends_with_ci(path, ".map") { return "application/json; charset=utf-8" }
+    if ends_with_ci(path, ".webmanifest") { return "application/manifest+json" }
+    if ends_with_ci(path, ".svg") { return "image/svg+xml" }
+    if ends_with_ci(path, ".png") { return "image/png" }
+    if ends_with_ci(path, ".jpg") || ends_with_ci(path, ".jpeg") { return "image/jpeg" }
+    if ends_with_ci(path, ".webp") { return "image/webp" }
+    if ends_with_ci(path, ".avif") { return "image/avif" }
+    if ends_with_ci(path, ".gif") { return "image/gif" }
+    if ends_with_ci(path, ".ico") { return "image/x-icon" }
+    if ends_with_ci(path, ".woff2") { return "font/woff2" }
+    if ends_with_ci(path, ".woff") { return "font/woff" }
+    if ends_with_ci(path, ".ttf") { return "font/ttf" }
+    if ends_with_ci(path, ".otf") { return "font/otf" }
+    if ends_with_ci(path, ".txt") { return "text/plain; charset=utf-8" }
+    if ends_with_ci(path, ".xml") { return "application/xml; charset=utf-8" }
+    if ends_with_ci(path, ".pdf") { return "application/pdf" }
+    if ends_with_ci(path, ".mp3") { return "audio/mpeg" }
+    if ends_with_ci(path, ".ogg") { return "audio/ogg" }
+    if ends_with_ci(path, ".wav") { return "audio/wav" }
+    if ends_with_ci(path, ".mp4") { return "video/mp4" }
+    if ends_with_ci(path, ".webm") { return "video/webm" }
     "application/octet-stream"
 }
 
@@ -202,12 +287,20 @@ pub fn is_safe_asset_name(name: str) -> bool {
     true
 }
 
-/// Reads and serves a single file with the right MIME type and cache header.
+/// Reads and serves a single file with the right MIME type and cache header: `no-store` when
+/// `no_store` is true, `public, max-age=31536000, immutable` for content-hashed filenames and
+/// fonts, and `public, max-age=0, must-revalidate` otherwise.
 /// When `no_store` is false and `accept_encoding` permits `br` or `gzip`, serves a
 /// pre-compressed sibling `<path>.br` (preferred) or `<path>.gz` when present, keeping
 /// the original file's `Content-Type` and adding `Content-Encoding` + `Vary: Accept-Encoding`.
 pub fn serve_file(path: str, no_store: bool, accept_encoding: str = "") -> http.Response needs { std.sys.Fs } {
-    let cc = if no_store { "no-store" } else { "public, max-age=31536000, immutable" }
+    let cc = if no_store {
+        "no-store"
+    } else if is_font_path(path) || is_hashed_asset_path(path) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=0, must-revalidate"
+    }
     let ct = mime_for(path)
     if !no_store && !accept_encoding.is_empty() {
         if accepts_encoding(accept_encoding, "br") {
@@ -254,11 +347,66 @@ priv fn remove_stale_sibling(path: str) needs { std.sys.Fs } {
     }
 }
 
-/// Writes pre-compressed `<path>.gz` (level 9) and `<path>.br` siblings when strictly smaller
-/// than the raw file (and raw exceeds 256 bytes), removing any stale sibling when the file is
-/// `<= 256` bytes, no longer compresses strictly smaller, or fails to write. Returns true if
-/// `path` was read cleanly.
-pub fn precompress_file(path: str) -> bool needs { std.sys.Fs } {
+priv const MAX_BROTLI_QUALITY: u8 = 6u8
+
+/// Options for `precompress_file`.
+@derive(Copy, Eq, Show)
+pub struct PrecompressOptions {
+    /// Brotli quality passed to `pkg/brotli` (`0..=6`; values above `6` clamp to `6`).
+    pub brotli_quality: u8 = 6u8
+    /// Preserve an existing `<path>.gz` or `<path>.br` sibling when it is a non-empty regular
+    /// file strictly smaller than `path` and at least as new (`modified.ns >= src.modified.ns`,
+    /// requiring `src.modified.ns > 0`). Keeps deploy-time higher-quality sidecars (such as
+    /// Brotli quality 11) from being overwritten on startup.
+    pub keep_fresh: bool = true
+}
+
+priv fn compressed_sibling_is_fresh(
+    src_len: u64,
+    src_mtime_ns: i64,
+    sib_is_file: bool,
+    sib_len: u64,
+    sib_mtime_ns: i64,
+) -> bool {
+    src_len > 256u64
+        && src_mtime_ns > 0i64
+        && sib_is_file
+        && sib_len > 0u64
+        && sib_len < src_len
+        && sib_mtime_ns >= src_mtime_ns
+}
+
+priv fn has_fresh_sibling(path: str, src_len: u64, src_mtime_ns: i64) -> bool needs { std.sys.Fs } {
+    if src_mtime_ns <= 0i64 { return false }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    compressed_sibling_is_fresh(src_len, src_mtime_ns, st.kind is .File, st.len, st.modified.ns)
+}
+
+priv fn write_compressed_sibling(path: str, encoded: Vec<u8>, raw_len: u64) needs { std.sys.Fs } {
+    if encoded.len() < raw_len {
+        let _wrote = try { std.sys.Fs.write(path, encoded)?; true } catch {
+            std.sys.IoError { .. } => {
+                remove_stale_sibling(path)
+                false
+            },
+        }
+    } else {
+        remove_stale_sibling(path)
+    }
+}
+
+/// Writes pre-compressed `<path>.gz` (level 9) and `<path>.br` (Brotli quality 6 by default)
+/// siblings when strictly smaller than the raw file (and raw exceeds 256 bytes), removing any
+/// stale sibling when the file is `<= 256` bytes, no longer compresses strictly smaller, or fails
+/// to write. When `options.keep_fresh` is `true` (the default), each existing non-empty regular
+/// sibling strictly smaller than `path` and at least as new (when `src.modified.ns > 0`) is left
+/// untouched. Returns true if `path` was read cleanly.
+pub fn precompress_file(
+    path: str,
+    options: PrecompressOptions = PrecompressOptions {},
+) -> bool needs { std.sys.Fs } {
     let data = std.sys.Fs.read(path) catch {
         std.sys.IoError { .. } => return false,
     }
@@ -269,27 +417,29 @@ pub fn precompress_file(path: str) -> bool needs { std.sys.Fs } {
         remove_stale_sibling(br_path)
         return true
     }
-    let gz = std.compress.gzip.compress_level(data, 9u8)
-    if gz.len() < data.len() {
-        let _wrote = try { std.sys.Fs.write(gz_path, gz)?; true } catch {
-            std.sys.IoError { .. } => {
-                remove_stale_sibling(gz_path)
-                false
-            },
+    let src_mtime_ns: i64 = if options.keep_fresh {
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.stat(path)? }
+        match st_res {
+            .Ok(st) => if st.kind is .File && st.len == data.len() { st.modified.ns } else { 0i64 },
+            .Err(_) => 0i64,
         }
     } else {
-        remove_stale_sibling(gz_path)
+        0i64
     }
-    let br = brotli.compress(data)
-    if br.len() < data.len() {
-        let _wrote = try { std.sys.Fs.write(br_path, br)?; true } catch {
-            std.sys.IoError { .. } => {
-                remove_stale_sibling(br_path)
-                false
-            },
+    if !has_fresh_sibling(gz_path, data.len(), src_mtime_ns) {
+        let gz = std.compress.gzip.compress_level(data, 9u8)
+        write_compressed_sibling(gz_path, gz, data.len())
+    }
+    if !has_fresh_sibling(br_path, data.len(), src_mtime_ns) {
+        let q = if options.brotli_quality > MAX_BROTLI_QUALITY {
+            MAX_BROTLI_QUALITY
+        } else {
+            options.brotli_quality
         }
-    } else {
-        remove_stale_sibling(br_path)
+        let br = brotli.compress_with(data, brotli.EncodeOptions { quality: q }) catch {
+            brotli.EncodeError.InvalidQuality | brotli.EncodeError.InvalidWindowLog => brotli.compress(data),
+        }
+        write_compressed_sibling(br_path, br, data.len())
     }
     true
 }

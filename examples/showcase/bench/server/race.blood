@@ -76,6 +76,7 @@ pub fn race(out: str, rounds: u64, commands: [str]) -> u64
     for round in 0..rounds {
         for i in 0..commands.len() {
             let tries: u64 = 0u64
+            let before = kept.len()
             while tries < 200u64 {
                 tries += 1u64
                 wait_for_quiet()?
@@ -89,6 +90,10 @@ pub fn race(out: str, rounds: u64, commands: [str]) -> u64
                 kept.push(move text)
                 std.sys.Stdio.eprintln("round ${round + 1u64}: ${commands[i]} (others ${(busy * 1000.0).to_u64()}/1000)")
                 break
+            }
+            if kept.len() == before {
+                std.sys.Stdio.eprintln("round ${round + 1u64}: ${commands[i]}: gave up after 200 noisy attempts (kept ${kept.len()}, repeated ${dropped})")
+                return 1u64
             }
         }
         std.sys.Fs.write(out, std.bytes.of_str("${std.text.join(kept, "\n")}\n"))?

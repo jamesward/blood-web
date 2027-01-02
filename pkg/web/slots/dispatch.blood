@@ -17,11 +17,17 @@ priv fn dispatch_box<S: std.Storable, M: std.Storable + std.Clone>(
     mut out: [u8],
 ) -> u64 {
     if op == web.internal.HOST_OPEN {
-        let r = web.WireIn.new(input)
-        let .Ok(_name) = try { r.bytes()? } else { return 0u64 }
-        let .Ok(_reduced) = try { r.u8()? } else { return 0u64 }
-        let .Ok(props) = try { r.bytes()? } else { return 0u64 }
-        let state = init(props.view_of())
+        // Zero-copy decode of `name: bytes, reduced: u8, props: bytes`.
+        let len = input.len()
+        if len < 4u64 { return 0u64 }
+        let nlen = std.bytes.load_u32_le(input, 0u64).to_u64()
+        if nlen > len - 4u64 { return 0u64 }
+        let after_name = 4u64 + nlen
+        if len - after_name < 5u64 { return 0u64 }
+        let plen = std.bytes.load_u32_le(input, after_name + 1u64).to_u64()
+        let pstart = after_name + 5u64
+        if plen > len - pstart { return 0u64 }
+        let state = init(input[pstart..(pstart + plen)])
         sbox.host = .Some(Host.new<S, M>(move state))
         if !out.is_empty() { out[0u64] = 1u8 }
         return 1u64
@@ -30,60 +36,58 @@ priv fn dispatch_box<S: std.Storable, M: std.Storable + std.Clone>(
         sbox.host = .None
         return 0u64
     }
-    if op == web.internal.HOST_FRAME || op == web.internal.HOST_LAYOUT {
-        // `web.slots` does not host motion springs yet (planned for v4.2a `Cell` + `tick`).
-        return 0u64
-    }
     if op == web.internal.HOST_READ {
         return match sbox.host {
             .Some(host) => host.flush(mut out),
             .None => 0u64,
         }
     }
-    if op == web.internal.HOST_COMMIT || op == web.internal.HOST_ADOPT {
-        let is_adopt = op == web.internal.HOST_ADOPT
-        let clear = !is_adopt && !input.is_empty() && input[0u64] == 1u8
-        let opt = std.mem.replace(mut sbox.host, .None)
-        let .Some(host) = move opt else { return 0u64 }
-        host.arena.reset()
-        host.queued.clear()
-        if clear {
-            host.arena.ops.clear_root()
-        }
-        set_arena_adopting(mut host.arena, is_adopt)
-        let Host { state, arena, queued } = host
-        mount(mut state, mut arena)
-        set_arena_adopting(mut arena, false)
-        let next = Host { state: move state, arena: move arena, queued: move queued }
-        let written = next.finish(mut out)
-        sbox.host = .Some(move next)
-        return written
+    let is_mount = op == web.internal.HOST_COMMIT || op == web.internal.HOST_ADOPT
+    let is_event = op == web.internal.HOST_EVENT
+    if !is_mount && !is_event {
+        // `HOST_FRAME` and `HOST_LAYOUT` are no-ops (planned for v4.2a `Cell` + `tick`).
+        return 0u64
     }
-    if op == web.internal.HOST_EVENT {
-        let r = web.WireIn.new(input)
-        let .Ok(kind) = try { r.u8()? } else { return 0u64 }
-        if kind != web.internal.IN_DOM { return 0u64 }
-        let .Ok(_epoch) = try { r.u32()? } else { return 0u64 }
-        let .Ok(ev_code) = try { r.u8()? } else { return 0u64 }
-        let .Ok(handler_id) = try { r.u64()? } else { return 0u64 }
-        let .Ok(payload) = try { r.bytes()? } else { return 0u64 }
-        if handler_id > 0xffff_ffffu64 { return 0u64 }
+    let ev_msg: Option<M> = .None
+    let ev_code: u8 = 0u8
+    let ev_plen: u64 = 0u64
+    if is_event {
+        // Zero-copy decode of `kind: u8, epoch: u32, ev_code: u8, handler_id: u64, payload: bytes`.
+        let len = input.len()
+        if len < 18u64 || input[0u64] != web.internal.IN_DOM { return 0u64 }
+        ev_code = input[5u64]
+        let hid_lo = std.bytes.load_u32_le(input, 6u64)
+        let hid_hi = std.bytes.load_u32_le(input, 10u64)
+        if hid_hi != 0u32 { return 0u64 }
+        ev_plen = std.bytes.load_u32_le(input, 14u64).to_u64()
+        if ev_plen > len - 18u64 { return 0u64 }
         let bound: Option<(M, u8)> = match sbox.host {
-            .Some(host) => host.binding_at(handler_id.to_u32()),
+            .Some(host) => host.binding_at(hid_lo),
             .None => .None,
         }
         let .Some((msg, _kind)) = move bound else { return 0u64 }
-        let opt = std.mem.replace(mut sbox.host, .None)
-        let .Some(host) = move opt else { return 0u64 }
-        host.begin()
-        let Host { state, arena, queued } = host
-        on_event(mut state, move msg, ev_code, payload.view_of(), mut arena)
-        let next = Host { state: move state, arena: move arena, queued: move queued }
-        let written = next.finish(mut out)
-        sbox.host = .Some(move next)
-        return written
+        ev_msg = .Some(move msg)
     }
-    0u64
+    let opt = std.mem.replace(mut sbox.host, .None)
+    let .Some(host) = move opt else { return 0u64 }
+    let Host { state, arena, queued } = host
+    queued.clear()
+    if is_mount {
+        let is_adopt = op == web.internal.HOST_ADOPT
+        let clear = !is_adopt && !input.is_empty() && input[0u64] == 1u8
+        arena.reset()
+        if clear { arena.ops.clear_root() }
+        set_arena_adopting(mut arena, is_adopt)
+        mount(mut state, mut arena)
+        set_arena_adopting(mut arena, false)
+    } else if move ev_msg is .Some(msg) {
+        arena.begin()
+        on_event(mut state, move msg, ev_code, input[18u64..(18u64 + ev_plen)], mut arena)
+    }
+    let next = Host { state: move state, arena: move arena, queued: move queued }
+    let written = next.finish(mut out)
+    sbox.host = .Some(move next)
+    written
 }
 
 /// Single entry point called by an `@export("bw_call")` WASM function for a `web.slots` island.

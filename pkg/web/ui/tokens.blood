@@ -133,6 +133,13 @@ priv const TOKENS_CSS: str = r##"@layer bw-ui.tokens {
 }"##
 
 priv const BASE_CSS: str = r##"@layer bw-ui.base {
+  html {
+    scrollbar-gutter: stable;
+  }
+  :where(a, button, input, select, textarea, summary, [role="tab"]) {
+    touch-action: manipulation;
+  }
+
   .bw-sr-only {
     position: absolute;
     width: 1px;
@@ -466,9 +473,58 @@ priv const BASE_CSS: str = r##"@layer bw-ui.base {
     cursor: pointer;
   }
 
+  @media (pointer: coarse) {
+    input,
+    select,
+    textarea,
+    .bw-inline-edit__input,
+    .bw-combobox__input {
+      font-size: max(1rem, 16px);
+    }
+  }
+
+  @media (forced-colors: active) {
+    :root {
+      --bw-focus-ring: Highlight;
+    }
+    .bw-dialog,
+    .bw-popover,
+    .bw-combobox__list,
+    .bw-toast {
+      border-color: CanvasText;
+    }
+    .bw-segmented__item[data-state="selected"]:not(:focus-visible),
+    .bw-combobox__option[data-active="true"]:not(:focus-visible),
+    .bw-sortable__handle[aria-pressed="true"]:not(:focus-visible) {
+      outline: 1px solid Highlight;
+      outline-offset: -1px;
+    }
+    [data-drop-target="true"] {
+      outline-color: Highlight;
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .bw-segmented__item {
       transition: none;
+    }
+  }
+}"##
+
+priv const VIEW_TRANSITIONS_CSS: str = r##"@layer bw-ui.base {
+  @media (prefers-reduced-motion: no-preference) {
+    @view-transition {
+      navigation: auto;
+    }
+    ::view-transition,
+    ::view-transition-group(*),
+    ::view-transition-image-pair(*),
+    ::view-transition-old(*),
+    ::view-transition-new(*) {
+      pointer-events: none;
+    }
+    ::view-transition-group(*) {
+      animation-duration: 180ms;
     }
   }
 }"##
@@ -481,6 +537,15 @@ pub fn tokens_css() -> str {
 /// Returns only the `@layer bw-ui.base` component defaults.
 pub fn base_css() -> str {
     BASE_CSS.clone()
+}
+
+/// Returns opt-in `@layer bw-ui.base` CSS for zero-JS cross-document View Transitions,
+/// gated on `prefers-reduced-motion: no-preference`. Sets `pointer-events: none` so the
+/// view-transition overlay pseudo-elements do not intercept clicks (captured elements remain
+/// excluded from hit-testing per CSS View Transitions L2). Kept separate from `stylesheet()`
+/// for embedded apps.
+pub fn view_transitions_css() -> str {
+    VIEW_TRANSITIONS_CSS.clone()
 }
 
 /// Returns the complete optional `@layer bw-ui.tokens, bw-ui.base` stylesheet.

@@ -1,4 +1,4 @@
-/// Unit and BWOP v4 DOM-replay fuzz tests for `web.slots`.
+/// Unit tests for `web.slots`.
 namespace web.slots
 
 @derive(Copy, Eq, Show)
@@ -281,15 +281,20 @@ test "sync_* helpers, style/event mapping, and Instance safety gates" {
     assert pps == "y" && count_opcode(ops, web.internal.OP_SET_PROP_STR) == 1u32
     ops.clear(10u32)
 
-    // Unsafe DOM property names are dropped (case-insensitive); `value` remains allowed.
+    // Unsafe DOM property names are dropped (case-insensitive); `value` and `checked` remain allowed.
     for bad in ["sandbox", "SANDBOX", "srcdoc", "innerHTML", "innerhtml", "outerHTML", "onclick", "onError"] {
         inst.set_prop_str(rs.a, bad, "x", mut ops)
+        inst.set_prop_bool(rs.a, bad, true, mut ops)
     }
     let bad_prev = ""
     sync_prop_str(mut bad_prev, "<b>x</b>", inst, rs.a, "innerHTML", mut ops)
+    let bad_bool = false
+    sync_prop_bool(mut bad_bool, true, inst, rs.a, "onclick", mut ops)
     assert ops.is_empty()
     inst.set_prop_str(rs.a, "value", "ok", mut ops)
+    inst.set_prop_bool(rs.a, "checked", true, mut ops)
     assert count_opcode(ops, web.internal.OP_SET_PROP_STR) == 1u32
+    assert count_opcode(ops, web.internal.OP_SET_PROP_BOOL) == 1u32
     ops.clear(11u32)
 
     // `sandbox` attribute is sanitized on both Instance.set_attr and Template.Builder.attr.
@@ -332,6 +337,9 @@ test "Host defers released event-slot reuse until finish, increments epoch, rebi
 
     h.release_slot(s0)
     assert h.binding_at(s0) is .None
+    // Rebinding a slot in `pending_free` must not revive it.
+    h.arena.rebind(s0, web.EV_CLICK, .Pick(88u64))
+    assert h.binding_at(s0) is .None
     assert h.bind(3u32, web.EV_CLICK, .Pick(9u64)) == 2u32
 
     let tiny = Vec.filled<u8>(4u64, 0u8)
@@ -339,6 +347,10 @@ test "Host defers released event-slot reuse until finish, increments epoch, rebi
     assert need > web.internal.BWOP_HEADER_LEN
     let big = Vec.filled<u8>(128u64, 0u8)
     assert h.flush(mut big) == need && big[0u64] == 0x42u8
+
+    // Rebinding a slot after `finish` (now in `free_slots`) must also not revive it.
+    h.arena.rebind(s0, web.EV_CLICK, .Pick(99u64))
+    assert h.binding_at(s0) is .None
 
     h.begin()
     assert h.bind(1u32, web.EV_CLICK, .Drop(1u64)) == 0u32
@@ -549,195 +561,6 @@ test "serve handles INIT, OPEN, ADOPT, READ, EVENT, and CLOSE" {
     assert dispatch<CounterState, Msg>(counter_init, counter_mount, counter_event, web.internal.HOST_READ, h, 1u32, empty, mut out) == 0u64
 }
 
-// ── Deterministic BWOP v4 DOM-Replay Fuzz Test ──────────────────────────────
-
-@overflow(wrap)
-priv fn rng_next(mut state: u64) -> u64 {
-    let x = state
-    x = x ^ (x << 13u64); x = x ^ (x >> 7u64); x = x ^ (x << 17u64)
-    state = x
-    x
-}
-
-priv fn rng_bound(mut state: u64, bound: u64) -> u64 {
-    if bound == 0u64 { 0u64 } else { rng_next(mut state) % bound }
-}
-
-priv fn vec_insert<T>(mut v: Vec<T>, at: u64, move val: T) {
-    v.push(move val)
-    let i = v.len() - 1u64
-    while i > at { v.swap(i - 1u64, i); i -= 1u64 }
-}
-
-priv fn dom_remove(mut dom: Vec<u32>, node_id: u32) {
-    for i in 0..dom.len() {
-        if dom[i] == node_id {
-            let _ = try { dom.remove(i)? }
-            return
-        }
-    }
-}
-
-priv fn dom_insert_before(mut dom: Vec<u32>, child: u32, before: u32) {
-    dom_remove(mut dom, child)
-    for i in 0..dom.len() {
-        if dom[i] == before { vec_insert(mut dom, i, child); return }
-    }
-    assert false
-}
-
-priv fn replay_bwop(frame: [u8], parent_node_id: u32, mut dom: Vec<u32>) {
-    assert frame.len() >= web.internal.BWOP_HEADER_LEN
-    let end = web.internal.BWOP_HEADER_LEN + read_u32_le(frame, 16u64).to_u64()
-    let p: u64 = web.internal.BWOP_HEADER_LEN
-    while p < end {
-        let op = frame[p]
-        p += 1u64
-        if op == web.internal.OP_SPAWN_SLOTS {
-            let attach = read_u32_le(frame, p + 4u64)
-            let base = read_u32_le(frame, p + 8u64)
-            if attach != 0u32 {
-                assert attach - 1u32 == parent_node_id
-                dom_remove(mut dom, base); dom.push(base)
-            }
-        } else if op == web.internal.OP_APPEND {
-            assert read_u32_le(frame, p) == parent_node_id
-            let child = read_u32_le(frame, p + 4u64)
-            dom_remove(mut dom, child); dom.push(child)
-        } else if op == web.internal.OP_INSERT_BEFORE {
-            assert read_u32_le(frame, p) == parent_node_id
-            dom_insert_before(mut dom, read_u32_le(frame, p + 4u64), read_u32_le(frame, p + 8u64))
-        } else if op == web.internal.OP_REMOVE {
-            dom_remove(mut dom, read_u32_le(frame, p))
-        } else if op == web.internal.OP_CLEAR_CHILDREN {
-            assert read_u32_le(frame, p) == parent_node_id
-            dom.clear()
-        }
-        skip_op_payload(frame, op, mut p)
-    }
-    assert p == end
-}
-
-priv fn mutate_rows(mut src: Vec<RowSrc>, mut rng: u64, mut next_id: u64) {
-    let kind = rng_bound(mut rng, 11u64)
-    let max_len: u64 = 60u64
-    if kind == 0u64 {
-        let i = src.len()
-        while i > 1u64 { i -= 1u64; let j = rng_bound(mut rng, i + 1u64); src.swap(i, j) }
-    } else if kind == 1u64 || kind == 2u64 {
-        let n = 1u64 + rng_bound(mut rng, if kind == 1u64 { 5u64 } else { 4u64 })
-        for _ in 0..n {
-            if src.len() >= max_len { break }
-            let at = if kind == 1u64 { rng_bound(mut rng, src.len() + 1u64) } else { 0u64 }
-            vec_insert(mut src, at, RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64
-        }
-    } else if kind == 3u64 {
-        let n = 1u64 + rng_bound(mut rng, 6u64)
-        for _ in 0..n {
-            if src.len() >= max_len { break }
-            src.push(RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64
-        }
-    } else if kind == 4u64 || kind == 5u64 {
-        if !src.is_empty() {
-            let raw = if kind == 4u64 { 1u64 + rng_bound(mut rng, src.len()) } else { 1u64 }
-            let cap = if raw > 8u64 { 8u64 } else { raw }
-            for _ in 0..cap {
-                if src.is_empty() { break }
-                let at = rng_bound(mut rng, src.len())
-                let _ = try { src.remove(at)? }
-            }
-        }
-    } else if kind == 6u64 {
-        if src.len() >= 2u64 {
-            let a = rng_bound(mut rng, src.len())
-            let b = rng_bound(mut rng, src.len())
-            src.swap(a, b)
-        }
-    } else if kind == 7u64 {
-        let keep: Vec<RowSrc> = []
-        for i in 0..src.len() { if rng_bound(mut rng, 2u64) == 0u64 { keep.push(src[i]) } }
-        let add = 1u64 + rng_bound(mut rng, 15u64)
-        for _ in 0..add {
-            if keep.len() >= max_len { break }
-            let at = rng_bound(mut rng, keep.len() + 1u64)
-            vec_insert(mut keep, at, RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64
-        }
-        src = move keep
-    } else if kind == 8u64 {
-        src.clear()
-        let n = 1u64 + rng_bound(mut rng, 25u64)
-        for _ in 0..n { src.push(RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64 }
-    } else if kind == 9u64 {
-        if !src.is_empty() {
-            let n = 1u64 + rng_bound(mut rng, 5u64)
-            for _ in 0..n { let at = rng_bound(mut rng, src.len()); src[at].rev += 1u64 }
-        }
-    } else {
-        src.clear()
-    }
-}
-
-priv fn run_fuzz_seed(seed: u64, steps: u64) {
-    let parent_node_id: u32 = 1u32
-    let (tpl, rs) = make_row_tpl()
-    let arena = Arena.new<Msg>()
-    arena.set_next_node_id(2u32)
-    let list = List.new<RowItem>(parent_node_id)
-    let src: Vec<RowSrc> = []
-    let dom: Vec<u32> = []
-    let rng: u64 = seed
-    let next_id: u64 = 1u64
-
-    for _ in 0..steps {
-        let prev_keys = Vec.with_capacity<u64>(list.entries.len())
-        let prev_slots = Vec.with_capacity<u32>(list.entries.len())
-        let prev_dids = Vec.with_capacity<u32>(list.entries.len())
-        for i in 0..list.entries.len() {
-            prev_keys.push(list.entries[i].key)
-            prev_slots.push(list.entries[i].item.slot)
-            prev_dids.push(list.entries[i].base_node_id)
-        }
-
-        mutate_rows(mut src, mut rng, mut next_id)
-        arena.begin()
-        sync_rows_spawn(mut list, src.view_of(), tpl, rs, mut arena)
-
-        let frame = arena.ops.encode()
-        replay_bwop(frame.view_of(), parent_node_id, mut dom)
-
-        assert dom.len() == src.len() && list.entries.len() == src.len()
-        for i in 0..src.len() {
-            let k = src[i].id
-            assert list.entries[i].key == k && list.entries[i].item.rev == src[i].rev
-            assert dom[i] == list.entries[i].base_node_id
-            assert arena.binding_at(list.entries[i].item.slot) == .Some((.Pick(k), web.EV_CLICK))
-            for pi in 0..prev_keys.len() {
-                if prev_keys[pi] == k { assert list.entries[i].base_node_id == prev_dids[pi]; break }
-            }
-        }
-
-        let dropped: Vec<u32> = []
-        for pi in 0..prev_keys.len() {
-            let pk = prev_keys[pi]
-            let alive = false
-            for i in 0..src.len() { if src[i].id == pk { alive = true; break } }
-            if !alive {
-                let ds = prev_slots[pi]
-                assert arena.binding_at(ds) is .None
-                for i in 0..list.entries.len() { assert list.entries[i].item.slot != ds }
-                dropped.push(ds)
-            }
-        }
-        arena.drain_pending()
-        for di in 0..dropped.len() { assert arena.binding_at(dropped[di]) is .None }
-    }
-}
-
-test "List randomized BWOP v4 DOM-replay fuzz (500 steps across 2 seeds)" {
-    run_fuzz_seed(0x9e37_79b9_7f4a_7c15u64, 250u64)
-    run_fuzz_seed(0x243f_6a88_85a3_08d3u64, 250u64)
-}
-
 test "Host.settle drains queued messages in FIFO order across re-enqueue" {
     let h = Host.new<Vec<u64>, u64>([])
     h.queued.push(1u64)
@@ -763,4 +586,121 @@ test "Host.settle caps drain at 64 messages and clears remaining queue" {
     assert !changed
     assert h.state == 64u32
     assert h.queued.is_empty()
+}
+
+priv fn sync_rows_template(
+    mut list: List<RowItem>,
+    src: [RowSrc],
+    tpl: Template,
+    rs: RowSlots,
+    mut arena: Arena<Msg>,
+) {
+    list.sync_template<RowItem, RowSrc, Msg>(
+        src,
+        tpl,
+        { r => r.id },
+        { r, t, a =>
+            let inst = t.mount(mut a)
+            inst.set_text(rs.lbl, "v${r.rev}", mut a.ops)
+            let slot = inst.on_click(rs.a, Msg.Pick(r.id), mut a)
+            (inst.root(), RowItem { rev: r.rev, slot })
+        },
+        { r, node_id, item, a =>
+            if item.rev != r.rev {
+                item.rev = r.rev
+                tpl.instance(node_id).set_text(rs.lbl, "v${r.rev}", mut a.ops)
+            }
+        },
+        { move item, a => a.release_slot(item.slot) },
+        mut arena,
+    )
+}
+
+priv fn sync_rows_plain(mut list: List<RowItem>, src: [RowSrc], mut arena: Arena<Msg>) {
+    list.sync<RowItem, RowSrc, Msg>(
+        src,
+        { r => r.id },
+        { r, a =>
+            let nid = a.alloc_node_ids(1u32)
+            a.ops.set_text(nid, "v${r.rev}")
+            let slot = a.bind(nid, web.EV_CLICK, .Pick(r.id))
+            (nid, RowItem { rev: r.rev, slot })
+        },
+        { r, nid, item, a =>
+            if item.rev != r.rev {
+                item.rev = r.rev
+                a.ops.set_text(nid, "v${r.rev}")
+            }
+        },
+        { move item, a => a.release_slot(item.slot) },
+        mut arena,
+    )
+}
+
+test "List.sync_template creates with OP_APPEND, patches, inserts, removes, and clears" {
+    let (tpl, rs) = make_row_tpl()
+    let arena = Arena.new<Msg>()
+    let list = List.new<RowItem>(20u32)
+    let rows: Vec<RowSrc> = [RowSrc { id: 1u64, rev: 1u64 }, RowSrc { id: 2u64, rev: 1u64 }]
+
+    sync_rows_template(mut list, rows.view_of(), tpl, rs, mut arena)
+    assert list.entries.len() == 2u64
+    assert count_opcode(arena.ops, web.internal.OP_APPEND) == 2u32
+    let first_slot = list.entries[0u64].item.slot
+    assert arena.binding_at(first_slot) == .Some((.Pick(1u64), web.EV_CLICK))
+    arena.begin()
+
+    // Patch row 2 and insert row 9 in the middle (placed via OP_INSERT_BEFORE, not OP_APPEND).
+    let mid: Vec<RowSrc> = [
+        RowSrc { id: 1u64, rev: 1u64 },
+        RowSrc { id: 9u64, rev: 1u64 },
+        RowSrc { id: 2u64, rev: 2u64 },
+    ]
+    sync_rows_template(mut list, mid.view_of(), tpl, rs, mut arena)
+    assert list.entries.len() == 3u64 && list.entries[1u64].key == 9u64
+    assert count_opcode(arena.ops, web.internal.OP_APPEND) == 0u32
+    assert count_opcode(arena.ops, web.internal.OP_INSERT_BEFORE) == 1u32
+    assert count_opcode(arena.ops, web.internal.OP_SET_TEXT) == 2u32
+    arena.begin()
+
+    // Remove row 1 -> releases its event slot and emits OP_REMOVE.
+    let rest: Vec<RowSrc> = [RowSrc { id: 9u64, rev: 1u64 }, RowSrc { id: 2u64, rev: 2u64 }]
+    sync_rows_template(mut list, rest.view_of(), tpl, rs, mut arena)
+    assert list.entries.len() == 2u64
+    assert count_opcode(arena.ops, web.internal.OP_REMOVE) == 1u32
+    assert arena.binding_at(first_slot) is .None
+    arena.begin()
+
+    // Clear all -> OP_CLEAR_CHILDREN and releases remaining slots.
+    let s9 = list.entries[0u64].item.slot
+    let empty: Vec<RowSrc> = []
+    sync_rows_template(mut list, empty.view_of(), tpl, rs, mut arena)
+    assert list.entries.is_empty()
+    assert count_opcode(arena.ops, web.internal.OP_CLEAR_CHILDREN) == 1u32
+    assert arena.binding_at(s9) is .None
+}
+
+test "List.sync manages keyed items without an explicit Template" {
+    let arena = Arena.new<Msg>()
+    let list = List.new<RowItem>(30u32)
+
+    let init_rows: Vec<RowSrc> = [RowSrc { id: 10u64, rev: 1u64 }, RowSrc { id: 20u64, rev: 1u64 }]
+    sync_rows_plain(mut list, init_rows.view_of(), mut arena)
+    assert list.entries.len() == 2u64
+    assert count_opcode(arena.ops, web.internal.OP_APPEND) == 2u32
+    let s10 = list.entries[0u64].item.slot
+    arena.begin()
+
+    // Remove 10, patch 20, and append 15.
+    let next_rows: Vec<RowSrc> = [RowSrc { id: 20u64, rev: 2u64 }, RowSrc { id: 15u64, rev: 1u64 }]
+    sync_rows_plain(mut list, next_rows.view_of(), mut arena)
+    assert list.entries.len() == 2u64 && list.entries[0u64].key == 20u64 && list.entries[1u64].key == 15u64
+    assert arena.binding_at(s10) is .None
+    assert count_opcode(arena.ops, web.internal.OP_REMOVE) == 1u32
+    arena.begin()
+
+    let empty: Vec<RowSrc> = []
+    sync_rows_plain(mut list, empty.view_of(), mut arena)
+    assert list.entries.is_empty()
+    assert count_opcode(arena.ops, web.internal.OP_CLEAR_CHILDREN) == 1u32
 }

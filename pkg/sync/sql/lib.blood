@@ -450,11 +450,25 @@ pub fn begin_push<Op>(
     let (gen, seq) = ensure_room_tx(tx, room_id)?
     let through = last_mut_id(tx, room_id, user, req.client)?
 
-    // Pre-validate sequence contiguity and BIGINT bounds before mutating anything.
+    // Pre-validate sequence contiguity and BIGINT bounds before mutating anything,
+    // and track the [min_retry, max_retry] span of any already-seen retried ops.
     let expected = through.checked_add(1u64) ?? (fail sql.Error.Usage)
+    let has_retry = false
+    let min_retry: u64 = 0u64
+    let max_retry: u64 = 0u64
     for i in 0..req.ops.len() {
         let id = req.ops[i].id
-        if id <= through { continue }
+        if id <= through {
+            if !has_retry {
+                has_retry = true
+                min_retry = id
+                max_retry = id
+            } else {
+                if id < min_retry { min_retry = id }
+                if id > max_retry { max_retry = id }
+            }
+            continue
+        }
         if id != expected {
             fail sync.ServerError.Gap { expected, got: id }
         }
@@ -462,17 +476,45 @@ pub fn begin_push<Op>(
         expected = expected.checked_add(1u64) ?? (fail sql.Error.Usage)
     }
 
-    // Replay stored rejection receipts for retried ops (deduplicated by id).
+    // Replay stored rejection receipts for retried ops in one bounded range query
+    // (preserving request order and deduplicating by id).
     let rejected: Vec<sync.RejectedOp> = []
-    for i in 0..req.ops.len() {
-        let id = req.ops[i].id
-        if id > through || has_receipt(rejected, id) { continue }
-        let prev = tx.scalar_opt<str>(mk_q(
-            "SELECT reason FROM sync_rejections WHERE room_id = ? AND user_id = ? AND client_id = ? AND mut_id = ?",
-            [sql.text(room_id), sql.int(uid), sql.text(cid), sql.int(id.to_i64())],
+    if has_retry && max_retry - min_retry <= 256u64 {
+        let rows = tx.query_as<RejectionRow>(mk_q(
+            "SELECT mut_id, reason FROM sync_rejections WHERE room_id = ? AND user_id = ? AND client_id = ? AND mut_id >= ? AND mut_id <= ?",
+            [
+                sql.text(room_id),
+                sql.int(uid),
+                sql.text(cid),
+                sql.int(to_sql_i64(min_retry)?),
+                sql.int(to_sql_i64(max_retry)?),
+            ],
         ))?
-        if prev is .Some(reason) {
-            rejected.push(sync.RejectedOp { id, reason: move reason })
+        if !rows.is_empty() {
+            let by_id: std.Map<u64, str> = std.Map.with_capacity(rows.len())
+            for r in move rows {
+                let _ = by_id.put(from_sql_u64(r.mut_id)?, r.reason)
+            }
+            for i in 0..req.ops.len() {
+                let id = req.ops[i].id
+                if id > through || has_receipt(rejected, id) { continue }
+                if by_id.lookup(id) is .Some(reason) {
+                    rejected.push(sync.RejectedOp { id, reason: move reason })
+                }
+            }
+        }
+    } else if has_retry {
+        // Sparse retry span: avoid materializing unrelated intervening rejections.
+        for i in 0..req.ops.len() {
+            let id = req.ops[i].id
+            if id > through || has_receipt(rejected, id) { continue }
+            let prev = tx.scalar_opt<str>(mk_q(
+                "SELECT reason FROM sync_rejections WHERE room_id = ? AND user_id = ? AND client_id = ? AND mut_id = ?",
+                [sql.text(room_id), sql.int(uid), sql.text(cid), sql.int(to_sql_i64(id)?)],
+            ))?
+            if prev is .Some(reason) {
+                rejected.push(sync.RejectedOp { id, reason: move reason })
+            }
         }
     }
 
@@ -583,6 +625,9 @@ pub fn read_pull<Event: std.Json>(
     let through = last_mut_id(tx, room_id, user, req.client)?
     if req.force_snapshot || (req.gen != 0u64 && req.gen != gen) || req.since > seq {
         return .NeedSnapshot { gen, seq, through }
+    }
+    if req.since == seq {
+        return .Changes { gen, seq, through, from_seq: seq, events: [] }
     }
     let tail_from: u64 = if seq == 0u64 {
         0u64

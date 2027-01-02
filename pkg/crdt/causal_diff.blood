@@ -325,6 +325,9 @@ pub fn CausalGraph.diff_bounded(
     if a.len() == 1 && b.len() == 1 {
         let av: u32 = a[0]
         let xv: u32 = b[0]
+        if has_base && (av < bv || xv < bv) {
+            return false
+        }
         if xv > av {
             let e: CgEntry = cg.entries[cg.entry_index_of(xv)]
             if av >= e.span_start {

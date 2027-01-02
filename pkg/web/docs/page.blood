@@ -39,6 +39,7 @@ pub struct Figure {
     pub alt: str
 }
 
+/// One parsed documentation page ready to render or index.
 pub struct Page {
     /// URL segment; `"index"` is the home page.
     pub slug: str
@@ -51,12 +52,15 @@ pub struct Page {
     pub markdown: str = ""
 }
 
+/// Visual and semantic tone of a callout block.
 @derive(Copy)
 pub enum Tone { Note, Tip, Warning }
 
+/// Horizontal alignment of a Markdown table column.
 @derive(Copy)
 pub enum Align { Start, Center, End }
 
+/// Block-level node in a parsed documentation page.
 pub enum Block {
     Heading { level: u8, id: str, text: Vec<Inline> }
     Para(Vec<Inline>)
@@ -68,6 +72,7 @@ pub enum Block {
     Rule
 }
 
+/// Inline formatting node inside a `Block`.
 pub enum Inline {
     Text(str)
     Code(str)
@@ -102,10 +107,13 @@ pub fn Page.path(p: Page) -> str {
     if p.slug == "index" { "/" } else { "/${p.slug}/" }
 }
 
+/// Path of the published plain-Markdown companion file for `p`.
 pub fn Page.markdown_path(p: Page) -> str { "/${p.slug}.md" }
 
+/// Prefixes a site-relative `path` with `s.base`.
 pub fn Site.url(s: Site, path: str) -> str { "${s.base}${path}" }
 
+/// Returns the resolved URL for asset `name`, or `""` when absent.
 pub fn Site.asset(s: Site, name: str) -> str {
     for (key, url) in s.assets {
         if key == name { return url.clone() }

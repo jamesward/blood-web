@@ -138,41 +138,45 @@ pub fn Room.save_bytes<S: web.Wire + std.Clone, Op: web.Wire + std.Clone, Event>
         return .Err(.TooManyPending { count: np, max: MAX_PERSIST_PENDING })
     }
     let rid = effective_room_id(r, o)
-    let s = r.inner.to_snapshot()
-    let restored_max = if s.pending.is_empty() {
+    let pending = r.inner.pending_view()
+    let cur_restored_max = r.inner.restored_max_op_id()
+    let restored_max = if pending.is_empty() {
         0u64
     } else {
-        let last_id = s.pending[s.pending.len() - 1u64].id.raw
-        if (s.awaiting_reconcile || s.restored_max_op_id > 0u64) && s.restored_max_op_id < last_id {
-            s.restored_max_op_id
+        let last_id = pending[pending.len() - 1u64].id.raw
+        if (r.inner.is_awaiting_reconcile() || cur_restored_max > 0u64) && cur_restored_max < last_id {
+            cur_restored_max
         } else {
             last_id
         }
     }
-    let out = web.WireOut.with_capacity(104u64 + o.scope.len() + rid.len() + s.pending.len() * 16u64)
+    let cid = r.inner.client_id()
+    let pulled = r.inner.pulled_through()
+    let pushed = r.inner.pushed_through()
+    let out = web.WireOut.with_capacity(104u64 + o.scope.len() + rid.len() + pending.len() * 16u64)
     out.u32(PERSIST_MAGIC)
     out.u8(PERSIST_VERSION)
     out.u32(o.schema_version)
     out.u64(persist_wire_schema<S, Op>())
     out.str(o.scope)
     out.str(rid)
-    out.u64(s.client_id.hi)
-    out.u64(s.client_id.lo)
-    out.u64(s.gen)
-    out.u64(s.base_seq)
-    let eff_pushed = if s.pulled_through > s.pushed_through { s.pulled_through } else { s.pushed_through }
-    out.u64(s.pulled_through)
+    out.u64(cid.hi)
+    out.u64(cid.lo)
+    out.u64(r.inner.gen())
+    out.u64(r.inner.base_seq())
+    let eff_pushed = if pulled > pushed { pulled } else { pushed }
+    out.u64(pulled)
     out.u64(eff_pushed)
-    out.u64(s.next_op_id)
+    out.u64(r.inner.next_op_id().raw)
     out.u64(restored_max)
-    out.bool(s.needs_refresh)
-    out.bool(s.need_snapshot)
-    web.Wire.put<S>(s.base, mut out)
-    out.u32(s.pending.len().to_u32())
-    for i in 0..s.pending.len() {
-        out.u64(s.pending[i].id.raw)
-        web.Wire.put<Op>(s.pending[i].op, mut out)
-        out.bool(s.pending[i].acked)
+    out.bool(r.inner.needs_refresh())
+    out.bool(r.inner.needs_snapshot())
+    web.Wire.put<S>(r.inner.base(), mut out)
+    out.u32(pending.len().to_u32())
+    for i in 0..pending.len() {
+        out.u64(pending[i].id.raw)
+        web.Wire.put<Op>(pending[i].op, mut out)
+        out.bool(pending[i].acked)
     }
     .Ok(out.into_vec())
 }

@@ -34,11 +34,18 @@ jobs:
           set -euo pipefail
           if [ "$EVENT" = "schedule" ]; then
             seen=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=dev&per_page=50" \
-              --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$SHA\")][0].head_sha // empty" || true)
-            if [ "$seen" = "$SHA" ]; then
+              --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$SHA\")][0] | if . then \"\(.conclusion)\t\(.html_url)\" else empty end" || true)
+            if [ -n "$seen" ]; then
+              IFS=$'\t' read -r conclusion url <<< "$seen"
               echo "run=false" >> "$GITHUB_OUTPUT"
-              echo "dev is still at ${SHA:0:9}, already handled by a prior run." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
+              if [ "$conclusion" = "success" ]; then
+                echo "dev is still at ${SHA:0:9}, already passed in a prior run (${url})." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              msg="dev is still at ${SHA:0:9}; prior run ended with ${conclusion} (${url}). Skipping duplicate run and preserving non-green status."
+              echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::$msg"
+              exit 1
             fi
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
@@ -111,7 +118,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.5.0"
+          bun-version: "1.4.5"
 
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -176,6 +183,9 @@ jobs:
           "$BLOOD_BIN" --db "$BLOOD_DB" build todo.wasm.bw_call -o target/todo.release.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
           "$BLOOD_BIN" --db "$BLOOD_DB" build landing.main -o target/landing-build
           ./target/landing-build
+          bun scripts/build-js.mjs --all
+          git diff --exit-code -- js/ pkg/web/runtime/assets.blood
+          test -z "$(git status --porcelain --untracked-files=all -- js/ pkg/web/runtime/assets.blood)"
           bun js/test-v4.mjs
           bun js/test-worker.mjs
           bun js/test.mjs
@@ -216,7 +226,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.5.0"
+          bun-version: "1.4.5"
 
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

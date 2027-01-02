@@ -31,6 +31,13 @@ priv struct SyncGapBody {
     pub got: u64
 }
 
+@derive(std.Json)
+priv struct SyncBatchTooLargeBody {
+    pub error: str
+    pub max: u64
+    pub got: u64
+}
+
 priv fn to_rpc_options(o: SyncHttpOptions) -> RpcOptions {
     RpcOptions {
         max_body_bytes: o.max_body_bytes,
@@ -53,6 +60,17 @@ pub fn sync_schema_mismatch_response(expected: u32, got: u32) -> http.Response {
     sync_json_response(426u16, SyncSchemaMismatchBody {
         error: "schema_mismatch",
         expected,
+        got,
+    })
+}
+
+/// Builds a `413 Payload Too Large` JSON response carrying `max` and `got` operation counts
+/// (for example when catching `sync.sql.BatchTooLarge`), with `Cache-Control: no-store` and
+/// `X-Content-Type-Options: nosniff`.
+pub fn sync_batch_too_large_response(max: u64, got: u64) -> http.Response {
+    sync_json_response(413u16, SyncBatchTooLargeBody {
+        error: "batch_too_large",
+        max,
         got,
     })
 }
