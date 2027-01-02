@@ -9122,11 +9122,11 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.deepEqual(seen, ["reord", "dupsame"]);
     }
 
-    // 45n. blood-boot-slots-pure.min.js stays 16,460 B raw with zero replay/dirty-sync code.
+    // 45n. blood-boot-slots-pure.min.js stays 15,979 B raw with zero replay/dirty-sync code.
     {
       const dir = dirname(fileURLToPath(import.meta.url));
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 16460, `expected slots-pure 16460 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 15979, `expected slots-pure 15979 B raw, got ${pureBuf.byteLength}`);
     }
   } finally {
     globalThis.fetch = origFetch;
@@ -11011,8 +11011,10 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
           currentTime: 0,
           playState: "running",
           cancelled: false,
+          persisted: false,
           onfinish: null,
           oncancel: null,
+          persist() { this.persisted = true; },
           cancel() { this.cancelled = true; this.playState = "idle"; this.oncancel?.(); },
           finish() { this.playState = "finished"; this.currentTime = this.options?.duration ?? 0; this.onfinish?.(); },
         };
@@ -11236,8 +11238,10 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.equal(el._anims[0].keyframes.length, 33, "33-keyframe fallback when linear() unsupported");
       assert.equal(el._anims[0].options.easing, "linear");
       assert.equal(el._anims[0].options.composite, "add");
+      assert.equal(el._anims[0].persisted, true, "fill:forwards enter calls persist() so sibling translate slots are not auto-removed");
       assert.deepEqual(el._anims[0].keyframes[32], { translate: "12px 0px" });
       assert.equal(el._anims[1].options.composite, "add");
+      assert.equal(el._anims[1].persisted, true);
       assert.deepEqual(el._anims[1].keyframes[32], { translate: "0px -1.5rem" });
       assert.equal(el._anims[2].options.composite, undefined, "Scale uses replace, not add");
       assert.deepEqual(el._anims[2].keyframes[0], { scale: "0.8" });
@@ -11275,8 +11279,10 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       el.emit("pointerenter");
       assert.equal(el._anims[0].options.duration, 0, "Geometry X snaps");
       assert.equal(el._anims[0].options.fill, "forwards");
+      assert.equal(el._anims[0].persisted, true, "snapped fill:forwards hold calls persist()");
       assert.equal(el._anims[1].options.duration, 0, "Geometry Opacity snaps");
       assert.equal(el._anims[2].options.duration, 0, "Fade Y snaps");
+      assert.equal(el._anims[2].persisted, true);
       el.emit("pointerleave");
       assert.equal(el._anims[0].cancelled, true, "snapped Geometry cancels on exit");
       assert.equal(el._anims[1].cancelled, true);
@@ -11362,10 +11368,10 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       m.stop();
     }
 
-    // 49g. slots-pure stays exact 16,460 B raw and strips OP_ANIMATE glue.
+    // 49g. slots-pure stays exact 15,979 B raw and strips OP_ANIMATE glue.
     {
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 16460, `expected slots-pure 16460 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 15979, `expected slots-pure 15979 B raw, got ${pureBuf.byteLength}`);
       const pureCode = pureBuf.toString("utf8");
       for (const tok of ["setAnims", "enterDur", "exitBounce"]) {
         assert.equal(pureCode.includes(tok), false, `slots-pure must strip ${tok}`);

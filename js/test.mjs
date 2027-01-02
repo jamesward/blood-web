@@ -50,6 +50,8 @@ function encodeOpen(name, reduced = 0, props = new Uint8Array(0)) {
   const MAGIC = 0x504f5742; // "BWOP"
   const ABI_OPEN = 1, ABI_COMMIT = 3, ABI_CLOSE = 9;
   const targets = [
+    ["target/slots-counter.wasm", "slots-counter"],
+    ["target/slots-todo.wasm", "slots-todo"],
     ["target/counter.wasm", "counter"],
     ["target/todo-mini.wasm", "todo-mini"],
     ["target/crud.wasm", "crud"],
@@ -65,6 +67,7 @@ function encodeOpen(name, reduced = 0, props = new Uint8Array(0)) {
     const inst = await WebAssembly.instantiate(mod, {});
     const ex = inst.exports;
     assert(typeof ex.bw_call === "function", `${file} must export bw_call`);
+    assert(ex.memory instanceof WebAssembly.Memory, `${file} must export memory`);
     assert(typeof ex.blood_alloc === "function" && typeof ex.blood_free === "function", `${file} must export blood_alloc/blood_free`);
     const rt = createRuntime(ex, bytes.byteLength);
     const openRes = rt.call(ABI_OPEN, 1, encodeOpen(partName), "OPEN", true);

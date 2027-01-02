@@ -749,7 +749,10 @@ export function createMotion(host) {
       if (mode === "enter" && target !== base) {
         const kf = makeKeyframe(slot.spec, target, base);
         const opts = isAdd ? { duration: 0, fill: "forwards", composite: "add" } : { duration: 0, fill: "forwards" };
-        slot.anim = el.animate([kf, kf], opts) || null;
+        const a = el.animate([kf, kf], opts) || null;
+        // Prevent WAAPI from auto-removing sibling fill:forwards slots on the same property (e.g. X + Y translate).
+        a?.persist?.();
+        slot.anim = a;
       }
     };
     if (shouldSnap(slot.spec)) { hold(); return; }
@@ -767,6 +770,7 @@ export function createMotion(host) {
     slot.v0 = v0;
     slot.anim = anim || null;
     if (!anim) return;
+    if (fill === "forwards") anim.persist?.();
     anim.onfinish = () => {
       if (slot.anim !== anim) return;
       slot.q0 = 0;

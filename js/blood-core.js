@@ -141,7 +141,7 @@ class Reader {
     this.dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
     this.p = 0;
     this.strs = strs;
-    this.bins = bins;
+    if (BW_DEV || BW_EXT) this.bins = bins;
   }
   u8() { return this.u8a[this.p++]; }
   u32() { const v = this.dv.getUint32(this.p, true); this.p += 4; return v; }
@@ -173,23 +173,23 @@ if (BW_DEV || BW_EXT) Reader.prototype.bytes = function () {
 
 export async function loadWasmInstance(url, opts = {}) {
   const init = BW_DEV && opts.noStore ? { cache: "no-store" } : undefined;
-  const resp = await fetch(url, init);
+  const resp = await (BW_DEV ? fetch(url, init) : fetch(url));
   if (!resp.ok) throw new Error(`WASM fetch failed: HTTP ${resp.status} (${url})`);
   const ct = resp.headers?.get?.("content-type") || "";
-  let wasmBytes = Number(resp.headers?.get?.("content-length")) || 0;
+  let wasmBytes = BW_DEV ? (Number(resp.headers?.get?.("content-length")) || 0) : 0;
   let mod;
   if (typeof WebAssembly.compileStreaming === "function" && ct.includes("application/wasm")) {
     try {
       mod = await WebAssembly.compileStreaming(resp);
     } catch {
-      const retry = await fetch(url, init);
+      const retry = await (BW_DEV ? fetch(url, init) : fetch(url));
       const bytes = await retry.arrayBuffer();
-      wasmBytes = bytes.byteLength;
+      if (BW_DEV) wasmBytes = bytes.byteLength;
       mod = await WebAssembly.compile(bytes);
     }
   } else {
     const bytes = await resp.arrayBuffer();
-    wasmBytes = bytes.byteLength;
+    if (BW_DEV) wasmBytes = bytes.byteLength;
     mod = await WebAssembly.compile(bytes);
   }
   const imports = WebAssembly.Module.imports(mod);
@@ -200,7 +200,7 @@ export async function loadWasmInstance(url, opts = {}) {
   const ex = inst.exports;
   if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
   if (typeof ex.bw_call !== "function") throw new Error("blood-web: missing bw_call export");
-  return createRuntime(ex, wasmBytes);
+  return BW_DEV ? createRuntime(ex, wasmBytes) : createRuntime(ex);
 }
 
 export function createRuntime(ex, wasmBytes = 0) {
@@ -282,7 +282,9 @@ export function createRuntime(ex, wasmBytes = 0) {
     return BW_DEV && copy ? view.slice() : view;
   }
 
-  return { ex, wasmBytes, call, get retired() { return retired; } };
+  return BW_DEV
+    ? { ex, wasmBytes, call, get retired() { return retired; } }
+    : { ex, call, get retired() { return retired; } };
 }
 
 export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY) {
@@ -292,9 +294,6 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   let nodes = [root];
   root.__bh = 0;
   const keys = (BW_VDOM || BW_EXT) ? new Map() : null; // BigInt -> Node
-  const templates = new Map(); // tplId -> { proto, steps, refs, leaf }
-  const attached = new Map(); // evCode -> [name, fn]
-
   const assignSeq = BW_VDOM ? function assignSeq(node, did) {
     nodes[did] = node;
     node.__bh = did++;
@@ -305,6 +304,20 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     }
     return did;
   } : null;
+  const trackNode = BW_VDOM ? (h, node) => {
+    nodes[h] = node;
+    node.__bh = h;
+  } : null;
+  const setKey = BW_VDOM ? (node, keyId) => {
+    if (keyId && keyId !== 0n) {
+      const old = node.__bkey;
+      if (old !== undefined && old !== keyId && keys.get(old) === node) keys.delete(old);
+      keys.set(keyId, node);
+      node.__bkey = keyId;
+    }
+  } : null;
+  const templates = new Map(); // tplId -> { proto, steps, refs, leaf }
+  const attached = new Map(); // evCode -> [name, fn]
 
   function bindOne(el, evCode, flags, id) {
     const bl = el.__bl;
@@ -323,20 +336,6 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   let compAttached = false;
   let onCompStart = null;
   let onCompEnd = null;
-
-  function trackNode(h, node) {
-    nodes[h] = node;
-    node.__bh = h;
-  }
-
-  function setKey(node, keyId) {
-    if ((BW_VDOM || BW_EXT) && keyId && keyId !== 0n) {
-      const old = node.__bkey;
-      if (old !== undefined && old !== keyId && keys.get(old) === node) keys.delete(old);
-      keys.set(keyId, node);
-      node.__bkey = keyId;
-    }
-  }
 
   function dropSubtree(el) {
     if (!el) return;
@@ -376,7 +375,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     if (BW_EXT && motion) motion.drop(el);
   }
 
-  const reduced = (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) ? 1 : 0;
+  const reduced = (BW_VDOM || BW_EXT) && typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ? 1 : 0;
 
   function writeKeyPayload(w, e) {
     const composing = !!(e.isComposing || e.keyCode === 229);
@@ -456,6 +455,22 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   }
 
   function fireOn(cur, evCode, name, e) {
+    if (!BW_VDOM && !BW_EXT) {
+      // web.slots only ever emits event flag 1 (preventDefault on submit), never stopPropagation (2).
+      if (cur.__bk === evCode) {
+        if (cur.__bf & 1) e.preventDefault?.();
+        dispatchDom(evCode, name, e, cur, cur.__bs);
+      } else {
+        const bl = cur.__bl;
+        if (bl) for (let i = 0; i < bl.length; i += 3) {
+          if (bl[i] === evCode) {
+            if (bl[i + 1] & 1) e.preventDefault?.();
+            dispatchDom(evCode, name, e, cur, bl[i + 2]);
+          }
+        }
+      }
+      return;
+    }
     // Delegated pointerover/pointerout: ignore internal descendant transitions so they act like pointerenter/pointerleave.
     if (BW_VDOM && (evCode === 6 || evCode === 7) && e.relatedTarget && (cur === e.relatedTarget || cur.contains?.(e.relatedTarget))) {
       return false;
@@ -500,7 +515,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     while (cur && cur !== stopAt) {
       const h = cur.__bh;
       if (h !== undefined && nodes[h] === cur) {
-        if (fireOn(cur, evCode, name, e)) return;
+        if (BW_VDOM || BW_EXT) {
+          if (fireOn(cur, evCode, name, e)) return;
+        } else {
+          fireOn(cur, evCode, name, e);
+        }
       }
       if (cur === root) return;
       cur = cur.parentNode;
@@ -554,7 +573,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         if (!el) return;
         el._bwComposing = false;
         const sent = domEvents, drawn = epoch;
-        bubble(12, "input", { target: el, isComposing: false, stopPropagation: () => e.stopPropagation?.() }, el);
+        bubble(12, "input", (BW_VDOM || BW_EXT)
+          ? { target: el, isComposing: false, stopPropagation: () => e.stopPropagation?.() }
+          : { target: el, isComposing: false }, el);
         const held = el._bwHeld ?? null;
         el._bwHeld = null;
         // Every draw raises `epoch`. A handler that took the text without one (`skip_draw`) has newer state than `held`.
@@ -585,7 +606,6 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     }
   }
 
-  let mounted = true;
   const callEv = BW_EXT ? (msg, lbl, rsn) => {
     const patch = rt.call(ABI_EVENT, islandId, msg, lbl);
     if (patch.byteLength) applyPatch(patch, rsn);
@@ -689,13 +709,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     return s;
   } : null;
 
-  let motion = BW_EXT && motionMod ? motionMod.createMotion(host) : null;
-  let net = BW_EXT && netMod ? netMod.createNet(host, emitTrace) : null;
-  let hostExt = BW_EXT && hostMod ? hostMod.createHost(host) : null;
   const withMotion = BW_EXT ? mkLazy(loadMotionMod, () => motion, () => motionMod, (m) => (motion = m.createMotion(host)), BW_DEV && "motion") : null;
   const withNet = BW_EXT ? mkLazy(loadNetMod, () => net, () => netMod, (m) => (net = m.createNet(host, emitTrace)), BW_DEV && "net") : null;
   const withHost = BW_EXT ? mkLazy(loadHostMod, () => hostExt, () => hostMod, (m) => (hostExt = m.createHost(host)), BW_DEV && "host") : null;
-
   const capQ = BW_EXT ? new Map() : null;
   const runCap = BW_EXT ? (name, curGen, run) => {
     if (!name || typeof window === "undefined") return;
@@ -731,6 +747,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       if (BW_DEV) console.warn(`blood-web: failed to load cap ${name}`, err);
     });
   } : null;
+  let mounted = true;
+  let motion = BW_EXT && motionMod ? motionMod.createMotion(host) : null;
+  let net = BW_EXT && netMod ? netMod.createNet(host, emitTrace) : null;
+  let hostExt = BW_EXT && hostMod ? hostMod.createHost(host) : null;
 
   function applyPatch(bytes, reason, quiet = false, pre = null) {
     const byteLen = bytes.byteLength;
@@ -752,18 +772,20 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     const opsEnd = 24 + opsLen;
     const strEnd = opsEnd + strLen;
     if (strEnd > byteLen) throw new Error("truncated BWOP frame");
+    const pushCmd = BW_EXT ? (fn) => { (postCmds || (postCmds = [])).push(fn); } : 0;
+    const pushNet = BW_EXT ? (fn, cond = 1) => { if (cond || net || withNet.l || r.net || pre) { r.net = 1; pushCmd(() => withNet(curGen, fn)); } } : 0;
+    const curGen = (BW_VDOM || BW_EXT) ? gen : 0;
     const decodedAll = strLen > 0 ? td.decode(bytes.subarray(opsEnd, strEnd)) : "";
-    const binBytes = strEnd < byteLen ? bytes.subarray(strEnd, byteLen) : EMPTY;
-    const r = new Reader(bytes.subarray(24, opsEnd), decodedAll, binBytes);
+    const r = (BW_DEV || BW_EXT)
+      ? new Reader(bytes.subarray(24, opsEnd), decodedAll, strEnd < byteLen ? bytes.subarray(strEnd, byteLen) : EMPTY)
+      : new Reader(bytes.subarray(24, opsEnd), decodedAll);
+    if (BW_DEV) { r.ad = 0; r.cr = 0; r.rm = null; }
     let aims = null;
     let postCmds = BW_VDOM && pre ? [...pre] : null;
     let needFrame = null;
     let needCommit = false;
-    let adopted = 0;
-    let created = 0;
     let mismatch = false;
     let adoptCursors = null;
-    let restoreMeta = null;
     let lastTplId = -1;
     let lastTpl = null;
     let frag = null;
@@ -774,13 +796,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       if (frag && fragPar) fragPar.appendChild(frag);
       frag = null; fragPar = null; fragParId = -1;
     };
-    const curGen = gen;
-    const pushCmd = BW_EXT ? (fn) => { (postCmds || (postCmds = [])).push(fn); } : 0;
-    const pushNet = BW_EXT ? (fn, cond = 1) => { if (cond || net || withNet.l || r.net || pre) { r.net = 1; pushCmd(() => withNet(curGen, fn)); } } : 0;
 
     for (let i = 0; i < count; i++) {
       const op = r.u8();
-      if (frag && op !== 36 && op !== 7 && op !== 8 && op !== 9 && op !== 12 && op !== 37) flushFrag();
+      if (frag && op !== 36 && op !== 7 && op !== 8 && op !== 9 && op !== 37) {
+        if (!BW_VDOM || op !== 12) flushFrag();
+      }
       switch (op) {
         case 1:
         case 46: if (BW_VDOM) { // CREATE_EL / CREATE_EL_NS (ns: 1=SVG, 2=MathML)
@@ -790,19 +811,19 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             : document.createElement(tag);
           trackNode(h, el);
           if (keyId !== 0n) setKey(el, keyId);
-          created++;
+          if (BW_DEV) r.cr++;
         } break;
         case 2: if (BW_VDOM) { // CREATE_TEXT
           const h = r.u32(), text = r.str();
           trackNode(h, document.createTextNode(text));
-          created++;
+          if (BW_DEV) r.cr++;
         } break;
         case 3: if (BW_VDOM) { // CREATE_HTML
           const h = r.u32(), html = r.str();
           const span = document.createElement("span");
           span.innerHTML = html;
           trackNode(h, span);
-          created++;
+          if (BW_DEV) r.cr++;
         } break;
         case 4: { // APPEND
           const p = nodes[r.u32()], c = nodes[r.u32()];
@@ -896,7 +917,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           if (el && el.nodeType === 1 && el.tagName.toLowerCase() === tag.toLowerCase()) {
             trackNode(h, el);
             if (keyId !== 0n) setKey(el, keyId);
-            adopted++;
+            if (BW_DEV) r.ad++;
           } else {
             mismatch = true;
           }
@@ -908,10 +929,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             el = document.createTextNode("");
             p.appendChild(el);
             trackNode(h, el);
-            adopted++;
+            if (BW_DEV) r.ad++;
           } else if (el && el.nodeType === 3) {
             trackNode(h, el);
-            adopted++;
+            if (BW_DEV) r.ad++;
           } else {
             mismatch = true;
           }
@@ -990,7 +1011,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           }
         } break;
         case 28: if (BW_DEV) { // META_RESTORE
-          restoreMeta = { status: r.u8(), note: r.str() };
+          r.rm = { status: r.u8(), note: r.str() };
         } break;
         case 29: if (BW_EXT) { // SET_COLLAPSE
           const el = nodes[r.u32()], p = r.f32();
@@ -1054,7 +1075,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           if (clone) {
             assignSeq(clone, base);
             if (keyId !== 0n) setKey(clone, keyId);
-            created++;
+            if (BW_DEV) r.cr++;
           }
         } break;
         case 35: { // DEF_SLOTS
@@ -1151,7 +1172,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
               frag.appendChild(clone);
             }
           }
-          created++;
+          if (BW_DEV) r.cr++;
           break;
         }
         case 37: { // BIND_EVENT (slots single-binding, u32 slot)
@@ -1312,7 +1333,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             }
           }
           adoptCursors.set(par, ci + 1);
-          adopted++;
+          if (BW_DEV) r.ad++;
           break;
         }
         default:
@@ -1361,7 +1382,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       }
     }
 
-    if (mismatch) return BW_DEV ? { ok: false, adopted, created, ops: count, restoreMeta, postCmds } : BW_VDOM ? { ok: false, postCmds } : { ok: false };
+    if (mismatch) return BW_DEV ? { ok: false, adopted: r.ad, created: r.cr, ops: count, restoreMeta: r.rm, postCmds } : BW_VDOM ? { ok: false, postCmds } : { ok: false };
     if (BW_EXT) {
       if (r.anims) {
         const a = r.anims;
@@ -1390,13 +1411,13 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       }
     }
     if (BW_DEV && !quiet) {
-      emitTrace("bwop", () => ({ reason, ops: count, bytes: byteLen, adopted, created, epoch }));
+      emitTrace("bwop", () => ({ reason, ops: count, bytes: byteLen, adopted: r.ad, created: r.cr, epoch }));
     }
     if (BW_VDOM && (flags & 8) && curGen === gen) {
       const post = rt.call(ABI_COMMIT, islandId, EMPTY, BW_DEV && "COMMIT:mount");
       if (post.byteLength) applyPatch(post, BW_DEV && "post-mount");
     }
-    return BW_DEV ? { ok: true, adopted, created, ops: count, restoreMeta } : { ok: true };
+    return BW_DEV ? { ok: true, adopted: r.ad, created: r.cr, ops: count, restoreMeta: r.rm } : { ok: true };
   }
 
   // Open + adopt SSR HTML (falling back to clean remount on mismatch).
@@ -1429,8 +1450,30 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     part: partName, adopted: bootRes.adopted, created: bootRes.created, wasmBytes: rt.wasmBytes,
   }));
 
+  function unmount() {
+    if (BW_VDOM || BW_EXT) gen += 1;
+    if (BW_EXT) {
+      mounted = false;
+      withMotion.q = [];
+      withNet.q = [];
+      withHost.q = [];
+      capQ.clear();
+      motion?.stop();
+      net?.stopAll();
+      hostExt?.stop();
+    }
+    detachDelegated();
+    nodes = [];
+    if (BW_VDOM || BW_EXT) keys.clear();
+    templates.clear();
+    try { rt.call(ABI_CLOSE, islandId, EMPTY, BW_DEV && "CLOSE"); } catch {}
+    root.removeAttribute("data-bw-hydrated");
+  }
+
   // Atomic, rollback-safe WASM HMR swap: SNAPSHOT -> new instance -> RESTORE -> COMMIT.
-  const swap = BW_DEV ? async function swap(url, meta = {}) {
+  if (BW_DEV) return {
+    partName, root, unmount,
+    async swap(url, meta = {}) {
     const t0 = performance.now();
     const nextRt = await loadWasmInstance(url, { noStore: true });
     const instMs = Math.round(performance.now() - t0);
@@ -1503,27 +1546,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       status, note, snapBytes: snap.byteLength, patchBytes: commitPatch.byteLength,
       ops: res.ops, created: res.created, instMs, swapMs, buildMs: meta.elapsed_ms ?? 0,
     };
-  } : null;
-
-  function unmount() {
-    mounted = false;
-    gen += 1;
-    if (BW_EXT) {
-      withMotion.q = [];
-      withNet.q = [];
-      withHost.q = [];
-      capQ.clear();
-      motion?.stop();
-      net?.stopAll();
-      hostExt?.stop();
-    }
-    detachDelegated();
-    nodes = [];
-    if (BW_VDOM || BW_EXT) keys.clear();
-    templates.clear();
-    try { rt.call(ABI_CLOSE, islandId, EMPTY, BW_DEV && "CLOSE"); } catch {}
-    root.removeAttribute("data-bw-hydrated");
-  }
-
-  return BW_DEV ? { partName, root, swap, unmount } : { partName, root, unmount };
+    },
+  };
+  return { partName, root, unmount };
 }
