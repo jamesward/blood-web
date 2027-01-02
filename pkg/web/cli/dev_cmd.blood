@@ -24,6 +24,8 @@ pub struct DevArgs {
     pub db: str
     @cli.Command(long: "js-dir", value_name: "DIR", default: "js", help: "Directory containing blood-dev.js")
     pub js_dir: str
+    @cli.Command(long: "contract", value_name: "PATH", help: "Contract source file to watch and hash (repeatable)")
+    pub contracts: Vec<str> = []
     @cli.Command(long: "x64", help: "Use the x64 dev backend for server builds")
     pub x64: bool
 }
@@ -227,6 +229,7 @@ priv fn build_server_dev_config(
         server_dirs.push("pkg/web/http")
     }
 
+    let contract_files = resolve_contract_files(args, abs_root, ws, island_pkg, srv_pkg_name)?
     let server_bin_prefix = entry_stem(server_entry)
     web.dev.Config {
         port: args.port,
@@ -241,12 +244,78 @@ priv fn build_server_dev_config(
         client_db: "target/dev-client-db",
         server_db: "target/dev-server-db",
         js_dir: args.js_dir.clone(),
+        contract_files,
         client_dirs,
         server_dirs,
         wasm_url: "/__bw_dev/${stem}.wasm",
         server_bin_prefix,
         use_x64_backend: args.x64,
     }
+}
+
+priv fn collect_contract_dir(abs_root: str, rel_dir: str, mut out: Vec<str>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let abs_dir = join_path(abs_root, rel_dir)
+    if !std.sys.Fs.exists(abs_dir)? { return }
+    let entries = std.sys.Fs.list(abs_dir)?
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.kind is .File && is_source_file(e.name) {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort_unstable()
+    for i in 0u64..names.len() {
+        out.push("${rel_dir}/${names[i]}")
+    }
+}
+
+priv fn resolve_contract_files(
+    args: DevArgs,
+    abs_root: str,
+    ws: WorkspaceInfo,
+    island_pkg: PkgInfo,
+    srv_pkg_name: str,
+) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let out: Vec<str> = []
+    if !args.contracts.is_empty() {
+        for i in 0u64..args.contracts.len() {
+            validate_path_arg("--contract", args.contracts[i])?
+            out.push(args.contracts[i].clone())
+        }
+        return out
+    }
+    // Keep fullstack-todo on web.dev's default (todos.blood, api.blood) hash order.
+    if island_pkg.rel_dir.starts_with("examples/fullstack-todo/") { return out }
+    let srv_manifest = if find_package(ws, srv_pkg_name) is .Some(sp) {
+        if sp.rel_dir.starts_with("examples/fullstack-todo/") { return out }
+        sp.manifest_src
+    } else { "" }
+    let saw_root_contract = false
+    for i in 0u64..ws.packages.len() {
+        let p = ws.packages[i]
+        // Keep fullstack-todo on web.dev's default (todos.blood, api.blood) hash order.
+        if p.rel_dir == "examples/fullstack-todo/contract" { continue }
+        if p.rel_dir == "contract" {
+            saw_root_contract = true
+            collect_contract_dir(abs_root, p.rel_dir, mut out)?
+        } else if p.rel_dir.ends_with("/contract") {
+            let needle = "\"${p.name}\""
+            if island_pkg.manifest_src.contains(needle) || srv_manifest.contains(needle) {
+                collect_contract_dir(abs_root, p.rel_dir, mut out)?
+            }
+        }
+    }
+    if !saw_root_contract && out.is_empty() {
+        collect_contract_dir(abs_root, "contract", mut out)?
+    }
+    out
 }
 
 priv fn build_static_dev_config(

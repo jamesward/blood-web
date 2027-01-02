@@ -98,12 +98,15 @@ priv fn read_quote(batch: md.Batch, mut cur: Cursor, mut inl: md.Inlines, mut id
     let tone: Tone = .Note
     let body: Vec<Block> = []
     if cur.at < batch.events.len() && batch.events[cur.at] is .Para { text, .. } {
-        let raw = std.text.from_utf8_lossy(text.slice(batch.text))
+        let raw = text.slice(batch.text)
         if callout_tone(raw) is .Some(t) {
             tone = t
             cur.at += 1
-            let rest = match try raw.find("\n") { .Ok(nl) => raw[(nl + 1)..].clone(), .Err(_) => "" }
-            if !rest.is_empty() { body.push(.Para(read_inlines(std.bytes.of_str(rest), mut inl))) }
+            let nl: u64 = 0
+            while nl < raw.len() && raw[nl] != '\n' { nl += 1 }
+            if nl + 1 < raw.len() {
+                body.push(.Para(read_inlines(raw[(nl + 1)..], mut inl)))
+            }
         }
     }
     while cur.at < batch.events.len() {
@@ -113,10 +116,18 @@ priv fn read_quote(batch: md.Batch, mut cur: Cursor, mut inl: md.Inlines, mut id
     .Callout { tone, body }
 }
 
-priv fn callout_tone(raw: str) -> Option<Tone> {
-    if raw.starts_with("[!NOTE]") { return .Some(.Note) }
-    if raw.starts_with("[!TIP]") { return .Some(.Tip) }
-    if raw.starts_with("[!WARNING]") { return .Some(.Warning) }
+priv fn has_byte_prefix(raw: [u8], prefix: str) -> bool {
+    if raw.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if raw[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn callout_tone(raw: [u8]) -> Option<Tone> {
+    if has_byte_prefix(raw, "[!NOTE]") { return .Some(.Note) }
+    if has_byte_prefix(raw, "[!TIP]") { return .Some(.Tip) }
+    if has_byte_prefix(raw, "[!WARNING]") { return .Some(.Warning) }
     .None
 }
 

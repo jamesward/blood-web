@@ -193,6 +193,7 @@ priv fn step_enabled_in(
     .None
 }
 
+/// Creates a closed `Combobox` state with no selection or query.
 pub fn Combobox.new() -> Combobox {
     Combobox.default()
 }

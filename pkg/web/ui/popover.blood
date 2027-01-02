@@ -19,6 +19,7 @@ impl Default for Popover.Side {
     fn default() -> Self { .Bottom }
 }
 
+/// Returns the `data-side` attribute value for `s`.
 pub fn Popover.Side.as_str(s: Popover.Side) -> str {
     match s {
         .Top => "top",
@@ -40,6 +41,7 @@ impl Default for Popover.Align {
     fn default() -> Self { .Start }
 }
 
+/// Returns the `data-align` attribute value for `a`.
 pub fn Popover.Align.as_str(a: Popover.Align) -> str {
     match a {
         .Start => "start",
@@ -61,6 +63,7 @@ impl Default for Popover.Mode {
     fn default() -> Self { .Auto }
 }
 
+/// Returns the HTML `popover` attribute value for `m`.
 pub fn Popover.Mode.as_str(m: Popover.Mode) -> str {
     match m {
         .Auto => "auto",
@@ -82,6 +85,7 @@ impl Default for Popover.PopupKind {
     fn default() -> Self { .Dialog }
 }
 
+/// Returns the ARIA popup role string for `k`.
 pub fn Popover.PopupKind.as_str(k: Popover.PopupKind) -> str {
     match k {
         .Dialog => "dialog",
@@ -138,12 +142,15 @@ pub enum Popover.Event {
     RequestToggle(web.Id)
 }
 
+/// Creates a closed `Popover` state.
 pub fn Popover.new() -> Popover {
     Popover { open: false, id_bits: 0u64 }
 }
 
+/// Returns `true` while the popover is open.
 pub fn Popover.is_open(p: Popover) -> bool { p.open }
 
+/// Returns the last recorded `web.Id` of the `[popover]` element, if any.
 pub fn Popover.id(p: Popover) -> Option<web.Id> {
     if p.id_bits == 0u64 { .None } else { .Some(web.Id.from_bits(p.id_bits)) }
 }

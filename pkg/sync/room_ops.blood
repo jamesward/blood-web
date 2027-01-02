@@ -156,9 +156,11 @@ pub fn Room.reset<S, Op: std.Clone + std.Storable, Event>(
         fail SameClientId {}
     }
     let cfg: RoomConfig = r.config
+    let max_pending: u64 = r.max_pending
     let had_live: bool = !(r.live is .Closed)
     let next_att: u64 = r.next_attempt
     r = Room.new(new_client_id, move initial, cfg)
+    r.max_pending = max_pending
     r.next_attempt = next_att
     let step: Step<Op> = Step.empty()
     if had_live {
@@ -356,6 +358,7 @@ pub fn Room.from_snapshot<S: std.Clone, Op: Apply<S>, Event>(
         awaiting_reconcile: snap.awaiting_reconcile,
         restored_max_op_id: snap.restored_max_op_id,
         fresh_client_id: snap.fresh_client_id,
+        max_pending: 0u64,
     }
 }
 

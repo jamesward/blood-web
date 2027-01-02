@@ -2,14 +2,17 @@
 /// The button opens the panel with plain HTML (`popovertarget`), before any of this has loaded.
 namespace web.docs.search
 
+/// Mount props for the docs search palette island.
 @derive(Eq, Show, Default, web.Wire)
 pub struct Props {
     pub index_url: str = ""
 }
 
+/// Fetch lifecycle of the serialized docs search index.
 @derive(Copy, Eq, Show)
 pub enum Load { Waiting, Busy, Ready, Failed }
 
+/// State for the docs search palette island.
 pub struct State {
     pub index_url: str
     pub load: Load
@@ -19,6 +22,7 @@ pub struct State {
     pub at: u64
 }
 
+/// Messages handled by the docs search palette island.
 pub enum Msg {
     Open
     Warm
@@ -31,12 +35,14 @@ pub enum Msg {
 
 priv const MAX_HITS: u64 = 8
 
+/// Initializes the search palette state before fetching the index.
 pub fn init(move p: Props) -> State {
     State { index_url: move p.index_url, load: .Waiting, index: web.docs.Index {}, query: "", hits: [], at: 0 }
 }
 
 priv fn panel() -> web.Id { web.Id.root().child("panel") }
 
+/// Updates the search palette state in response to `msg`.
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     match move msg {
         .Open => {
@@ -85,11 +91,13 @@ priv fn search(mut s: State) {
     s.at = 0
 }
 
+/// Subscribes to the `Mod+K` shortcut and search index fetch responses.
 pub fn listen(_s: State, mut sub: web.Subs<Msg>) {
     sub.shortcut("k", .Open, mod: true, ignore_inputs: false)
     sub.responses { _id, move r => .Loaded(move r) }
 }
 
+/// Renders the search palette popover dialog.
 pub fn draw(s: State, mut v: web.View<Msg>) {
     v.el("div", key: "panel", id: "docs_search", class: "search", role: "dialog", label: "Search docs") { v =>
         v.attr("popover", "auto")
@@ -152,10 +160,12 @@ priv fn note(s: State) -> str {
     }
 }
 
+/// Builds the search palette `web.App` configured with `index_url`.
 pub fn app(index_url: str) -> web.App<State, Msg, Props> {
     web.App.from("search", init, draw, on).listen(listen).with(Props { index_url: index_url.clone() })
 }
 
+/// Exported Wasm island entry point for the docs search palette.
 @export("bw_call")
 pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
     web.host.dispatch_prod(app(""), op, h, arg, input, mut out)

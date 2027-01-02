@@ -525,3 +525,46 @@ test "room batches 10 rejected ops in one push reply preserving order, dedup, an
     assert !ov.has_cached()
     assert ov.get().rows.len() == 1u64 && ov.get().rows[0].id == 2u64
 }
+
+test "room bounded outbox via with_max_pending, set_max_pending, and try_submit" {
+    let cid: ClientId = ClientId.new(70u64, 71u64)
+    let r: Room<Doc, DocOp> = Room.new(cid, doc_empty())
+    assert r.max_pending() == 0u64
+    let r = (move r).with_max_pending(2u64)
+    assert r.max_pending() == 2u64
+
+    let _s0 = r.start()
+    let pull1: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
+
+    let .Some((id1, _)) = r.try_submit(.Create { id: 1u64, title: "one" }) else { assert false; return }
+    let .Some((id2, _)) = r.try_submit(.Create { id: 2u64, title: "two" }) else { assert false; return }
+    assert id1.raw == 1u64 && id2.raw == 2u64
+    assert r.pending_len() == 2u64
+
+    // At capacity: try_submit returns .None without allocating an OpId or mutating state.
+    let next_before = r.next_op_id()
+    assert r.try_submit(.Create { id: 3u64, title: "three" }) is .None
+    assert r.pending_len() == 2u64
+    assert r.next_op_id() == next_before
+    assert r.get().rows.len() == 2u64
+
+    // Draining one op via Pull opens a slot again.
+    let _ = r.on_pull_ok(pull1, PullResponse {
+        seq: 1u64,
+        through: 1u64,
+        body: .Changes { from_seq: 0u64, events: [StampedEvent { seq: 1u64, event: .Create { id: 1u64, title: "one" } }] },
+    })
+    assert r.pending_len() == 1u64
+    let .Some((id3, _)) = r.try_submit(.Create { id: 3u64, title: "three" }) else { assert false; return }
+    assert id3.raw == 3u64
+    assert r.pending_len() == 2u64
+
+    // Reset preserves max_pending; setting 0 restores unlimited submissions.
+    let _ = r.reset(ClientId.new(72u64, 73u64), doc_empty())?
+    assert r.max_pending() == 2u64
+    r.set_max_pending(0u64)
+    assert r.try_submit(.Create { id: 10u64, title: "a" }).is_some()
+    assert r.try_submit(.Create { id: 11u64, title: "b" }).is_some()
+    assert r.try_submit(.Create { id: 12u64, title: "c" }).is_some()
+    assert r.pending_len() == 3u64
+}

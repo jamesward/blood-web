@@ -52,14 +52,18 @@ impl Default for ToastQueue {
     }
 }
 
+/// Creates an empty toast queue showing at most `max_visible` toasts at once.
 pub fn ToastQueue.new(max_visible: u64 = 5u64) -> ToastQueue {
     ToastQueue { items: [], next_id: 1u64, max_visible }
 }
 
+/// Returns the number of queued toasts.
 pub fn ToastQueue.len(q: ToastQueue) -> u64 { q.items.len() }
 
+/// Returns `true` when no toasts are queued.
 pub fn ToastQueue.is_empty(q: ToastQueue) -> bool { q.items.is_empty() }
 
+/// Borrows the queued toasts in insertion order.
 pub fn ToastQueue.items(q: ToastQueue) -> [Toast] { q.items.view_of() }
 
 priv fn duration_ms_i64(d: std.time.Duration) -> i64 {

@@ -153,7 +153,7 @@ priv fn excerpt(s: str) -> str {
 }
 
 priv fn is_ascii_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0cu8
 }
 
 /// Positions of the best `max` matches, best first. Every word of `query` has to match.

@@ -525,3 +525,47 @@ test "merge_bytes merges already-present unmerged delta tips" {
     assert(d1.to_string() == peer.to_string())
     assert(d1.to_string() == ">hi!")
 }
+
+test "causal_graph_add_span_normalizes_unsorted_and_duplicate_parents" {
+    let cg: CausalGraph = CausalGraph.new()
+    let a: u32 = cg.get_or_create_agent("a")
+    let b: u32 = cg.get_or_create_agent("b")
+    let c: u32 = cg.get_or_create_agent("c")
+
+    assert(cg.add_span(a, 0, 1, []) is .Ok(0))
+    // Duplicate single sequential parent [0, 0] deduplicates to [0] and coalesces.
+    assert(cg.add_span(a, 1, 1, [0, 0]) is .Ok(1))
+    assert(cg.entry_count() == 1)
+
+    // Two concurrent branches at lv 2 and lv 3.
+    assert(cg.add_span(b, 0, 1, []) is .Ok(2))
+    assert(cg.add_span(c, 0, 1, []) is .Ok(3))
+
+    // Unsorted and duplicate merge parents are sorted and deduplicated in storage.
+    assert(cg.add_span(a, 2, 1, [3, 1, 3, 2, 1]) is .Ok(4))
+    let got: Vec<u32> = []
+    cg.parents_of_into(4, mut got)
+    assert(frontier_eq(got.view_of(), [1, 2, 3]))
+
+    // Duplicate non-sequential single parent collapses to inline single parent.
+    assert(cg.add_span(b, 1, 1, [2, 2, 2]) is .Ok(5))
+    cg.parents_of_into(5, mut got)
+    assert(frontier_eq(got.view_of(), [2]))
+
+    // Out-of-range parent inside an unsorted slice is still rejected.
+    assert(cg.add_span(c, 1, 1, [2, 99, 1]) is .Err(.InvalidParent))
+
+    // OpLog.push_insert inherits normalization and coalescing.
+    let ol: OpLog = OpLog.new()
+    let oa: u32 = ol.cg.get_or_create_agent("a")
+    let ob: u32 = ol.cg.get_or_create_agent("b")
+    let bytes: [u8; 3] = [0x78, 0x79, 0x7a]
+    assert(ol.push_insert(oa, 0, [], 0, bytes, 0, 1, 1) is .Ok(0))
+    assert(ol.push_insert(oa, 1, [0, 0], 1, bytes, 1, 1, 1) is .Ok(1))
+    assert(ol.cg.entry_count() == 1)
+    assert(ol.ops.len() == 1)
+    assert(ol.push_insert(ob, 0, [], 0, bytes, 2, 1, 1) is .Ok(2))
+    assert(ol.push_insert(oa, 2, [2, 1, 2], 2, bytes, 0, 1, 1) is .Ok(3))
+    ol.cg.parents_of_into(3, mut got)
+    assert(frontier_eq(got.view_of(), [1, 2]))
+}

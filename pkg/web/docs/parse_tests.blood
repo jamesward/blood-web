@@ -151,3 +151,38 @@ test "draw_blocks keeps code-tab IDs and panel IDs unique on colliding slugs and
     assert html.contains("aria-controls=\"g1-code--1-c-2\"") && html.contains("id=\"g1-code--1-c-2\"")
     assert html.contains("data-bw-panel-group=\"g1-code\" data-bw-panel-id=\"c-2\"")
 }
+
+test "FenceInfo.parse splits on all ASCII whitespace including form feed" {
+    let ff = std.text.from_utf8_lossy([0x0cu8])
+    let raw = "\tblood\ttitle=\"a\tb c\"\n${ff}tab=App\rhl=1,2${ff}"
+    let info = FenceInfo.parse(raw)
+    assert info.lang == "blood"
+    assert info.get("title") == "a\tb c"
+    assert info.get("tab") == "App"
+    assert info.get("hl") == "1,2"
+}
+
+test "rebase respects tilde fences, fence lengths, and matching fence chars" {
+    let src = "[a](/one)\n~~~\n[b](/two)\n```\n[c](/three)\n~~~\n[d](/four)\n````md\n```\n[e](/five)\n```\n````\n[f](/six)\n```inline``` [g](/seven)\n"
+    let got = rebase(src, "/docs")
+    assert got.contains("[a](/docs/one)")
+    assert got.contains("[b](/two)")
+    assert got.contains("[c](/three)")
+    assert got.contains("[d](/docs/four)")
+    assert got.contains("[e](/five)")
+    assert got.contains("[f](/docs/six)")
+    assert got.contains("[g](/docs/seven)")
+}
+
+test "Index.find splits queries on form feed whitespace" {
+    let p = parse("guide", "---\ntitle: Quick Start\ndescription: Boot islands fast.\n---\nHello world.\n")?
+    let ix = Index.build([p])
+    let ff = std.text.from_utf8_lossy([0x0cu8])
+    let hits = ix.find("quick${ff}start", 8)
+    assert hits.len() == 1u64
+}
+
+test "callout slices UTF-8 body after newline and handles empty callout" {
+    assert shapes("> [!NOTE]\n> Café *naïve* — ok.\n")? == "note[p(Café naïve — ok.)]"
+    assert shapes("> [!TIP]\n")? == "tip[]"
+}

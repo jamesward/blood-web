@@ -139,6 +139,7 @@ pub struct Room<S, Op, Event = Op> {
     priv awaiting_reconcile: bool,
     priv restored_max_op_id: u64,
     priv fresh_client_id: ClientId,
+    priv max_pending: u64,
 }
 
 /// Constructs a new [[Room]] in its initial closed state. Call [[Room.start]] to emit the initial
@@ -176,6 +177,7 @@ pub fn Room.new<S, Op, Event>(
         awaiting_reconcile: false,
         restored_max_op_id: 0u64,
         fresh_client_id: ClientId.new(0u64, 0u64),
+        max_pending: 0u64,
     }
 }
 
@@ -485,6 +487,25 @@ pub fn Room.next_entity_id<S, Op, Event>(mut r: Room<S, Op, Event>) -> EntityId 
     EntityId.derive(r.client_id, r.entity_counter)
 }
 
+/// Returns the configured pending-outbox cap enforced by [[Room.try_submit]] (`0` = unlimited).
+@inline
+pub fn Room.max_pending<S, Op, Event>(r: Room<S, Op, Event>) -> u64 {
+    r.max_pending
+}
+
+/// Sets the pending-outbox cap enforced by [[Room.try_submit]] (`0` = unlimited).
+@inline
+pub fn Room.set_max_pending<S, Op, Event>(mut r: Room<S, Op, Event>, max_pending: u64) {
+    r.max_pending = max_pending
+}
+
+/// Returns `r` with its pending-outbox cap for [[Room.try_submit]] set to `max_pending` (`0` = unlimited).
+@inline
+pub fn Room.with_max_pending<S, Op, Event>(move r: Room<S, Op, Event>, max_pending: u64) -> Room<S, Op, Event> {
+    r.max_pending = max_pending
+    r
+}
+
 /// Submits a local optimistic operation, updating [[Room.get]] immediately and emitting a `Push`
 /// effect if none is currently in flight and the room is not paused/backing off.
 pub fn Room.submit<S: std.Clone + std.Storable, Op: Apply<S> + std.Clone + std.Storable, Event>(
@@ -495,4 +516,16 @@ pub fn Room.submit<S: std.Clone + std.Storable, Op: Apply<S> + std.Clone + std.S
     let step: Step<Op> = Step.empty()
     pump(mut r, mut step)
     (id, step)
+}
+
+/// Like [[Room.submit]], but returns `.None` without mutating the room when `max_pending > 0`
+/// and [[Room.pending_len]] has already reached `max_pending`.
+pub fn Room.try_submit<S: std.Clone + std.Storable, Op: Apply<S> + std.Clone + std.Storable, Event>(
+    mut r: Room<S, Op, Event>,
+    move op: Op,
+) -> Option<(OpId, Step<Op>)> {
+    if r.max_pending > 0u64 && r.overlay.len() >= r.max_pending {
+        return .None
+    }
+    .Some(r.submit(move op))
 }

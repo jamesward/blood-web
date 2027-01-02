@@ -635,3 +635,58 @@ test "site_builder_env inherits environment and overrides BW_ISLANDS_DIR" {
         assert !saw_old
     }
 }
+
+test "dev --contract flag and contract/ directory discovery populate contract_files" {
+    let parsed = cli.parse<Command>([
+        "dev", "--server", "demo.srv.main", "--island", "demo.ui",
+        "--contract", "proto/z.blood", "--contract", "proto/a.blood",
+    ])?
+    match parsed {
+        .Dev(a) => assert a.contracts == ["proto/z.blood", "proto/a.blood"],
+        _ => assert false,
+    }
+
+    provide { std.sys.SystemFs } {
+        let root = temp_dir("devcontract")?
+        defer std.sys.Fs.remove_tree(root) ?? ()
+
+        std.sys.write_text("${root}/workspace.blood", "Workspace {\n    toolchain: \"0.0.30\"\n    members: [\"contract\", \"ui\", \"srv\", \"target/bw-entries/*\"]\n}\n")?
+        std.sys.Fs.make_dir_all("${root}/contract")?
+        std.sys.write_text("${root}/contract/package.blood", "Package { name: \"demo.contract\", caps: [] }\n")?
+        std.sys.write_text("${root}/contract/types.blood", "namespace demo.contract\n")?
+        std.sys.write_text("${root}/contract/api.blood", "namespace demo.contract\n")?
+        std.sys.write_text("${root}/contract/api_tests.blood", "namespace demo.contract\n")?
+        std.sys.Fs.make_dir_all("${root}/ui")?
+        std.sys.write_text("${root}/ui/package.blood", "Package { name: \"demo.ui\", caps: [], deps: [Dep { name: \"web\" }] }\n")?
+        std.sys.write_text("${root}/ui/app.blood", "namespace demo.ui\npub fn app() {}\n")?
+        std.sys.Fs.make_dir_all("${root}/srv")?
+        std.sys.write_text("${root}/srv/package.blood", "Package { name: \"demo.srv\", deps: [Dep { name: \"http\", source: .Blood }] }\n")?
+        std.sys.write_text("${root}/srv/main.blood", "namespace demo.srv\npub fn main() -> u8 { 0u8 }\n")?
+
+        let auto_cfg = resolve_dev_config(DevArgs {
+            server: "", island: "", port: 4000u16, root: root.clone(),
+            blood: "blood", db: "target/dev.db", js_dir: "js", x64: false,
+        })?
+        assert auto_cfg.contract_files == ["contract/api.blood", "contract/types.blood"]
+
+        let exp_cfg = resolve_dev_config(DevArgs {
+            server: "", island: "", port: 4000u16, root: root.clone(),
+            blood: "blood", db: "target/dev.db", js_dir: "js",
+            contracts: ["proto/z.blood", "proto/a.blood"], x64: false,
+        })?
+        assert exp_cfg.contract_files == ["proto/z.blood", "proto/a.blood"]
+
+        let refused = try {
+            let _ = resolve_dev_config(DevArgs {
+                server: "", island: "", port: 4000u16, root: root.clone(),
+                blood: "blood", db: "target/dev.db", js_dir: "js",
+                contracts: ["--evil"], x64: false,
+            })?
+            false
+        } catch {
+            Error { .. } => true,
+            _ => ?,
+        }
+        assert refused
+    }
+}

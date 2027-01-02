@@ -91,30 +91,37 @@ pub enum InlineEdit.Outcome<K> {
     Cancel { key: K }
 }
 
+/// Creates an inactive `InlineEdit` state.
 pub fn InlineEdit.new<K>() -> InlineEdit<K> {
     InlineEdit.default()
 }
 
+/// Returns `true` while any item is being edited.
 pub fn InlineEdit.is_active<K>(s: InlineEdit<K>) -> bool {
     s.active.is_some()
 }
 
+/// Returns `true` while `key` is the item being edited.
 pub fn InlineEdit.is_editing<K: Eq>(s: InlineEdit<K>, key: K) -> bool {
     if s.active is .Some(cur) { cur == key } else { false }
 }
 
+/// Borrows the key of the item currently being edited, if any.
 pub fn InlineEdit.active_key<K>(s: InlineEdit<K>) -> Option<view K> from { s } {
     if s.active is .Some(cur) { .Some(cur) } else { .None }
 }
 
+/// Returns `true` when a validation error message is set.
 pub fn InlineEdit.has_error<K>(s: InlineEdit<K>) -> bool {
     s.error.is_some()
 }
 
+/// Returns the captured `web.Id` of the trigger element, if any.
 pub fn InlineEdit.trigger_id<K>(s: InlineEdit<K>) -> Option<web.Id> {
     if s.trigger_bits == 0u64 { .None } else { .Some(web.Id.from_bits(s.trigger_bits)) }
 }
 
+/// Returns the captured `web.Id` of the active input element, if any.
 pub fn InlineEdit.input_id<K>(s: InlineEdit<K>) -> Option<web.Id> {
     if s.input_bits == 0u64 { .None } else { .Some(web.Id.from_bits(s.input_bits)) }
 }
