@@ -93,6 +93,24 @@ priv fn finish_str(mut b: OpBuffer, start: u64) {
 }
 
 pub fn OpBuffer.push_str_bytes(mut b: OpBuffer, xs: [u8]) {
+    let n = xs.len()
+    if !(std.os.target() is .Wasm) {
+        if n == 0u64 {
+            b.body.push_u16_le(0u16)
+            return
+        }
+        let any: u8 = 0u8
+        for i in 0..n { any = any | xs[i] }
+        if any < 0x80u8 {
+            b.strs.push_bytes(xs)
+            let off = b.utf16_len
+            let u16_n = n.to_u32()
+            b.utf16_len = off + u16_n
+            b.push_var(off)
+            b.push_var(u16_n)
+            return
+        }
+    }
     let start = b.strs.len()
     b.strs.push_bytes(xs)
     finish_str(mut b, start)

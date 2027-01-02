@@ -68,6 +68,7 @@ priv fn diff_motion_extras(old_t: Tree, oei_u: u32, new_t: Tree, nei_u: u32, h: 
     nei_u == NO_NODE || b_same
 }
 
+@inline(never)
 priv fn diff_extras(old_t: Tree, oei_u: u32, mut new_t: Tree, ni: u64, nei_u: u32, h: u32, ctx: DiffContext, mut ops: OpBuffer) {
     let has_old = oei_u != NO_NODE
     let has_new = nei_u != NO_NODE

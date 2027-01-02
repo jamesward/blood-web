@@ -97,7 +97,7 @@ pub fn Node.new(kind: NodeKind, text: StrSpan, key_id: u64, attr_off: u32, handl
         attr_len: 0u16,
         handler_len: 0u16,
         kind,
-        bindings_dirty: kind is .Elem,
+        bindings_dirty: false,
     }
 }
 
@@ -148,7 +148,11 @@ pub fn Tree.intern(mut t: Tree, s: str) -> StrSpan {
     let n = s.len()
     if n == 0u64 { return StrSpan.empty() }
     let off = t.strs.len().to_u32()
-    t.strs.push_str(s)
+    if !(std.os.target() is .Wasm) && n == 2u64 {
+        t.strs.push_u16_le(s.byte(0u64).to_u16() | (s.byte(1u64).to_u16() << 8u16))
+    } else {
+        t.strs.push_str(s)
+    }
     StrSpan { off, len: n.to_u32() }
 }
 
@@ -186,31 +190,37 @@ pub fn Tree.span_str(t: Tree, sp: StrSpan) -> str {
     std.text.from_utf8_lossy(t.strs.view_of()[lo..hi])
 }
 
+@inline
 pub fn Tree.span_eq_str(t: Tree, sp: StrSpan, s: str) -> bool {
     let n = sp.len.to_u64()
     if n != s.len() { return false }
+    if n == 0u64 { return true }
     let lo = sp.off.to_u64()
+    let sv = t.strs.view_of()[lo..(lo + n)]
     for i in 0..n {
-        if t.strs.byte(lo + i) != s.byte(i) { return false }
+        if sv[i] != s.byte(i) { return false }
     }
     true
 }
 
+@inline
 priv fn tree_span_eq(a: Tree, sa: StrSpan, b: Tree, sb: StrSpan) -> bool {
     if sa.len != sb.len { return false }
     let n = sa.len.to_u64()
     if n == 0u64 { return true }
     let ao = sa.off.to_u64()
     let bo = sb.off.to_u64()
+    let av = a.strs.view_of()[ao..(ao + n)]
+    let bv = b.strs.view_of()[bo..(bo + n)]
+    if n == 2u64 { return av[0u64] == bv[0u64] && av[1u64] == bv[1u64] }
     for i in 0..n {
-        if a.strs.byte(ao + i) != b.strs.byte(bo + i) { return false }
+        if av[i] != bv[i] { return false }
     }
     true
 }
 
-pub fn Tree.push_node(mut t: Tree, parent: u32, node: Node) -> u32 {
-    let idx = t.nodes.len().to_u32()
-    t.nodes.push(node)
+@inline
+priv fn tree_link_child(mut t: Tree, parent: u32, idx: u32) {
     if parent == NO_NODE {
         if t.last_root == NO_NODE {
             t.first_root = idx
@@ -230,7 +240,68 @@ pub fn Tree.push_node(mut t: Tree, parent: u32, node: Node) -> u32 {
         t.nodes[p].last_child = idx
         t.nodes[p].child_count += 1u32
     }
+}
+
+@inline
+pub fn Tree.push_node(mut t: Tree, parent: u32, node: Node) -> u32 {
+    let idx = t.nodes.len().to_u32()
+    t.nodes.push(node)
+    tree_link_child(mut t, parent, idx)
     idx
+}
+
+/// Appends an element with an optional `class` and optional single plain `.Text` child
+/// without touching `open_stack` or running adjacent-text coalescing on the new element.
+pub fn Tree.push_elem_text(mut t: Tree, parent: u32, tag: str, class: str, text: str) {
+    let tsp = t.intern(tag)
+    let ao = t.attrs.len().to_u32()
+    let ho = t.handlers.len().to_u32()
+    let has_cls = !class.is_empty()
+    let al: u16 = if has_cls {
+        let ns = t.intern("class")
+        let vs = t.intern(class)
+        t.attrs.push(AttrRec { name: ns, val: vs })
+        1u16
+    } else {
+        0u16
+    }
+    let idx = t.nodes.len().to_u32()
+    let has_text = !text.is_empty()
+    let child = if has_text { idx + 1u32 } else { NO_NODE }
+    let cc = if has_text { 1u32 } else { 0u32 }
+    t.nodes.push(Node {
+        key_id: 0u64,
+        text: tsp,
+        dom_id: 0u32,
+        first_child: child,
+        last_child: child,
+        next_sib: NO_NODE,
+        child_count: cc,
+        attr_off: ao,
+        handler_off: ho,
+        extra_idx: NO_NODE,
+        attr_len: al,
+        handler_len: 0u16,
+        kind: .Elem,
+        bindings_dirty: false,
+    })
+    if has_text {
+        let xsp = t.intern(text)
+        t.nodes.push(Node.new(.Text, xsp, 0u64, 0u32, 0u32))
+    }
+    if parent == NO_NODE {
+        tree_link_child(mut t, parent, idx)
+    } else {
+        let p = parent.to_u64()
+        let lc = t.nodes[p].last_child
+        if lc == NO_NODE {
+            t.nodes[p].first_child = idx
+        } else {
+            t.nodes[lc.to_u64()].next_sib = idx
+        }
+        t.nodes[p].last_child = idx
+        t.nodes[p].child_count += 1u32
+    }
 }
 
 pub fn Tree.ensure_extra(mut t: Tree, idx: u64) -> u64 {
@@ -368,9 +439,11 @@ pub fn Tree.set_bool_prop(mut t: Tree, idx: u64, name: str, val: bool) {
 }
 
 pub fn Tree.add_binding(mut t: Tree, idx_u32: u32, move prop: Prop, num: Num, compositor: bool = false) {
-    let ei = t.ensure_extra(idx_u32.to_u64())
+    let idx = idx_u32.to_u64()
+    let ei = t.ensure_extra(idx)
     if t.extras[ei].bindings.is_empty() {
         t.bound_nodes.push(idx_u32)
+        t.nodes[idx].bindings_dirty = true
     }
     t.extras[ei].bindings.push(BindSpec { prop: move prop, num: num.clone(), compositor })
 }

@@ -71,7 +71,7 @@ pub fn U64Map.contains(m: U64Map, k: u64) -> bool {
     m.lookup(k) is .Some(_)
 }
 
-pub fn U64Map.put(mut m: U64Map, k: u64, v: u64) -> Option<u64> {
+priv fn u64map_insert(mut m: U64Map, k: u64, v: u64, overwrite: bool) -> Option<u64> {
     let cap = m.used.len()
     if cap == 0u64 || (m.count + 1u64) * 10u64 >= cap * 7u64 {
         let next_cap = if cap == 0u64 { 16u64 } else { cap * 2u64 }
@@ -82,7 +82,7 @@ pub fn U64Map.put(mut m: U64Map, k: u64, v: u64) -> Option<u64> {
     while m.used[slot] {
         if m.keys[slot] == k {
             let prev = m.vals[slot]
-            m.vals[slot] = v
+            if overwrite { m.vals[slot] = v }
             return .Some(prev)
         }
         slot = (slot + 1u64) & mask
@@ -92,6 +92,15 @@ pub fn U64Map.put(mut m: U64Map, k: u64, v: u64) -> Option<u64> {
     m.vals[slot] = v
     m.count += 1u64
     .None
+}
+
+pub fn U64Map.put(mut m: U64Map, k: u64, v: u64) -> Option<u64> {
+    u64map_insert(mut m, k, v, true)
+}
+
+/// Inserts `(k, v)` only when `k` is not already present (single hash/probe).
+pub fn U64Map.put_if_absent(mut m: U64Map, k: u64, v: u64) {
+    let _ = u64map_insert(mut m, k, v, false)
 }
 
 pub fn U64Map.remove(mut m: U64Map, k: u64) -> Option<u64> {

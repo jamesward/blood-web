@@ -28,8 +28,14 @@ pub fn compute_lis(matched: [u64], sentinel: u64) -> Vec<bool> {
     for i in 0..n {
         let m = matched[i]
         if m >= sentinel { continue }
+        let tlen = tails.len()
+        if tlen == 0u64 || matched[tails[tlen - 1u64]] < m {
+            if tlen > 0u64 { prev_idx[i] = tails[tlen - 1u64] }
+            tails.push(i)
+            continue
+        }
         let lo: u64 = 0u64
-        let hi: u64 = tails.len()
+        let hi: u64 = tlen - 1u64
         while lo < hi {
             let mid = lo + (hi - lo) / 2u64
             if matched[tails[mid]] < m {
@@ -41,11 +47,7 @@ pub fn compute_lis(matched: [u64], sentinel: u64) -> Vec<bool> {
         if lo > 0u64 {
             prev_idx[i] = tails[lo - 1u64]
         }
-        if lo == tails.len() {
-            tails.push(i)
-        } else {
-            tails[lo] = i
-        }
+        tails[lo] = i
     }
     if !tails.is_empty() {
         let cur = tails[tails.len() - 1u64]

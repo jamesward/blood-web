@@ -59,14 +59,15 @@ priv fn open_bare(mut c: ViewCore, tag: str) {
 
 @inline(never)
 priv fn emit_cls_text(mut c: ViewCore, tag: str, class: str, text: str) {
-    if use_ssr_sink(c) {
-        SsrSink.push_cls_text(mut c.ssr, tag, class, text)
-        return
-    }
     if ViewCore.is_route(c) { return }
-    open_cls(mut c, tag, class)
-    ViewCore.push_text(mut c, text)
-    ViewCore.close_el(mut c, false)
+    if std.os.target() is .Wasm {
+        open_cls(mut c, tag, class)
+        ViewCore.push_text(mut c, text)
+        ViewCore.close_el(mut c, false)
+    } else {
+        let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+        Tree.push_elem_text(mut c.tree, parent, tag, class, text)
+    }
 }
 
 @inline(never)
@@ -108,7 +109,12 @@ pub fn View.cls<M>(mut v: View<M>, tag: str, class: str, body: (mut View<M>) -> 
 
 /// Opens `tag`, sets `class` when non-empty, emits `text`, and closes it.
 /// Avoids constructing a default `Attrs` value or closure at each call site for smaller `wasm32` code size.
+@inline(always)
 pub fn View.cls_text<M>(mut v: View<M>, tag: str, class: str, text: str) {
+    if !(std.os.target() is .Wasm) && (v.core.mode is .Ssr) {
+        SsrSink.push_cls_text(mut v.core.ssr, tag, class, text)
+        return
+    }
     emit_cls_text(mut v.core, tag, class, text)
 }
 

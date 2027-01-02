@@ -16,7 +16,6 @@ priv struct SsrFrame {
     pub tag_off: u32
     pub tag_len: u16
     pub kind: u8
-    pub place: HtmlPlace
     pub has_selected: bool
     pub buf_opt: bool
     pub owns_sel: bool
@@ -77,6 +76,20 @@ pub fn SsrSink.with_capacity(cap: u64) -> SsrSink {
     }
 }
 
+@inline(always)
+priv fn ssr_push_escaped(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b <= '>' && ((HTML_ESC_MASK >> b.to_u64()) & 1u64) != 0u64 {
+            push_escaped(mut out, s)
+            return
+        }
+    }
+    if n > 0u64 { out.push_str(s) }
+}
+
+@inline(always)
 priv fn ssr_tag_kind(tag: str) -> u8 {
     let n = tag.len()
     if n == 0u64 { return SSR_NORMAL }
@@ -267,14 +280,13 @@ priv fn ssr_open_head(mut s: SsrSink, tag: str) -> bool {
     let toff_u64 = s.tag_buf.len()
     let toff = toff_u64.to_u32()
     let tlen = tag.len().to_u16()
-    s.tag_buf.push_str(tag)
-    let outer_place: HtmlPlace = if sn > 0u64 { s.stack[sn - 1u64].place } else { .Wrapped }
-    let place = ssr_child_place(outer_place, s.tag_buf.view_of()[toff_u64..(toff_u64 + tag.len())])
+    let is_two = tag.len() == 2u64
+    let tag2: u16 = if is_two { tag.byte(0u64).to_u16() | (tag.byte(1u64).to_u16() << 8u16) } else { 0u16 }
+    if is_two { s.tag_buf.push_u16_le(tag2) } else { s.tag_buf.push_str(tag) }
     s.stack.push(SsrFrame {
         tag_off: toff,
         tag_len: tlen,
         kind,
-        place,
         has_selected: false,
         buf_opt: false,
         owns_sel: false,
@@ -283,7 +295,7 @@ priv fn ssr_open_head(mut s: SsrSink, tag: str) -> bool {
         sel_len: 0u32,
     })
     s.out.push_byte('<')
-    s.out.push_str(tag)
+    if is_two { s.out.push_u16_le(tag2) } else { s.out.push_str(tag) }
     s.attr_start = s.out.len()
     s.class_end = 0u64
     s.class_empty = false
@@ -302,7 +314,8 @@ pub fn SsrSink.open_cls(mut s: SsrSink, tag: str, class: str) {
     }
 }
 
-pub fn SsrSink.push_cls_text(mut s: SsrSink, tag: str, class: str, text: str) {
+@inline(never)
+priv fn ssr_push_cls_text_slow(mut s: SsrSink, tag: str, class: str, text: str) {
     if s.suppress_depth == 0u32 && ssr_tag_kind(tag) == SSR_NORMAL {
         if s.tag_open { s.flush_open() }
         let sn = s.stack.len()
@@ -311,12 +324,12 @@ pub fn SsrSink.push_cls_text(mut s: SsrSink, tag: str, class: str, text: str) {
             s.out.push_str(tag)
             if !class.is_empty() {
                 s.out.push_str(" class=\"")
-                push_escaped(mut s.out, class)
+                ssr_push_escaped(mut s.out, class)
                 s.out.push_str("\">")
             } else {
                 s.out.push_byte('>')
             }
-            push_escaped(mut s.out, text)
+            ssr_push_escaped(mut s.out, text)
             s.out.push_str("</")
             s.out.push_str(tag)
             s.out.push_byte('>')
@@ -326,6 +339,29 @@ pub fn SsrSink.push_cls_text(mut s: SsrSink, tag: str, class: str, text: str) {
     SsrSink.open_cls(mut s, tag, class)
     SsrSink.push_text(mut s, text)
     SsrSink.close_el(mut s)
+}
+
+@inline(always)
+pub fn SsrSink.push_cls_text(mut s: SsrSink, tag: str, class: str, text: str) {
+    if class.is_empty() && tag.len() == 2u64 && s.suppress_depth == 0u32 {
+        let b0 = tag.byte(0u64)
+        let b1 = tag.byte(1u64)
+        // The only non-normal 2-byte HTML tags are void `br` and `hr`.
+        if !(b1 == 'r' && (b0 == 'b' || b0 == 'h')) {
+            if s.tag_open { s.flush_open() }
+            let sn = s.stack.len()
+            if s.suppress_depth == 0u32 && (sn == 0u64 || !s.stack[sn - 1u64].buf_opt) {
+                let w0 = b0.to_u32()
+                let w1 = b1.to_u32()
+                s.out.push_u32_le(0x3e00_003cu32 | (w0 << 8u32) | (w1 << 16u32))
+                ssr_push_escaped(mut s.out, text)
+                s.out.push_u32_le(0x0000_2f3cu32 | (w0 << 16u32) | (w1 << 24u32))
+                s.out.push_byte('>')
+                return
+            }
+        }
+    }
+    ssr_push_cls_text_slow(mut s, tag, class, text)
 }
 
 pub fn SsrSink.open_el(mut s: SsrSink, tag: str, a: Attrs) {
@@ -417,10 +453,17 @@ pub fn SsrSink.close_el(mut s: SsrSink) {
     }
     let toff = f.tag_off.to_u64()
     if f.kind != SSR_VOID {
-        s.out.push_str("</")
-        let tview = s.tag_buf.view_of()
-        s.out.push_bytes(tview[toff..(toff + f.tag_len.to_u64())])
-        s.out.push_byte('>')
+        if f.tag_len == 2u16 {
+            let w0 = s.tag_buf.byte(toff).to_u32()
+            let w1 = s.tag_buf.byte(toff + 1u64).to_u32()
+            s.out.push_u32_le(0x0000_2f3cu32 | (w0 << 16u32) | (w1 << 24u32))
+            s.out.push_byte('>')
+        } else {
+            s.out.push_str("</")
+            let tview = s.tag_buf.view_of()
+            s.out.push_bytes(tview[toff..(toff + f.tag_len.to_u64())])
+            s.out.push_byte('>')
+        }
     }
     s.tag_buf.truncate(toff)
 }
@@ -460,10 +503,16 @@ priv fn ssr_child_place(outer: HtmlPlace, tag: [u8]) -> HtmlPlace {
     HtmlPlace.inside_bytes(outer, tag)
 }
 
-/// Place of the innermost open element's children.
+/// Place of the innermost open element's children (computed lazily so `open_el` stays free of it).
 pub fn SsrSink.html_place(s: SsrSink) -> HtmlPlace {
-    let sn = s.stack.len()
-    if sn == 0u64 { .Wrapped } else { s.stack[sn - 1u64].place }
+    let place: HtmlPlace = .Wrapped
+    let tv = s.tag_buf.view_of()
+    for i in 0..s.stack.len() {
+        let f = s.stack[i]
+        let lo = f.tag_off.to_u64()
+        place = ssr_child_place(place, tv[lo..(lo + f.tag_len.to_u64())])
+    }
+    place
 }
 
 pub fn SsrSink.push_raw_str(mut s: SsrSink, html: str) {

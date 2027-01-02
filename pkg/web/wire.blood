@@ -123,9 +123,11 @@ pub fn WireIn.u32(mut src: WireIn) -> u32 fails { WireError } {
 }
 
 pub fn WireIn.u64(mut src: WireIn) -> u64 fails { WireError } {
-    let lo = src.u32()?.to_u64()
-    let hi = src.u32()?.to_u64()
-    lo | (hi << 32u64)
+    let p = src.pos
+    if p + 8u64 > src.data.len() { fail .UnexpectedEof }
+    let v = wire_read_u64_le(src.data[p..(p + 8u64)])
+    src.pos = p + 8u64
+    v
 }
 
 pub fn WireIn.i32(mut src: WireIn) -> i32 fails { WireError } {
