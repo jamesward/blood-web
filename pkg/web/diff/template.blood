@@ -207,6 +207,29 @@ priv fn tpl_match_node(t: Tree, ni: u64, is_root: bool, entry: TplEntry, mut cur
     }
     while ch != NO_NODE {
         let ci = ch.to_u64()
+        if !(std.os.target() is .Wasm) {
+            let cei = cur.node_i
+            if cei + 1u64 < entry.nodes.len()
+                && !entry.nodes[cei].is_text
+                && entry.nodes[cei].attr_count == 0u16
+                && entry.nodes[cei].child_count == 1u32
+                && entry.nodes[cei + 1u64].is_text
+            {
+                if !(t.nodes[ci].kind is .Elem)
+                    || t.nodes[ci].attr_len != 0u16
+                    || t.nodes[ci].child_count != 1u32
+                    || t.nodes[ci].key_id != 0u64
+                    || !tpl_extra_ok(t, t.nodes[ci].extra_idx)
+                    || !tree_span_eq_str_native(t, t.nodes[ci].text, entry.nodes[cei].tag)
+                    || !(t.nodes[t.nodes[ci].first_child.to_u64()].kind is .Text)
+                {
+                    return false
+                }
+                cur.node_i = cei + 2u64
+                ch = t.nodes[ci].next_sib
+                continue
+            }
+        }
         if !tpl_match_node(t, ci, false, entry, mut cur) { return false }
         ch = t.nodes[ci].next_sib
     }
@@ -349,6 +372,19 @@ priv fn tpl_bind_dfs(
             cur_did += 1u32
             t.nodes[ci].dom_id = tdid
             tpl_bind_text(t, t.nodes[ci].text, tdid, mut ops)
+        } else if !(std.os.target() is .Wasm)
+            && t.nodes[ci].handler_len == 0u16
+            && t.nodes[ci].extra_idx == NO_NODE
+            && t.nodes[ci].child_count == 1u32
+            && (t.nodes[t.nodes[ci].first_child.to_u64()].kind is .Text)
+        {
+            let edid = cur_did
+            let tdid = edid + 1u32
+            cur_did = edid + 2u32
+            t.nodes[ci].dom_id = edid
+            let ti = t.nodes[ci].first_child.to_u64()
+            t.nodes[ti].dom_id = tdid
+            tpl_bind_text(t, t.nodes[ti].text, tdid, mut ops)
         } else {
             tpl_bind_dfs(mut t, ci, mut cur_did, emit_fn, mut ops)
         }

@@ -69,9 +69,14 @@ pub fn WireOut.raw(mut out: WireOut, v: [u8]) {
     out.buf.push_bytes(v)
 }
 
+@inline
 pub fn WireOut.str(mut out: WireOut, s: str) {
     out.buf.push_u32_le(s.len().to_u32())
-    out.buf.push_str(s)
+    if !(std.os.target() is .Wasm) {
+        push_bytes_short(mut out.buf, s)
+    } else {
+        out.buf.push_str(s)
+    }
 }
 
 pub struct WireIn {
@@ -93,7 +98,7 @@ pub fn WireIn.remaining(src: WireIn) -> u64 {
 }
 
 pub fn WireIn.u8(mut src: WireIn) -> u8 fails { WireError } {
-    if src.pos + 1u64 > src.data.len() { fail .UnexpectedEof }
+    if src.pos >= src.data.len() { fail .UnexpectedEof }
     let v = src.data[src.pos]
     src.pos += 1u64
     v
@@ -105,27 +110,28 @@ pub fn WireIn.bool(mut src: WireIn) -> bool fails { WireError } {
 }
 
 pub fn WireIn.u16(mut src: WireIn) -> u16 fails { WireError } {
-    if src.pos + 2u64 > src.data.len() { fail .UnexpectedEof }
-    let b0 = src.data[src.pos].to_u16()
-    let b1 = src.data[src.pos + 1u64].to_u16()
-    src.pos += 2u64
-    b0 | (b1 << 8u16)
+    let p = src.pos
+    let len = src.data.len()
+    if len < 2u64 || p > len - 2u64 { fail .UnexpectedEof }
+    let v = std.bytes.load_u16_le(src.data, p)
+    src.pos = p + 2u64
+    v
 }
 
 pub fn WireIn.u32(mut src: WireIn) -> u32 fails { WireError } {
-    if src.pos + 4u64 > src.data.len() { fail .UnexpectedEof }
-    let b0 = src.data[src.pos].to_u32()
-    let b1 = src.data[src.pos + 1u64].to_u32()
-    let b2 = src.data[src.pos + 2u64].to_u32()
-    let b3 = src.data[src.pos + 3u64].to_u32()
-    src.pos += 4u64
-    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    let p = src.pos
+    let len = src.data.len()
+    if len < 4u64 || p > len - 4u64 { fail .UnexpectedEof }
+    let v = std.bytes.load_u32_le(src.data, p)
+    src.pos = p + 4u64
+    v
 }
 
 pub fn WireIn.u64(mut src: WireIn) -> u64 fails { WireError } {
     let p = src.pos
-    if p + 8u64 > src.data.len() { fail .UnexpectedEof }
-    let v = wire_read_u64_le(src.data[p..(p + 8u64)])
+    let len = src.data.len()
+    if len < 8u64 || p > len - 8u64 { fail .UnexpectedEof }
+    let v = std.bytes.load_u64_le(src.data, p)
     src.pos = p + 8u64
     v
 }
@@ -168,10 +174,12 @@ priv fn wire_last_bytes(move src: WireIn) -> Vec<u8> fails { WireError } {
 
 pub fn WireIn.str(mut src: WireIn) -> str fails { WireError } {
     let n = src.u32()?.to_u64()
-    if n > src.remaining() { fail .UnexpectedEof }
     let start = src.pos
-    src.pos += n
-    std.text.from_utf8_slice(src.data[start..start + n]) catch {
+    let len = src.data.len()
+    if n > len || start > len - n { src.pos = start - 4u64; fail .UnexpectedEof }
+    let end = start + n
+    src.pos = end
+    std.text.from_utf8_slice(src.data[start..end]) catch {
         std.Malformed { .. } => fail .BadUtf8,
     }
 }
@@ -210,29 +218,17 @@ pub trait Wire {
 
 /// Encodes `x` prefixed by its 8-byte little-endian schema fingerprint.
 pub fn encode<T: Wire>(x: T) -> Vec<u8> {
-    let out = WireOut.new()
+    let out = if std.os.target() is .Wasm { WireOut.new() } else { WireOut.with_capacity(64u64) }
     out.u64(T.schema())
     T.put(x, mut out)
     out.into_vec()
-}
-
-priv fn wire_read_u64_le(src: [u8]) -> u64 {
-    let lo = src[0u64].to_u64()
-        | (src[1u64].to_u64() << 8u64)
-        | (src[2u64].to_u64() << 16u64)
-        | (src[3u64].to_u64() << 24u64)
-    let hi = src[4u64].to_u64()
-        | (src[5u64].to_u64() << 8u64)
-        | (src[6u64].to_u64() << 16u64)
-        | (src[7u64].to_u64() << 24u64)
-    lo | (hi << 32u64)
 }
 
 /// Decodes a single framed value from `src`, verifying the 8-byte schema fingerprint and
 /// rejecting trailing bytes.
 pub fn decode<T: Wire>(src: [u8]) -> T fails { WireError } {
     if src.len() < 8u64 { fail .UnexpectedEof }
-    let got = wire_read_u64_le(src)
+    let got = std.bytes.load_u64_le(src, 0u64)
     let expected = T.schema()
     if got != expected { fail .SchemaMismatch { expected, got } }
     let r = WireIn.new(src[8u64..])
@@ -330,8 +326,14 @@ priv fn note_zero_item(mut src: WireIn, before: u64) fails { WireError } {
 impl<T: Wire> Wire for Vec<T> {
     fn schema() -> u64 { wire_mix(wire_hash(FNV_OFFSET, "Vec"), T.schema()) }
     fn put(x: Self, mut out: WireOut) {
-        out.u32(x.len().to_u32())
-        for i in 0..x.len() {
+        let n = x.len()
+        if !(std.os.target() is .Wasm) && n > 0u64 {
+            let elem = std.num.min(std.mem.size_of<T>(), 128u64)
+            let hint = std.num.min(n, 8192u64) * elem
+            if hint > 0u64 { out.buf.reserve(4u64 + hint) }
+        }
+        out.u32(n.to_u32())
+        for i in 0..n {
             T.put(x[i], mut out)
         }
     }

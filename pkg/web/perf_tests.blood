@@ -538,3 +538,95 @@ test "SsrSink.html_place tracks nested wrapped, bare, and foreign contexts incre
     SsrSink.close_el(mut s)
     assert SsrSink.html_place(s) == .Wrapped
 }
+
+test "ssr_has_esc_u64 is exact for all 256 bytes in every lane" {
+    for b in 0..256u64 {
+        let want = b == 34u64 || b == 38u64 || b == 39u64 || b == 60u64 || b == 62u64
+        for lane in 0..8u64 {
+            let shift = lane * 8u64
+            let mask = 0xffu64 << shift
+            let w_zero = b << shift
+            let w_fill = (0x4141_4141_4141_4141u64 & (mask ^ 0xffff_ffff_ffff_ffffu64)) | w_zero
+            let w_hi = (0xffff_ffff_ffff_ffffu64 & (mask ^ 0xffff_ffff_ffff_ffffu64)) | w_zero
+            assert ssr_has_esc_u64(w_zero) == want
+            assert ssr_has_esc_u64(w_fill) == want
+            assert ssr_has_esc_u64(w_hi) == want
+        }
+    }
+}
+
+test "ssr_push_escaped matches push_escaped across short and long lengths" {
+    let alpha = "abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+    let specials = ["\"", "&", "'", "<", ">"]
+    for n in 0..41u64 {
+        let s = alpha[0u64..n]
+        let want = std.bytes.Bytes.new()
+        push_escaped(mut want, s)
+        let got_cap = std.bytes.Bytes.with_capacity(64u64)
+        ssr_push_escaped(mut got_cap, s)
+        assert std.bytes.eq(got_cap.view_of(), want.view_of())
+        let got_empty = std.bytes.Bytes.new()
+        ssr_push_escaped(mut got_empty, s)
+        assert std.bytes.eq(got_empty.view_of(), want.view_of())
+        if n > 0u64 {
+            for si in 0..specials.len() {
+                let sp = specials[si]
+                for pos in [0u64, n / 2u64, n - 1u64] {
+                    let cur = "${alpha[0u64..pos]}${sp}${alpha[(pos + 1u64)..n]}"
+                    let w2 = std.bytes.Bytes.new()
+                    push_escaped(mut w2, cur)
+                    let g2 = std.bytes.Bytes.with_capacity(64u64)
+                    ssr_push_escaped(mut g2, cur)
+                    assert std.bytes.eq(g2.view_of(), w2.view_of())
+                }
+            }
+        }
+    }
+    for u in ["café", "héllo <wörld>", "日本語&テスト'\"end", "a\u{1f600}b<c"] {
+        let w = std.bytes.Bytes.new()
+        push_escaped(mut w, u)
+        let g = std.bytes.Bytes.with_capacity(64u64)
+        ssr_push_escaped(mut g, u)
+        assert std.bytes.eq(g.view_of(), w.view_of())
+    }
+}
+
+test "push_bytes_short and bytes_eq_same_len handle lengths 0..24" {
+    let sample = "0123456789abcdefghijklmn"
+    for n in 0..25u64 {
+        let s = sample[0u64..n]
+        let a = std.bytes.Bytes.with_capacity(64u64)
+        a.push_byte('!')
+        push_bytes_short(mut a, s)
+        assert a.len() == n + 1u64
+        assert std.bytes.eq(a.view_of()[1u64..], s)
+        let b = std.bytes.Bytes.new()
+        push_bytes_short(mut b, s)
+        assert std.bytes.eq(b.view_of(), s)
+        if n > 0u64 {
+            assert bytes_eq_same_len(b.view_of(), s, n)
+            for k in 0..n {
+                let diff = "${sample[0u64..k]}Z${sample[(k + 1u64)..n]}"
+                assert !bytes_eq_same_len(b.view_of(), diff, n)
+            }
+        }
+    }
+}
+
+test "WireIn u16/u32/u64 LE loads and truncated EOF" {
+    let w = WireOut.new()
+    w.u16(0x1234u16)
+    w.u32(0xdead_beefu32)
+    w.u64(0x0102_0304_0506_0708u64)
+    let r = WireIn.new(w.view_of())
+    assert r.u16()? == 0x1234u16
+    assert r.u32()? == 0xdead_beefu32
+    assert r.u64()? == 0x0102_0304_0506_0708u64
+    assert r.remaining() == 0u64
+    let r1 = WireIn.new([1u8])
+    assert (try { r1.u16()? }) is .Err(.UnexpectedEof)
+    let r3 = WireIn.new([1u8, 2u8, 3u8])
+    assert (try { r3.u32()? }) is .Err(.UnexpectedEof)
+    let r7 = WireIn.new([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8])
+    assert (try { r7.u64()? }) is .Err(.UnexpectedEof)
+}

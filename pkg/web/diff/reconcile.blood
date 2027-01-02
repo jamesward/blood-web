@@ -265,12 +265,12 @@ priv fn same_elem_special(ot: Tree, oi: u64, nt: Tree, ni: u64) -> bool {
 priv fn same_shape(ot: Tree, oi: u64, nt: Tree, ni: u64) -> bool {
     let ak = ot.nodes[oi].kind
     if ak != nt.nodes[ni].kind || ot.nodes[oi].key_id != nt.nodes[ni].key_id { return false }
-    if ak is .Elem {
+    if (ak is .Elem) || (ak is .RawHtml) {
         if !tree_span_eq(ot, ot.nodes[oi].text, nt, nt.nodes[ni].text) { return false }
-        if ot.nodes[oi].attr_len == 0u16 && nt.nodes[ni].attr_len == 0u16 { return true }
-        return same_elem_special(ot, oi, nt, ni)
+        if (ak is .Elem) && (ot.nodes[oi].attr_len != 0u16 || nt.nodes[ni].attr_len != 0u16) {
+            return same_elem_special(ot, oi, nt, ni)
+        }
     }
-    if ak is .RawHtml { return tree_span_eq(ot, ot.nodes[oi].text, nt, nt.nodes[ni].text) }
     true
 }
 
@@ -461,7 +461,43 @@ priv fn diff_children(
     while oc != NO_NODE && nc != NO_NODE {
         let oi = oc.to_u64()
         let ni = nc.to_u64()
-        if !same_shape(old_t, oi, new_t, ni) { break }
+        if !(std.os.target() is .Wasm) {
+            let ok = old_t.nodes[oi].kind
+            if ok != new_t.nodes[ni].kind || old_t.nodes[oi].key_id != new_t.nodes[ni].key_id { break }
+            if (ok is .Elem)
+                && old_t.nodes[oi].attr_len == 0u16 && new_t.nodes[ni].attr_len == 0u16
+                && old_t.nodes[oi].handler_len == 0u16 && new_t.nodes[ni].handler_len == 0u16
+                && old_t.nodes[oi].extra_idx == NO_NODE && new_t.nodes[ni].extra_idx == NO_NODE
+                && old_t.nodes[oi].child_count == 1u32 && new_t.nodes[ni].child_count == 1u32
+            {
+                if !tree_span_eq_native(old_t, old_t.nodes[oi].text, new_t, new_t.nodes[ni].text) { break }
+                let oci = old_t.nodes[oi].first_child.to_u64()
+                let nci = new_t.nodes[ni].first_child.to_u64()
+                let th = old_t.nodes[oci].dom_id
+                if th != 0u32
+                    && (old_t.nodes[oci].kind is .Text) && (new_t.nodes[nci].kind is .Text)
+                    && old_t.nodes[oci].key_id == new_t.nodes[nci].key_id
+                {
+                    new_t.nodes[ni].dom_id = old_t.nodes[oi].dom_id
+                    new_t.nodes[nci].dom_id = th
+                    let nsp = new_t.nodes[nci].text
+                    if old_t.nodes[oci].attr_off != new_t.nodes[nci].attr_off
+                        || !tree_span_eq_native(old_t, old_t.nodes[oci].text, new_t, nsp)
+                    {
+                        let lo = nsp.off.to_u64()
+                        ops.set_text_b(th, new_t.strs.view_of()[lo..(lo + nsp.len.to_u64())])
+                    }
+                    oc = old_t.nodes[oi].next_sib
+                    nc = new_t.nodes[ni].next_sib
+                    pref += 1u32
+                    continue
+                }
+            } else if !same_shape(old_t, oi, new_t, ni) {
+                break
+            }
+        } else if !same_shape(old_t, oi, new_t, ni) {
+            break
+        }
         let onext = old_t.nodes[oi].next_sib
         let nnext = new_t.nodes[ni].next_sib
         diff_node(old_t, oi, mut new_t, ni, parent_dom, mut ctx, mut ops)

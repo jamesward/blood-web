@@ -92,24 +92,48 @@ priv fn finish_str(mut b: OpBuffer, start: u64) {
     b.push_var(u16_n)
 }
 
-pub fn OpBuffer.push_str_bytes(mut b: OpBuffer, xs: [u8]) {
+@inline(always)
+priv fn op_is_ascii_native(xs: [u8], n: u64) -> bool {
+    if n <= 8u64 {
+        if n >= 4u64 {
+            let w = std.bytes.load_u32_le(xs, 0u64) | std.bytes.load_u32_le(xs, n - 4u64)
+            return (w & 0x8080_8080u32) == 0u32
+        }
+        let any = xs[0u64] | (if n >= 2u64 { xs[1u64] } else { 0u8 }) | (if n == 3u64 { xs[2u64] } else { 0u8 })
+        return any < 0x80u8
+    }
+    if n <= 16u64 {
+        let w = std.bytes.load_u64_le(xs, 0u64) | std.bytes.load_u64_le(xs, n - 8u64)
+        return (w & 0x8080_8080_8080_8080u64) == 0u64
+    }
+    std.bytes.is_ascii(xs)
+}
+
+@inline(always)
+priv fn op_push_str_bytes_native(mut b: OpBuffer, xs: [u8]) {
     let n = xs.len()
+    if n == 0u64 {
+        b.body.push_u16_le(0u16)
+        return
+    }
+    if op_is_ascii_native(xs, n) {
+        push_bytes_short(mut b.strs, xs)
+        let off = b.utf16_len
+        let u16_n = n.to_u32()
+        b.utf16_len = off + u16_n
+        b.push_var(off)
+        if u16_n < 128u32 { b.body.push_byte(u16_n.to_u8()) } else { b.push_var(u16_n) }
+        return
+    }
+    let start = b.strs.len()
+    b.strs.push_bytes(xs)
+    finish_str(mut b, start)
+}
+
+pub fn OpBuffer.push_str_bytes(mut b: OpBuffer, xs: [u8]) {
     if !(std.os.target() is .Wasm) {
-        if n == 0u64 {
-            b.body.push_u16_le(0u16)
-            return
-        }
-        let any: u8 = 0u8
-        for i in 0..n { any = any | xs[i] }
-        if any < 0x80u8 {
-            b.strs.push_bytes(xs)
-            let off = b.utf16_len
-            let u16_n = n.to_u32()
-            b.utf16_len = off + u16_n
-            b.push_var(off)
-            b.push_var(u16_n)
-            return
-        }
+        op_push_str_bytes_native(mut b, xs)
+        return
     }
     let start = b.strs.len()
     b.strs.push_bytes(xs)
@@ -226,7 +250,11 @@ pub fn OpBuffer.set_text(mut b: OpBuffer, h: u32, text: str) {
 pub fn OpBuffer.set_text_b(mut b: OpBuffer, h: u32, text: [u8]) {
     b.body.push_byte(web.internal.OP_SET_TEXT)
     b.body.push_u32_le(h)
-    b.push_str_bytes(text)
+    if !(std.os.target() is .Wasm) {
+        op_push_str_bytes_native(mut b, text)
+    } else {
+        b.push_str_bytes(text)
+    }
     b.count += 1u32
 }
 
