@@ -64,8 +64,15 @@ pub fn Subs.intersect<M>(
         }
         return
     }
+    let threshold = if !std.f32.is_finite(o.threshold) || o.threshold <= 0.0 {
+        0.0
+    } else if o.threshold > 1.0 {
+        1.0
+    } else {
+        o.threshold
+    }
     let w = WireOut.with_capacity(20u64 + o.root_margin.len())
-    put_target(mut w, target); w.f32(o.threshold); w.str(o.root_margin)
+    put_target(mut w, target); w.f32(threshold); w.str(o.root_margin)
     decl_host_sub(mut sub, HK_INTERSECT, move fk, w.into_vec())
 }
 

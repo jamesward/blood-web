@@ -457,6 +457,22 @@ test "Response.headers bounds, Response.header case-insensitivity, and Query ide
     let rb = decode_fetch_payload(wb.into_vec())
     assert rb is .Ok(r2) && r2.headers.len() == 1u64
 
+    // Truncated and invalid-UTF-8 headers stop cleanly and keep earlier valid pairs.
+    let wt_buf = WireOut.new()
+    wt_buf.u8(1u8); wt_buf.u16(200u16); wt_buf.bytes(empty); wt_buf.u16(2u16)
+    wt_buf.str("x-ok"); wt_buf.str("1")
+    wt_buf.u32(0xffff_ffffu32)
+    let rt = decode_fetch_payload(wt_buf.into_vec())
+    assert rt is .Ok(r3) && r3.headers == [("x-ok", "1")]
+
+    let wu = WireOut.new()
+    let bad_utf8: [u8; 2] = [0xffu8, 0xfeu8]
+    wu.u8(1u8); wu.u16(200u16); wu.bytes(empty); wu.u16(2u16)
+    wu.str("x-ok"); wu.str("1")
+    wu.str("x-bad"); wu.bytes(bad_utf8)
+    let ru = decode_fetch_payload(wu.into_vec())
+    assert ru is .Ok(r4) && r4.headers == [("x-ok", "1")]
+
     // Request.with_timeout clamps negative to 0 and huge to u32::MAX; Query identity ignores timeout_ms.
     assert Request.get("/a").with_timeout(std.time.seconds(-1)).timeout_ms == 0u32
     assert Request.get("/a").with_timeout(std.time.seconds(5_000_000)).timeout_ms == 0xffff_ffffu32

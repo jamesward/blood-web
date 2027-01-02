@@ -590,12 +590,9 @@ pub fn View.presence<M, T: Wire + Storable>(
     }
 
     let merged: Vec<PresenceItem> = []
-    let live_keys: Vec<str> = []
     for i in 0..items.len() {
-        let k = key_of(items[i])
-        live_keys.push(k.clone())
         merged.push(PresenceItem {
-            key: k,
+            key: key_of(items[i]),
             schema,
             bytes: encode_raw<T>(items[i]),
             alive: true,
@@ -607,10 +604,9 @@ pub fn View.presence<M, T: Wire + Storable>(
     let ordered: Vec<PresenceItem> = []
     let live_used = Vec.filled<bool>(merged.len(), false)
     for pi in 0..prev_items.len() {
-        let pk = prev_items[pi].key.clone()
         let match_li: Option<u64> = .None
         for li in 0..merged.len() {
-            if !live_used[li] && merged[li].key == pk {
+            if !live_used[li] && merged[li].key == prev_items[pi].key {
                 match_li = .Some(li)
                 break
             }
@@ -639,7 +635,7 @@ pub fn View.presence<M, T: Wire + Storable>(
             })
         } else if prev_items[pi].schema == schema {
             ordered.push(PresenceItem {
-                key: pk,
+                key: prev_items[pi].key.clone(),
                 schema,
                 bytes: prev_items[pi].bytes.clone(),
                 alive: false,

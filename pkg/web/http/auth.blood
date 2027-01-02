@@ -160,7 +160,7 @@ pub fn require(
 }
 
 /// Builds a JSON error response `{"error":"<code>"}` for `err` with `Cache-Control: no-store`,
-/// `X-Content-Type-Options: nosniff`, and `WWW-Authenticate: Bearer` on token/auth 401s.
+/// `X-Content-Type-Options: nosniff`, and `WWW-Authenticate: Bearer` on 401 responses.
 pub fn auth_error_response(err: web.auth.Error) -> http.Response {
     let status = err.http_status()
     let body = "{\"error\":\"${err.code()}\"}"
@@ -169,7 +169,9 @@ pub fn auth_error_response(err: web.auth.Error) -> http.Response {
         .with_header("Cache-Control", "no-store")
         .with_header("X-Content-Type-Options", "nosniff")
     match err {
-        .Unauthenticated | .Expired | .InvalidToken => resp.with_header("WWW-Authenticate", "Bearer"),
+        .Unauthenticated | .Expired | .InvalidToken | .InvalidPassword => {
+            resp.with_header("WWW-Authenticate", "Bearer")
+        },
         _ => resp,
     }
 }

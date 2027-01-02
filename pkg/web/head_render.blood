@@ -124,7 +124,7 @@ priv fn push_head_tag(mut out: std.bytes.Bytes, t: Head.Tag) {
         }
     }
     out.push_byte('>')
-    if !is_void_tag(t.kind) {
+    if !is_void_tag_ci(t.kind) {
         out.push_str(t.body)
         out.push_str("</")
         out.push_str(t.kind)
@@ -133,6 +133,7 @@ priv fn push_head_tag(mut out: std.bytes.Bytes, t: Head.Tag) {
 }
 
 priv fn emit_more_tier(more: [Head.Tag], weights: [i32], tier: i32, mut out: std.bytes.Bytes) {
+    if more.is_empty() { return }
     for i in 0..more.len() {
         if weights[i] == tier {
             push_head_tag(mut out, more[i])
@@ -140,7 +141,7 @@ priv fn emit_more_tier(more: [Head.Tag], weights: [i32], tier: i32, mut out: std
     }
 }
 
-/// Writes `<!doctype html><html ...><head>...</head><body>` in deterministic 14-tier Capo.js order.
+/// Writes `<!doctype html><html ...><head>...</head><body>` in deterministic 16-tier Capo.js order.
 priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
     out.push_str("<!doctype html><html lang=\"")
     if head.lang.is_empty() { out.push_str("en") } else { push_head_escaped(mut out, head.lang) }
@@ -152,9 +153,12 @@ priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
     }
     out.push_str("><head>")
 
-    let weights = Vec.with_capacity<i32>(head.more.len())
-    for i in 0..head.more.len() {
-        weights.push(head.more[i].weight())
+    let weights: Vec<i32> = []
+    if !head.more.is_empty() {
+        weights = Vec.with_capacity<i32>(head.more.len())
+        for i in 0..head.more.len() {
+            weights.push(head.more[i].weight())
+        }
     }
 
     // -30: Content-Security-Policy

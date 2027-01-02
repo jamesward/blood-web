@@ -456,8 +456,23 @@ pub fn Head.validate(h: Head) -> Vec<str> {
     if !h.icon.is_empty() && !is_safe_head_url(h.icon) {
         out.push("Head.icon omitted (unsafe URL)")
     }
+    if !h.icons.ico.is_empty() && !is_safe_head_url(h.icons.ico) {
+        out.push("Head.icons.ico omitted (unsafe URL)")
+    }
+    if !h.icons.png32.is_empty() && !is_safe_head_url(h.icons.png32) {
+        out.push("Head.icons.png32 omitted (unsafe URL)")
+    }
+    if !h.icons.svg.is_empty() && !is_safe_head_url(h.icons.svg) {
+        out.push("Head.icons.svg omitted (unsafe URL)")
+    }
+    if !h.icons.apple.is_empty() && !is_safe_head_url(h.icons.apple) {
+        out.push("Head.icons.apple omitted (unsafe URL)")
+    }
     if !h.manifest.is_empty() && !is_safe_head_url(h.manifest) {
         out.push("Head.manifest omitted (unsafe URL)")
+    }
+    if !h.preload.is_empty() && !is_safe_head_url(h.preload) {
+        out.push("Head.preload omitted (unsafe URL)")
     }
     for i in 0..h.styles.len() {
         if !h.styles[i].is_empty() && !is_safe_head_url(h.styles[i]) {

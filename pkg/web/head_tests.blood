@@ -199,6 +199,50 @@ test "Head.validate warns on LargeImage without image and unsafe URLs" {
     assert hold_warn.len() == 1u64
     assert hold_warn[0u64].contains("inline <script>")
     assert hold_warn[0u64].contains("strict CSP")
+
+    let w3 = Head.validate(Head {
+        preload: "javascript:alert(1)",
+        icons: Icons {
+            ico: "javascript:1",
+            png32: "/p.png\0",
+            svg: "tel:123",
+            apple: "data:image/png;base64,AA==",
+        },
+    })
+    assert w3.len() == 5u64
+    assert w3.contains("Head.preload omitted (unsafe URL)")
+    assert w3.contains("Head.icons.ico omitted (unsafe URL)")
+    assert w3.contains("Head.icons.png32 omitted (unsafe URL)")
+    assert w3.contains("Head.icons.svg omitted (unsafe URL)")
+    assert w3.contains("Head.icons.apple omitted (unsafe URL)")
+
+    let ok_extra = Head.validate(Head {
+        preload: "/app.wasm",
+        icons: Icons {
+            ico: "/favicon.ico",
+            png32: "/icon-32.png",
+            svg: "/icon.svg",
+            apple: "/apple-touch-icon.png",
+        },
+    })
+    assert ok_extra.is_empty()
+}
+
+test "Head.Tag treats void tag names case-insensitively" {
+    let html = page(Head {
+        title: "Void",
+        more: [
+            Head.Tag { kind: "META", attrs: [("name", "author"), ("content", "Ada")], body: "ignored" },
+            Head.Tag { kind: "Link", attrs: [("rel", "help"), ("href", "/help")], body: "ignored" },
+            Head.Tag { kind: "STYLE", attrs: [], body: "body{margin:0}" },
+        ],
+    }) { _v => () }
+    assert html.contains("<META name=\"author\" content=\"Ada\">")
+    assert !html.contains("</META>")
+    assert html.contains("<Link rel=\"help\" href=\"/help\">")
+    assert !html.contains("</Link>")
+    assert !html.contains("ignored")
+    assert html.contains("<STYLE>body{margin:0}</STYLE>")
 }
 
 test "Head rejects unsafe URLs, control chars, and PaintHold script breakout" {

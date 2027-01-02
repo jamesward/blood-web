@@ -123,15 +123,22 @@ pub fn View.void_tag<M>(mut v: View<M>, tag: str, class: str = "") {
 /// Emits `<table>`. Inside hydrated islands, wrap rows in explicit `View.thead`, `View.tbody`, or
 /// `View.tfoot` so the HTML parser does not insert an unexpected `<tbody>` during hydration.
 pub fn View.table<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("table", a, body) }
+/// Emits `<thead>`.
 pub fn View.thead<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("thead", a, body) }
+/// Emits `<tbody>`.
 pub fn View.tbody<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("tbody", a, body) }
+/// Emits `<tfoot>`.
 pub fn View.tfoot<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("tfoot", a, body) }
+/// Emits `<tr>`.
 pub fn View.tr<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("tr", a, body) }
+/// Emits `<th>`.
 pub fn View.th<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("th", a, body) }
+/// Emits `<td>`.
 pub fn View.td<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("td", a, body) }
 
 // ── Forms & controls ─────────────────────────────────────────────────────────
 
+/// Emits `<select>`.
 pub fn View.select<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("select", a, body) }
 
 /// Emits `<option value="...">label</option>`, setting the `selected` property (and SSR `selected`
@@ -165,27 +172,46 @@ pub fn View.details<M>(mut v: View<M>, a: Attrs = Attrs {}, open: bool = false, 
     ViewCore.close_el(mut v.core, had_key)
 }
 
+/// Emits `<summary>`.
 pub fn View.summary<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("summary", a, body) }
+/// Emits `<dl>`.
 pub fn View.dl<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("dl", a, body) }
+/// Emits `<dt>`.
 pub fn View.dt<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("dt", a, body) }
+/// Emits `<dd>`.
 pub fn View.dd<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("dd", a, body) }
+/// Emits `<ol>`.
 pub fn View.ol<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("ol", a, body) }
 
 // ── Typography & structure ───────────────────────────────────────────────────
 
+/// Emits `<h4>`.
 pub fn View.h4<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h4", a, body) }
+/// Emits `<h5>`.
 pub fn View.h5<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h5", a, body) }
+/// Emits `<h6>`.
 pub fn View.h6<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h6", a, body) }
+/// Emits `<kbd>`.
 pub fn View.kbd<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("kbd", a, body) }
+/// Emits `<blockquote>`.
 pub fn View.blockquote<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("blockquote", a, body) }
+/// Emits `<figure>`.
 pub fn View.figure<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("figure", a, body) }
+/// Emits `<figcaption>`.
 pub fn View.figcaption<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("figcaption", a, body) }
+/// Emits `<small>`.
 pub fn View.small<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("small", a, body) }
+/// Emits `<strong>`.
 pub fn View.strong<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("strong", a, body) }
+/// Emits `<em>`.
 pub fn View.em<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("em", a, body) }
+/// Emits `<mark>`.
 pub fn View.mark<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("mark", a, body) }
+/// Emits `<time>`.
 pub fn View.time<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("time", a, body) }
+/// Emits a void `<hr>` element.
 pub fn View.hr<M>(mut v: View<M>, a: Attrs = Attrs {}) { v.leaf("hr", a) }
+/// Emits a void `<br>` element.
 pub fn View.br<M>(mut v: View<M>, a: Attrs = Attrs {}) { v.leaf("br", a) }
 
 // ── Buttons ──────────────────────────────────────────────────────────────────
