@@ -207,19 +207,30 @@ pub fn sync_apply_form_op(op: todo.Op) -> Option<sync.Poke> needs { sql.Db, std.
 }
 
 /// Reads a consistent `(gen, seq, todos)` snapshot for SSR and `/api/meta`.
-pub fn db_snapshot() -> (u64, u64, Vec<todo.Todo>) needs { sql.Db } {
-    let res: Result<(u64, u64, Vec<todo.Todo>), sql.Error> = try {
+/// Logs to stderr and falls back to an empty list if SQLite or JSON decoding fails.
+pub fn db_snapshot() -> (u64, u64, Vec<todo.Todo>) needs { sql.Db, std.sys.Stdio } {
+    let res: Result<(u64, u64, str), sql.Error> = try {
         sql.tx { mut tx =>
             let (gen, seq) = sync.sql.room_meta_tx(tx, ROOM_ID)?
             let raw = tx.scalar_opt<str>(mk_q(
                 "SELECT state_json FROM todo_rooms WHERE room_id = ?",
                 [sql.text(ROOM_ID)],
             ))? ?? "[]"
-            let st = std.json.decode<todo.State>(raw) ?? todo.State.from_vec([])
-            (gen, seq, st.to_vec())
+            (gen, seq, move raw)
         }?
     }
-    match res { .Ok(v) => v, .Err(_) => (0u64, 0u64, []) }
+    let .Ok((gen, seq, raw)) = res else {
+        std.sys.Stdio.eprintln("todo-server: db_snapshot failed to read room state from SQLite")
+        return (0u64, 0u64, [])
+    }
+    let decoded: Result<todo.State, std.json.Bad> = try std.json.decode<todo.State>(raw)
+    match decoded {
+        .Ok(st) => (gen, seq, st.to_vec()),
+        .Err(_) => {
+            std.sys.Stdio.eprintln("todo-server: db_snapshot failed to decode state_json")
+            (gen, seq, [])
+        },
+    }
 }
 
 /// Monotonic SSE event sequence + immutable server configuration.
@@ -271,7 +282,7 @@ pub service Todos {
     fn meta() -> todo.ServerMeta
 }
 
-pub layer SqliteTodos: Todos needs { sql.Db, AppConfig } {
+pub layer SqliteTodos: Todos needs { sql.Db, AppConfig, std.sys.Stdio } {
     fn meta() -> todo.ServerMeta {
         let (_gen, _seq, items) = db_snapshot()
         .{

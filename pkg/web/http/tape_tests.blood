@@ -1,0 +1,114 @@
+/// `std.Tape` property and fuzz tests for `web.http` header, MIME, URL, and HTML-scanning helpers.
+namespace web.http
+
+priv fn ht_join_tokens(mut t: std.Tape, tokens: [str], max_parts: u64) -> str {
+    let n = std.draw.pick_tag(mut t, max_parts + 1u64, 0u64)
+    let out = ""
+    for _ in 0u64..n {
+        if std.draw.pick_tag(mut t, 6u64, 0u64) == 0u64 {
+            out.push(std.draw.ascii_str(mut t, 8u64))
+        } else {
+            out.push(tokens[std.draw.pick_tag(mut t, tokens.len(), 0u64)])
+        }
+    }
+    out
+}
+
+priv fn ht_ascii_flip_case(s: str, upper: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if upper && b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else if !upper && b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "tape: accepts_encoding never traps on malformed q-values" (_seed: u64, mut t: std.Tape) {
+    let tokens = [
+        "gzip", "GZIP", "br", "BR", "deflate", "identity", "*",
+        ",", ";", "=", " ", "\t", "q", "Q", "q=", "Q=0", "q=0.000",
+        "q=0.001", "q=1", "q=1.0", "q=-1", "q=abc", "q=999", "q=.",
+        "foo=bar", "é", "🎉", "\r", "\n", "\0",
+    ]
+    for _ in 0u64..24u64 {
+        let hdr = ht_join_tokens(mut t, tokens, 12u64)
+        let enc = if t.bool() {
+            if t.bool() { "br" } else { "gzip" }
+        } else {
+            ht_join_tokens(mut t, tokens, 3u64)
+        }
+        let _ = accepts_encoding(hdr, enc)
+        assert !accepts_encoding("", enc)
+        assert !accepts_encoding(hdr, "")
+        // Case-insensitive encoding name matching.
+        assert accepts_encoding(hdr, "br") == accepts_encoding(hdr, "BR")
+        assert accepts_encoding(hdr, "gzip") == accepts_encoding(hdr, "GzIp")
+    }
+}
+
+test "tape: if_none_match_matches and mime_for never trap and mime_for is case-insensitive" (_seed: u64, mut t: std.Tape) {
+    let etag_tokens = ["W/", "w/", "\"", "\"abc\"", "*", ",", " ", "\t", "abc", "", "é", "🎉", "\0"]
+    let path_tokens = [
+        "/", ".", "..", "\\", "app", "é", "🎉", " ", "\0",
+        ".wasm", ".js", ".mjs", ".css", ".html", ".json", ".map", ".webmanifest",
+        ".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico",
+        ".woff2", ".woff", ".ttf", ".otf", ".txt", ".xml", ".pdf",
+        ".mp3", ".ogg", ".wav", ".mp4", ".webm", ".unknown",
+    ]
+    for _ in 0u64..24u64 {
+        let hdr = ht_join_tokens(mut t, etag_tokens, 10u64)
+        let etag = ht_join_tokens(mut t, etag_tokens, 3u64)
+        let _ = if_none_match_matches(hdr, etag)
+        assert !if_none_match_matches("", etag)
+
+        let path = ht_join_tokens(mut t, path_tokens, 8u64)
+        let m = mime_for(path)
+        assert !m.is_empty()
+        assert mime_for(ht_ascii_flip_case(path, true)) == m
+        assert mime_for(ht_ascii_flip_case(path, false)) == m
+    }
+}
+
+test "tape: HTML head-insertion, island src, and asset helpers never trap" (_seed: u64, mut t: std.Tape) {
+    let html_tokens = [
+        "<", ">", "</", "<!--", "-->", "<!doctype html>", "<!",
+        "<head>", "</head>", "</HEAD >", "<body>", "</body>", "</BODY>",
+        "<script>", "</script>", "<SCRIPT src=\"x\">", "<style>", "</style>",
+        "<title>", "</title>", "<textarea>", "</textarea>",
+        "<div ", "data-bw-island=", "data-bw-src=", "counter", "a&amp;b",
+        "\"", "'", "=", "/", " ", "\n", "\t", "&", "&amp;", "&quot;",
+        "&#39;", "&apos;", "&lt;", "&gt;", "&bogus", "é", "🎉", "\0",
+        "..", "\\", "CON", "NUL.wasm", "blood-boot", ".min.js",
+    ]
+    let islands: [(str, str); 2] = [
+        ("counter", "/assets/counter.wasm"),
+        ("a&b", "/assets/ab.wasm"),
+    ]
+    for _ in 0u64..24u64 {
+        let html = ht_join_tokens(mut t, html_tokens, 16u64)
+        let at = find_head_insert_at(html)
+        assert at <= html.len()
+        // Returned offset must be a valid UTF-8 boundary for slicing.
+        let _before = html[0u64..at]
+        let _after = html[at..html.len()]
+
+        let prefix = if t.bool() { "/assets/" } else { ht_join_tokens(mut t, html_tokens, 3u64) }
+        let _ = resolve_island_srcs(html, 0u64, islands, prefix)
+        let _ = resolve_island_srcs(html, at, islands, prefix)
+        let _ = resolve_island_srcs(html, html.len(), islands, prefix)
+
+        let _ = decode_html_attr(html)
+        let _ = is_safe_island_name(html)
+        let _ = is_safe_asset_name(html)
+        let _ = is_safe_asset_url(html)
+        let _ = normalize_url_prefix(html)
+        let base = url_basename(html)
+        let _ = is_bundle_basename(base, "blood-boot")
+    }
+}

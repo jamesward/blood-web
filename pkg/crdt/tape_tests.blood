@@ -1,0 +1,156 @@
+/// `std.Tape` property and fuzz tests for `crdt` (`BCRD` v1 codec and `RawFrontier`).
+/// Tests both raw/corrupted inputs and CRC32-recomputed payloads so fuzzing reaches
+/// past the trailer checksum into the decoder and merge engine.
+namespace crdt
+
+priv fn ct_append_crc(mut buf: Vec<u8>) {
+    let crc: u32 = std.hash.crc32(buf.view_of())
+    buf.push((crc & 0xffu32).to_u8())
+    buf.push(((crc >> 8u32) & 0xffu32).to_u8())
+    buf.push(((crc >> 16u32) & 0xffu32).to_u8())
+    buf.push(((crc >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn ct_fix_crc(mut buf: Vec<u8>) {
+    if buf.len() < 4u64 {
+        ct_append_crc(mut buf)
+        return
+    }
+    let pe: u64 = buf.len() - 4u64
+    let crc: u32 = std.hash.crc32(buf[0u64..pe])
+    buf[pe] = (crc & 0xffu32).to_u8()
+    buf[pe + 1u64] = ((crc >> 8u32) & 0xffu32).to_u8()
+    buf[pe + 2u64] = ((crc >> 16u32) & 0xffu32).to_u8()
+    buf[pe + 3u64] = ((crc >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn ct_mutate(mut t: std.Tape, base: [u8], fix_crc: bool) -> Vec<u8> {
+    let palette = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x08u8, 0x40u8, 0x7fu8, 0x80u8, 0xfeu8, 0xffu8]
+    let mode = std.draw.pick_tag(mut t, 5u64, 0u64)
+    let out: Vec<u8> = if mode == 0u64 || base.is_empty() {
+        std.draw.bytes_biased(mut t, 128u64, palette, 50u64)
+    } else if mode == 1u64 {
+        // Valid BCRD v1 header followed by biased random body.
+        let v: Vec<u8> = [0x42u8, 0x43u8, 0x52u8, 0x44u8, 0x01u8, 0x00u8]
+        let body = std.draw.bytes_biased(mut t, 96u64, palette, 65u64)
+        for i in 0u64..body.len() { v.push(body[i]) }
+        if fix_crc {
+            ct_append_crc(mut v)
+            return v
+        }
+        v
+    } else if mode == 2u64 {
+        let cut = std.draw.pick_tag(mut t, base.len() + 1u64, 0u64)
+        base[0u64..cut].to_vec()
+    } else if mode == 3u64 {
+        let v = base.to_vec()
+        let edits = 1u64 + std.draw.pick_tag(mut t, 6u64, 0u64)
+        for _ in 0u64..edits {
+            let idx = std.draw.pick_tag(mut t, v.len(), 0u64)
+            let b = if t.bool() {
+                palette[std.draw.pick_tag(mut t, palette.len(), 0u64)]
+            } else {
+                std.draw.pick_tag(mut t, 256u64, 0u64).to_u8()
+            }
+            v[idx] = b
+        }
+        v
+    } else {
+        let v = base.to_vec()
+        let tail = std.draw.bytes_biased(mut t, 16u64, palette, 50u64)
+        for i in 0u64..tail.len() { v.push(tail[i]) }
+        v
+    }
+    if fix_crc { ct_fix_crc(mut out) }
+    out
+}
+
+priv fn ct_sample_bytes() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let d1 = Doc.new()
+    let a = d1.get_or_create_agent("alice")
+    assert d1.insert(a, 0u32, "hello café").is_ok()
+    let f0 = d1.frontier()
+
+    let d2 = Doc.new()
+    assert d2.merge_bytes(d1.encode()).is_ok()
+    let b = d2.get_or_create_agent("bob")
+    assert d2.insert(b, 5u32, " 🎉").is_ok()
+    assert d2.delete(b, 0u32, 2u32).is_ok()
+
+    assert d1.insert(a, 10u32, "!").is_ok()
+    assert d1.merge_bytes(d2.encode()).is_ok()
+
+    let full = d1.encode()
+    let delta = match d1.encode_since(f0) { .Ok(v) => v, .Err(_) => [] }
+    let rf = d1.raw_frontier().encode()
+    (move full, move delta, move rf)
+}
+
+test "tape: Doc.merge_bytes and RawFrontier.decode never trap on arbitrary or mutated bytes" (_seed: u64, mut t: std.Tape) {
+    let (full, delta, rf) = ct_sample_bytes()
+    assert !full.is_empty() && !delta.is_empty()
+
+    for i in 0u64..16u64 {
+        let src = if (i & 1u64) == 0u64 { full.view_of() } else { delta.view_of() }
+        let fix_crc = (i & 2u64) == 0u64
+        let m = ct_mutate(mut t, src, fix_crc)
+
+        let fresh = Doc.new()
+        if fresh.merge_bytes(m).is_ok() {
+            let _ = fresh.to_string()
+            let _ = fresh.encode()
+        }
+
+        let live = Doc.new()
+        assert live.merge_bytes(full).is_ok()
+        if live.merge_bytes_with_patches(m).is_ok() {
+            let _ = live.to_string()
+            let _ = live.encode()
+        }
+
+        let mrf = ct_mutate(mut t, rf, false)
+        let _ = RawFrontier.decode(mrf)
+    }
+}
+
+test "tape: Doc randomized edits round-trip cleanly through encode and merge_bytes" (_seed: u64, mut t: std.Tape) {
+    let snippets = ["a", "bc", " ", "\n", "é", "日本語", "🎉", "xyz"]
+    let d1 = Doc.new()
+    let a1 = d1.get_or_create_agent("alice")
+    let b1 = d1.get_or_create_agent("bob")
+    let steps = 1u64 + std.draw.pick_tag(mut t, 16u64, 0u64)
+    for _ in 0u64..steps {
+        let agent = if t.bool() { a1 } else { b1 }
+        let len = d1.len_chars()
+        if len > 0u32 && std.draw.pick_tag(mut t, 3u64, 0u64) == 0u64 {
+            let pos = std.draw.pick_tag(mut t, len.to_u64(), 0u64).to_u32()
+            let rem = (len - pos).to_u64()
+            let cap = if rem > 4u64 { 4u64 } else { rem }
+            let dlen = (1u64 + std.draw.pick_tag(mut t, cap, 0u64)).to_u32()
+            assert d1.delete(agent, pos, dlen).is_ok()
+        } else {
+            let pos = std.draw.pick_tag(mut t, len.to_u64() + 1u64, 0u64).to_u32()
+            let s = snippets[std.draw.pick_tag(mut t, snippets.len(), 0u64)]
+            assert d1.insert(agent, pos, s).is_ok()
+        }
+    }
+
+    let encoded = d1.encode()
+    let d2 = Doc.new()
+    assert d2.merge_bytes(encoded).is_ok()
+    assert d2.to_string() == d1.to_string()
+    assert d2.len_chars() == d1.len_chars()
+
+    // Concurrent edit + delta merge converges.
+    let f2 = d2.frontier()
+    let c2 = d2.get_or_create_agent("carol")
+    assert d2.insert(c2, 0u32, "hi").is_ok()
+    assert d1.insert(a1, d1.len_chars(), "!").is_ok()
+    let delta = match d2.encode_since(f2) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert d1.merge_bytes(delta).is_ok()
+    assert d2.merge_bytes(d1.encode()).is_ok()
+    assert d1.to_string() == d2.to_string()
+
+    let rf_bytes = d1.raw_frontier().encode()
+    assert RawFrontier.decode(rf_bytes).is_ok()
+}

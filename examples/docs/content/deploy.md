@@ -68,7 +68,7 @@ Those two files are all you copy to the server. The framework's own scripts are 
 
 `precompress_file` writes a Brotli and a gzip copy next to the file. With `false` as its last argument, `serve_file_request` sends the smallest one the browser accepts; content-hashed files (from `content_hash`) and fonts are cached as immutable for a year, while other files send `max-age=0, must-revalidate`. The tutorial passes `true`, which always sends the current file.
 
-For the framework's embedded scripts, build a `web.http.RuntimeCache` once at startup with `RuntimeCache.new()` and share it across handlers. It is immutable and lock-free, pre-compresses each embedded bundle over 256 bytes with Brotli and gzip once, and serves them with `cache.serve(req, name)` or `cache.serve_prefix(req)` (default prefix `"/assets/"`). Responses match `serve_runtime` and `serve_runtime_prefix` without re-compressing on every request.
+For the framework's embedded scripts, build a `web.http.RuntimeCache` once at startup with `RuntimeCache.new()` and share it across handlers. It is immutable and lock-free, pre-compresses each embedded bundle over 256 bytes with Brotli and gzip once, and serves them with `cache.serve(req, name)` or `cache.serve_prefix(req)` (default prefix `"/assets/"`). Responses match `serve_runtime` and `serve_runtime_prefix` without re-compressing on every request. When serving embedded scripts and a disk folder under one prefix, call `web.http.serve_assets_cached(req, cache, dir: "dist")` instead of `serve_assets` to get the same cached runtime responses with the same `AssetsOptions` (`prefix`, `dir`, `dev`).
 
 ### HTTPS
 

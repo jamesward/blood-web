@@ -37,30 +37,31 @@ Measured Jan 2, 2027 (`bun scripts/sizes.mjs`, Blood `0.0.30`, `--opt z --lto fu
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
 | `blood-theme.min.js` | Pre-paint `data-*` bootstrap (`blocking="render"`, 0 WASM) | 353 B | 264 B | **208 B** |
-| `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 2,350 B | 1,175 B | **1,021 B** |
-| `blood-boot-slots-pure.min.js` | Tier 2, pure `web.slots` (no VDOM or lazy chunks) | 17,133 B | 6,942 B | **6,264 B** |
-| `blood-boot-prod.min.js` | Tier 2 default (boot + core; no HMR, trap names, or trace) | 35,543 B | 13,652 B | **12,299 B** |
-| `blood-boot.min.js` | Tier 2 dev/HMR (boot + core + HMR swap + `bw:trace`) | 38,568 B | 14,803 B | **13,347 B** |
-| `blood-motion.min.js` | Lazy, when an island uses motion | 12,255 B | 4,846 B | **4,378 B** |
-| `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes/timers | 7,094 B | 2,823 B | **2,506 B** |
+| `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 2,351 B | 1,176 B | **1,024 B** |
+| `blood-boot-slots-pure.min.js` | Tier 2, pure `web.slots` (no VDOM or lazy chunks) | 15,979 B | 6,545 B | **5,883 B** |
+| `blood-boot-prod.min.js` | Tier 2 default (boot + core; no HMR, trap names, or trace) | 35,910 B | 13,759 B | **12,420 B** |
+| `blood-boot.min.js` | Tier 2 dev/HMR (boot + core + HMR swap + `bw:trace`) | 39,585 B | 15,242 B | **13,753 B** |
+| `blood-motion.min.js` | Lazy, when an island uses motion | 17,803 B | 6,807 B | **6,178 B** |
+| `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes/timers | 7,340 B | 2,900 B | **2,580 B** |
 | `blood-host.min.js` | Lazy, when an island uses browser hooks/observers | 38,588 B | 13,514 B | **12,145 B** |
-| `blood-canvas2d.min.js` | Optional Canvas 2D (lazy on first use) | 5,564 B | 1,989 B | **1,786 B** |
-| `blood-gpu.min.js` | Optional WebGL2 (lazy on first use) | 9,221 B | 3,018 B | **2,716 B** |
-| `blood-audio.min.js` | Optional Web Audio (lazy on first use) | 11,966 B | 4,342 B | **3,966 B** |
-| `blood-worklet.min.js` | Optional `AudioWorklet` | 4,685 B | 1,492 B | **1,327 B** |
-| `blood-worker.min.js` | Cloudflare Worker (never sent to browsers) | 49,863 B | 15,615 B | **13,940 B** |
+| `blood-canvas2d.min.js` | Optional Canvas 2D (lazy on first use) | 5,981 B | 2,147 B | **1,931 B** |
+| `blood-gpu.min.js` | Optional WebGL2 (lazy on first use) | 9,530 B | 3,198 B | **2,881 B** |
+| `blood-audio.min.js` | Optional Web Audio (lazy on first use) | 12,263 B | 4,450 B | **4,058 B** |
+| `blood-worklet.min.js` | Optional `AudioWorklet` | 5,102 B | 1,601 B | **1,429 B** |
+| `blood-worker.min.js` | Cloudflare Worker (never sent to browsers) | 49,948 B | 15,675 B | **14,013 B** |
 
 ### WASM islands
 
 | Module | Raw | Gzip (-9) | Brotli (-11) |
 | --- | ---: | ---: | ---: |
-| `slots-counter.wasm` (`web.slots.dispatch`) | 15,717 B | 7,998 B | **7,373 B** |
-| `counter.wasm` (`web.host.dispatch_bare`) | 60,995 B | 27,984 B | **24,663 B** |
-| `todo-mini.wasm` (`web.host.dispatch_bare`, keyed list + forms) | 76,551 B | 33,962 B | **29,772 B** |
-| `crud.wasm` (`web.host.dispatch`, routes, auth, forms, 1k rows) | 157,797 B | 67,730 B | **57,979 B** |
-| `todo.release.wasm` (full-stack To-Do showcase) | 289,716 B | 120,127 B | **101,009 B** |
+| `slots-counter.wasm` (`web.slots.dispatch`) | 15,115 B | 7,742 B | **7,150 B** |
+| `slots-todo.wasm` (`web.slots.dispatch`, keyed list + filters) | 38,701 B | 18,409 B | **16,443 B** |
+| `counter.wasm` (`web.host.dispatch_bare`) | 60,001 B | 27,539 B | **24,315 B** |
+| `todo-mini.wasm` (`web.host.dispatch_bare`, keyed list + forms) | 75,779 B | 33,672 B | **29,571 B** |
+| `crud.wasm` (`web.host.dispatch`, routes, auth, forms, 1k rows) | 159,354 B | 68,382 B | **58,472 B** |
+| `todo.release.wasm` (full-stack To-Do showcase) | 293,923 B | 121,983 B | **102,386 B** |
 
-Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **32,850 B** raw, **14,940 B** gzip (-9), and **13,637 B** (13.32 KiB) Brotli (-11). Pass `--wasm-opt` to `bun scripts/sizes.mjs` to also measure `wasm-opt -Oz` when Binaryen is installed.
+Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **31,094 B** raw, **14,287 B** gzip (-9), and **13,033 B** (12.73 KiB) Brotli (-11). Pass `--wasm-opt` to `bun scripts/sizes.mjs` to also measure `wasm-opt -Oz` when Binaryen is installed.
 
 `web.host.dispatch_bare` is for single-`App` production islands that do not need HMR snapshot/restore, springs, or `net`/SSE/timer/route/shortcut effects. It supports `init`, `App.on_mount`, DOM events, `Cmds.send`, `Cmds.focus`, and `Cmds.skip_draw`; other `Cmds.*` calls are ignored, so use `web.host.dispatch` for those. For tiny standalone islands or large flat keyed lists, use `pkg/web/slots` (`web.slots.dispatch`).
 
@@ -69,7 +70,7 @@ Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **32,850 B** r
 | Route | Tier | JS | WASM |
 | --- | --- | --- | --- |
 | `/privacy`, `/404.html` | 0 | **0 B** (no `<script>` tag) | **0 B** |
-| `/` | 1 | `blood-tap` (1,021 B br) | **0 B** |
+| `/` | 1 | `blood-tap` (1,024 B br) | **0 B** |
 | `/demo` | 2 | `blood-tap` + `blood-boot-prod` | 2 lazy islands (`counter`, `todo-mini`) |
 
 ## Layout
@@ -130,6 +131,7 @@ blood test --engine native
 # WASM islands
 mkdir -p target
 blood build slots_counter.bw_call -o target/slots-counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+blood build slots_todo.bw_call -o target/slots-todo.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
 blood build counter.bw_call -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
 blood build todo_mini.bw_call -o target/todo-mini.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
 blood build crud.bw_call -o target/crud.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full

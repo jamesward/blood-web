@@ -6,29 +6,29 @@ namespace docs.site
 priv fn brotli_bytes(name: str) -> Option<u64> {
     match name {
         "theme" => .Some(208),
-        "tap" => .Some(1_021),
-        "boot" => .Some(12_299),
-        "boot-slots" => .Some(6_264),
-        "motion" => .Some(4_378),
-        "net" => .Some(2_506),
+        "tap" => .Some(1_024),
+        "boot" => .Some(12_420),
+        "boot-slots" => .Some(5_883),
+        "motion" => .Some(6_178),
+        "net" => .Some(2_580),
         "host" => .Some(12_145),
-        "worker" => .Some(13_940),
-        "app-counter" => .Some(22_610),
-        "slots-counter" => .Some(7_373),
-        "slots-builder" => .Some(14_033),
-        "app-counter-prod" => .Some(36_904),
-        "app-counter-dev" => .Some(46_781),
-        "tasks3" => .Some(22_729),
-        "tasks4" => .Some(27_692),
-        "tasks5" => .Some(55_319),
-        "tasks6" => .Some(68_522),
-        "links" => .Some(23_031),
-        "kit" => .Some(57_945),
+        "worker" => .Some(14_013),
+        "app-counter" => .Some(22_234),
+        "slots-counter" => .Some(7_150),
+        "slots-builder" => .Some(13_879),
+        "app-counter-prod" => .Some(37_011),
+        "app-counter-dev" => .Some(48_213),
+        "tasks3" => .Some(22_438),
+        "tasks4" => .Some(27_524),
+        "tasks5" => .Some(55_724),
+        "tasks6" => .Some(68_741),
+        "links" => .Some(23_033),
+        "kit" => .Some(58_281),
         _ => .None,
     }
 }
 
-/// `"tap+boot"` -> `"13.3 kB"`.
+/// `"tap+boot"` -> `"13.4 kB"`.
 priv fn size_of(names: str) -> Option<str> {
     let .Some(bytes) = total_of(names) else { return .None }
     .Some(in_kb(bytes))
@@ -51,9 +51,9 @@ priv fn in_kb(bytes: u64) -> str {
 
 test "sizes add up and round to one decimal" {
     assert size_of("theme") == .Some("208 B")
-    assert size_of("motion") == .Some("4.4 kB")
+    assert size_of("motion") == .Some("6.2 kB")
     assert size_of("tap") == .Some("1.0 kB")
-    assert size_of("tap+boot") == .Some("13.3 kB")
+    assert size_of("tap+boot") == .Some("13.4 kB")
     assert size_of("tap+nothing") == .None
     assert in_kb(9_950) == "10.0 kB"
 }

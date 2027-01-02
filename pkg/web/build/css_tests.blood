@@ -134,3 +134,30 @@ test "Site.add_css_bytes respects Site.minify_css while add_asset_bytes stays ve
         assert off_url != min_url
     }
 }
+
+test "tape: minify_css never traps and is idempotent on ASCII and UTF-8" (_seed: u64, mut t: std.Tape) {
+    let tokens = [
+        " ", "\t", "\n", "\r", "\r\n", "\x0c",
+        "/*", "/*!", "*/", "/", "*",
+        "{", "}", ";", ":", "::", ",", "(", ")", "[", "]",
+        ">", "+", "-", "~", ".", "#", "@", "!", "=",
+        "\\", "\\31", "\\a", "\"", "'",
+        "url(", "URL(", "calc(", "var(--a", "--x",
+        "a", "b", "1", "0", "px", "and", "é", "🎉",
+    ]
+    for i in 0u64..24u64 {
+        let s = if (i & 3u64) == 0u64 {
+            std.draw.ascii_str(mut t, 64u64)
+        } else {
+            let n = std.draw.pick_tag(mut t, 20u64, 0u64)
+            let out = ""
+            for _ in 0u64..n {
+                out.push(tokens[std.draw.pick_tag(mut t, tokens.len(), 0u64)])
+            }
+            out
+        }
+        let once = minify_css(s)
+        let twice = minify_css(once)
+        assert twice == once
+    }
+}

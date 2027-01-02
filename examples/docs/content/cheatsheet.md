@@ -133,6 +133,8 @@ Keep the value in `State`, call `step` in `on` and `draw` in `draw`, with the sa
 ```
 ```blood api=pkg/web/http/runtime.blood#RuntimeCache.new,RuntimeCache.serve,RuntimeCache.serve_prefix
 ```
+```blood api=pkg/web/http/page_assets.blood#serve_assets,serve_assets_cached
+```
 ```blood api=pkg/web/http/rpc.blood#serve,serve_empty,RpcOptions
 ```
 ```blood api=pkg/web/http/auth.blood#require,RequireOptions,session_cookie_header
@@ -157,7 +159,7 @@ Both `begin_` functions return options and a challenge. Store the challenge, sen
 ```
 ```blood api=pkg/sync/sql/push.blood#Verdict,apply_push,apply_push_events
 ```
-```blood api=pkg/web/http/sync.blood#room_push,room_pull
+```blood api=pkg/web/http/sync.blood#room_push,room_pull,sync_batch_too_large_response
 ```
 
 ### A static site
