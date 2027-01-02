@@ -1075,6 +1075,36 @@ async function runV2Suite(modPath) {
       }),
     });
     assert.deepEqual(fdHugeCap, { ok: true, v: { fields: [["a", "1"], ["b", "2"]], files: [] } });
+
+    // ReadFormData with maxBytes == 0 falls back to configured maxRequestBytes / MAX_REQUEST_BYTES (default 1 MiB), not unbounded.
+    const fdZeroOk = await oneCall(stepCall(2, (w) => w.u64(0n)), {
+      options: { maxRequestBytes: 16 },
+      request: new Request("https://example.test/up", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "a=1&b=2",
+      }),
+    });
+    assert.deepEqual(fdZeroOk, { ok: true, v: { fields: [["a", "1"], ["b", "2"]], files: [] } });
+
+    const fdZeroTooBig = await oneCall(stepCall(2, (w) => w.u64(0n)), {
+      options: { maxRequestBytes: 4 },
+      request: new Request("https://example.test/up", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "a=1&b=2",
+      }),
+    });
+    assert.deepEqual(fdZeroTooBig, { ok: false, err: "TooLarge" });
+
+    const fdZeroDefaultTooBig = await oneCall(stepCall(2, (w) => w.u64(0n)), {
+      request: new Request("https://example.test/up", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", "content-length": String(1024 * 1024 + 1) },
+        body: "x",
+      }),
+    });
+    assert.deepEqual(fdZeroDefaultTooBig, { ok: false, err: "TooLarge" });
   }
 
   // 8. Fetch binary + cacheTtlS + timeout + maxBytes.

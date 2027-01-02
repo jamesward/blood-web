@@ -363,7 +363,8 @@ pub enum Call {
 }
 
 /// Host response passed back to `Handler.on_resume`.
-/// `Env` binding values and header values are redacted in `Show` output.
+/// `Env` binding values, header values, and `Body`/`Fetch`/`R2Object`/`BytesResult` payload bytes
+/// are redacted in `Show` output.
 @derive(Eq)
 pub enum Outcome {
     Body(Result<Vec<u8>, BodyError>)
@@ -508,7 +509,8 @@ priv fn wk_finish_start<S>(mut table: WorkerTable<S>, id: u32, move state: S, st
 }
 
 /// Single-export dispatcher for `@export("bw_worker_call")`.
-/// Automatically drops `S` whenever a step returns `StepKind.Reply`.
+/// Automatically drops `S` whenever a step returns `StepKind.Reply` or a `WK_RESUME` payload
+/// fails to decode (matching `js/blood-worker.js`, which treats an empty step as closed).
 pub fn dispatch<S: std.Storable>(
     handler: Handler<S>,
     op: u32,
@@ -554,6 +556,8 @@ pub fn dispatch<S: std.Storable>(
             }
         }
     } else if op == WK_RESUME {
+        // Remove before decoding so a malformed payload drops `state` instead of leaking it when
+        // the host treats the returned 0-byte step as terminal and skips `WK_CLOSE`.
         if wk_remove(mut table.entries, arg) is .Some(state) {
             let decoded: Result<Outcome, web.WireError> = try { decode_outcome(input)? }
             if move decoded is .Ok(outcome) {

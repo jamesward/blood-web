@@ -1607,19 +1607,17 @@ async function execV2Call(call, env, ctx, request, reqState, runtime, abortSigna
       if (!request) { writeBodyErr(w, 2, "no request"); return w.finish(); }
       if (reqState.bodyUsed || request.bodyUsed) { writeBodyErr(w, 1); return w.finish(); }
       reqState.bodyUsed = true;
+      const effMax = call.maxBytes > 0n
+        ? call.maxBytes
+        : BigInt(reqState.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES);
       const cl = parseContentLength(request);
-      if (call.maxBytes > 0n && cl !== null && cl > call.maxBytes) {
+      if (cl !== null && cl > effMax) {
         writeBodyErr(w, 0); return w.finish();
       }
       try {
-        let fd;
-        if (call.maxBytes > 0n) {
-          const limit = call.maxBytes > MAX_SAFE_BI ? Number.MAX_SAFE_INTEGER : Number(call.maxBytes);
-          const bytes = await readBoundedBytes(request, limit);
-          fd = await new Response(bytes, { headers: { "content-type": request.headers.get("content-type") || "" } }).formData();
-        } else {
-          fd = await request.formData();
-        }
+        const limit = effMax > MAX_SAFE_BI ? Number.MAX_SAFE_INTEGER : Number(effMax);
+        const bytes = await readBoundedBytes(request, limit);
+        const fd = await new Response(bytes, { headers: { "content-type": request.headers.get("content-type") || "" } }).formData();
         const fields = [];
         const files = [];
         let total = 0n;
@@ -1635,7 +1633,7 @@ async function execV2Call(call, env, ctx, request, reqState, runtime, abortSigna
             files.push({ field: k, name: v.name || "", contentType: v.type || "", size, handle });
           }
         }
-        if (call.maxBytes > 0n && total > call.maxBytes) {
+        if (total > effMax) {
           for (const f of files) reqState.blobs.delete(f.handle);
           writeBodyErr(w, 0); return w.finish();
         }
@@ -2337,8 +2335,11 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
   return {
     async fetch(request, env = {}, ctx) {
       const e = await ready();
+      const maxReqBytes = optMaxReq !== null
+        ? optMaxReq
+        : nonNegativeLimit(env && env.MAX_REQUEST_BYTES, DEFAULT_MAX_REQUEST_BYTES);
       if (typeof e.bw_worker_call === "function") {
-        const reqState = { bodyUsed: false, blobs: new Map(), nextBlob: 1 };
+        const reqState = { bodyUsed: false, blobs: new Map(), nextBlob: 1, maxRequestBytes: maxReqBytes };
         try {
           const startBytes = encodeFetchEvent(request, env, envKeys);
           const reply = await runV2Loop(e, WK_FETCH, startBytes, maxSteps, env, ctx, request, runtime, reqState);
@@ -2351,9 +2352,6 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
           if (retiredExports.has(e) && ex === e) { ex = null; booting = null; }
         }
       }
-      const maxReqBytes = optMaxReq !== null
-        ? optMaxReq
-        : nonNegativeLimit(env && env.MAX_REQUEST_BYTES, DEFAULT_MAX_REQUEST_BYTES);
       let bodyText = "";
       if (request.method !== "GET" && request.method !== "HEAD") {
         try {

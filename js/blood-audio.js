@@ -94,14 +94,15 @@ function setMasterGain(gain) {
   if (master) master.gain.value = muted ? 0 : masterGainValue;
 }
 
-function loadPcm(id, sampleRate, channels, sampleCount, dataOff, bytes, opsEnd, dv) {
+function loadPcm(id, sampleRate, channels, sampleCount, dataOff, bytes, opsEnd, dataLen, dv) {
   const ch = channels > 0 ? Math.min(32, channels) : 1;
   let sr = sampleRate > 0 ? sampleRate : 48000;
   if (sr < 8000) sr = 8000;
   else if (sr > 96000) sr = 96000;
+  const dataEnd = opsEnd + dataLen;
   const base = opsEnd + dataOff;
-  if (base > bytes.byteLength) return;
-  const availSamples = Math.floor((bytes.byteLength - base) / 4);
+  if (base > dataEnd) return;
+  const availSamples = Math.floor((dataEnd - base) / 4);
   let frames = Math.floor(sampleCount / ch);
   const maxFrames = Math.floor(availSamples / ch);
   if (frames > maxFrames) frames = maxFrames;
@@ -588,16 +589,27 @@ export function applyAudio(bytes, onMsg) {
   if (opsEnd + dataLen > bytes.byteLength) throw new Error("blood-audio: truncated frame");
 
   let p = 16;
+  const need = (n) => {
+    if (n > opsEnd - p) throw new RangeError("blood-audio: truncated op");
+  };
   const u = () => {
     let v = 0, s = 0, b;
-    do { b = bytes[p++]; v |= (b & 127) << s; s += 7; } while (b & 128);
-    return v >>> 0;
+    for (;;) {
+      if (p >= opsEnd) throw new RangeError("blood-audio: truncated varint");
+      b = bytes[p++];
+      if (s === 28 && b > 15) throw new RangeError("blood-audio: varint overflow");
+      v |= (b & 127) << s;
+      if ((b & 128) === 0) return v >>> 0;
+      s += 7;
+    }
   };
-  const f = () => { const v = dv.getFloat32(p, true); p += 4; return v; };
-  const u8 = () => bytes[p++];
+  const f = () => { need(4); const v = dv.getFloat32(p, true); p += 4; return v; };
+  const u8 = () => { need(1); return bytes[p++]; };
+  const u32 = () => { need(4); const v = dv.getUint32(p, true); p += 4; return v; };
   const strAt = (off, len) => {
+    if (off > dataLen || len > dataLen - off) throw new RangeError("blood-audio: data out of range");
+    if (len === 0) return "";
     const base = opsEnd + off;
-    if (base + len > bytes.byteLength) return "";
     return td.decode(bytes.subarray(base, base + len));
   };
 
@@ -617,7 +629,8 @@ export function applyAudio(bytes, onMsg) {
         break;
       case 4: { // load_pcm_f32
         const id = u(), sr = u(), ch = u(), n = u(), off = u();
-        loadPcm(id, sr, ch, n, off, bytes, opsEnd, dv);
+        if (off > dataLen || n * 4 > dataLen - off) throw new RangeError("blood-audio: data out of range");
+        loadPcm(id, sr, ch, n, off, bytes, opsEnd, dataLen, dv);
         break;
       }
       case 5: { // play
@@ -652,9 +665,9 @@ export function applyAudio(bytes, onMsg) {
       }
       case 11: { // worklet_start
         const off1 = u(), len1 = u(), off2 = u(), len2 = u();
-        const trackId = dv.getUint32(p, true); p += 4;
-        const variantId = dv.getUint32(p, true); p += 4;
-        const phaseId = dv.getUint32(p, true); p += 4;
+        const trackId = u32();
+        const variantId = u32();
+        const phaseId = u32();
         const gain = f();
         startWorklet(strAt(off1, len1), strAt(off2, len2), trackId, variantId, phaseId, gain, onMsg);
         break;

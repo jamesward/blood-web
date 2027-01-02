@@ -883,6 +883,9 @@ export function createMotion(host) {
       for (const t of [...flipState.keys()]) clearFlip(t);
       for (const t of [...enterAnims.keys()]) cancelEnter(t);
       ownedBy.clear();
+      for (const rec of [...exitGhosts]) removeGhost(rec);
+      for (const [parent, pp] of pinnedParents) restoreParentPos(parent, pp);
+      pinnedParents.clear();
       return;
     }
     dropAnim(el);
@@ -971,7 +974,6 @@ export function createMotion(host) {
     setNeedFrame(false);
     clearAims();
     drop();
-    for (const rec of [...exitGhosts]) removeGhost(rec);
   }
 
   return { measure, clearAims, setNeedFrame, flipCapture, flipPlay, setAnims, handles, drop, stop };

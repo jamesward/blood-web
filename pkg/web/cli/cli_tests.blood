@@ -289,6 +289,10 @@ test "resolve_dev_config generates dev entry when workspace includes target/bw-e
         assert cfg.wasm_entry == "bw_entry.demo_ui.bw_call"
         assert cfg.server_entry == "demo.srv.main"
         assert cfg.wasm_out == "target/demo-ui.wasm"
+        assert cfg.wasm_url == "/__bw_dev/demo-ui.wasm"
+        assert cfg.server_bin_prefix == "demo-srv"
+        assert cfg.client_dirs == ["ui"]
+        assert cfg.server_dirs == ["srv"]
         assert cfg.blood_bin == "blood"
         let gen = std.sys.Fs.read_text("${root}/target/bw-entries/demo-ui/entry.blood")?
         assert gen.contains("web.host.dispatch(demo.ui.app()")

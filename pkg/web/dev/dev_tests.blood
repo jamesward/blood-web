@@ -247,3 +247,94 @@ test "DevExchange proxy preserves Cookie, Authorization, and multiple Set-Cookie
         assert raw_reply.contains("sid=abc|Bearer tok_9|http://localhost:${px_port}|http://localhost:${px_port}/|localhost:${px_port}")
     }
 }
+test "classify_path and compute_contract_hash support custom Config and preserve defaults" {
+    let def = Config {
+        wasm_entry: "todo.wasm.bw_call",
+        server_entry: "todo.server.main",
+    }
+    assert classify_path(def, "/repo/public/app.css") == (false, false, false, true)
+    assert classify_path(def, "/repo/README.md") == (false, false, false, false)
+    assert classify_path(def, "/repo/ui/app_tests.blood") == (false, false, false, false)
+    assert classify_path(def, "/repo/examples/fullstack-todo/contract/api.blood") == (true, false, false, false)
+    assert classify_path(def, "/repo/pkg/web/dev/lib.blood") == (false, false, false, false)
+    assert classify_path(def, "/repo/examples/fullstack-todo/server/main.blood") == (false, false, true, false)
+    assert classify_path(def, "/repo/pkg/web/http/rpc.blood") == (false, false, true, false)
+    assert classify_path(def, "/repo/examples/fullstack-todo/ui/todo_app.blood") == (false, true, false, false)
+    assert classify_path(def, "/repo/pkg/web/view.blood") == (false, true, false, false)
+    assert classify_path(def, "/repo/other/lib.blood") == (false, false, false, false)
+
+    // Custom layout with absolute root_dir: `srv` must not falsely match `/srv/app/frontend/...`.
+    let custom = Config {
+        root_dir: "/srv/app",
+        wasm_entry: "demo.web.bw_call",
+        server_entry: "demo.api.main",
+        client_dirs: ["frontend", "shared/widgets/"],
+        server_dirs: ["srv"],
+        contract_files: ["proto/api.blood"],
+        wasm_url: "/__bw_dev/demo-web.wasm",
+        server_bin_prefix: "demo-api",
+    }
+    assert effective_wasm_url(custom) == "/__bw_dev/demo-web.wasm"
+    assert effective_server_bin_prefix(custom) == "demo-api"
+    assert classify_path(custom, "/srv/app/proto/api.blood") == (true, false, false, false)
+    assert classify_path(custom, "proto/api.blood") == (true, false, false, false)
+    assert classify_path(custom, "/srv/app/contract/ignored.blood") == (false, false, false, false)
+    assert classify_path(custom, "/srv/app/srv/main.blood") == (false, false, true, false)
+    assert classify_path(custom, "srv/routes.blood") == (false, false, true, false)
+    assert classify_path(custom, "/srv/app/frontend/app.blood") == (false, true, false, false)
+    assert classify_path(custom, "/srv/app/shared/widgets/btn.blood") == (false, true, false, false)
+    assert classify_path(custom, "/srv/app/ui/unlisted.blood") == (false, false, false, false)
+    assert classify_path(custom, "/srv/app/server/unlisted.blood") == (false, false, false, false)
+    assert classify_path(custom, "/srv/app/frontend/app_tests.blood") == (false, false, false, false)
+
+    // Relative root_dir matches absolute watcher paths containing the configured segment.
+    let rel = Config {
+        root_dir: ".",
+        wasm_entry: "demo.web.bw_call",
+        server_entry: "demo.api.main",
+        client_dirs: ["web_client"],
+        server_dirs: ["backend"],
+        contract_files: ["proto/schema.blood"],
+    }
+    assert classify_path(rel, "/work/demo/proto/schema.blood") == (true, false, false, false)
+    assert classify_path(rel, "/work/demo/backend/main.blood") == (false, false, true, false)
+    assert classify_path(rel, "/work/demo/web_client/app.blood") == (false, true, false, false)
+    assert classify_path(rel, "./web_client/backend/view.blood") == (false, true, false, false)
+    assert !is_safe_bin_prefix("../escape") && !is_safe_bin_prefix("a/b") && !is_safe_bin_prefix("..") && is_safe_bin_prefix("my-app.server_1")
+
+    // compute_contract_hash hashes custom contract_files and matches default fallback byte-for-byte.
+    provide { std.sys.SystemFs } {
+        let tmp = "/tmp/bw-dev-contract-hash-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("${tmp}/examples/fullstack-todo/contract")?
+        std.sys.Fs.make_dir_all("${tmp}/proto")?
+        defer std.sys.Fs.remove_tree(tmp) ?? ()
+        std.sys.write_text("${tmp}/examples/fullstack-todo/contract/todos.blood", "pub struct T {}")?
+        std.sys.write_text("${tmp}/examples/fullstack-todo/contract/api.blood", "pub struct A {}")?
+        std.sys.write_text("${tmp}/proto/schema.blood", "pub struct S { pub v: u32 }")?
+
+        let def_cfg = Config { root_dir: tmp.clone(), wasm_entry: "a", server_entry: "b" }
+        let exp_cfg = Config {
+            root_dir: tmp.clone(),
+            wasm_entry: "a",
+            server_entry: "b",
+            contract_files: [
+                "examples/fullstack-todo/contract/todos.blood",
+                "examples/fullstack-todo/contract/api.blood",
+            ],
+        }
+        let h_def = compute_contract_hash(def_cfg)
+        assert h_def.len() == 12u64
+        assert h_def == compute_contract_hash(exp_cfg)
+
+        let c_cfg = Config {
+            root_dir: tmp.clone(),
+            wasm_entry: "a",
+            server_entry: "b",
+            contract_files: ["proto/schema.blood"],
+        }
+        let h1 = compute_contract_hash(c_cfg)
+        std.sys.write_text("${tmp}/proto/schema.blood", "pub struct S { pub v: u64 }")?
+        let h2 = compute_contract_hash(c_cfg)
+        assert h1 != h2
+    }
+}

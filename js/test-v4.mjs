@@ -10221,6 +10221,20 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.equal(opacityAnims(g2)[0].cancelled, true);
       assert.equal(list.style.getPropertyValue("position"), "");
 
+      // No-arg drop() (called by OP_CLEAR_ROOT) also removes active ghosts and restores pinned parent position.
+      const d2 = mkFlipEl("li", { w: 200, h: 40, label: "d2" });
+      list.appendChild(d2);
+      cap = m.flipCapture(list, 0.3, 0, 4 | 32);
+      list.removeChild(d2);
+      m.flipPlay([cap]);
+      const g3 = list.children.find((n) => n.__bwGhost);
+      assert.ok(g3);
+      assert.equal(list.style.getPropertyValue("position"), "relative");
+      m.drop();
+      assert.equal(g3.parentNode, null, "ghost removed on no-arg drop()");
+      assert.equal(opacityAnims(g3)[0].cancelled, true);
+      assert.equal(list.style.getPropertyValue("position"), "", "pinned parent restored on no-arg drop()");
+
       // Unavailable ghost.animate restores pinned parent position cleanly.
       const e = mkFlipEl("li", { w: 200, h: 40, label: "e" });
       e._noCloneAnimate = true;

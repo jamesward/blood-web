@@ -1270,3 +1270,174 @@ if (existsSync(dist)) {
     globalThis.window = origWin;
   }
 }
+
+// blood-{canvas2d,gpu,audio}.js: bounds-checked readers reject truncated ops, overlong/overflowing varints, and OOB arena refs.
+{
+  const mk = (magic, ops, data = [], trailing = 0) => {
+    const buf = new Uint8Array(16 + ops.length + data.length + trailing);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, magic, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, ops.length, true);
+    dv.setUint32(12, data.length, true);
+    buf.set(ops, 16);
+    buf.set(data, 16 + ops.length);
+    return buf;
+  };
+  const expectRange = (label, fn) => {
+    let threw = null;
+    try { fn(); } catch (e) { threw = e; }
+    assert(threw instanceof RangeError, `${label}: expected RangeError, got ${threw}`);
+  };
+  const C2 = 0x32435742, GL = 0x4c475742, AU = 0x55415742;
+  const overlong6 = [0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
+  const overflow5 = [0xff, 0xff, 0xff, 0xff, 0x10];
+
+  // canvas2d
+  const c2Puts = [];
+  const c2Ctx = {
+    fillStyle: "",
+    fillRect() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData: (img) => c2Puts.push(img),
+  };
+  const c2Canvas = { getContext: () => c2Ctx };
+  expectRange("c2 truncated f32 (even with data after opsEnd)", () => applyCanvas2d(c2Canvas, mk(C2, [29, 0, 0], [0, 0, 0, 0])));
+  expectRange("c2 truncated u8", () => applyCanvas2d(c2Canvas, mk(C2, [51], [1])));
+  expectRange("c2 truncated varint", () => applyCanvas2d(c2Canvas, mk(C2, [27, 0x80], [0])));
+  expectRange("c2 overlong varint", () => applyCanvas2d(c2Canvas, mk(C2, [27, ...overlong6, 0], [])));
+  expectRange("c2 overflowing varint", () => applyCanvas2d(c2Canvas, mk(C2, [27, ...overflow5, 0], [])));
+  expectRange("c2 OOB str ref", () => applyCanvas2d(c2Canvas, mk(C2, [27, 1, 3], [65, 66, 67], 8)));
+  expectRange("c2 OOB empty str off", () => applyCanvas2d(c2Canvas, mk(C2, [27, 4, 0], [65, 66, 67])));
+  expectRange("c2 truncated fill_rects_batch", () => applyCanvas2d(c2Canvas, mk(C2, [47, 2, 0, 0, 0, 0])));
+  // put_rgba with len past data.length (while w*h*4 fits) is still skipped without throwing.
+  applyCanvas2d(c2Canvas, mk(C2, [43, 0, 0, 1, 1, 0, 9], [1, 2, 3, 4]));
+  assert(c2Puts.length === 0, "c2 put_rgba with OOB len must be ignored");
+
+  // gpu
+  const gl = {
+    isContextLost: () => false,
+    createVertexArray: () => ({}),
+    createBuffer: () => ({}),
+    bindBuffer() {},
+    bufferData() {},
+    disable() {},
+    enable() {},
+    blendFuncSeparate() {},
+    viewport() {},
+    TRIANGLES: 4,
+    ARRAY_BUFFER: 1,
+    STATIC_DRAW: 2,
+    DYNAMIC_DRAW: 3,
+    BLEND: 5,
+  };
+  const glCanvas = { getContext: () => gl, addEventListener() {} };
+  expectRange("gpu truncated f32", () => applyGpu(glCanvas, mk(GL, [12, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+  expectRange("gpu truncated u8 set_blend", () => applyGpu(glCanvas, mk(GL, [13], [1])));
+  expectRange("gpu truncated u8 create_buffer dynamic", () => applyGpu(glCanvas, mk(GL, [5, 1, 0, 0], [1])));
+  expectRange("gpu truncated u8 draw_arrays mode", () => applyGpu(glCanvas, mk(GL, [22], [0])));
+  expectRange("gpu truncated i32 uniform_1i", () => applyGpu(glCanvas, mk(GL, [18, 0, 0, 1, 2], [0, 0, 0, 0])));
+  expectRange("gpu truncated varint", () => applyGpu(glCanvas, mk(GL, [4, 0x80], [0])));
+  expectRange("gpu overlong varint", () => applyGpu(glCanvas, mk(GL, [4, ...overlong6])));
+  expectRange("gpu overflowing varint", () => applyGpu(glCanvas, mk(GL, [4, ...overflow5])));
+  expectRange("gpu OOB blob ref", () => applyGpu(glCanvas, mk(GL, [5, 1, 1, 4, 0], [1, 2, 3, 4], 8)));
+  expectRange("gpu OOB str ref", () => applyGpu(glCanvas, mk(GL, [14, 0, 5, 0, 0, 0, 0], [65, 66])));
+  expectRange("gpu huge uniform_1fv rejected before alloc", () => applyGpu(glCanvas, mk(GL, [27, 0, 0, ...encodeVarint(0xffffffff)])));
+  expectRange("gpu truncated uniform_mat4", () => applyGpu(glCanvas, mk(GL, [19, 0, 0, 0, 0, 0, 0])));
+
+  // audio
+  const { applyAudio } = await import(`./blood-audio.js?bounds=${Date.now()}`);
+  expectRange("audio truncated u8", () => applyAudio(mk(AU, [2], [1])));
+  expectRange("audio truncated f32", () => applyAudio(mk(AU, [3, 0, 0], [0, 0, 0, 0])));
+  expectRange("audio truncated u32 worklet_start", () => applyAudio(mk(AU, [11, 0, 0, 0, 0, 1, 2, 3], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+  expectRange("audio truncated varint", () => applyAudio(mk(AU, [9, 0x80], [0])));
+  expectRange("audio overlong varint", () => applyAudio(mk(AU, [9, ...overlong6])));
+  expectRange("audio overflowing varint", () => applyAudio(mk(AU, [9, ...overflow5])));
+  expectRange("audio OOB str ref (even with trailing bytes)", () => applyAudio(mk(AU, [10, 1, 0, 4], [65, 66], 8)));
+  expectRange("audio OOB load_pcm_f32 (even with trailing bytes)", () => applyAudio(mk(AU, [4, 1, ...encodeVarint(48000), 1, 2, 0], [0, 0, 0, 0], 16)));
+  expectRange("audio OOB load_pcm_f32 offset", () => applyAudio(mk(AU, [4, 1, ...encodeVarint(48000), 1, 1, 4], [0, 0, 0, 0], 16)));
+  console.log("PASS blood-{canvas2d,gpu,audio}.js bounds-checked readers");
+}
+
+// blood-worklet.js: rejects failed blood_seq_open / blood_alloc and frees bufPtr once on closeWasm().
+{
+  const origAWP = globalThis.AudioWorkletProcessor;
+  const origReg = globalThis.registerProcessor;
+  const origWA = globalThis.WebAssembly;
+  let Proc = null;
+  let nextExports = null;
+  class FakeModule {}
+  class FakeInstance {
+    constructor() { this.exports = nextExports; }
+  }
+  globalThis.AudioWorkletProcessor = class {
+    constructor() {
+      this.msgs = [];
+      this.port = { onmessage: null, postMessage: (m) => this.msgs.push(m) };
+    }
+  };
+  globalThis.registerProcessor = (_name, ctor) => { Proc = ctor; };
+  globalThis.WebAssembly = { ...origWA, Module: FakeModule, Instance: FakeInstance };
+  try {
+    await import(`./blood-worklet.js?t=${Date.now()}`);
+    assert(typeof Proc === "function", "worklet processor registered");
+
+    // 1. blood_seq_open returning 0, -1, or 0n fails cleanly without calling alloc or close.
+    for (const bad of [0, -1, 0n]) {
+      let allocs = 0, closes = 0;
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => bad,
+        blood_alloc: () => { allocs++; return 64; },
+        blood_seq_close: () => { closes++; },
+      };
+      const p = new Proc({ processorOptions: { wasmModule: new FakeModule() } });
+      assert(!p.ready && p.stopped, `open=${String(bad)} must stop processor`);
+      assert(allocs === 0 && closes === 0, `open=${String(bad)} must not alloc/close`);
+      assert(p.msgs.length === 1 && p.msgs[0].type === "error", `open=${String(bad)} posts error`);
+    }
+
+    // 2. blood_alloc returning 0 closes the opened handle and does not call blood_free.
+    {
+      const closed = [], freed = [];
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 7n,
+        blood_alloc: () => 0,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+      };
+      const p = new Proc({ processorOptions: { wasmModule: new FakeModule() } });
+      assert(!p.ready && p.stopped && p.bufPtr === 0, "alloc=0 must stop processor");
+      assert(closed.length === 1 && closed[0] === 7n, "alloc=0 closes handle once");
+      assert(freed.length === 0, "alloc=0 must not call blood_free");
+      assert(p.msgs.length === 1 && p.msgs[0].type === "error", "alloc=0 posts error");
+    }
+
+    // 3. Normal init + stop + double closeWasm frees bufPtr and closes handle exactly once.
+    {
+      const closed = [], freed = [], cmds = [];
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 3,
+        blood_alloc: () => 128,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+        blood_seq_cmd: (h, c) => cmds.push([h, c]),
+      };
+      const p = new Proc({ processorOptions: { wasmModule: new FakeModule() } });
+      assert(p.ready && !p.stopped && p.bufPtr === 128, "valid worklet init");
+      p.port.onmessage({ data: { type: "stop" } });
+      p.closeWasm();
+      assert(p.stopped && p.bufPtr === 0, "stop resets bufPtr");
+      assert(closed.length === 1 && closed[0] === 3, "close called once");
+      assert(freed.length === 1 && freed[0][0] === 128 && freed[0][1] === 2688, "blood_free(128, 2688) called once");
+    }
+    console.log("PASS blood-worklet.js open/alloc checks + bufPtr cleanup");
+  } finally {
+    globalThis.AudioWorkletProcessor = origAWP;
+    globalThis.registerProcessor = origReg;
+    globalThis.WebAssembly = origWA;
+  }
+}

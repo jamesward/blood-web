@@ -344,6 +344,13 @@ test "worker v2 dispatch multi-step fetch, scheduled, WK_READ overflow, WK_CLOSE
     assert sr2 == .Ok(Step.reply(Reply.text(200u16, "/a:ok")))
     assert dispatch(handler, WK_RESUME, h, 10u32, now_in, mut buf) == 0u64
 
+    // Malformed WK_RESUME returns 0 and drops pending state so the handle cannot leak.
+    let nb = dispatch(handler, WK_FETCH, h, 12u32, encode_fetch_event(sample_fetch_event("/bad")), mut buf)
+    assert nb > 0u64
+    let bad_in: [u8; 3] = [0u8, 1u8, 2u8]
+    assert dispatch(handler, WK_RESUME, h, 12u32, bad_in, mut buf) == 0u64
+    assert dispatch(handler, WK_RESUME, h, 12u32, body_in, mut buf) == 0u64
+
     // WK_READ overflow: small buffer leaves last_out intact until a large enough buffer reads it.
     let tiny = make_buf(16u64)
     let need = dispatch(handler, WK_FETCH, h, 20u32, encode_fetch_event(sample_fetch_event("/big")), mut tiny)
@@ -459,14 +466,39 @@ test "Show redacts worker secrets, env bindings, JWTs, HMAC keys/sigs, and heade
     assert env_out_s.contains("DB_PASS") && env_out_s.contains("ABSENT")
     assert env_out_s.contains("<redacted>") && !env_out_s.contains(env_secret)
 
+    let body_ok = Outcome.Body(.Ok([213u8, 224u8, 235u8]))
+    let body_ok_s = "${body_ok}"
+    assert body_ok_s.contains("<redacted>") && !body_ok_s.contains("213") && !body_ok_s.contains("235")
+    let body_err = Outcome.Body(.Err(.TooLarge))
+    assert "${body_err}".contains("TooLarge")
+
     let fetch_out = Outcome.Fetch(FetchReply {
         status: 200u16,
         headers: [Header.new("Set-Cookie", hdr_secret)],
-        body: [],
+        body: [215u8, 226u8, 237u8],
         error: "",
     })
     let fetch_out_s = "${fetch_out}"
     assert fetch_out_s.contains("Set-Cookie") && !fetch_out_s.contains(hdr_secret)
+    assert fetch_out_s.contains("body: \"<redacted>\"") && !fetch_out_s.contains("215") && !fetch_out_s.contains("237")
+
+    let r2_meta = R2Meta {
+        key: "secrets/blob",
+        size: 3u64,
+        etag: "e1",
+        http_etag: "\"e1\"",
+        uploaded_ms: 0i64,
+        content_type: "application/octet-stream",
+        custom: [],
+    }
+    let r2_ok = Outcome.R2Object(.Ok(.Some((r2_meta, [217u8, 228u8, 239u8]))))
+    let r2_ok_s = "${r2_ok}"
+    assert r2_ok_s.contains("secrets/blob") && r2_ok_s.contains("<redacted>")
+    assert !r2_ok_s.contains("217") && !r2_ok_s.contains("239")
+    let r2_none = Outcome.R2Object(.Ok(.None))
+    assert "${r2_none}" == "Outcome.R2Object(Ok(None))"
+    let r2_err = Outcome.R2Object(.Err("r2 down"))
+    assert "${r2_err}".contains("r2 down")
 
     let reply = Reply.empty(200u16).with_header("Set-Cookie", hdr_secret)
     let reply_s = "${reply}"

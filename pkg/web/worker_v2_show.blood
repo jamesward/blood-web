@@ -201,15 +201,27 @@ impl std.Show for Call {
 impl std.Show for Outcome {
     fn show(x: Self, mut s: str) {
         match x {
-            .Body(v) => { show_field(mut s, "Outcome.Body(", v); s.push(")") }
+            .Body(.Ok(_)) => s.push("Outcome.Body(Ok(\"<redacted>\"))"),
+            .Body(.Err(e)) => { show_field(mut s, "Outcome.Body(Err(", e); s.push("))") }
             .FormData(v) => { show_field(mut s, "Outcome.FormData(", v); s.push(")") }
             .Env(entries) => { s.push("Outcome.Env("); show_redacted_env_opt(entries, mut s); s.push(")") }
-            .Fetch(v) => { show_field(mut s, "Outcome.Fetch(", v); s.push(")") }
+            .Fetch(v) => {
+                show_field(mut s, "Outcome.Fetch(FetchReply { status: ", v.status)
+                show_field(mut s, ", headers: ", v.headers)
+                s.push(", body: \"<redacted>\"")
+                show_field(mut s, ", error: ", v.error)
+                s.push(" })")
+            }
             .Now(v) => { show_field(mut s, "Outcome.Now(", v); s.push(")") }
             .Text(v) => { show_field(mut s, "Outcome.Text(", v); s.push(")") }
             .D1(v) => { show_field(mut s, "Outcome.D1(", v); s.push(")") }
             .D1Batch(v) => { show_field(mut s, "Outcome.D1Batch(", v); s.push(")") }
-            .R2Object(v) => { show_field(mut s, "Outcome.R2Object(", v); s.push(")") }
+            .R2Object(.Ok(.Some((meta, _)))) => {
+                show_field(mut s, "Outcome.R2Object(Ok(Some((", meta)
+                s.push(", \"<redacted>\"))))")
+            }
+            .R2Object(.Ok(.None)) => s.push("Outcome.R2Object(Ok(None))"),
+            .R2Object(.Err(e)) => { show_field(mut s, "Outcome.R2Object(Err(", e); s.push("))") }
             .R2Meta(v) => { show_field(mut s, "Outcome.R2Meta(", v); s.push(")") }
             .R2Hash(v) => { show_field(mut s, "Outcome.R2Hash(", v); s.push(")") }
             .R2List(v) => { show_field(mut s, "Outcome.R2List(", v); s.push(")") }

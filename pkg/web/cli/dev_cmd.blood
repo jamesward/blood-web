@@ -128,6 +128,17 @@ priv fn validate_dev_out_dirs(
     (abs_out, abs_site_out)
 }
 
+priv fn entry_pkg_name(entry: str) -> str {
+    let i = entry.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entry.byte(i) == '.' {
+            return entry[0u64..i].clone()
+        }
+    }
+    entry.clone()
+}
+
 priv fn build_server_dev_config(
     args: DevArgs,
     blood_bin: str,
@@ -188,6 +199,35 @@ priv fn build_server_dev_config(
         "${ns}.bw_call"
     }
 
+    let client_dirs: Vec<str> = []
+    if !island_pkg.rel_dir.is_empty() && island_pkg.rel_dir != "." {
+        client_dirs.push(island_pkg.rel_dir.clone())
+    }
+    for i in 0u64..ws.packages.len() {
+        let p = ws.packages[i]
+        if p.name != island_pkg.name
+            && p.island is .Some(_)
+            && !p.rel_dir.is_empty()
+            && p.rel_dir != "."
+            && island_pkg.manifest_src.contains("\"${p.name}\"")
+        {
+            client_dirs.push(p.rel_dir.clone())
+        }
+    }
+    if ws.has_local_web {
+        client_dirs.push("pkg/web")
+    }
+
+    let server_dirs: Vec<str> = []
+    let srv_pkg_name = entry_pkg_name(server_entry)
+    if find_package(ws, srv_pkg_name) is .Some(sp) && !sp.rel_dir.is_empty() && sp.rel_dir != "." {
+        server_dirs.push(sp.rel_dir.clone())
+    }
+    if ws.has_local_web {
+        server_dirs.push("pkg/web/http")
+    }
+
+    let server_bin_prefix = entry_stem(server_entry)
     web.dev.Config {
         port: args.port,
         root_dir: abs_root.clone(),
@@ -201,6 +241,10 @@ priv fn build_server_dev_config(
         client_db: "target/dev-client-db",
         server_db: "target/dev-server-db",
         js_dir: args.js_dir.clone(),
+        client_dirs,
+        server_dirs,
+        wasm_url: "/__bw_dev/${stem}.wasm",
+        server_bin_prefix,
         use_x64_backend: args.x64,
     }
 }

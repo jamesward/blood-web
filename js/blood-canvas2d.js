@@ -31,16 +31,28 @@ export function applyCanvas2d(canvas, bytes) {
   const opsEnd = 16 + opsLen;
   if (opsEnd + dataLen > bytes.byteLength) throw new Error("blood-canvas2d: truncated frame");
   const data = bytes.subarray(opsEnd, opsEnd + dataLen);
-  const str = (off, len) => (len === 0 ? "" : dec.decode(data.subarray(off, off + len)));
+  const str = (off, len) => {
+    if (off > data.length || len > data.length - off) throw new RangeError("blood-canvas2d: data out of range");
+    return len === 0 ? "" : dec.decode(data.subarray(off, off + len));
+  };
 
   let p = 16;
+  const need = (n) => {
+    if (n > opsEnd - p) throw new RangeError("blood-canvas2d: truncated op");
+  };
   const u = () => {
     let v = 0, s = 0, b;
-    do { b = bytes[p++]; v |= (b & 127) << s; s += 7; } while (b & 128);
-    return v >>> 0;
+    for (;;) {
+      if (p >= opsEnd) throw new RangeError("blood-canvas2d: truncated varint");
+      b = bytes[p++];
+      if (s === 28 && b > 15) throw new RangeError("blood-canvas2d: varint overflow");
+      v |= (b & 127) << s;
+      if ((b & 128) === 0) return v >>> 0;
+      s += 7;
+    }
   };
-  const f = () => { const v = dv.getFloat32(p, true); p += 4; return v; };
-  const u8 = () => bytes[p++];
+  const f = () => { need(4); const v = dv.getFloat32(p, true); p += 4; return v; };
+  const u8 = () => { need(1); return bytes[p++]; };
   const sref = () => str(u(), u());
 
   const main = canvas;
@@ -144,7 +156,7 @@ export function applyCanvas2d(canvas, bytes) {
         const x = u(), y = u(), w = u(), h = u(), off = u(), len = u();
         if (w === 0 || h === 0) break;
         const n = w * h * 4;
-        if (!Number.isSafeInteger(n) || off > data.length || n > data.length - off) break;
+        if (!Number.isSafeInteger(n) || off > data.length || len > data.length - off || n > data.length - off) break;
         const px = new Uint8ClampedArray(n);
         px.set(data.subarray(off, off + Math.min(len, n)));
         let img;
@@ -180,6 +192,7 @@ export function applyCanvas2d(canvas, bytes) {
       }
       case 47: { // fill_rects_batch(count, 4 f32 each)
         const n = u();
+        need(n * 16);
         for (let i = 0; i < n; i++) {
           const x = f(), y = f(), w = f(), h = f();
           ctx.fillRect(x, y, w, h);
@@ -195,6 +208,7 @@ export function applyCanvas2d(canvas, bytes) {
       case 54: { // linear_grad_stroke(x0, y0, x1, y1, n, n*5 f32)
         const x0 = f(), y0 = f(), x1 = f(), y1 = f();
         const n = u();
+        need(n * 20);
         const g = ctx.createLinearGradient(x0, y0, x1, y1);
         for (let i = 0; i < n; i++) {
           const t = f(), r = f(), gr = f(), bl = f(), a = f();
@@ -212,6 +226,7 @@ export function applyCanvas2d(canvas, bytes) {
       case 50: { // radial_grad_stops(x0, y0, r0, x1, y1, r1, n, n*5 f32)
         const x0 = f(), y0 = f(), r0 = f(), x1 = f(), y1 = f(), r1 = f();
         const n = u();
+        need(n * 20);
         const g = ctx.createRadialGradient(x0, y0, Math.max(0, r0), x1, y1, Math.max(0, r1));
         for (let i = 0; i < n; i++) {
           const t = f(), r = f(), gr = f(), bl = f(), a = f();

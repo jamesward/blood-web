@@ -6,6 +6,7 @@
 //   js/blood-tap.min.js     Tier 1 declarative runtime (0 WASM)
 //   js/blood-motion.min.js  Lazy motion chunk
 //   js/blood-net.min.js     Lazy net/SSE/timer/route/shortcut chunk
+//   js/blood-host.min.js    Lazy browser host-hook chunk (OP_CMD_HOST)
 //   js/blood-core.min.js    Core BWOP v4 runtime (lazy-imports *.min.js chunks)
 //   js/blood-boot.min.js             Single-request boot + core bundle (dev/HMR + lazy *.min.js)
 //   js/blood-boot-prod.min.js        Production boot + core (no HMR swap, TRAP_NAMES, or emitTrace)
