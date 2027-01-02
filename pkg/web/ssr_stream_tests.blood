@@ -121,6 +121,47 @@ test "page_head + render_chunk + page_tail matches page_bytes for island Head" {
     assert actual == expected
 }
 
+test "page_head + render_chunk + page_tail matches page_bytes for theme Head" {
+    let h = Head {
+        title: "Theme Page",
+        color_scheme: "dark light",
+        theme: ["data-theme"],
+        styles: ["/assets/app.css"],
+        more: [Head.Tag.script("/assets/blood-theme.min.js", false)],
+    }
+    let expected = page_bytes(h) { mut v =>
+        v.tap_button(.DocAttr { name: "data-theme", value: "dark", remember: true }) { mut v =>
+            v.text("Dark")
+        }
+    }
+    let actual = concat3(
+        page_head(h),
+        render_chunk { mut v =>
+            v.tap_button(.DocAttr { name: "data-theme", value: "dark", remember: true }) { mut v =>
+                v.text("Dark")
+            }
+        },
+        page_tail(h),
+    )
+    assert actual == expected
+
+    let rp = render_page(h) { mut v =>
+        v.tap_button(.DocAttr { name: "data-theme", value: "dark", remember: true }) { mut v =>
+            v.text("Dark")
+        }
+    }
+    assert rp.theme_attrs == ["data-theme"]
+    assert std.text.from_utf8_lossy(actual.view_of()) == rp.html
+    assert rp.html.contains("/assets/blood-theme.min.js")
+
+    let bare = Head { title: "Theme Only", theme: ["data-theme"] }
+    let bare_expected = page_bytes(bare) { mut v => v.cls_text("p", "", "Body") }
+    let s = PageStream.new(bare)
+    s.chunk { mut v => v.cls_text("p", "", "Body") }
+    s.finish()
+    assert drain_all_str(mut s) == std.text.from_utf8_lossy(bare_expected.view_of())
+}
+
 test "page_head + empty and multi-chunk render_chunk matches page_bytes" {
     let h = Head { title: "Chunks" }
     let empty_expected = page_bytes(h) { _v => () }

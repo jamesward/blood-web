@@ -476,3 +476,65 @@ test "WireIn.str validates UTF-8 and advances pos; decode rejects short and mism
     assert wrong is .Err(.SchemaMismatch { .. })
     assert decode<u32>(enc)? == 42u32
 }
+
+test "SsrSink.add_class splices non-last class in place and escapes special bytes" {
+    let s = SsrSink.with_capacity(512u64)
+    let cap0 = s.out.cap()
+    SsrSink.open_el(mut s, "button", Attrs {
+        id: "b1",
+        class: "btn",
+        role: "button",
+        title: "Save",
+    })
+    SsrSink.add_class(mut s, "primary")
+    SsrSink.add_class(mut s, "a\"b&c<d>e'f")
+    SsrSink.close_el(mut s)
+
+    // Empty initial class attribute followed by another attribute: no leading space.
+    SsrSink.open_cls(mut s, "div", "")
+    SsrSink.set_attr(mut s, "class", "")
+    SsrSink.set_attr(mut s, "data-x", "1")
+    SsrSink.add_class(mut s, "first")
+    SsrSink.add_class(mut s, "second")
+    SsrSink.close_el(mut s)
+
+    assert s.out.cap() == cap0
+    let html = std.text.from_utf8_lossy(s.out.view_of())
+    assert html == "<button id=\"b1\" class=\"btn primary a&quot;b&amp;c&lt;d&gt;e&#39;f\" role=\"button\" title=\"Save\"></button><div class=\"first second\" data-x=\"1\"></div>"
+}
+
+test "SsrSink.html_place tracks nested wrapped, bare, and foreign contexts incrementally" {
+    let s = SsrSink.empty()
+    assert SsrSink.html_place(s) == .Wrapped
+    SsrSink.open_cls(mut s, "div", "")
+    SsrSink.open_cls(mut s, "span", "")
+    assert SsrSink.html_place(s) == .Wrapped
+    SsrSink.open_cls(mut s, "table", "")
+    assert SsrSink.html_place(s) == .Bare
+    SsrSink.open_cls(mut s, "TR", "")
+    assert SsrSink.html_place(s) == .Bare
+    SsrSink.open_cls(mut s, "td", "")
+    assert SsrSink.html_place(s) == .Wrapped
+    SsrSink.open_cls(mut s, "SVG", "")
+    assert SsrSink.html_place(s) == .Foreign
+    SsrSink.open_cls(mut s, "g", "")
+    assert SsrSink.html_place(s) == .Foreign
+    SsrSink.open_cls(mut s, "foreignObject", "")
+    assert SsrSink.html_place(s) == .Wrapped
+    SsrSink.open_cls(mut s, "style", "")
+    assert SsrSink.html_place(s) == .Bare
+    SsrSink.close_el(mut s)
+    assert SsrSink.html_place(s) == .Wrapped
+    SsrSink.close_el(mut s)
+    assert SsrSink.html_place(s) == .Foreign
+    SsrSink.close_el(mut s)
+    SsrSink.close_el(mut s)
+    assert SsrSink.html_place(s) == .Wrapped
+    SsrSink.close_el(mut s)
+    assert SsrSink.html_place(s) == .Bare
+    SsrSink.close_el(mut s)
+    SsrSink.close_el(mut s)
+    SsrSink.close_el(mut s)
+    SsrSink.close_el(mut s)
+    assert SsrSink.html_place(s) == .Wrapped
+}

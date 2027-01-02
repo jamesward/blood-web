@@ -258,15 +258,25 @@ priv fn remove_pending_by_id<Op: std.Storable>(mut pending: Vec<Pending<Op>>, id
     found
 }
 
+/// Removes the pending operation with `id` and reconciles any `acked` prefix without
+/// re-folding `cached`. Callers must invoke `refold` once after a batch when any call
+/// returns `.Some(_)`.
+priv fn drop_id_no_refold<S, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, id: OpId) -> Option<Op> {
+    let removed: Option<Op> = remove_pending_by_id(mut o.pending, id)
+    if removed.is_some() {
+        reconcile_acked(mut o)
+    }
+    removed
+}
+
 /// Removes the pending operation with `id` and re-folds `cached`.
 ///
 /// Leaves `base` untouched unless a remaining pending operation was already marked `acked`, in
 /// which case `needs_refresh` is set to `true` and any newly-contiguous `acked` prefix is folded
 /// into `base`. Used by [[Room]] when an explicit server rejection arrives.
 pub fn Overlay.drop_id<S: std.Clone, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, id: OpId) -> Option<Op> {
-    let removed: Option<Op> = remove_pending_by_id(mut o.pending, id)
+    let removed: Option<Op> = drop_id_no_refold(mut o, id)
     if removed.is_some() {
-        reconcile_acked(mut o)
         refold(mut o)
     }
     removed

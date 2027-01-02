@@ -458,3 +458,70 @@ test "room seeded with gen 0 and base_seq 10 rejects Changes and accepts lower-s
     let seeded_gen: Room<Doc, DocOp> = Room.seeded(ClientId.new(43u64, 44u64), doc_empty(), 10u64, RoomConfig {}, 2u64)
     assert seeded_gen.gen() == 2u64
 }
+
+test "room batches 10 rejected ops in one push reply preserving order, dedup, and survivors" {
+    let base: Doc = doc_empty()
+    base.rows.push(Row { id: 100u64, title: "seed", done: false })
+    let r: Room<Doc, DocOp> = Room.new(ClientId.new(51u64, 52u64), move base)
+    let _ = r.start()
+    let p0: AttemptId = r.in_flight_pull_id() ?? AttemptId.new(0u64)
+    let _ = r.on_pull_ok(p0, PullResponse { seq: 0u64, through: 0u64, body: .Changes { from_seq: 0u64, events: [] } })
+
+    // Op 1 starts push1; ops 2..=14 queue behind it so push2 sends all 13 together.
+    let _ = r.submit(.Create { id: 1u64, title: "t1" })
+    let push1: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
+    for i in 2u64..=14u64 {
+        let _ = r.submit(.Create { id: i, title: "t${i}" })
+    }
+    let _ = r.on_push_ok(push1, PushResponse { through: 1u64, rejected: [] })
+    let push2: AttemptId = r.in_flight_push_id() ?? AttemptId.new(0u64)
+
+    // Reject 10 of 2..=14 in non-sorted order with a duplicate (7) and a stale id (1 <= prev_through).
+    // Survivors from 2..=14 are 4, 9, 14 (plus still-unpulled accepted op 1).
+    let order: [u64] = [13u64, 2u64, 7u64, 11u64, 3u64, 5u64, 6u64, 8u64, 10u64, 12u64]
+    let rejected: Vec<RejectedOp> = [RejectedOp { id: 1u64, reason: "stale" }]
+    for i in 0u64..order.len() {
+        rejected.push(RejectedOp { id: order[i], reason: "bad-${order[i]}" })
+    }
+    rejected.push(RejectedOp { id: 7u64, reason: "dup" })
+
+    let st: Step<DocOp> = r.on_push_ok(push2, PushResponse { through: 14u64, rejected: move rejected })
+    assert st.outcomes.len() == 10u64
+    for i in 0u64..order.len() {
+        let want: u64 = order[i]
+        match st.outcomes[i] {
+            .Rejected { id, op, reason } => {
+                assert id.raw == want
+                assert reason == "bad-${want}"
+                assert op is .Create { id: oid, .. } && oid == want
+            }
+            _ => assert false,
+        }
+    }
+    assert r.pending_len() == 4u64
+    assert r.base().rows.len() == 1u64
+    let view_rows = r.get().rows.view_of()
+    assert view_rows.len() == 5u64
+    assert view_rows[0].id == 100u64
+    assert view_rows[1].id == 1u64
+    assert view_rows[2].id == 4u64
+    assert view_rows[3].id == 9u64
+    assert view_rows[4].id == 14u64
+
+    // Rejecting all pending ops drops the cached fold cleanly.
+    let ov: Overlay<Doc, DocOp> = Overlay.new(doc_empty())
+    let a = ov.push(.Create { id: 1u64, title: "a" })
+    let b = ov.push(.Create { id: 2u64, title: "b" })
+    let c = ov.push(.Create { id: 3u64, title: "c" })
+    assert ov.confirm(b)
+    assert ov.needs_refresh()
+    ov.clear_refresh()
+    assert drop_id_no_refold(mut ov, a).is_some()
+    assert ov.needs_refresh() // acked op `b` was reconciled and folded into base
+    assert ov.base().rows.len() == 1u64 && ov.base().rows[0].id == 2u64
+    assert drop_id_no_refold(mut ov, c).is_some()
+    refold(mut ov)
+    assert ov.is_empty()
+    assert !ov.has_cached()
+    assert ov.get().rows.len() == 1u64 && ov.get().rows[0].id == 2u64
+}

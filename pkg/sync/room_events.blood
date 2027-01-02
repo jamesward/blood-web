@@ -30,13 +30,17 @@ pub fn Room.on_push_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
     let prev_through: u64 = r.pushed_through
     let max_ack: u64 = if r.restored_max_op_id > 0u64 { r.restored_max_op_id } else { std.u64.MAX }
     let reported: Vec<u64> = []
+    let any_dropped: bool = false
     for i in 0u64..resp.rejected.len() {
         let rid: u64 = resp.rejected[i].id
         if rid <= prev_through || rid > max_ack || reported.contains(rid) {
             continue
         }
         reported.push(rid)
-        let dropped: Option<Op> = r.overlay.drop_id(OpId { raw: rid })
+        let dropped: Option<Op> = drop_id_no_refold(mut r.overlay, OpId { raw: rid })
+        if dropped.is_some() {
+            any_dropped = true
+        }
         let op_opt: Option<Op> = match dropped {
             .Some(op) => .Some(move op),
             .None => find_flight_op(flight.ops, rid),
@@ -48,6 +52,9 @@ pub fn Room.on_push_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
                 reason: resp.rejected[i].reason.clone(),
             })
         }
+    }
+    if any_dropped {
+        refold(mut r.overlay)
     }
 
     let ack_through: u64 = if resp.through > max_ack { max_ack } else { resp.through }

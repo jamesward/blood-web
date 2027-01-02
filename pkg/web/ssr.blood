@@ -16,6 +16,7 @@ priv struct SsrFrame {
     pub tag_off: u32
     pub tag_len: u16
     pub kind: u8
+    pub place: HtmlPlace
     pub has_selected: bool
     pub buf_opt: bool
     pub owns_sel: bool
@@ -263,13 +264,17 @@ priv fn ssr_open_head(mut s: SsrSink, tag: str) -> bool {
         s.opt_text.clear()
     }
     let kind = ssr_tag_kind(tag)
-    let toff = s.tag_buf.len().to_u32()
+    let toff_u64 = s.tag_buf.len()
+    let toff = toff_u64.to_u32()
     let tlen = tag.len().to_u16()
     s.tag_buf.push_str(tag)
+    let outer_place: HtmlPlace = if sn > 0u64 { s.stack[sn - 1u64].place } else { .Wrapped }
+    let place = ssr_child_place(outer_place, s.tag_buf.view_of()[toff_u64..(toff_u64 + tag.len())])
     s.stack.push(SsrFrame {
         tag_off: toff,
         tag_len: tlen,
         kind,
+        place,
         has_selected: false,
         buf_opt: false,
         owns_sel: false,
@@ -433,16 +438,32 @@ pub fn SsrSink.push_text(mut s: SsrSink, text: str) {
     push_escaped(mut s.out, text)
 }
 
+@inline
+priv fn ssr_child_place(outer: HtmlPlace, tag: [u8]) -> HtmlPlace {
+    let n = tag.len()
+    if n == 0u64 { return if outer is .Foreign { .Foreign } else { .Wrapped } }
+    let b0 = tag[0u64] | 32u8
+    if outer is .Foreign {
+        if n == 13u64 && b0 == 'f' && bytes_eq_ci(tag, "foreignobject") {
+            return .Wrapped
+        }
+        return .Foreign
+    }
+    // Fast reject: only tags starting with c, m, o, s, t can leave `.Wrapped`.
+    if b0 != 's' && b0 != 't' && b0 != 'o' && b0 != 'm' && b0 != 'c' {
+        return .Wrapped
+    }
+    if b0 == 's' && n == 4u64 { return .Wrapped }
+    if b0 == 't' && n == 2u64 {
+        return if (tag[1u64] | 32u8) == 'r' { .Bare } else { .Wrapped }
+    }
+    HtmlPlace.inside_bytes(outer, tag)
+}
+
 /// Place of the innermost open element's children.
 pub fn SsrSink.html_place(s: SsrSink) -> HtmlPlace {
-    let place: HtmlPlace = .Wrapped
-    let tv = s.tag_buf.view_of()
-    for i in 0..s.stack.len() {
-        let f = s.stack[i]
-        let lo = f.tag_off.to_u64()
-        place = HtmlPlace.inside_bytes(place, tv[lo..(lo + f.tag_len.to_u64())])
-    }
-    place
+    let sn = s.stack.len()
+    if sn == 0u64 { .Wrapped } else { s.stack[sn - 1u64].place }
 }
 
 pub fn SsrSink.push_raw_str(mut s: SsrSink, html: str) {
@@ -528,7 +549,8 @@ pub fn SsrSink.add_class(mut s: SsrSink, cls: str) {
         return
     }
     let ce = s.class_end
-    let tail_len = s.out.len() - ce
+    let old_len = s.out.len()
+    let tail_len = old_len - ce
     if tail_len == 1u64 {
         // Fast path: `class="..."` is the last attribute written so far.
         s.out.truncate(ce)
@@ -539,14 +561,32 @@ pub fn SsrSink.add_class(mut s: SsrSink, cls: str) {
         s.out.push_byte('"')
         return
     }
-    let tail = std.bytes.Bytes.with_capacity(tail_len)
-    tail.push_bytes(s.out.view_of()[ce..s.out.len()])
-    s.out.truncate(ce)
-    if !s.class_empty { s.out.push_byte(' ') }
-    push_escaped(mut s.out, cls)
-    s.class_end = s.out.len()
+    let space: u64 = if s.class_empty { 0u64 } else { 1u64 }
+    let clen = cls.len()
+    let needs_esc = for i in 0..clen {
+        let b = cls.byte(i)
+        if b <= '>' && ((HTML_ESC_MASK >> b.to_u64()) & 1u64) != 0u64 { break true }
+    } else { false }
+    if !needs_esc {
+        let ins_len = space + clen
+        s.out.resize(old_len + ins_len, 0u8)
+        s.out.copy_within(ce + ins_len, ce, tail_len)
+        if space == 1u64 { s.out.set(ce, ' ') }
+        s.out.copy_from_slice(ce + space, cls, 0u64, clen)
+        s.class_end = ce + ins_len
+        s.class_empty = false
+        return
+    }
+    let esc = std.bytes.Bytes.with_capacity(clen + 8u64)
+    push_escaped(mut esc, cls)
+    let elen = esc.len()
+    let ins_len = space + elen
+    s.out.resize(old_len + ins_len, 0u8)
+    s.out.copy_within(ce + ins_len, ce, tail_len)
+    if space == 1u64 { s.out.set(ce, ' ') }
+    s.out.copy_from_slice(ce + space, esc.view_of(), 0u64, elen)
+    s.class_end = ce + ins_len
     s.class_empty = false
-    s.out.push_bytes(tail.view_of())
 }
 
 pub fn SsrSink.set_str_prop(mut s: SsrSink, name: str, val: str) {

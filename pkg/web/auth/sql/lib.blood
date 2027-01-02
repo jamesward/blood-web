@@ -106,6 +106,10 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
         "CREATE INDEX IF NOT EXISTS idx_auth_tokens_user_id ON auth_tokens (user_id)",
         [],
     )?
+    let _ = sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_auth_tokens_expires_at ON auth_tokens (expires_at_ms)",
+        [],
+    )?
     migrate_passkeys()?
 }
 
@@ -244,6 +248,18 @@ pub fn revoke_token(token_id: str) -> bool needs { sql.Db } fails { sql.Error } 
         [sql.text(token_id)],
     ).exec()?
     n > 0i64
+}
+
+/// Deletes all API tokens expired at `now_ms` (`expires_at_ms != 0` and
+/// `expires_at_ms <= now_ms`, matching `authenticate_credential`), returning
+/// the number removed. Non-expiring tokens (`expires_at_ms == 0`) and
+/// unexpired revoked tokens are left untouched.
+pub fn delete_expired_tokens(now_ms: i64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let n = mk_q(
+        "DELETE FROM auth_tokens WHERE expires_at_ms <> 0 AND expires_at_ms <= ?",
+        [sql.int(now_ms)],
+    ).exec()?
+    affected_u64(n)
 }
 
 /// `web.auth.Store` layer backed by the active `sql.Db`, mapping `sql.Error` to

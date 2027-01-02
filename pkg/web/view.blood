@@ -126,9 +126,7 @@ pub fn View.field<M>(
     send: (move str) -> M,
 ) {
     if v.route_done() { return }
-    let is_area = o.kind is .Area
-    let tag = if is_area { "textarea" } else { "input" }
-    let had_key = ViewCore.open_el(mut v.core, tag, Attrs {
+    let had_key = ViewCore.open_el(mut v.core, field_tag(o.kind), Attrs {
         key,
         class: o.class,
         role: o.role,
@@ -136,24 +134,15 @@ pub fn View.field<M>(
         disabled: o.disabled,
     })
     if !ViewCore.is_route(v.core) {
-        let name = if o.name.is_empty() { key.clone() } else { o.name.to_owned() }
-        if !is_area {
-            let ty = match o.kind {
-                .Text | .Area => "text",
-                .Email => "email",
-                .Password => "password",
-                .Number => "number",
-                .Search => "search",
-                .Tel => "tel",
-                .Url => "url",
-                .Date => "date",
-            }
-            ViewCore.set_attr_known(mut v.core, "type", ty)
-        }
-        ViewCore.set_attr_known(mut v.core, "name", name)
-        if !o.placeholder.is_empty() { ViewCore.set_attr_known(mut v.core, "placeholder", o.placeholder) }
-        if !o.autocomplete.is_empty() { ViewCore.set_attr_known(mut v.core, "autocomplete", o.autocomplete) }
-        if !o.inputmode.is_empty() { ViewCore.set_attr_known(mut v.core, "inputmode", o.inputmode) }
+        set_field_control_attrs(mut v.core, FieldControlAttrs {
+            kind: o.kind,
+            key,
+            name: o.name,
+            placeholder: o.placeholder,
+            autocomplete: o.autocomplete,
+            inputmode: o.inputmode,
+            emit_empty_name: true,
+        })
         if o.required { ViewCore.set_attr_known(mut v.core, "required", "") }
         if o.readonly { ViewCore.set_attr_known(mut v.core, "readonly", "") }
         if !o.error.is_empty() { ViewCore.set_attr_known(mut v.core, "aria-invalid", "true") }
