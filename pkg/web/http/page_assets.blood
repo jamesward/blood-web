@@ -131,30 +131,6 @@ priv fn is_hashed_asset_path(rel: str) -> bool {
     n >= 4u64 && web.eq_ci(parts[n - 2u64], "min") && is_hex_token(parts[n - 3u64])
 }
 
-priv fn asset_mime_for(path: str) -> str {
-    let base = mime_for(path)
-    if base != "application/octet-stream" { return base }
-    if ends_with_ci(path, ".wasm") { return "application/wasm" }
-    if ends_with_ci(path, ".js") || ends_with_ci(path, ".mjs") { return "text/javascript; charset=utf-8" }
-    if ends_with_ci(path, ".css") { return "text/css; charset=utf-8" }
-    if ends_with_ci(path, ".html") { return "text/html; charset=utf-8" }
-    if ends_with_ci(path, ".json") || ends_with_ci(path, ".map") { return "application/json; charset=utf-8" }
-    if ends_with_ci(path, ".webmanifest") { return "application/manifest+json" }
-    if ends_with_ci(path, ".svg") { return "image/svg+xml" }
-    if ends_with_ci(path, ".png") { return "image/png" }
-    if ends_with_ci(path, ".jpg") || ends_with_ci(path, ".jpeg") { return "image/jpeg" }
-    if ends_with_ci(path, ".webp") { return "image/webp" }
-    if ends_with_ci(path, ".avif") { return "image/avif" }
-    if ends_with_ci(path, ".gif") { return "image/gif" }
-    if ends_with_ci(path, ".ico") { return "image/x-icon" }
-    if ends_with_ci(path, ".woff2") { return "font/woff2" }
-    if ends_with_ci(path, ".woff") { return "font/woff" }
-    if ends_with_ci(path, ".ttf") { return "font/ttf" }
-    if ends_with_ci(path, ".otf") { return "font/otf" }
-    if ends_with_ci(path, ".txt") { return "text/plain; charset=utf-8" }
-    if ends_with_ci(path, ".xml") { return "application/xml; charset=utf-8" }
-    "application/octet-stream"
-}
 
 priv fn has_nul_byte(s: str) -> bool {
     for i in 0..s.len() {
@@ -208,15 +184,42 @@ pub fn serve_assets(
     req: http.Request,
     options: AssetsOptions = AssetsOptions {},
 ) -> Option<http.Response> needs { std.sys.Fs } {
+    let .Some(rel) = asset_rel_path(req, options.prefix) else { return .None }
+    let rt = serve_runtime(req, rel)
+    finish_serve_assets(req, rel, move rt, options)
+}
+
+/// Like `serve_assets`, but serves embedded `web.runtime` JS bundles through a pre-compressed
+/// `RuntimeCache` (`cache.serve`) so runtime `GET` and `HEAD` requests never recompress at
+/// request time.
+pub fn serve_assets_cached(
+    req: http.Request,
+    cache: RuntimeCache,
+    options: AssetsOptions = AssetsOptions {},
+) -> Option<http.Response> needs { std.sys.Fs } {
+    let .Some(rel) = asset_rel_path(req, options.prefix) else { return .None }
+    let rt = cache.serve(req, rel)
+    finish_serve_assets(req, rel, move rt, options)
+}
+
+priv fn asset_rel_path(req: http.Request, prefix: str) -> Option<str> {
     let path = std.text.from_utf8_slice(req.path()) catch {
         std.Malformed { .. } => return .None,
     }
-    let norm = normalize_url_prefix(options.prefix)
+    let norm = normalize_url_prefix(prefix)
     if !path.starts_with(norm) { return .None }
     let rel = path[norm.len()..path.len()].clone()
     if rel.is_empty() { return .None }
+    .Some(rel)
+}
 
-    if serve_runtime(req, rel) is .Some(resp) {
+priv fn finish_serve_assets(
+    req: http.Request,
+    rel: str,
+    move runtime_resp: Option<http.Response>,
+    options: AssetsOptions,
+) -> Option<http.Response> needs { std.sys.Fs } {
+    if move runtime_resp is .Some(resp) {
         if options.dev && (resp.status == 200u16 || resp.status == 304u16) {
             return .Some(resp.with_header("Cache-Control", "no-cache"))
         }
@@ -238,7 +241,7 @@ pub fn serve_assets(
         },
     }
 
-    let ct = asset_mime_for(rel)
+    let ct = mime_for(rel)
     let cc = if options.dev {
         "no-cache"
     } else if is_font_path(rel) || is_hashed_asset_path(rel) {

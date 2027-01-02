@@ -487,6 +487,19 @@ test "Segmented navigation, roving tabindex, roles, and Choice helper" {
     assert segmented_step(items, .Key { index: 1u64, event: web.KeyEvent { key: "ArrowRight", ctrl: true }, group: grp }, mut c) == .None
     assert segmented_step(items, .Key { index: 1u64, event: web.KeyEvent { key: "Home", meta: true }, group: grp }, mut c) == .None
     assert c.host_count() == 2u64
+    // Clamped arrow keys still call prevent_default (without moving focus) so the page does not scroll.
+    let clamp = SegmentedOptions { wrap: .Clamp }
+    assert segmented_step(items, .Key { index: 1u64, event: web.KeyEvent { key: "ArrowLeft" }, group: grp }, mut c, clamp) == .None
+    assert c.host_count() == 3u64
+    assert segmented_step(items, .Key { index: 1u64, event: web.KeyEvent { key: "ArrowUp" }, group: grp }, mut c, clamp) == .None
+    assert c.host_count() == 4u64
+    assert segmented_step(items, .Key { index: 3u64, event: web.KeyEvent { key: "ArrowRight" }, group: grp }, mut c, clamp) == .None
+    assert c.host_count() == 5u64
+    assert segmented_step(items, .Key { index: 3u64, event: web.KeyEvent { key: "ArrowDown" }, group: grp }, mut c, clamp) == .None
+    assert c.host_count() == 6u64
+    // Unhandled keys do not call prevent_default.
+    assert segmented_step(items, .Key { index: 1u64, event: web.KeyEvent { key: "x" }, group: grp }, mut c, clamp) == .None
+    assert c.host_count() == 6u64
     // Disabled click ignored.
     assert segmented_step(items, .Select { index: 0u64, value: "a", target: grp }, mut c) == .None
 

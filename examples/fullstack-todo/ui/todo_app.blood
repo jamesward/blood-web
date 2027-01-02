@@ -349,7 +349,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         }
 
         v.div(class: "todo-body") { v =>
-            v.ul(class: "todo-list") { v =>
+            v.ul(key: "rows", class: "todo-list") { v =>
                 v.presence("rows", visible, { t => t.id.key() },
                     token: ROW_MOTION,
                     tag: "li",

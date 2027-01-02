@@ -226,6 +226,15 @@ test "Head.validate warns on LargeImage without image and unsafe URLs" {
         },
     })
     assert ok_extra.is_empty()
+
+    let theme_warn = Head.validate(Head {
+        theme: ["data-theme", "onclick", "", "data-", "data-foo_bar", "DATA-Density-2"],
+    })
+    assert theme_warn.len() == 4u64
+    for i in 0..theme_warn.len() {
+        assert theme_warn[i] == "Head.theme entry omitted (invalid data-* attribute name)"
+    }
+    assert Head.validate(Head { theme: ["data-theme", "data-density"] }).is_empty()
 }
 
 test "Head.Tag treats void tag names case-insensitively" {

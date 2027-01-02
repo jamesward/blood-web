@@ -2,16 +2,25 @@
 namespace web.docs
 
 pub fn draw_blocks(site: Site, blocks: [Block], mut v: web.View<()>) {
-    for b in blocks { draw_block(site, b, mut v) }
+    let groups: u64 = 0
+    draw_blocks_with(site, blocks, mut groups, mut v)
 }
 
-priv fn draw_block(site: Site, b: Block, mut v: web.View<()>) {
+priv fn draw_blocks_with(site: Site, blocks: [Block], mut groups: u64, mut v: web.View<()>) {
+    for b in blocks { draw_block(site, b, mut groups, mut v) }
+}
+
+priv fn draw_block(site: Site, b: Block, mut groups: u64, mut v: web.View<()>) {
     match b {
         .Heading { level, id, text } => draw_heading(level, id, text, mut v),
         .Para(text) => v.p { v => draw_inlines(text, mut v) },
-        .List { start, items } => draw_list(site, start, items, mut v),
-        .Code(tabs) => draw_code(tabs, mut v),
-        .Callout { tone, body } => draw_callout(site, tone, body, mut v),
+        .List { start, items } => draw_list(site, start, items, mut groups, mut v),
+        .Code(tabs) => {
+            let idx = groups
+            groups += 1
+            draw_code_group(tabs, idx, mut v)
+        },
+        .Callout { tone, body } => draw_callout(site, tone, body, mut groups, mut v),
         .Table { align, head, rows } => draw_table(align, head, rows, mut v),
         .Figure { name, alt } => {
             v.figure(class: "fig") { v =>
@@ -43,7 +52,7 @@ pub fn draw_inlines(spans: [Inline], mut v: web.View<()>) {
     }
 }
 
-priv fn draw_list(site: Site, start: Option<u64>, items: [Vec<Block>], mut v: web.View<()>) {
+priv fn draw_list(site: Site, start: Option<u64>, items: [Vec<Block>], mut groups: u64, mut v: web.View<()>) {
     let tag = if start is .Some(_) { "ol" } else { "ul" }
     v.tag(tag) { v =>
         if start is .Some(n) && n != 1 { v.attr("start", "${n}") }
@@ -52,16 +61,16 @@ priv fn draw_list(site: Site, start: Option<u64>, items: [Vec<Block>], mut v: we
                 // A one-paragraph item reads better without the extra <p>.
                 if item.len() > 0 && item[0] is .Para(text) {
                     draw_inlines(text, mut v)
-                    draw_blocks(site, item[1..], mut v)
+                    draw_blocks_with(site, item[1..], mut groups, mut v)
                 } else {
-                    draw_blocks(site, item, mut v)
+                    draw_blocks_with(site, item, mut groups, mut v)
                 }
             }
         }
     }
 }
 
-priv fn draw_callout(site: Site, tone: Tone, body: [Block], mut v: web.View<()>) {
+priv fn draw_callout(site: Site, tone: Tone, body: [Block], mut groups: u64, mut v: web.View<()>) {
     let (class, label) = match tone {
         .Note => ("callout note", "Note"),
         .Tip => ("callout tip", "Tip"),
@@ -69,7 +78,7 @@ priv fn draw_callout(site: Site, tone: Tone, body: [Block], mut v: web.View<()>)
     }
     v.aside(class: class, label: label) { v =>
         v.cls_text("p", "callout-label", label)
-        draw_blocks(site, body, mut v)
+        draw_blocks_with(site, body, mut groups, mut v)
     }
 }
 
@@ -108,7 +117,25 @@ priv fn draw_table(
 
 /// One listing, or a tab strip over several. Each strip has its own group, because two strips
 /// that share one cannot both keep a selected tab. They share `query`, so a link opens both.
+/// Callers invoking `draw_code` (or `draw_blocks`) more than once on the same page should give
+/// each strip a distinct `tabs[0].id`; a single `draw_blocks` call numbers all strips uniquely.
 pub fn draw_code(tabs: [Listing], mut v: web.View<()>) {
+    draw_code_group(tabs, 0, mut v)
+}
+
+priv fn tab_panels(tabs: [Listing]) -> Vec<str> {
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for i in 0..tabs.len() {
+        let raw = slug_of(tabs[i].tab)
+        let base = if raw.is_empty() { "tab-${i}" } else { raw }
+        out.push(unique_id(move base, mut seen))
+    }
+    out
+}
+
+priv fn draw_code_group(tabs: [Listing], group_idx: u64, mut v: web.View<()>) {
+    if tabs.is_empty() { return }
     if tabs.len() == 1 {
         v.cls("div", "code") { v =>
             if !tabs[0].lang.is_empty() { v.attr("data-lang", tabs[0].lang) }
@@ -117,13 +144,15 @@ pub fn draw_code(tabs: [Listing], mut v: web.View<()>) {
         }
         return
     }
-    let group = tabs[0].id.clone()
+    let base = if tabs[0].id.is_empty() { "code" } else { tabs[0].id.clone() }
+    let group = "g${group_idx}-${base}"
+    let panels = tab_panels(tabs)
     let query = tab_query(tabs)
     v.cls("div", "code tabbed") { v =>
         v.div(class: "code-tabs", role: "tablist", label: "Code examples") { v =>
             for i in 0..tabs.len() {
-                let panel = slug_of(tabs[i].tab)
-                let controls = "${group}-${panel}"
+                let panel = panels[i].clone()
+                let controls = "${group}--${i}-${panel}"
                 let tap: web.Tap = .Tab { group: group.clone(), panel, selected: i == 0, query: query.clone() }
                 v.tap_button(move tap) { v =>
                     v.attr("aria-controls", controls)
@@ -133,8 +162,8 @@ pub fn draw_code(tabs: [Listing], mut v: web.View<()>) {
         }
         for i in 0..tabs.len() {
             v.div(class: "code-panel", role: "tabpanel", label: tabs[i].tab, hidden: i > 0) { v =>
-                let panel = slug_of(tabs[i].tab)
-                v.attr("id", "${group}-${panel}")
+                let panel = panels[i].clone()
+                v.attr("id", "${group}--${i}-${panel}")
                 v.attr("data-bw-panel-group", group)
                 v.attr("data-bw-panel-id", panel)
                 if !tabs[i].lang.is_empty() { v.attr("data-lang", tabs[i].lang) }

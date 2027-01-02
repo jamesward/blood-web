@@ -113,3 +113,41 @@ test "stylesheet restores focus-visible outline on search input" {
     let css = stylesheet()
     assert css.contains(".search input:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }")
 }
+
+test "hl supports line ranges, ignores reversed ranges, and caps huge ranges" {
+    let p = parse("t", "---\ntitle: T\ndescription: D\n---\n```sh hl=2,4-6,9-7,0,bad\na\n```\n\n```sh hl=1-999999999\na\n```\n")?
+    let .Code(first) = p.blocks[0] else { assert false; return }
+    assert first[0].marks == [2u64, 4u64, 5u64, 6u64]
+    let .Code(huge) = p.blocks[1] else { assert false; return }
+    assert huge[0].marks.len() == MAX_HL_MARKS
+    assert huge[0].marks[0] == 1u64 && huge[0].marks[MAX_HL_MARKS - 1] == MAX_HL_MARKS
+}
+
+test "draw_blocks keeps code-tab IDs and panel IDs unique on colliding slugs and groups" {
+    let site = Site { name: "T", figure: noop_figure }
+    let blocks: Vec<Block> = [
+        .Code([
+            Listing { lang: "c", tab: "C++", text: "1\n" },
+            Listing { lang: "c", tab: "C#", text: "2\n" },
+            Listing { lang: "text", tab: "+++", text: "3\n" },
+        ]),
+        .Code([
+            Listing { lang: "c", tab: "C++", text: "4\n" },
+            Listing { lang: "c", tab: "C#", text: "5\n" },
+        ]),
+    ]
+    let html = web.render_html { v => draw_blocks(site, blocks, mut v) }
+    // Group 0 tabs have distinct panel IDs (and non-empty fallback for punctuation-only tab).
+    assert html.contains("data-bw-group=\"g0-code\"")
+    assert html.contains("data-bw-panel=\"c\"")
+    assert html.contains("data-bw-panel=\"c-2\"")
+    assert html.contains("data-bw-panel=\"tab-2\"")
+    assert html.contains("aria-controls=\"g0-code--0-c\"") && html.contains("id=\"g0-code--0-c\"")
+    assert html.contains("aria-controls=\"g0-code--1-c-2\"") && html.contains("id=\"g0-code--1-c-2\"")
+    assert html.contains("aria-controls=\"g0-code--2-tab-2\"") && html.contains("id=\"g0-code--2-tab-2\"")
+    // Group 1 does not collide with group 0 even with identical empty Listing.id and tab labels.
+    assert html.contains("data-bw-group=\"g1-code\"")
+    assert html.contains("aria-controls=\"g1-code--0-c\"") && html.contains("id=\"g1-code--0-c\"")
+    assert html.contains("aria-controls=\"g1-code--1-c-2\"") && html.contains("id=\"g1-code--1-c-2\"")
+    assert html.contains("data-bw-panel-group=\"g1-code\" data-bw-panel-id=\"c-2\"")
+}

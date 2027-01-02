@@ -181,14 +181,65 @@ priv fn fill(line: str, value: str -> Option<str>) -> str fails { Unknown } {
     out
 }
 
-/// Puts `base` in front of every link that starts with `/`. Code stays as it is.
+/// Puts `base` in front of every link that starts with `/`. Fenced and inline code stay as they are.
 pub fn rebase(source: str, base: str) -> str {
     let out = ""
     let in_code = false
     for line in source.lines() {
         if line.trim().starts_with("```") { in_code = !in_code }
-        push_line(mut out, if in_code { line.clone() } else { line.replace("](/", "](${base}/") })
+        push_line(mut out, if in_code { line.clone() } else { rebase_line(line, base) })
     }
+    out
+}
+
+priv fn find_backtick_run(s: str, start: u64, len: u64) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if s.byte(i) == '`' {
+            let run: u64 = 0
+            while i + run < n && s.byte(i + run) == '`' { run += 1 }
+            if run == len { return .Some(i + run) }
+            i += run
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn rebase_line(line: str, base: str) -> str {
+    if base.is_empty() || !line.contains("](/") { return line.clone() }
+    let out = ""
+    let n = line.len()
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == '\\' && i + 1 < n && (line.byte(i + 1) == '\\' || line.byte(i + 1) == '`') {
+            i += 2
+            continue
+        }
+        if b == '`' {
+            let ticks: u64 = 0
+            while i + ticks < n && line.byte(i + ticks) == '`' { ticks += 1 }
+            if find_backtick_run(line, i + ticks, ticks) is .Some(end) {
+                i = end
+            } else {
+                i += ticks
+            }
+            continue
+        }
+        if b == ']' && i + 2 < n && line.byte(i + 1) == '(' && line.byte(i + 2) == '/' {
+            out.push(line[from..(i + 2)])
+            out.push(base)
+            from = i + 2
+            i += 3
+            continue
+        }
+        i += 1
+    }
+    out.push(line[from..n])
     out
 }
 
@@ -261,6 +312,10 @@ test "rebase moves links and leaves code and other sites alone" {
     let page = "[Views](/views/#links) and [B](https://b.test/x)\n```html\n[x](/y)\n```\n[Home](/)\n"
     assert rebase(page, "") == page
     assert rebase(page, "/docs/web") == "[Views](/docs/web/views/#links) and [B](https://b.test/x)\n```html\n[x](/y)\n```\n[Home](/docs/web/)\n"
+    let inline = "Keep `[x](/y)` and `` `[a](/b)` ``, move [`code`](/z) and [w](/q), stray ` [s](/t)\n"
+    assert rebase(inline, "/docs/web") == "Keep `[x](/y)` and `` `[a](/b)` ``, move [`code`](/docs/web/z) and [w](/docs/web/q), stray ` [s](/docs/web/t)\n"
+    let esc = "\\` [Home](/home) `[sample](/example)` and \\\\`[keep](/k)`\n"
+    assert rebase(esc, "/docs/web") == "\\` [Home](/docs/web/home) `[sample](/example)` and \\\\`[keep](/k)`\n"
 }
 
 priv fn tap_size(name: str) -> Option<str> { if name == "tap" { .Some("928 B") } else { .None } }

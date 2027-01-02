@@ -670,7 +670,8 @@ test "blood-theme is emitted only when needed, injected before stylesheet, promo
         assert rep.theme_url.starts_with("/assets/blood-theme.")
         assert rep.runtime_url == rep.theme_url
         assert rep.theme_bytes == web.runtime.THEME_LEN
-        assert rep.warnings.is_empty()
+        assert rep.warnings.len() == 1u64
+        assert rep.warnings[0u64] == "/: Head.theme entry omitted (invalid data-* attribute name)"
         assert rep.pages[0u64].tier is .Tap
         assert rep.pages[1u64].tier is .Static
 

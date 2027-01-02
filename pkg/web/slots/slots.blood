@@ -123,6 +123,7 @@ pub fn Instance.set_prop_str(i: Instance, s: ElementSlot, name: str, val: str, m
 }
 
 pub fn Instance.set_prop_bool(i: Instance, s: ElementSlot, name: str, val: bool, mut ops: web.OpBuffer) {
+    if !is_safe_prop_name(name) { return }
     ops.set_prop_bool(i.base + s.off, name, val)
 }
 
@@ -325,10 +326,12 @@ pub fn Arena.binding<Msg>(mut a: Arena<Msg>, slot: ElementSlot, kind: u8, move m
     Binding { slot, kind, handler }
 }
 
-/// Updates the `(msg, kind)` stored at an existing slot in place with zero DOM ops.
+/// Updates the `(msg, kind)` stored at an existing active slot in place with zero DOM ops.
+/// Does nothing if `slot` is out of range or has been released (in `pending_free` or `free_slots`).
 pub fn Arena.rebind<Msg>(mut a: Arena<Msg>, slot: u32, kind: u8, move msg: Msg) {
     let su = slot.to_u64()
     if su >= a.slots.len() { return }
+    if a.slots[su] is .None { return }
     a.slots[su] = .Some((move msg, kind))
 }
 

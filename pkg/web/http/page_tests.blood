@@ -280,6 +280,31 @@ test "serve_assets serves embedded runtime bundles with prod and dev Cache-Contr
             assert false; return
         }
         assert serve_assets(miss) is .None
+
+        // serve_assets_cached matches serve_assets for compressed runtime bundles, dev mode, and disk fallback.
+        let cache = RuntimeCache.new()
+        let .Some(br_req) = parse_page_req("GET /assets/${nm} HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: br, gzip\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(uncached_br) = serve_assets(br_req) else { assert false; return }
+        let .Some(cached_br) = serve_assets_cached(br_req, cache) else { assert false; return }
+        assert cached_br.status == 200u16
+        assert cached_br.header("Content-Encoding") == .Some("br")
+        assert cached_br.header("ETag") == uncached_br.header("ETag")
+        assert cached_br.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        assert std.bytes.eq(cached_br.body.as_bytes(), uncached_br.body.as_bytes())
+
+        let .Some(cached_dev) = serve_assets_cached(br_req, cache, dev: true) else { assert false; return }
+        assert cached_dev.header("Cache-Control") == .Some("no-cache")
+
+        std.sys.Fs.make_dir_all("cached-dist")?
+        std.sys.write_text("cached-dist/note.txt", "hi")?
+        let .Some(disk_req) = parse_page_req("GET /assets/note.txt HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(disk_resp) = serve_assets_cached(disk_req, cache, dir: "cached-dist") else { assert false; return }
+        assert disk_resp.status == 200u16 && disk_resp.content_type == "text/plain; charset=utf-8"
+        assert serve_assets_cached(miss, cache) is .None
     }
 }
 

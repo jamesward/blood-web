@@ -484,6 +484,11 @@ pub fn Head.validate(h: Head) -> Vec<str> {
             out.push("Head.preload_fonts entry omitted (unsafe URL)")
         }
     }
+    for i in 0..h.theme.len() {
+        if !is_valid_theme_attr(h.theme[i]) {
+            out.push("Head.theme entry omitted (invalid data-* attribute name)")
+        }
+    }
     if h.hold is .Some(hold) {
         if !is_valid_class_token(hold.class) {
             out.push("Head.hold omitted (class must be a single non-empty token without whitespace)")

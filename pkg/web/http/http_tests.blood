@@ -28,6 +28,43 @@ test "accepts_encoding respects tokens and q=0" {
     assert accepts_encoding("br;q=0.8, gzip;q=1.0", "br")
     assert !accepts_encoding("x-gzip", "gzip")
     assert !accepts_encoding("", "br")
+    // Wildcard `*` and precedence of explicit entries (RFC 9110 §12.5.3).
+    assert accepts_encoding("*", "br")
+    assert accepts_encoding("*;q=0.5", "gzip")
+    assert !accepts_encoding("*;q=0", "br")
+    assert !accepts_encoding("*; q=0.000", "gzip")
+    assert !accepts_encoding("*, br;q=0", "br")
+    assert accepts_encoding("*, br;q=0", "gzip")
+    assert !accepts_encoding("gzip;q=0, *", "gzip")
+    assert accepts_encoding("gzip;q=0, *", "br")
+    assert accepts_encoding("*;q=0, gzip", "gzip")
+    assert !accepts_encoding("*;q=0, gzip", "br")
+    assert !accepts_encoding("*", "")
+}
+
+test "mime_for is case-insensitive and covers common web extensions" {
+    assert mime_for("app.WASM") == "application/wasm"
+    assert mime_for("mod.MJS") == "text/javascript; charset=utf-8"
+    assert mime_for("app.js.MAP") == "application/json; charset=utf-8"
+    assert mime_for("site.webmanifest") == "application/manifest+json"
+    assert mime_for("pic.WEBP") == "image/webp"
+    assert mime_for("pic.avif") == "image/avif"
+    assert mime_for("pic.JPEG") == "image/jpeg"
+    assert mime_for("pic.gif") == "image/gif"
+    assert mime_for("favicon.ICO") == "image/x-icon"
+    assert mime_for("f.woff") == "font/woff"
+    assert mime_for("f.WOFF2") == "font/woff2"
+    assert mime_for("f.ttf") == "font/ttf"
+    assert mime_for("f.otf") == "font/otf"
+    assert mime_for("robots.TXT") == "text/plain; charset=utf-8"
+    assert mime_for("sitemap.xml") == "application/xml; charset=utf-8"
+    assert mime_for("doc.PDF") == "application/pdf"
+    assert mime_for("a.mp3") == "audio/mpeg"
+    assert mime_for("a.ogg") == "audio/ogg"
+    assert mime_for("a.wav") == "audio/wav"
+    assert mime_for("v.mp4") == "video/mp4"
+    assert mime_for("v.WEBM") == "video/webm"
+    assert mime_for("blob.bin") == "application/octet-stream"
 }
 
 test "csp_for allows self-hosted fonts and manifests across all tiers" {
