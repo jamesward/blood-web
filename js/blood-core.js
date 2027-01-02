@@ -137,17 +137,17 @@ const CAP_NAMES = ["", "canvas2d", "gpu", "audio"];
 
 class Reader {
   constructor(u8, strs, bins) {
-    this.u8a = u8;
+    if (BW_DEV) this.u8a = u8;
     this.dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
     this.p = 0;
     this.strs = strs;
     if (BW_DEV || BW_EXT) this.bins = bins;
   }
-  u8() { return this.u8a[this.p++]; }
+  u8() { return this.dv.getUint8(this.p++); }
   u32() { const v = this.dv.getUint32(this.p, true); this.p += 4; return v; }
   v32() {
     let v = 0, sh = 0, b;
-    do { b = this.u8a[this.p++]; v |= (b & 127) << sh; sh += 7; } while (b >= 128);
+    do { b = this.u8(); if (sh > 21 && b > 15) throw new RangeError(); v |= (b & 127) << sh; sh += 7; } while (b >= 128);
     return v >>> 0;
   }
   str() {
@@ -902,7 +902,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
               if (!attached.has(evCode)) ensureDelegated(evCode);
             }
           } else {
-            const bl = new Array(n * 3);
+            const bl = [];
             for (let j = 0; j < n; j++) {
               const evCode = r.u8(), flags = r.u8(), id = r.u64();
               bl[j * 3] = evCode; bl[j * 3 + 1] = flags; bl[j * 3 + 2] = id;
@@ -1080,7 +1080,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         } break;
         case 35: { // DEF_SLOTS
           const id = r.u32(), sflags = r.u8(), n = r.u32();
-          const paths = new Array(n);
+          const paths = [];
           for (let j = 0; j < n; j++) {
             const d = r.u8(), path = new Uint32Array(d);
             for (let k = 0; k < d; k++) path[k] = r.v32();
@@ -1358,7 +1358,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           }
           if (BW_EXT && op === 51) { // ANIMATE (compositor WAAPI View.animate)
             const id = r.u32(), el = nodes[id], n = r.u16();
-            const specs = n ? new Array(n) : [];
+            const specs = [];
             for (let j = 0; j < n; j++) {
               specs[j] = {
                 sid: r.u64(), prop: r.u8(), unit: r.u8(), when: r.u8(), lane: r.u8(), flags: r.u8(),

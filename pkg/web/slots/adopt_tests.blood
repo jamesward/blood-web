@@ -175,3 +175,39 @@ test "dispatch restores HostBox on malformed frames, FRAME/LAYOUT, and bad handl
 
     let _ = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_CLOSE, h, 1u32, empty, mut out)
 }
+
+test "empty List.sync emits OP_CLEAR_CHILDREN during adoption and nothing on normal mount" {
+    let arena = Arena.new<AMsg>()
+    let list = List.new<u32>(7u32)
+    let empty_src: [u32; 0] = []
+    let out = Vec.filled<u8>(128u64, 0u8)
+
+    // Normal (non-adopting) empty sync emits zero ops.
+    list.sync(
+        empty_src,
+        { x => x.to_u64() },
+        { x, _a => (0u32, x) },
+        { _x, _id, _it, _a => () },
+        { move _it, _a => () },
+        mut arena,
+    )
+    assert arena.ops.is_empty()
+
+    // Adopting empty sync clears the owned ChildSlot so stale SSR rows cannot stay as ghosts.
+    arena.begin()
+    set_arena_adopting(mut arena, true)
+    list.sync(
+        empty_src,
+        { x => x.to_u64() },
+        { x, _a => (0u32, x) },
+        { _x, _id, _it, _a => () },
+        { move _it, _a => () },
+        mut arena,
+    )
+    set_arena_adopting(mut arena, false)
+    let n1 = arena.ops.write_into(mut out)
+    let f1 = out.view_of()[0u64..n1]
+    assert count_frame_op(f1, web.internal.OP_CLEAR_CHILDREN) == 1u32
+    assert f1[web.internal.BWOP_HEADER_LEN] == web.internal.OP_CLEAR_CHILDREN
+    assert read_u32_le(f1, web.internal.BWOP_HEADER_LEN + 1u64) == 7u32
+}

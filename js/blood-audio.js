@@ -350,7 +350,7 @@ async function createScriptSeqNode(c, mod, opts) {
   if (typeof W.__wasm_call_ctors === "function") W.__wasm_call_ctors();
   const sr = opts.sampleRate || 48000;
   const packed = typeof W.blood_seq_open === "function";
-  let handle = 0, bufPtr = 0, outLPtr = 0, outRPtr = 0, metersPtr = 0, eventsPtr = 0, statePtr = 0;
+  let handle = undefined, bufPtr = 0, outLPtr = 0, outRPtr = 0, metersPtr = 0, eventsPtr = 0, statePtr = 0;
   let memBuf = null, outL, outR, meters, events, state;
   let stopped = false, releasing = false, closed = false;
   const bindViews = () => {
@@ -372,32 +372,52 @@ async function createScriptSeqNode(c, mod, opts) {
   const closeWasm = () => {
     if (!packed || closed) return;
     closed = true;
-    try { if (typeof W.blood_seq_close === "function") W.blood_seq_close(handle); } catch {}
+    const h = handle;
+    handle = undefined;
+    if (h !== undefined) {
+      try { if (typeof W.blood_seq_close === "function") W.blood_seq_close(h); } catch {}
+    }
+    const ptr = bufPtr;
+    bufPtr = 0;
+    if (ptr) {
+      try { if (typeof W.blood_free === "function") W.blood_free(ptr, PACKED_BYTES); } catch {}
+    }
   };
-  if (packed) {
-    handle = W.blood_seq_open(sr);
-    bufPtr = W.blood_alloc(PACKED_BYTES, 16) >>> 0;
-    bindViews();
-    if (typeof W.blood_seq_cmd === "function") {
-      W.blood_seq_cmd(handle, 4, opts.variantId | 0, 0);
-      if (opts.autoStart) W.blood_seq_cmd(handle, 3, opts.trackId | 0, opts.phaseId | 0);
+  let node;
+  try {
+    if (packed) {
+      const h = W.blood_seq_open(sr);
+      if (!(h > 0)) throw new Error("blood_seq_open failed");
+      handle = h;
+      if (typeof W.blood_alloc !== "function") throw new Error("blood_alloc export missing");
+      const ptr = W.blood_alloc(PACKED_BYTES, 16) >>> 0;
+      if (!ptr) throw new Error("blood_alloc failed");
+      bufPtr = ptr;
+      bindViews();
+      if (typeof W.blood_seq_cmd === "function") {
+        W.blood_seq_cmd(handle, 4, opts.variantId | 0, 0);
+        if (opts.autoStart) W.blood_seq_cmd(handle, 3, opts.trackId | 0, opts.phaseId | 0);
+      }
+    } else {
+      W.blood_seq_init(sr);
+      if (typeof W.blood_alloc === "function" && typeof W.blood_free === "function") {
+        const reserve = W.blood_alloc(1 << 19, 16);
+        if (reserve) W.blood_free(reserve, 1 << 19);
+      }
+      outLPtr = W.blood_seq_out_l_ptr() >>> 0;
+      outRPtr = W.blood_seq_out_r_ptr() >>> 0;
+      metersPtr = W.blood_seq_meters_ptr() >>> 0;
+      eventsPtr = W.blood_seq_events_ptr() >>> 0;
+      statePtr = W.blood_seq_state_ptr() >>> 0;
+      bindViews();
+      if (typeof W.blood_seq_set_variant === "function") W.blood_seq_set_variant(opts.variantId | 0);
+      if (opts.autoStart) W.blood_seq_start(opts.trackId | 0, opts.phaseId | 0);
     }
-  } else {
-    W.blood_seq_init(sr);
-    if (typeof W.blood_alloc === "function" && typeof W.blood_free === "function") {
-      const reserve = W.blood_alloc(1 << 19, 16);
-      if (reserve) W.blood_free(reserve, 1 << 19);
-    }
-    outLPtr = W.blood_seq_out_l_ptr() >>> 0;
-    outRPtr = W.blood_seq_out_r_ptr() >>> 0;
-    metersPtr = W.blood_seq_meters_ptr() >>> 0;
-    eventsPtr = W.blood_seq_events_ptr() >>> 0;
-    statePtr = W.blood_seq_state_ptr() >>> 0;
-    bindViews();
-    if (typeof W.blood_seq_set_variant === "function") W.blood_seq_set_variant(opts.variantId | 0);
-    if (opts.autoStart) W.blood_seq_start(opts.trackId | 0, opts.phaseId | 0);
+    node = c.createScriptProcessor(2048, 0, 2);
+  } catch (err) {
+    closeWasm();
+    throw err;
   }
-  const node = c.createScriptProcessor(2048, 0, 2);
   const port = {
     onmessage: null,
     postMessage(msg) {
@@ -413,7 +433,10 @@ async function createScriptSeqNode(c, mod, opts) {
           case "jump": releasing = false; W.blood_seq_cmd(handle, 2, msg.phaseId | 0, 0); break;
           case "stepLead": W.blood_seq_cmd(handle, 5, 0, 0); break;
           case "release": releasing = true; W.blood_seq_cmd(handle, 1, 0, 0); break;
-          case "stop": W.blood_seq_cmd(handle, 0, 0, 0); closeWasm(); stopped = true; break;
+          case "stop":
+            stopped = true;
+            try { if (typeof W.blood_seq_cmd === "function") W.blood_seq_cmd(handle, 0, 0, 0); } finally { closeWasm(); }
+            break;
         }
         return;
       }
@@ -460,7 +483,8 @@ async function createScriptSeqNode(c, mod, opts) {
     if (releasing && state[1] === 0 && state[0] === 0) {
       releasing = false;
       stopped = true;
-      closeWasm();
+      if (packed) closeWasm();
+      else W.blood_seq_stop?.();
       port.onmessage?.({ data: { type: "released" } });
     }
   };

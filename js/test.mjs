@@ -1441,3 +1441,307 @@ if (existsSync(dist)) {
     globalThis.WebAssembly = origWA;
   }
 }
+
+// blood-audio.js: createScriptSeqNode fallback mirrors blood-worklet.js open/alloc checks + bufPtr cleanup.
+{
+  const origWin = globalThis.window;
+  const origAC = globalThis.AudioContext;
+  const origAWN = globalThis.AudioWorkletNode;
+  const origFetch = globalThis.fetch;
+  const origWA = globalThis.WebAssembly;
+  let nextExports = null;
+  let lastScriptNode = null;
+  const mkGain = () => ({ gain: { value: 1 }, connect() {}, disconnect() {} });
+  class FakeAudioContext {
+    constructor() {
+      this.state = "running";
+      this.sampleRate = 48000;
+      this.currentTime = 0;
+      this.destination = {};
+    }
+    createGain() { return mkGain(); }
+    createScriptProcessor() {
+      lastScriptNode = { connect() {}, disconnect() {}, onaudioprocess: null, port: null };
+      return lastScriptNode;
+    }
+  }
+  const fakeFetch = async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(8) });
+  globalThis.AudioContext = FakeAudioContext;
+  globalThis.AudioWorkletNode = undefined;
+  globalThis.fetch = fakeFetch;
+  globalThis.window = { AudioContext: FakeAudioContext, fetch: fakeFetch };
+  globalThis.WebAssembly = {
+    ...origWA,
+    compile: async () => ({}),
+    instantiate: async () => ({ exports: nextExports }),
+  };
+  const mkAudioFrame = (ops, data = []) => {
+    const buf = new Uint8Array(16 + ops.length + data.length);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, 0x55415742, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, ops.length, true);
+    dv.setUint32(12, data.length, true);
+    buf.set(ops, 16);
+    buf.set(data, 16 + ops.length);
+    return buf;
+  };
+  const startFrame = (wasmUrl) => {
+    const wb = new TextEncoder().encode(wasmUrl);
+    const ops = [
+      11, 0, 0, 0, wb.length,
+      0, 0, 0, 0, // trackId
+      0, 0, 0, 0, // variantId
+      0, 0, 0, 0, // phaseId
+      0, 0, 0x80, 0x3f, // gain = 1.0f
+    ];
+    return mkAudioFrame(ops, wb);
+  };
+  const stopFrame = mkAudioFrame([12, 0, 0, 0]);
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  try {
+    const { applyAudio } = await import(`./blood-audio.js?scriptseq=${Date.now()}`);
+
+    // 1. blood_seq_open returning 0, -1, or 0n fails without alloc/close/free.
+    for (const bad of [0, -1, 0n]) {
+      let allocs = 0, closes = 0, frees = 0;
+      const msgs = [];
+      lastScriptNode = null;
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => bad,
+        blood_alloc: () => { allocs++; return 64; },
+        blood_free: () => { frees++; },
+        blood_seq_close: () => { closes++; },
+      };
+      applyAudio(startFrame("/seq.wasm"), (m) => msgs.push(m));
+      await flush();
+      assert(lastScriptNode === null, `scriptseq open=${String(bad)} must not create node`);
+      assert(allocs === 0 && closes === 0 && frees === 0, `scriptseq open=${String(bad)} must not alloc/close/free`);
+      assert(msgs.length === 1 && msgs[0] === "x:blood_seq_open failed", `scriptseq open=${String(bad)} msg=${msgs}`);
+    }
+
+    // 2. Missing blood_alloc closes handle once without calling blood_free.
+    {
+      const closed = [], freed = [], msgs = [];
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 5n,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+      };
+      applyAudio(startFrame("/seq.wasm"), (m) => msgs.push(m));
+      await flush();
+      assert(closed.length === 1 && closed[0] === 5n, "missing alloc closes handle once");
+      assert(freed.length === 0, "missing alloc must not free");
+      assert(msgs.length === 1 && msgs[0] === "x:blood_alloc export missing", `missing alloc msg=${msgs}`);
+    }
+
+    // 3. blood_alloc returning 0 closes handle once without calling blood_free.
+    {
+      const closed = [], freed = [], msgs = [];
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 7n,
+        blood_alloc: () => 0,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+      };
+      applyAudio(startFrame("/seq.wasm"), (m) => msgs.push(m));
+      await flush();
+      assert(closed.length === 1 && closed[0] === 7n, "alloc=0 closes handle once");
+      assert(freed.length === 0, "alloc=0 must not free");
+      assert(msgs.length === 1 && msgs[0] === "x:blood_alloc failed", `alloc=0 msg=${msgs}`);
+    }
+
+    // 4. Error after alloc (e.g. blood_seq_cmd throws) closes handle and frees bufPtr once.
+    {
+      const closed = [], freed = [], msgs = [];
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 9,
+        blood_alloc: () => 256,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+        blood_seq_cmd: () => { throw new Error("init cmd boom"); },
+      };
+      applyAudio(startFrame("/seq.wasm"), (m) => msgs.push(m));
+      await flush();
+      assert(closed.length === 1 && closed[0] === 9, "post-alloc error closes handle once");
+      assert(freed.length === 1 && freed[0][0] === 256 && freed[0][1] === 2688, "post-alloc error frees bufPtr once");
+      assert(msgs.length === 1 && msgs[0] === "x:init cmd boom", `post-alloc error msg=${msgs}`);
+    }
+
+    // 5. Normal init + stop + repeated stop closes handle and frees bufPtr exactly once.
+    {
+      const closed = [], freed = [], cmds = [], msgs = [];
+      lastScriptNode = null;
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 3,
+        blood_alloc: () => 128,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+        blood_seq_cmd: (h, c) => cmds.push([h, c]),
+      };
+      applyAudio(startFrame("/seq.wasm"), (m) => msgs.push(m));
+      await flush();
+      const node = lastScriptNode;
+      assert(node && node.port && msgs.length === 0, "valid scriptseq init");
+      applyAudio(stopFrame);
+      node.port.postMessage({ type: "stop" });
+      applyAudio(stopFrame);
+      assert(closed.length === 1 && closed[0] === 3, "scriptseq close called once");
+      assert(freed.length === 1 && freed[0][0] === 128 && freed[0][1] === 2688, "scriptseq blood_free(128, 2688) called once");
+      assert(cmds.filter(([, c]) => c === 0).length === 1, "scriptseq stop cmd sent once");
+    }
+    console.log("PASS blood-audio.js createScriptSeqNode open/alloc checks + bufPtr cleanup");
+  } finally {
+    globalThis.window = origWin;
+    globalThis.AudioContext = origAC;
+    globalThis.AudioWorkletNode = origAWN;
+    globalThis.fetch = origFetch;
+    globalThis.WebAssembly = origWA;
+  }
+}
+
+// Deterministic seeded xorshift32 fuzz test for BWC2, BWGL, and BWAU decoders (500 frames each).
+{
+  let seed = 0x5f3759df;
+  const rnd = () => {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return seed >>> 0;
+  };
+  const mkFuzzFrame = (magic, maxOp, i) => {
+    const mode = i % 5;
+    if (mode === 0) {
+      // Short / truncated or bad-header frame.
+      const len = rnd() % 24;
+      const b = new Uint8Array(len);
+      for (let k = 0; k < len; k++) b[k] = rnd() & 255;
+      if (len >= 6 && (rnd() & 1)) {
+        const dv = new DataView(b.buffer);
+        dv.setUint32(0, magic, true);
+        dv.setUint16(4, rnd() & 3, true);
+      }
+      return b;
+    }
+    const opsLen = rnd() % 96;
+    const dataLen = rnd() % 64;
+    const trailing = (rnd() & 1) ? (rnd() % 16) : 0;
+    const buf = new Uint8Array(16 + opsLen + dataLen + trailing);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, magic, true);
+    dv.setUint16(4, 1, true);
+    if (mode === 1) {
+      // Mutated header lengths (including near-u32-max).
+      dv.setUint32(8, (rnd() & 1) ? (0xffffffff - (rnd() % 32)) : (rnd() % 256), true);
+      dv.setUint32(12, (rnd() & 1) ? 0xffffffff : (rnd() % 256), true);
+    } else {
+      dv.setUint32(8, opsLen, true);
+      dv.setUint32(12, dataLen, true);
+    }
+    for (let k = 16; k < buf.length; k++) {
+      const r = rnd();
+      buf[k] = (mode === 2 && (r & 3) === 0) ? 0xff : (mode === 3 && (r & 3) === 0) ? (r % 8) : (r & 255);
+    }
+    if (opsLen > 0) buf[16] = rnd() % (maxOp + 2);
+    return buf;
+  };
+  const isExpectedErr = (e, prefix) =>
+    e instanceof RangeError ||
+    (e && e.constructor === Error && typeof e.message === "string" &&
+      e.message.startsWith(prefix) &&
+      /^blood-(canvas2d|gpu|audio): (bad |unsupported |truncated frame|unknown )/.test(e.message));
+
+  const noop = () => {};
+  const grad = { addColorStop: noop };
+  const c2Ctx = new Proxy({
+    createLinearGradient: () => grad,
+    createRadialGradient: () => grad,
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+  }, {
+    get: (t, k) => (k in t ? t[k] : noop),
+    set: (t, k, v) => { t[k] = v; return true; },
+  });
+  const mkC2Canvas = () => ({
+    width: 1, height: 1,
+    getContext: () => c2Ctx,
+    ownerDocument: { createElement: () => mkC2Canvas() },
+  });
+  const c2Canvas = mkC2Canvas();
+
+  const gl = new Proxy({
+    isContextLost: () => false,
+    createVertexArray: () => ({}),
+    createBuffer: () => ({}),
+    createTexture: () => ({}),
+    createFramebuffer: () => ({}),
+    createShader: () => ({}),
+    createProgram: () => ({}),
+    getShaderParameter: () => true,
+    getProgramParameter: () => true,
+    getUniformLocation: () => ({}),
+    getParameter: () => null,
+    checkFramebufferStatus: () => 0x8cd5,
+    FRAMEBUFFER_COMPLETE: 0x8cd5,
+    TEXTURE0: 0x84c0,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE_3D: 0x806f,
+    TRIANGLES: 4,
+  }, {
+    get: (t, k) => (k in t ? t[k] : noop),
+  });
+  const glCanvas = { width: 1, height: 1, getContext: () => gl, addEventListener: noop };
+
+  const origWin = globalThis.window;
+  const origAC = globalThis.AudioContext;
+  const origFetch = globalThis.fetch;
+  const origErr = console.error;
+  const mkParam = () => ({ value: 1, cancelAndHoldAtTime: noop, cancelScheduledValues: noop, setValueAtTime: noop, linearRampToValueAtTime: noop });
+  class FuzzAudioContext {
+    constructor() { this.state = "running"; this.sampleRate = 48000; this.currentTime = 0; this.destination = {}; }
+    createGain() { return { gain: mkParam(), connect: noop, disconnect: noop }; }
+    createStereoPanner() { return { pan: mkParam(), connect: noop, disconnect: noop }; }
+    createBuffer(ch, frames) {
+      const chans = Array.from({ length: ch }, () => new Float32Array(frames));
+      return { getChannelData: (i) => chans[i] };
+    }
+    createBufferSource() { return { buffer: null, loop: false, playbackRate: mkParam(), connect: noop, disconnect: noop, start: noop, stop: noop, onended: null }; }
+    decodeAudioData() { return Promise.reject(new Error("fuzz")); }
+  }
+  const fuzzFetch = () => Promise.resolve({ ok: false });
+  globalThis.AudioContext = FuzzAudioContext;
+  globalThis.fetch = fuzzFetch;
+  globalThis.window = { AudioContext: FuzzAudioContext, fetch: fuzzFetch };
+  console.error = noop;
+  try {
+    const { applyAudio } = await import(`./blood-audio.js?fuzz=${Date.now()}`);
+    const t0 = performance.now();
+    for (let i = 0; i < 500; i++) {
+      const f = mkFuzzFrame(0x32435742, 54, i);
+      try { applyCanvas2d(c2Canvas, f); }
+      catch (e) { assert(isExpectedErr(e, "blood-canvas2d: "), `BWC2 fuzz #${i}: unexpected ${e?.stack || e}`); }
+    }
+    for (let i = 0; i < 500; i++) {
+      const f = mkFuzzFrame(0x4c475742, 32, i);
+      try { applyGpu(glCanvas, f); }
+      catch (e) { assert(isExpectedErr(e, "blood-gpu: "), `BWGL fuzz #${i}: unexpected ${e?.stack || e}`); }
+    }
+    for (let i = 0; i < 500; i++) {
+      const f = mkFuzzFrame(0x55415742, 12, i);
+      try { applyAudio(f, noop); }
+      catch (e) { assert(isExpectedErr(e, "blood-audio: "), `BWAU fuzz #${i}: unexpected ${e?.stack || e}`); }
+    }
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    const ms = performance.now() - t0;
+    console.log(`PASS blood-{canvas2d,gpu,audio}.js xorshift32 fuzz (1500 frames in ${ms.toFixed(1)} ms)`);
+  } finally {
+    console.error = origErr;
+    globalThis.window = origWin;
+    globalThis.AudioContext = origAC;
+    globalThis.fetch = origFetch;
+  }
+}

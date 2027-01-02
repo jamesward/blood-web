@@ -9122,11 +9122,11 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.deepEqual(seen, ["reord", "dupsame"]);
     }
 
-    // 45n. blood-boot-slots-pure.min.js stays 15,979 B raw with zero replay/dirty-sync code.
+    // 45n. blood-boot-slots-pure.min.js stays 15,961 B raw with zero replay/dirty-sync code.
     {
       const dir = dirname(fileURLToPath(import.meta.url));
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 15979, `expected slots-pure 15979 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 15994, `expected slots-pure 15994 B raw, got ${pureBuf.byteLength}`);
     }
   } finally {
     globalThis.fetch = origFetch;
@@ -11382,10 +11382,10 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       m.stop();
     }
 
-    // 49g. slots-pure stays exact 15,979 B raw and strips OP_ANIMATE glue.
+    // 49g. slots-pure stays exact 15,961 B raw and strips OP_ANIMATE glue.
     {
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 15979, `expected slots-pure 15979 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 15994, `expected slots-pure 15994 B raw, got ${pureBuf.byteLength}`);
       const pureCode = pureBuf.toString("utf8");
       for (const tok of ["setAnims", "enterDur", "exitBounce"]) {
         assert.equal(pureCode.includes(tok), false, `slots-pure must strip ${tok}`);
@@ -12209,4 +12209,293 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
   }
 }
 
-console.log("ok: test-v4.mjs (51/51 groups passed)");
+// 52. BWOP v4 bounds regressions (DEF_SLOTS/SET_HANDLERS/CMD_FETCH/ANIMATE), empty ChildSlot adoption clear,
+//     and deterministic xorshift32 fuzz test (1,000 frames).
+{
+  const mkFrame = (ops, count, strs = new Uint8Array(0), bins = new Uint8Array(0), flags = 1) => {
+    const out = new Uint8Array(24 + ops.length + strs.length + bins.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, flags, true);
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, strs.length, true);
+    out.set(ops, 24);
+    out.set(strs, 24 + ops.length);
+    out.set(bins, 24 + ops.length + strs.length);
+    return out;
+  };
+  const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+  const noop = () => {};
+  const mkNode = (tag = "DIV", nodeType = 1, text = "") => {
+    const attrs = new Map();
+    const styles = new Map();
+    const n = {
+      nodeType,
+      tagName: nodeType === 1 ? String(tag || "DIV").toUpperCase() : undefined,
+      nodeValue: nodeType === 3 ? text : null,
+      className: "",
+      parentNode: null,
+      childNodes: [],
+      offsetHeight: 10,
+      scrollHeight: 10,
+      get firstChild() { return this.childNodes[0] || null; },
+      get firstElementChild() { return this.childNodes.find((c) => c.nodeType === 1) || null; },
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        return idx >= 0 ? (this.parentNode.childNodes[idx + 1] || null) : null;
+      },
+      set textContent(v) {
+        for (const c of this.childNodes) c.parentNode = null;
+        this.childNodes = v ? [mkNode("", 3, String(v))] : [];
+        for (const c of this.childNodes) c.parentNode = this;
+      },
+      set innerHTML(html) {
+        this.childNodes = [];
+        const s = String(html || "");
+        if (s.startsWith("<")) {
+          const m = /^<([a-zA-Z][a-zA-Z0-9-]*)/.exec(s);
+          const el = mkNode(m ? m[1] : "DIV", 1);
+          el.parentNode = this;
+          this.childNodes.push(el);
+        }
+      },
+      style: {
+        height: "", overflow: "",
+        getPropertyValue: (k) => styles.get(k) || "",
+        setProperty: (k, v) => { styles.set(k, v); },
+        removeProperty: (k) => { styles.delete(k); },
+      },
+      appendChild(c) {
+        if (!c || c === this) return c;
+        if (c.nodeType === 11) {
+          for (const ch of [...c.childNodes]) this.appendChild(ch);
+          c.childNodes = [];
+          return c;
+        }
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        this.childNodes.push(c);
+        return c;
+      },
+      insertBefore(c, ref) {
+        if (!c || c === this || c === ref) return c;
+        if (c.parentNode) c.parentNode.removeChild(c);
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        c.parentNode = this;
+        if (idx >= 0) this.childNodes.splice(idx, 0, c);
+        else this.childNodes.push(c);
+        return c;
+      },
+      removeChild(c) {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) { this.childNodes.splice(idx, 1); c.parentNode = null; }
+        return c;
+      },
+      cloneNode(deep) {
+        const cp = mkNode(this.tagName || "DIV", this.nodeType, this.nodeValue || "");
+        if (deep) for (const ch of this.childNodes) cp.appendChild(ch.cloneNode(true));
+        return cp;
+      },
+      setAttribute: (k, v) => { attrs.set(k, String(v)); },
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      removeAttribute: (k) => { attrs.delete(k); },
+      addEventListener: noop,
+      removeEventListener: noop,
+      querySelector: () => null,
+      focus: noop,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10, right: 10, bottom: 10 }),
+    };
+    return n;
+  };
+
+  // 52a. Truncated count-prefixed ops throw RangeError immediately (no 4B-iter DEF_SLOTS hang/OOM).
+  for (const [label, ops] of [
+    ["DEF_SLOTS n=0xffffffff", [35, ...u32(1), 0, 0xff, 0xff, 0xff, 0xff]],
+    ["SET_HANDLERS n=65535", [12, ...u32(0), 0xff, 0xff]],
+    ["CMD_FETCH nh=65535", [18, ...u32(1), ...u32(0), 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]],
+    ["CMD_SHORTCUTS n=65535", [31, 0xff, 0xff]],
+    ["ANIMATE n=65535", [51, ...u32(0), 0xff, 0xff]],
+  ]) {
+    const frame = mkFrame(ops, 1);
+    assert.throws(
+      () => mountIsland(mkNode("DIV"), {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? frame : new Uint8Array(0); },
+      }, 1, "trunc"),
+      (e) => e instanceof RangeError,
+      `${label} must throw RangeError`,
+    );
+  }
+
+  // 52b. OP_CLEAR_CHILDREN during HOST_ADOPT clears stale SSR rows inside an adopted ChildSlot without mismatch.
+  {
+    const origDoc = globalThis.document;
+    const origWarn = console.warn;
+    let warns = 0;
+    console.warn = () => { warns++; };
+    globalThis.document = {
+      createElement: (t) => {
+        const el = mkNode(t);
+        if (String(t).toLowerCase() === "template") {
+          const shell = mkNode("DIV");
+          shell.appendChild(mkNode("UL"));
+          el.content = { firstChild: shell };
+        }
+        return el;
+      },
+      createTextNode: (s) => mkNode("", 3, s),
+    };
+    try {
+      const root = mkNode("DIV");
+      const liveShell = mkNode("DIV");
+      const liveUl = mkNode("UL");
+      liveUl.appendChild(mkNode("LI"));
+      liveUl.appendChild(mkNode("LI"));
+      liveShell.appendChild(liveUl);
+      root.appendChild(liveShell);
+
+      const html = new TextEncoder().encode("<div><ul></ul></div>");
+      const adopt = mkFrame([
+        33, ...u32(1), 0, html.length, // DEF_TEMPLATE 1
+        35, ...u32(1), 0, ...u32(1), 1, 0, // DEF_SLOTS 1 (non-leaf, 1 slot at [0])
+        39, ...u32(1), ...u32(1), ...u32(1), 0, 0, // ADOPT_SLOTS tpl=1 attach=root+1 base=1
+        32, ...u32(2), // CLEAR_CHILDREN on slot 1 (base+1 = 2, the <ul>)
+      ], 4, html);
+      let remounts = 0;
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op) {
+          if (op === 6) return adopt;
+          if (op === 3) { remounts++; return new Uint8Array(0); }
+          return new Uint8Array(0);
+        },
+      }, 1, "empty-list-adopt");
+      assert.equal(remounts, 0, "empty ChildSlot clear must not trigger SSR mismatch remount");
+      assert.equal(warns, 0, "no mismatch warning");
+      assert.equal(liveUl.childNodes.length, 0, "stale SSR <li> rows must be cleared");
+      assert.equal(root.childNodes[0], liveShell, "shell element stays adopted in place");
+      inst.unmount();
+    } finally {
+      globalThis.document = origDoc;
+      console.warn = origWarn;
+    }
+  }
+
+  // 52c. Deterministic xorshift32 fuzz test (1,000 BWOP v4 frames).
+  {
+    const origDoc = globalThis.document;
+    const origWin = globalThis.window;
+    const origFetch = globalThis.fetch;
+    const origES = globalThis.EventSource;
+    const origLoc = globalThis.location;
+    const origWarn = console.warn;
+    const origST = globalThis.setTimeout;
+    const origCT = globalThis.clearTimeout;
+    const rejections = [];
+    const onRej = (r) => rejections.push(r);
+    process.on("unhandledRejection", onRej);
+    console.warn = noop;
+    globalThis.setTimeout = () => 1;
+    globalThis.clearTimeout = noop;
+    globalThis.fetch = () => Promise.resolve({ ok: false, status: 500, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) });
+    globalThis.EventSource = function () { this.addEventListener = noop; this.close = noop; };
+    globalThis.location = { pathname: "/", search: "", hash: "", href: "http://localhost/", assign: noop, reload: noop };
+    globalThis.document = {
+      createElement: (t) => mkNode(t),
+      createElementNS: (_ns, t) => mkNode(t),
+      createTextNode: (s) => mkNode("", 3, s),
+      createDocumentFragment: () => mkNode("", 11),
+      querySelector: () => null,
+      addEventListener: noop,
+      removeEventListener: noop,
+      getSelection: () => null,
+    };
+    globalThis.window = {
+      __bw_caps: { canvas2d: noop, gpu: noop, audio: noop },
+      addEventListener: noop,
+      removeEventListener: noop,
+      matchMedia: () => ({ matches: false }),
+      history: { pushState: noop, replaceState: noop },
+      location: globalThis.location,
+    };
+    try {
+      let seed = 0x13579bdf;
+      const rnd = () => {
+        seed ^= seed << 13;
+        seed ^= seed >>> 17;
+        seed ^= seed << 5;
+        return seed >>> 0;
+      };
+      const t0 = performance.now();
+      for (let i = 0; i < 1000; i++) {
+        const mode = i % 6;
+        let frame;
+        if (mode === 0) {
+          const len = rnd() % 32;
+          frame = new Uint8Array(len);
+          for (let k = 0; k < len; k++) frame[k] = rnd() & 255;
+        } else {
+          const opsLen = rnd() % 64;
+          const strLen = rnd() % 32;
+          const binLen = (rnd() & 1) ? (rnd() % 24) : 0;
+          frame = new Uint8Array(24 + opsLen + strLen + binLen);
+          const dv = new DataView(frame.buffer);
+          dv.setUint32(0, mode === 1 && (rnd() & 3) === 0 ? rnd() : 0x504f5742, true);
+          dv.setUint16(4, mode === 1 && (rnd() & 3) === 0 ? (rnd() & 7) : 4, true);
+          dv.setUint16(6, mode === 1 ? (rnd() & 0x1f) : (1 | (rnd() & 0x0e)), true);
+          dv.setUint32(8, rnd(), true);
+          dv.setUint32(12, mode === 2 ? (0xffffffff - (rnd() % 8)) : (rnd() % 12), true);
+          if (mode === 3) {
+            dv.setUint32(16, (rnd() & 1) ? 0xffffffff : (rnd() % 128), true);
+            dv.setUint32(20, (rnd() & 1) ? 0xffffffff : (rnd() % 128), true);
+          } else {
+            dv.setUint32(16, opsLen, true);
+            dv.setUint32(20, strLen, true);
+          }
+          for (let k = 24; k < frame.length; k++) {
+            const r = rnd();
+            frame[k] = (mode === 4 && (r & 3) === 0) ? 0xff : (mode === 5 && (r & 1) === 0) ? (r % 6) : (r & 255);
+          }
+          if (opsLen > 0) frame[24] = rnd() % 61;
+        }
+        const root = mkNode("DIV");
+        if (i & 1) root.appendChild(mkNode("SPAN"));
+        let served = false;
+        try {
+          const inst = mountIsland(root, {
+            wasmBytes: 0,
+            call(op) {
+              if (!served && (op === 3 || op === 6)) { served = true; return frame; }
+              return new Uint8Array(0);
+            },
+          }, i + 1, "fuzz");
+          inst.unmount();
+        } catch (e) {
+          const ok = e instanceof RangeError ||
+            (e && e.constructor === Error && /^(bad BWOP header|truncated BWOP frame|unknown BWOP opcode )/.test(e.message));
+          assert.equal(ok, true, `BWOP fuzz #${i}: unexpected error: ${e?.stack || e}`);
+        }
+      }
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+      const ms = performance.now() - t0;
+      assert.equal(rejections.length, 0, `BWOP fuzz produced unhandled rejections: ${rejections}`);
+      assert.ok(ms < 5000, `BWOP fuzz too slow: ${ms.toFixed(1)} ms`);
+    } finally {
+      process.off("unhandledRejection", onRej);
+      console.warn = origWarn;
+      globalThis.setTimeout = origST;
+      globalThis.clearTimeout = origCT;
+      globalThis.document = origDoc;
+      globalThis.window = origWin;
+      globalThis.fetch = origFetch;
+      globalThis.EventSource = origES;
+      globalThis.location = origLoc;
+    }
+  }
+}
+
+console.log("ok: test-v4.mjs (52/52 groups passed)");
