@@ -96,6 +96,19 @@ test "draw_blocks emits start on ordered lists only when not 1" {
     assert html.contains("<ul><li>bullet</li></ul>")
 }
 
+test "draw_blocks maps heading levels 1..6 to h2..h6" {
+    let p = parse("t", "---\ntitle: T\ndescription: D\n---\n# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n")?
+    let site = Site { name: "T", figure: noop_figure }
+    let html = web.render_html { v => draw_blocks(site, p.blocks, mut v) }
+    assert !html.contains("<h1")
+    assert html.contains("<h2 id=\"one\">")
+    assert html.contains("<h2 id=\"two\">")
+    assert html.contains("<h3 id=\"three\">")
+    assert html.contains("<h4 id=\"four\">")
+    assert html.contains("<h5 id=\"five\">")
+    assert html.contains("<h6 id=\"six\">")
+}
+
 test "stylesheet restores focus-visible outline on search input" {
     let css = stylesheet()
     assert css.contains(".search input:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }")

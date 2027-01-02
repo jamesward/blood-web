@@ -24,7 +24,7 @@ priv fn draw_block(site: Site, b: Block, mut v: web.View<()>) {
 }
 
 priv fn draw_heading(level: u8, id: str, text: [Inline], mut v: web.View<()>) {
-    let tag = match level { 2 => "h2", 3 => "h3", _ => "h4" }
+    let tag = match level { 1 | 2 => "h2", 3 => "h3", 4 => "h4", 5 => "h5", _ => "h6" }
     v.el(tag, id: id) { v =>
         v.link("#${id}", class: "anchor") { v => draw_inlines(text, mut v) }
     }

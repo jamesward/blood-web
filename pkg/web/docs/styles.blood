@@ -86,7 +86,7 @@ a { color: inherit; text-decoration: none; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 :where(a, button, input, select, textarea, summary, [role="tab"]) { touch-action: manipulation; }
 ul, ol { margin: 0; padding: 0; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 ::selection { background: oklch(0.6 0.2 22 / 0.35); }
 [hidden] { display: none; }
 .skip { position: fixed; left: 1rem; top: -4rem; z-index: 30; padding: 0.5rem 0.75rem; background: var(--raise); border-radius: 6px; }
@@ -331,6 +331,7 @@ test "stylesheet is layered, non-empty, and brace-balanced" {
     assert !css.contains("overflow-x: hidden")
     assert css.contains("scroll-padding-block-start: calc(var(--top) + 1.5rem);")
     assert css.contains("touch-action: manipulation;")
+    assert css.contains(":focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }")
     assert css.contains("@media (pointer: coarse)")
     assert css.contains("input, select, textarea, .search input { font-size: max(1rem, 16px); }")
     assert css.contains("@media (prefers-reduced-motion: no-preference)")

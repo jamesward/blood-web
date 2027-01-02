@@ -430,12 +430,28 @@ test "Combobox filtering, keyboard nav skipping disabled, select, close, and SSR
     assert raw_html.contains("aria-selected=\"true\"")
     assert raw_html.contains("aria-disabled=\"true\"")
 
+    // Escape while open restores the selected item's label, clears filtering, and closes.
     assert cb.step(.Key { event: web.KeyEvent { key: "Escape" }, list: list_id }, items, mut c) == .Some(.Closed)
     assert !cb.open
+    assert !cb.filtering
+    assert cb.query == "Banana"
+    assert cb.selected == .Some("ba")
     let before_closed_enter = c.host_count()
     assert cb.step(.Key { event: web.KeyEvent { key: "Enter" }, list: list_id }, items, mut c) == .None
+    assert cb.step(.Key { event: web.KeyEvent { key: "Escape" }, list: list_id }, items, mut c) == .None
     assert c.host_count() == before_closed_enter
     assert cb.step(.Close, items, mut c) == .None
+
+    // Reopening after Escape shows the full list with the selected item active again.
+    cb.open_menu(items)
+    assert cb.active == .Some(1u64)
+
+    // Escape while open and unselected clears the draft query and resets filtering.
+    let unsel = Combobox.new()
+    let _ = unsel.step(.Query("da"), items, mut c)
+    assert unsel.open && unsel.filtering && unsel.query == "da"
+    assert unsel.step(.Key { event: web.KeyEvent { key: "Escape" }, list: list_id }, items, mut c) == .Some(.Closed)
+    assert !unsel.open && !unsel.filtering && unsel.query == "" && unsel.selected == .None
 
     // Empty-string item value is distinct from unselected (.None).
     let with_empty: Vec<Combobox.Item> = [

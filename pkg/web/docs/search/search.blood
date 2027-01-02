@@ -102,17 +102,20 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                 _ => .None,
             }
         }
-        let active = if s.hits.is_empty() { "" } else { "docs_hit_${s.at}" }
+        let has_hits = !s.hits.is_empty()
+        let attrs: Vec<(str, str)> = [
+            ("autofocus", ""),
+            ("aria-expanded", if has_hits { "true" } else { "false" }),
+            ("aria-controls", "docs_hits"),
+        ]
+        if s.at < s.hits.len() {
+            attrs.push(("aria-activedescendant", "docs_hit_${s.at}"))
+        }
         v.field("q", "Search docs", s.query,
             role: "combobox",
             placeholder: "Search pages, headings and API names",
             autocomplete: "off",
-            attrs: [
-                ("autofocus", ""),
-                ("aria-expanded", "true"),
-                ("aria-controls", "docs_hits"),
-                ("aria-activedescendant", active),
-            ],
+            attrs: move attrs,
         ) { move text => .Type(move text) }
         v.ul(id: "docs_hits", class: "hits", role: "listbox", label: "Results") { v =>
             for i in 0..s.hits.len() { draw_hit(s, i, mut v) }
@@ -193,4 +196,33 @@ test "typing again retries an index that failed to load" {
     assert t.render_html().contains("Search could not load")
     t.send(.Type("s"))
     assert t.pending_fetches().len() == 1
+}
+
+test "combobox aria-expanded and aria-activedescendant track visible hits" {
+    let t = web.TestApp.new(app("/search.bin"), Props { index_url: "/search.bin" })?
+    let initial = t.render_html()
+    assert initial.contains("aria-expanded=\"false\"")
+    assert !initial.contains("aria-activedescendant")
+
+    t.send(.Open)
+    let index = web.docs.Index {
+        base: "/docs/web",
+        entries: [hit("/sync/", "Sync"), hit("/slots/", "Slots")],
+    }
+    let id = t.pending_fetches()[0].0
+    t.reply(id, .Ok(web.Response { body: web.encode(index) }))
+
+    t.send(.Type("s"))
+    let with_hits = t.render_html()
+    assert with_hits.contains("aria-expanded=\"true\"")
+    assert with_hits.contains("aria-activedescendant=\"docs_hit_0\"")
+
+    t.send(.Move(1))
+    assert t.render_html().contains("aria-activedescendant=\"docs_hit_1\"")
+
+    t.send(.Type("zzz"))
+    let empty = t.render_html()
+    assert empty.contains("No results for")
+    assert empty.contains("aria-expanded=\"false\"")
+    assert !empty.contains("aria-activedescendant")
 }

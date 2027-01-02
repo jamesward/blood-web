@@ -264,6 +264,20 @@ priv fn select_value(
     .None
 }
 
+priv fn restore_selected_query(mut cb: Combobox, items: [Combobox.Item]) {
+    let label = ""
+    if cb.selected is .Some(sel) {
+        for i in 0..items.len() {
+            if items[i].value == sel {
+                label = items[i].label.clone()
+                break
+            }
+        }
+    }
+    cb.query = move label
+    cb.filtering = false
+}
+
 priv fn scroll_active_into_view<M>(list: web.Id, prev: Option<u64>, next: Option<u64>, mut c: web.Cmds<M>) {
     if list.is_none() || next == prev { return }
     if next is .Some(idx) {
@@ -346,6 +360,7 @@ pub fn Combobox.step<M>(
             }
             if k.key == "Escape" && cb.open {
                 c.prevent_default()
+                restore_selected_query(mut cb, items)
                 return cb.close_menu()
             }
             .None

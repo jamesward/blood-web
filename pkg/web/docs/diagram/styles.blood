@@ -146,8 +146,6 @@ priv const FIGURES_CSS: str = r##"/* Diagrams. The drawings and their timelines 
 .pause:hover { color: var(--ink); background: var(--raise); }
 
 @media screen and (prefers-reduced-motion: no-preference) {
-  /* On its own layer, a moving diagram doesn't repaint the page around it. */
-  .stage svg { will-change: transform; }
   .film .m { animation-iteration-count: infinite; animation-play-state: var(--play, running); }
   .film:has(.pause:checked) .m { animation-play-state: paused; }
   /* A loop starts from the top when the diagram scrolls into view, and waits when it leaves. */
@@ -173,6 +171,7 @@ test "figures_stylesheet is layered, balanced, and orders .gate.hot after .smoot
     assert css.contains("@layer docs {")
     assert css.contains(".stage")
     assert css.contains("--diag-good")
+    assert !css.contains("will-change")
     let smooth_gate = css.find(".smooth .gate")?
     let gate_hot = css.find(".gate.hot")?
     assert gate_hot > smooth_gate
