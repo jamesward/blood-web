@@ -989,6 +989,9 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
       else if (html === "<listing> </listing>") first = mk("listing", tx(" "));
       else if (html === "<div>  </div>") first = mk("div", tx("  "));
       else if (html === "<div> <b></b></div>") first = mk("div", tx(" "), mk("b"));
+      else if (html === "<div><section></section></div>") first = mk("div", mk("section"));
+      else if (html === "<div></div>") first = mk("div");
+      else if (html === "<span> </span>") first = mk("span", tx(" "));
       this.content = { firstChild: first };
     }
     setAttribute(k, v) { this.attrs.set(k, v); }
@@ -1197,6 +1200,125 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
       inst.unmount();
     }
     assert.equal(warns.length, badCases.length);
+
+    // 11f. Generic empty/conditional ChildSlot (non-leaf template) rejects stale SSR DOM and adopts valid DOM.
+    {
+      const mkShellRemount = (withChild = false) => {
+        const rm = mkEnc();
+        rm.op(27); // CLEAR_ROOT
+        rm.defTpl(1, "<div><section></section></div>", false, [[0]]);
+        rm.slots(36, 1, 1, 1);
+        if (withChild) {
+          rm.defTpl(2, "<span> </span>", true, [[0]]);
+          rm.slots(36, 2, 3, 10, [[1, "ok"]]);
+        }
+        return rm.done(2);
+      };
+      // Descendant empty ChildSlot with stale SSR child -> mismatch + clean remount.
+      {
+        const root = el("div", el("div", el("section", el("span", tx("stale")))));
+        const e = mkEnc();
+        e.defTpl(1, "<div><section></section></div>", false, [[0]]);
+        e.slots(39, 1, 1, 1);
+        const { inst, remounted } = runAdopt(root, e.done(1), mkShellRemount(false));
+        assert.equal(remounted, true, "stale SSR inside empty descendant ChildSlot must remount");
+        assert.equal(root.childNodes[0].childNodes[0].childNodes.length, 0);
+        inst.unmount();
+      }
+      // Descendant empty ChildSlot with empty SSR -> adopts cleanly in place.
+      {
+        const ssrSec = el("section");
+        const ssrShell = el("div", ssrSec);
+        const root = el("div", ssrShell);
+        const e = mkEnc();
+        e.defTpl(1, "<div><section></section></div>", false, [[0]]);
+        e.slots(39, 1, 1, 1);
+        const { inst, remounted } = runAdopt(root, e.done(1), mkShellRemount(false));
+        assert.equal(remounted, false, "empty descendant ChildSlot with empty SSR must adopt");
+        assert.equal(root.childNodes[0], ssrShell);
+        assert.equal(ssrShell.childNodes[0], ssrSec);
+        inst.unmount();
+      }
+      // Descendant non-empty ChildSlot with matching child -> adopts cleanly in place.
+      {
+        const ssrSpan = el("span", tx("ok"));
+        const ssrSec = el("section", ssrSpan);
+        const ssrShell = el("div", ssrSec);
+        const root = el("div", ssrShell);
+        const e = mkEnc();
+        e.defTpl(1, "<div><section></section></div>", false, [[0]]);
+        e.defTpl(2, "<span> </span>", true, [[0]]);
+        e.slots(39, 1, 1, 1);
+        e.slots(39, 2, 3, 10, [[1, "ok"]]);
+        const { inst, remounted } = runAdopt(root, e.done(1), mkShellRemount(true));
+        assert.equal(remounted, false, "matching non-empty ChildSlot must adopt in place");
+        assert.equal(root.childNodes[0], ssrShell);
+        assert.equal(ssrSec.childNodes[0], ssrSpan);
+        assert.equal(ssrSpan.__bh, 10);
+        inst.unmount();
+      }
+      // Descendant non-empty ChildSlot with extra stale sibling -> mismatch + clean remount.
+      {
+        const root = el("div", el("div", el("section", el("span", tx("ok")), el("span", tx("stale")))));
+        const e = mkEnc();
+        e.defTpl(1, "<div><section></section></div>", false, [[0]]);
+        e.defTpl(2, "<span> </span>", true, [[0]]);
+        e.slots(39, 1, 1, 1);
+        e.slots(39, 2, 3, 10, [[1, "ok"]]);
+        const { inst, remounted } = runAdopt(root, e.done(1), mkShellRemount(true));
+        assert.equal(remounted, true, "extra stale child in non-empty ChildSlot must remount");
+        assert.equal(root.childNodes[0].childNodes[0].childNodes.length, 1);
+        inst.unmount();
+      }
+      // Root empty ChildSlot with stale SSR child -> mismatch + clean remount.
+      {
+        const root = el("div", el("div", el("span", tx("stale"))));
+        const e = mkEnc();
+        e.defTpl(1, "<div></div>", false, []);
+        e.slots(39, 1, 1, 1);
+        const rm = mkEnc();
+        rm.op(27);
+        rm.defTpl(1, "<div></div>", false, []);
+        rm.slots(36, 1, 1, 1);
+        const { inst, remounted } = runAdopt(root, e.done(1), rm.done(2));
+        assert.equal(remounted, true, "stale SSR inside empty root ChildSlot must remount");
+        assert.equal(root.childNodes[0].childNodes.length, 0);
+        inst.unmount();
+      }
+      // Root empty <table> ChildSlot with stale implicit <tbody><tr> -> mismatch + clean remount.
+      {
+        const root = el("div", el("table", el("tbody", el("tr", el("td", tx("stale"))))));
+        const e = mkEnc();
+        e.defTpl(1, "<table></table>", false, []);
+        e.slots(39, 1, 1, 1);
+        const rm = mkEnc();
+        rm.op(27);
+        rm.defTpl(1, "<table></table>", false, []);
+        rm.slots(36, 1, 1, 1);
+        const { inst, remounted } = runAdopt(root, e.done(1), rm.done(2));
+        assert.equal(remounted, true, "stale implicit <tbody> inside empty <table> ChildSlot must remount");
+        assert.equal(root.childNodes[0].childNodes.length, 0);
+        inst.unmount();
+      }
+      // <table> ChildSlot with implicit <tbody> plus extra trailing <tfoot> -> mismatch.
+      {
+        const root = el("div", el("table", el("tbody", el("tr", el("td", tx("a")))), el("tfoot")));
+        const e = mkEnc();
+        e.defTpl(1, "<table></table>", false, []);
+        e.defTpl(2, "<tr><td> </td></tr>", true, [[0, 0]]);
+        e.slots(39, 1, 1, 1);
+        e.slots(39, 2, 2, 10, [[1, "a"]]);
+        const rm = mkEnc();
+        rm.op(27);
+        rm.defTpl(1, "<table></table>", false, []);
+        rm.defTpl(2, "<tr><td> </td></tr>", true, [[0, 0]]);
+        rm.slots(36, 1, 1, 1);
+        rm.slots(36, 2, 2, 10, [[1, "a"]]);
+        const { inst, remounted } = runAdopt(root, e.done(1), rm.done(2));
+        assert.equal(remounted, true, "extra sibling after implicit <tbody> must remount");
+        inst.unmount();
+      }
+    }
   } finally {
     globalThis.document = origDoc;
     console.warn = origWarn;
@@ -1707,13 +1829,13 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   assert.equal(prodCode.includes("./blood-net.min.js"), true);
   assert.equal(prodCode.includes("__bwReplayed"), true, "prod bundle must keep interact replay");
   assert.equal(prodCode.includes("data-bw-key"), true, "prod bundle must keep data-bw-key wake");
-  for (const tok of ["BWAU", "BWGL", "BWC2", "applyAudio", "applyGpu", "applyCanvas2d", "rejected cap URL", "failed to load cap"]) {
+  for (const tok of ["BWAU", "BWGL", "BWC2", "applyAudio", "stopAudio", "applyGpu", "applyCanvas2d", "rejected cap URL", "failed to load cap"]) {
     assert.equal(prodCode.includes(tok), false, `prod bundle must not inline/retain ${tok}`);
   }
   assert.equal(prodCode.includes("data-bw-cap-"), true, "prod bundle must keep lazy CMD_CAP loader");
   for (const tok of [
     "blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet",
-    "data-bw-cap-", "bw-cap-", "__bw_caps", "BWAU", "BWGL", "BWC2",
+    "data-bw-cap-", "bw-cap-", "__bw_caps", "BWAU", "BWGL", "BWC2", "stopAudio", "?.stop",
     "__bwReplayed", "__bwRestoredFocus", "data-bw-key", "defaultValue", "defaultChecked", "defaultSelected",
     "setSelectionRange", "preventScroll", "input,textarea,select",
     "data-bw-feat", "pointerdown", "pointerover", "relatedTarget", "postCmds", "case 1:",
@@ -9122,11 +9244,11 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.deepEqual(seen, ["reord", "dupsame"]);
     }
 
-    // 45n. blood-boot-slots-pure.min.js stays 15,961 B raw with zero replay/dirty-sync code.
+    // 45n. blood-boot-slots-pure.min.js stays 16,129 B raw with zero replay/dirty-sync code.
     {
       const dir = dirname(fileURLToPath(import.meta.url));
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 15994, `expected slots-pure 15994 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 16129, `expected slots-pure 16129 B raw, got ${pureBuf.byteLength}`);
     }
   } finally {
     globalThis.fetch = origFetch;
@@ -10871,6 +10993,195 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       delete globalThis.__bwCapTestH;
     }
 
+    // 48i. Audio teardown hook runs on unmount and HMR swap only for islands that used audio.
+    {
+      let stops = 0;
+      const cbs = [];
+      const fakeAudio = (_d, cb) => { cbs.push(cb); };
+      fakeAudio.stop = () => { stops++; };
+      globalThis.window.__bw_caps = { audio: fakeAudio };
+
+      // Island that never emits CMD_CAP(audio) must not stop another island's audio.
+      const silent = mountIsland(mkRoot(), {
+        wasmBytes: 0,
+        call: () => new Uint8Array(0),
+      }, 10, "cap-silent");
+      silent.unmount();
+      assert.equal(stops, 0, "non-audio island unmount must not call audio.stop()");
+
+      // Island that emits CMD_CAP(audio) stops on HMR swap and on unmount.
+      const hostMsgs = [];
+      const inst = mountIsland(mkRoot(), {
+        wasmBytes: 0,
+        call: (op, _id, inp) => {
+          if (op === 3) return mkAudioFrame([[1]], 1);
+          if (op === 2 && inp[0] === 11 && inp[1] === 38) hostMsgs.push("old");
+          return new Uint8Array(0);
+        },
+      }, 11, "cap-audio-stop");
+      assert.equal(cbs.length, 1);
+
+      const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      const nextAudioFrame = mkAudioFrame([[2]], 2);
+      const origFetch = globalThis.fetch;
+      const origInst = WebAssembly.instantiate;
+      globalThis.fetch = async () => ({
+        ok: true, status: 200, headers: { get: () => "" },
+        arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+      });
+      WebAssembly.instantiate = async () => {
+        const memory = new WebAssembly.Memory({ initial: 2 });
+        let bump = 64;
+        return {
+          exports: {
+            memory,
+            blood_alloc: (n) => { const p = bump; bump += (n + 15) & ~15; return p; },
+            blood_free: () => {},
+            bw_call: (op, _st, _id, _ip, _il, op_, _oc) => {
+              if (op === 8) { new Uint8Array(memory.buffer, op_, 1)[0] = 0; return 1n; }
+              if (op === 3) {
+                new Uint8Array(memory.buffer, op_, nextAudioFrame.byteLength).set(nextAudioFrame);
+                return BigInt(nextAudioFrame.byteLength);
+              }
+              if (op === 2) hostMsgs.push("new");
+              return 0n;
+            },
+          },
+        };
+      };
+      try {
+        await inst.swap("/next-audio.wasm");
+      } finally {
+        globalThis.fetch = origFetch;
+        WebAssembly.instantiate = origInst;
+      }
+      assert.equal(stops, 1, "HMR swap must stop pre-swap audio");
+      assert.equal(cbs.length, 2, "post-swap commit may start audio again");
+      cbs[1]("fresh");
+      assert.deepEqual(hostMsgs, ["new"], "post-swap audio callback must reach new runtime");
+
+      inst.unmount();
+      assert.equal(stops, 2, "unmount must stop active audio");
+      inst.unmount();
+      assert.equal(stops, 2, "repeated unmount must not double-stop audio");
+      delete globalThis.window.__bw_caps;
+    }
+
+    // 48j. Real blood-audio.js stopAudio() stops voices, stops worklet, closes AudioContext, and unhooks visibility.
+    {
+      const ctxs = [];
+      const visListeners = new Set();
+      const workletMsgs = [];
+      let workletDisconnected = 0;
+      const prevAC = globalThis.window.AudioContext;
+      const prevAWN = globalThis.AudioWorkletNode;
+      const prevFetch = globalThis.fetch;
+      const prevAdd = globalThis.document.addEventListener;
+      const prevRem = globalThis.document.removeEventListener;
+      globalThis.document.addEventListener = (ev, fn) => { if (ev === "visibilitychange") visListeners.add(fn); };
+      globalThis.document.removeEventListener = (ev, fn) => { if (ev === "visibilitychange") visListeners.delete(fn); };
+      class FakeAudioContext {
+        constructor() {
+          this.state = "running";
+          this.sampleRate = 48000;
+          this.currentTime = 0;
+          this.destination = {};
+          this.closed = 0;
+          this.gains = [];
+          this.sources = [];
+          this.audioWorklet = { addModule: async () => {} };
+          ctxs.push(this);
+        }
+        createGain() {
+          const g = { gain: { value: 1 }, disconnected: 0, connect() {}, disconnect() { g.disconnected++; } };
+          this.gains.push(g);
+          return g;
+        }
+        createBuffer(ch, frames, sr) {
+          const data = Array.from({ length: ch }, () => new Float32Array(frames));
+          return { sampleRate: sr, getChannelData: (i) => data[i] };
+        }
+        createBufferSource() {
+          const s = {
+            buffer: null, loop: false, playbackRate: { value: 1 }, onended: null,
+            stopped: 0, disconnected: 0,
+            connect() {}, disconnect() { s.disconnected++; }, start() {}, stop() { s.stopped++; },
+          };
+          this.sources.push(s);
+          return s;
+        }
+        close() { this.closed++; this.state = "closed"; return Promise.resolve(); }
+      }
+      class FakeWorkletNode {
+        constructor() {
+          this.port = { onmessage: null, postMessage: (m) => workletMsgs.push(m) };
+          this.onprocessorerror = null;
+        }
+        connect() {}
+        disconnect() { workletDisconnected++; }
+      }
+      const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      globalThis.window.AudioContext = FakeAudioContext;
+      globalThis.AudioWorkletNode = FakeWorkletNode;
+      globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => EMPTY_WASM.buffer.slice(0) });
+      const mkBwau = (ops, data = []) => {
+        const out = new Uint8Array(16 + ops.length + data.length);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, 0x55415742, true);
+        dv.setUint16(4, 1, true);
+        dv.setUint32(8, ops.length, true);
+        dv.setUint32(12, data.length, true);
+        out.set(ops, 16);
+        out.set(data, 16 + ops.length);
+        return out;
+      };
+      const f32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, v, true); return [...b]; };
+      try {
+        const { applyAudio, stopAudio } = await import(`./blood-audio.js?stop=${Date.now()}`);
+        assert.equal(applyAudio.stop, stopAudio, "applyAudio.stop must expose stopAudio");
+        // load_pcm_f32(id=1, sr=8000 (varint 0xc0,0x3e), ch=1, n=1, off=0) + play(id=1, vid=7, 1, 1, 0, loop=1, 0)
+        const wUrl = [...new TextEncoder().encode("/w.js")];
+        const mUrl = [...new TextEncoder().encode("/s.wasm")];
+        const data = [...f32(0.5), ...wUrl, ...mUrl];
+        const ops = [
+          4, 1, 0xc0, 0x3e, 1, 1, 0,
+          5, 1, 7, ...f32(1), ...f32(1), ...f32(0), 1, ...f32(0),
+          11, 4, wUrl.length, 4 + wUrl.length, mUrl.length, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...f32(1),
+        ];
+        applyAudio(mkBwau(ops, data));
+        await waitFor(() => ctxs[0]?.gains.length === 3); // master + voice + worklet
+        assert.equal(ctxs.length, 1);
+        assert.equal(ctxs[0].sources.length, 1);
+        assert.equal(visListeners.size, 1);
+
+        stopAudio();
+        assert.equal(ctxs[0].sources[0].stopped, 1, "active voice must be stopped");
+        assert.equal(ctxs[0].sources[0].disconnected, 1, "active voice must be disconnected");
+        assert.deepEqual(workletMsgs, [{ type: "stop" }], "active worklet must receive stop");
+        assert.equal(workletDisconnected, 1, "active worklet must be disconnected");
+        assert.equal(ctxs[0].gains[0].disconnected, 1, "master gain must be disconnected");
+        assert.equal(ctxs[0].closed, 1, "AudioContext must be closed");
+        assert.equal(visListeners.size, 0, "visibilitychange listener must be removed");
+
+        // Subsequent unlock creates a fresh AudioContext cleanly.
+        applyAudio(mkBwau([1]));
+        assert.equal(ctxs.length, 2, "applyAudio after stopAudio creates a fresh AudioContext");
+        stopAudio();
+        assert.equal(ctxs[1].closed, 1);
+      } finally {
+        if (prevAC === undefined) delete globalThis.window.AudioContext;
+        else globalThis.window.AudioContext = prevAC;
+        if (prevAWN === undefined) delete globalThis.AudioWorkletNode;
+        else globalThis.AudioWorkletNode = prevAWN;
+        globalThis.fetch = prevFetch;
+        if (prevAdd === undefined) delete globalThis.document.addEventListener;
+        else globalThis.document.addEventListener = prevAdd;
+        if (prevRem === undefined) delete globalThis.document.removeEventListener;
+        else globalThis.document.removeEventListener = prevRem;
+        delete globalThis.window.__bw_caps;
+      }
+    }
+
     assert.equal(unhandled.length, 0, `unexpected unhandled rejections: ${unhandled.join("; ")}`);
   } finally {
     process.off("unhandledRejection", onUnhandled);
@@ -11382,10 +11693,10 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       m.stop();
     }
 
-    // 49g. slots-pure stays exact 15,961 B raw and strips OP_ANIMATE glue.
+    // 49g. slots-pure stays exact 16,129 B raw and strips OP_ANIMATE glue.
     {
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 15994, `expected slots-pure 15994 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 16129, `expected slots-pure 16129 B raw, got ${pureBuf.byteLength}`);
       const pureCode = pureBuf.toString("utf8");
       for (const tok of ["setAnims", "enterDur", "exitBounce"]) {
         assert.equal(pureCode.includes(tok), false, `slots-pure must strip ${tok}`);

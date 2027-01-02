@@ -1187,7 +1187,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           const kind = r.u8(), sel = r.str(), data = r.bytes().slice();
           pushCmd(() => runCap(CAP_NAMES[kind], curGen, (fn) => {
             if (kind === 3) {
-              fn(data, (msg) => { if (mounted) host.sendHost(38, "", te.encode(String(msg ?? ""))); });
+              capQ.a = fn;
+              fn(data, (msg) => { if (mounted) host.sendHost(38, "", te.encode(String(msg ?? ""))); }, root);
             } else {
               const el = sel ? (root.querySelector?.(sel) || document.querySelector?.(sel)) : null;
               if (!el) return;
@@ -1211,12 +1212,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           const proto = entry?.proto;
           let par = nodes[attach - 1];
           if (!proto || !par) { mismatch = true; break; }
+          if (!adoptCursors) adoptCursors = new Map();
           // Unwrap implicit <tbody> when adopting <tr> rows directly into a <table> ChildSlot.
           if (par.tagName === "TABLE" && proto.tagName === "TR") {
             const fc = par.childNodes?.[0];
-            if (fc && fc.nodeType === 1 && fc.tagName === "TBODY") par = fc;
+            if (fc && fc.nodeType === 1 && fc.tagName === "TBODY") { adoptCursors.set(par, 1); par = fc; }
           }
-          if (!adoptCursors) adoptCursors = new Map();
           const ci = adoptCursors.get(par) || 0;
           const live = par.childNodes?.[ci];
           if (!live || live.nodeType !== 1 || live.tagName.toLowerCase() !== proto.tagName.toLowerCase()) {
@@ -1325,6 +1326,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             nodes[did] = nd;
           }
           if (entry.leaf) live.__bspan = sc;
+          else for (let j = 0; j <= sc; j++) {
+            const pn = pRefs[j];
+            if (pn && pn.nodeType === 1 && !pn.childNodes?.length && pn.tagName !== "TEXTAREA") adoptCursors.set(refs[j], 0);
+          }
           for (let j = 0; j < nb; j++) {
             const el = refs[binds[j * 3]], ev = binds[j * 3 + 1], sl = binds[j * 3 + 2];
             if (el) {
@@ -1461,6 +1466,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       motion?.stop();
       net?.stopAll();
       hostExt?.stop();
+      capQ.a?.stop?.(root);
+      capQ.a = null;
     }
     detachDelegated();
     nodes = [];
@@ -1523,6 +1530,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     capQ.clear();
     motion?.stop();
     hostExt?.stopSubs();
+    capQ.a?.stop?.(root);
+    capQ.a = null;
     if (status === 2) net?.stopAll();
     else net?.stopSubs();
     templates.clear();

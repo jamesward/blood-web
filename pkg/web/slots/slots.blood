@@ -35,8 +35,11 @@ pub struct ElementSlot {
     priv off: u32
 }
 
+/// Returns the slot handle for a template's root element (offset `0`).
 pub fn ElementSlot.root() -> ElementSlot { ElementSlot { off: 0u32 } }
+/// Wraps a raw slot offset into an `ElementSlot`.
 pub fn ElementSlot.from_offset(off: u32) -> ElementSlot { ElementSlot { off } }
+/// Returns this slot's offset within its `Template`.
 pub fn ElementSlot.offset(s: ElementSlot) -> u32 { s.off }
 
 /// Typed offset of a dynamic `Text` node slot inside a `Template`.
@@ -45,7 +48,9 @@ pub struct TextSlot {
     priv off: u32
 }
 
+/// Wraps a raw slot offset into a `TextSlot`.
 pub fn TextSlot.from_offset(off: u32) -> TextSlot { TextSlot { off } }
+/// Returns this slot's offset within its `Template`.
 pub fn TextSlot.offset(s: TextSlot) -> u32 { s.off }
 
 /// Typed offset of a dynamic child-container element slot inside a `Template`.
@@ -54,7 +59,9 @@ pub struct ChildSlot {
     priv off: u32
 }
 
+/// Wraps a raw slot offset into a `ChildSlot`.
 pub fn ChildSlot.from_offset(off: u32) -> ChildSlot { ChildSlot { off } }
+/// Returns this slot's offset within its `Template`.
 pub fn ChildSlot.offset(s: ChildSlot) -> u32 { s.off }
 
 /// Pre-allocated event binding passed to `Template.spawn`.
@@ -72,129 +79,161 @@ pub struct Instance {
     priv span: u32
 }
 
+/// Constructs an `Instance` from a raw base DOM ID and contiguous ID span.
 pub fn Instance.from_raw(base: u32, span: u32) -> Instance { Instance { base, span } }
+/// Returns the root element's DOM ID.
 pub fn Instance.root(i: Instance) -> u32 { i.base }
+/// Returns the number of contiguous DOM IDs owned by this instance.
 pub fn Instance.span(i: Instance) -> u32 { i.span }
+/// Returns the DOM ID for element slot `s`.
 pub fn Instance.el(i: Instance, s: ElementSlot) -> u32 { i.base + s.off }
+/// Returns the DOM ID for text slot `s`.
 pub fn Instance.text_id(i: Instance, s: TextSlot) -> u32 { i.base + s.off }
+/// Returns the DOM ID for child-container slot `s`.
 pub fn Instance.child(i: Instance, s: ChildSlot) -> u32 { i.base + s.off }
 
+/// Sets the text content of text slot `s`.
 pub fn Instance.set_text(i: Instance, s: TextSlot, val: str, mut ops: web.OpBuffer) {
     ops.set_text(i.base + s.off, val)
 }
 
+/// Formats `val` as decimal and writes it to text slot `s`.
 pub fn Instance.set_text_i64(i: Instance, s: TextSlot, val: i64, mut ops: web.OpBuffer) {
     ops.set_text_i64(i.base + s.off, val)
 }
 
+/// Formats unsigned `val` as decimal and writes it to text slot `s`.
 pub fn Instance.set_text_u64(i: Instance, s: TextSlot, val: u64, mut ops: web.OpBuffer) {
     ops.set_text_u64(i.base + s.off, val)
 }
 
+/// Sets attribute `name` on element slot `s`, ignoring unsafe names/URLs and sanitizing `sandbox`.
 pub fn Instance.set_attr(i: Instance, s: ElementSlot, name: str, val: str, mut ops: web.OpBuffer) {
     if !is_safe_attr(name, val) { return }
     if web.eq_ci(name, "sandbox") { ops.set_attr(i.base + s.off, "sandbox", web.sanitize_sandbox(val)); return }
     ops.set_attr(i.base + s.off, name, val)
 }
 
+/// Removes attribute `name` from element slot `s`.
 pub fn Instance.remove_attr(i: Instance, s: ElementSlot, name: str, mut ops: web.OpBuffer) {
     ops.del_attr(i.base + s.off, name)
 }
 
+/// Sets the `class` attribute on element slot `s`, or removes it when `val` is empty.
 pub fn Instance.set_class(i: Instance, s: ElementSlot, val: str, mut ops: web.OpBuffer) {
     if val.is_empty() { ops.del_attr(i.base + s.off, "class") }
     else { ops.set_attr(i.base + s.off, "class", val) }
 }
 
+/// Sets `class` to `cls` on element slot `s` when `on` is true, or removes it otherwise.
 pub fn Instance.set_class_flag(i: Instance, s: ElementSlot, on: bool, cls: str, mut ops: web.OpBuffer) {
     if on { ops.set_attr(i.base + s.off, "class", cls) }
     else { ops.del_attr(i.base + s.off, "class") }
 }
 
+/// Sets or removes a boolean attribute `name` on element slot `s`, ignoring unsafe names.
 pub fn Instance.set_bool_attr(i: Instance, s: ElementSlot, name: str, on: bool, mut ops: web.OpBuffer) {
     if !web.is_safe_attr_name(name) { return }
     if on { ops.set_attr(i.base + s.off, name, "") }
     else { ops.del_attr(i.base + s.off, name) }
 }
 
+/// Sets string DOM property `name` on element slot `s`, ignoring unsafe property names.
 pub fn Instance.set_prop_str(i: Instance, s: ElementSlot, name: str, val: str, mut ops: web.OpBuffer) {
     if !is_safe_prop_name(name) { return }
     ops.set_prop_str(i.base + s.off, name, val)
 }
 
+/// Sets boolean DOM property `name` on element slot `s`, ignoring unsafe property names.
 pub fn Instance.set_prop_bool(i: Instance, s: ElementSlot, name: str, val: bool, mut ops: web.OpBuffer) {
     if !is_safe_prop_name(name) { return }
     ops.set_prop_bool(i.base + s.off, name, val)
 }
 
+/// Sets inline CSS property `prop` to `val` on element slot `s`.
 pub fn Instance.set_style(i: Instance, s: ElementSlot, prop: str, val: str, mut ops: web.OpBuffer) {
     ops.set_style(i.base + s.off, prop, val)
 }
 
+/// Clears inline CSS property `prop` on element slot `s`.
 pub fn Instance.remove_style(i: Instance, s: ElementSlot, prop: str, mut ops: web.OpBuffer) {
     ops.set_style(i.base + s.off, prop, "")
 }
 
+/// Binds event `kind` on element slot `s` to `msg` and returns the handler slot ID.
 pub fn Instance.bind<Msg>(i: Instance, s: ElementSlot, kind: u8, move msg: Msg, mut arena: Arena<Msg>) -> u32 {
     arena.bind(i.base + s.off, kind, move msg)
 }
 
+/// Binds a `click` handler on element slot `s` and returns its slot ID.
 pub fn Instance.on_click<Msg>(i: Instance, s: ElementSlot, move msg: Msg, mut arena: Arena<Msg>) -> u32 {
     arena.bind(i.base + s.off, web.EV_CLICK, move msg)
 }
 
+/// Binds a `dblclick` handler on element slot `s` and returns its slot ID.
 pub fn Instance.on_double_click<Msg>(i: Instance, s: ElementSlot, move msg: Msg, mut arena: Arena<Msg>) -> u32 {
     arena.bind(i.base + s.off, web.EV_DBL_CLICK, move msg)
 }
 
+/// Binds an `input` handler on element slot `s` and returns its slot ID.
 pub fn Instance.on_input<Msg>(i: Instance, s: ElementSlot, move msg: Msg, mut arena: Arena<Msg>) -> u32 {
     arena.bind(i.base + s.off, web.EV_INPUT, move msg)
 }
 
+/// Binds a `change` handler on element slot `s` and returns its slot ID.
 pub fn Instance.on_change<Msg>(i: Instance, s: ElementSlot, move msg: Msg, mut arena: Arena<Msg>) -> u32 {
     arena.bind(i.base + s.off, web.EV_CHANGE, move msg)
 }
 
+/// Binds a `submit` handler (with `preventDefault`) on element slot `s` and returns its slot ID.
 pub fn Instance.on_submit<Msg>(i: Instance, s: ElementSlot, move msg: Msg, mut arena: Arena<Msg>) -> u32 {
     arena.bind(i.base + s.off, web.EV_SUBMIT, move msg)
 }
 
+/// Binds a `keydown` handler on element slot `s` and returns its slot ID.
 pub fn Instance.on_key_down<Msg>(i: Instance, s: ElementSlot, move msg: Msg, mut arena: Arena<Msg>) -> u32 {
     arena.bind(i.base + s.off, web.EV_KEY_DOWN, move msg)
 }
 
+/// Binds a `keyup` handler on element slot `s` and returns its slot ID.
 pub fn Instance.on_key_up<Msg>(i: Instance, s: ElementSlot, move msg: Msg, mut arena: Arena<Msg>) -> u32 {
     arena.bind(i.base + s.off, web.EV_KEY_UP, move msg)
 }
 
+/// Binds a `focusin` handler on element slot `s` and returns its slot ID.
 pub fn Instance.on_focus<Msg>(i: Instance, s: ElementSlot, move msg: Msg, mut arena: Arena<Msg>) -> u32 {
     arena.bind(i.base + s.off, web.EV_FOCUS_IN, move msg)
 }
 
+/// Binds a `focusout` handler on element slot `s` and returns its slot ID.
 pub fn Instance.on_blur<Msg>(i: Instance, s: ElementSlot, move msg: Msg, mut arena: Arena<Msg>) -> u32 {
     arena.bind(i.base + s.off, web.EV_FOCUS_OUT, move msg)
 }
 
 // ── Change-Checked sync_* Helpers ───────────────────────────────────────────
 
+/// Writes `next` to text slot `s` only when `next != prev`.
 pub fn sync_text(mut prev: str, next: str, inst: Instance, s: TextSlot, mut ops: web.OpBuffer) {
     if prev == next { return }
     prev = next.clone()
     inst.set_text(s, next, mut ops)
 }
 
+/// Writes `next` as decimal to text slot `s` only when `next != prev`.
 pub fn sync_text_i64(mut prev: i64, next: i64, inst: Instance, s: TextSlot, mut ops: web.OpBuffer) {
     if prev == next { return }
     prev = next
     inst.set_text_i64(s, next, mut ops)
 }
 
+/// Writes unsigned `next` as decimal to text slot `s` only when `next != prev`.
 pub fn sync_text_u64(mut prev: u64, next: u64, inst: Instance, s: TextSlot, mut ops: web.OpBuffer) {
     if prev == next { return }
     prev = next
     inst.set_text_u64(s, next, mut ops)
 }
 
+/// Sets or (when empty) removes attribute `name` on slot `s` only when `next != prev`.
 pub fn sync_attr(mut prev: str, next: str, inst: Instance, s: ElementSlot, name: str, mut ops: web.OpBuffer) {
     if prev == next { return }
     prev = next.clone()
@@ -202,24 +241,28 @@ pub fn sync_attr(mut prev: str, next: str, inst: Instance, s: ElementSlot, name:
     else { inst.set_attr(s, name, next, mut ops) }
 }
 
+/// Updates the `class` attribute on slot `s` only when `next != prev`.
 pub fn sync_class(mut prev: str, next: str, inst: Instance, s: ElementSlot, mut ops: web.OpBuffer) {
     if prev == next { return }
     prev = next.clone()
     inst.set_class(s, next, mut ops)
 }
 
+/// Toggles `class` between `cls` and absent on slot `s` only when `next != prev`.
 pub fn sync_class_flag(mut prev: bool, next: bool, inst: Instance, s: ElementSlot, cls: str, mut ops: web.OpBuffer) {
     if prev == next { return }
     prev = next
     inst.set_class_flag(s, next, cls, mut ops)
 }
 
+/// Sets or removes boolean attribute `name` on slot `s` only when `next != prev`.
 pub fn sync_bool_attr(mut prev: bool, next: bool, inst: Instance, s: ElementSlot, name: str, mut ops: web.OpBuffer) {
     if prev == next { return }
     prev = next
     inst.set_bool_attr(s, name, next, mut ops)
 }
 
+/// Writes boolean DOM property `name` on slot `s` only when `next != prev`.
 pub fn sync_prop_bool(mut prev: bool, next: bool, inst: Instance, s: ElementSlot, name: str, mut ops: web.OpBuffer) {
     if prev == next { return }
     prev = next
@@ -251,6 +294,7 @@ pub struct Arena<Msg> {
     priv adopting: bool
 }
 
+/// Creates an empty `Arena` starting at epoch `1` and DOM ID `1`.
 pub fn Arena.new<Msg>() -> Arena<Msg> {
     Arena {
         ops: web.OpBuffer.new(),
@@ -381,15 +425,22 @@ pub struct Host<State, Msg> {
     pub queued: Vec<Msg>
 }
 
+/// Creates a new `Host` wrapping `state` with a fresh `Arena` and empty message queue.
 pub fn Host.new<State, Msg>(move state: State) -> Host<State, Msg> {
     Host { state: move state, arena: Arena.new<Msg>(), queued: [] }
 }
 
+/// Allocates a unique template ID from `h.arena`.
 pub fn Host.alloc_template_id<State, Msg>(mut h: Host<State, Msg>) -> u32 { h.arena.alloc_template_id() }
+/// Allocates `count` contiguous DOM IDs from `h.arena` and returns the first ID.
 pub fn Host.alloc_node_ids<State, Msg>(mut h: Host<State, Msg>, count: u32) -> u32 { h.arena.alloc_node_ids(count) }
+/// Sets the next DOM ID to allocate in `h.arena`.
 pub fn Host.set_next_node_id<State, Msg>(mut h: Host<State, Msg>, next: u32) { h.arena.set_next_node_id(next) }
+/// Binds event `kind` on `node_id` to `msg` in `h.arena` and returns the slot ID.
 pub fn Host.bind<State, Msg>(mut h: Host<State, Msg>, node_id: u32, kind: u8, move msg: Msg) -> u32 { h.arena.bind(node_id, kind, move msg) }
+/// Clears event `slot` in `h.arena` and defers its reuse until `finish`.
 pub fn Host.release_slot<State, Msg>(mut h: Host<State, Msg>, slot: u32) { h.arena.release_slot(slot) }
+/// Resolves an active event `slot` in `h.arena` to a cloned `(Msg, kind)` pair.
 pub fn Host.binding_at<State, Msg: std.Clone>(h: Host<State, Msg>, slot: u32) -> Option<(Msg, u8)> { h.arena.binding_at(slot) }
 
 /// Enqueues a follow-up message to be drained by `Host.settle`.

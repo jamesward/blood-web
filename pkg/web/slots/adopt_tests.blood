@@ -211,3 +211,45 @@ test "empty List.sync emits OP_CLEAR_CHILDREN during adoption and nothing on nor
     assert f1[web.internal.BWOP_HEADER_LEN] == web.internal.OP_CLEAR_CHILDREN
     assert read_u32_le(f1, web.internal.BWOP_HEADER_LEN + 1u64) == 7u32
 }
+
+priv fn first_def_slots_flags(frame: [u8]) -> Option<u8> {
+    let ops_len = read_u32_le(frame, 16u64).to_u64()
+    let body = frame[web.internal.BWOP_HEADER_LEN..(web.internal.BWOP_HEADER_LEN + ops_len)]
+    let p: u64 = 0u64
+    while p < body.len() {
+        let op = body[p]
+        p += 1u64
+        if op == web.internal.OP_DEF_SLOTS {
+            return .Some(body[p + 4u64])
+        }
+        skip_op_payload(body, op, mut p)
+    }
+    .None
+}
+
+test "child_slot marks OP_DEF_SLOTS non-leaf for root and descendant slots" {
+    let no_ts: [TextSlot; 0] = []
+    let no_tv: [str; 0] = []
+    let no_bs: [Binding; 0] = []
+    let out = Vec.filled<u8>(256u64, 0u8)
+
+    let rb = Template.Builder.new(1u32)
+    rb.open("div"); let rs = rb.child_slot(); rb.close()
+    let rt = rb.finish()
+    assert rs.offset() == 0u32 && !rt.leaf
+    let a1 = Arena.new<AMsg>()
+    set_arena_adopting(mut a1, true)
+    let _ = rt.spawn(web.ROOT_ID, no_ts, no_tv, no_bs, mut a1)
+    let n1 = a1.ops.write_into(mut out)
+    assert first_def_slots_flags(out.view_of()[0u64..n1]) == .Some(0u8)
+
+    let db = Template.Builder.new(2u32)
+    db.open("div"); db.open("section"); let ds = db.child_slot(); db.close(); db.close()
+    let dt = db.finish()
+    assert ds.offset() == 1u32 && !dt.leaf
+    let a2 = Arena.new<AMsg>()
+    set_arena_adopting(mut a2, true)
+    let _ = dt.spawn(web.ROOT_ID, no_ts, no_tv, no_bs, mut a2)
+    let n2 = a2.ops.write_into(mut out)
+    assert first_def_slots_flags(out.view_of()[0u64..n2]) == .Some(0u8)
+}

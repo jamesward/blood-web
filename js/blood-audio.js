@@ -35,26 +35,28 @@ function audioCtor() {
   return null;
 }
 
+function onVisibilityChange() {
+  if (!ctx) return;
+  if (document.visibilityState === "hidden") {
+    if (ctx.state === "running" && typeof ctx.suspend === "function") {
+      resumeAfterHidden = true;
+      const p = ctx.suspend();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
+  } else if (resumeAfterHidden) {
+    resumeAfterHidden = false;
+    if (typeof ctx.resume === "function") {
+      const p = ctx.resume();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
+  }
+}
+
 function hookVisibility() {
   if (visibilityHooked) return;
   if (typeof document === "undefined" || typeof document.addEventListener !== "function") return;
   visibilityHooked = true;
-  document.addEventListener("visibilitychange", () => {
-    if (!ctx) return;
-    if (document.visibilityState === "hidden") {
-      if (ctx.state === "running" && typeof ctx.suspend === "function") {
-        resumeAfterHidden = true;
-        const p = ctx.suspend();
-        if (p && typeof p.catch === "function") p.catch(() => {});
-      }
-    } else if (resumeAfterHidden) {
-      resumeAfterHidden = false;
-      if (typeof ctx.resume === "function") {
-        const p = ctx.resume();
-        if (p && typeof p.catch === "function") p.catch(() => {});
-      }
-    }
-  });
+  document.addEventListener("visibilitychange", onVisibilityChange);
 }
 
 function ensureContext() {
@@ -599,7 +601,10 @@ function workletCmd(cmd, a, b) {
   } catch {}
 }
 
-export function applyAudio(bytes, onMsg) {
+const owners = new Set();
+
+export function applyAudio(bytes, onMsg, owner) {
+  if (owner) owners.add(owner);
   if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes);
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (bytes.byteLength < 16 || dv.getUint32(0, true) !== MAGIC) {
@@ -707,6 +712,44 @@ export function applyAudio(bytes, onMsg) {
   }
   return count;
 }
+
+export function stopAudio(owner) {
+  if (owner) {
+    owners.delete(owner);
+    if (owners.size > 0) return;
+  } else {
+    owners.clear();
+  }
+  stopWorklet();
+  pendingUrls.clear();
+  queuedPlays.clear();
+  for (const vid of Array.from(voices.keys())) stopVoice(vid, 0);
+  buffers.clear();
+  workletWasm.clear();
+  masterGainValue = 1;
+  muted = false;
+  resumeAfterHidden = false;
+  if (visibilityHooked) {
+    visibilityHooked = false;
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+  }
+  if (master) {
+    try { master.disconnect(); } catch {}
+    master = null;
+  }
+  const c = ctx;
+  ctx = null;
+  if (c && typeof c.close === "function") {
+    try {
+      const p = c.close();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } catch {}
+  }
+}
+
+applyAudio.stop = stopAudio;
 
 if (typeof window !== "undefined") {
   window.__bw_caps = window.__bw_caps || {};
