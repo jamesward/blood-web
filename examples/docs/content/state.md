@@ -115,14 +115,19 @@ You find an element by its key. For one inside another, write the path. `filter/
 | To… | Call |
 | --- | --- |
 | press a button | `click("filter/clear")` |
+| double-click an element | `double_click("7/title")` |
 | type into a field | `input("add/title", "Milk")` |
+| change a `<select>` or control | `change("filter/sort", "new")` |
 | tick a checkbox | `toggle("7/done", true)` |
+| press or release a key | `key_down("add/title", "Enter")` or `key_up(...)` |
+| move focus in or out | `focus("add/title")` or `blur("add/title")` |
+| move the pointer in or out | `hover("7/row")` or `unhover("7/row")` |
 | submit a form | `submit("add", [("title", "Milk")])` |
 | let a timer fire | `tick("tick")` |
 | press a shortcut | `shortcut("n")` |
 | answer a request | `reply_json(id, 200, value)` |
 | send a message yourself | `send(.Reset)` |
 
-Then look at `state()` or `render_html()`. A request waits in `pending_fetches()` until you answer it. Commands for the browser, such as `c.focus` or `c.storage_get`, do nothing in a test, so send the message that their answer would bring.
+`key_down` and `key_up` also take optional `KeyOptions` flags (`shift`, `ctrl`, `alt`, `meta`, `composing`, `repeat`). Then look at `state()` or `render_html()`. A request waits in `pending_fetches()` until you answer it. Commands for the browser, such as `c.focus` or `c.storage_get`, do nothing in a test, so send the message that their answer would bring.
 
 These tests run with `blood test` in milliseconds.

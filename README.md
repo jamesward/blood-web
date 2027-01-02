@@ -13,53 +13,55 @@ A web framework for [Blood](https://github.com/anomalyco/blood) (`v4`, Blood `0.
 
 | Feature | How |
 | --- | --- |
-| Static sites | `web.build.Site`: hashed assets, Tier 0/1/2 script tags (defaults to `blood-boot-prod.min.js`), sitemap, `robots.txt`, `_headers`, `build-manifest.json` |
-| Embedded JS runtime | `web.runtime` embeds the 7 core minified bundles with content-hashed lazy imports (no manual `js/` copying); `web.build.Site` falls back to it automatically and `web.http.serve_runtime_prefix` serves it with `ETag`/304, `HEAD`, immutable caching, and `br`/`gzip` |
+| Static sites | `web.build.Site`: hashed assets, CSS minification (`Site.minify_css` / `web.build.minify_css`), Tier 0/1/2 script tags (defaults to `blood-boot-prod.min.js`), opt-in tier-matched CSP (`emit_csp`), sitemap, `robots.txt`, `_headers`, `build-manifest.json` |
+| Embedded JS runtime | `web.runtime` embeds the 8 core minified bundles (including `blood-theme.min.js`) with content-hashed lazy imports (no manual `js/` copying) plus the shared `build_csp` helper; `web.build.Site` falls back to it automatically and `web.http.serve_runtime_prefix` serves it with `ETag`/304, `HEAD`, immutable caching, and `br`/`gzip` |
 | Direct-to-bytes SSR + HTTP | `web.page_bytes` / `web.page` (`SsrSink`), `web.http` (gzip SSR, precompressed `.br`/`.gz` static serving, SSE, CSRF, RPC, auth, and sync helpers) |
 | Zero-marker hydration | `View.mount` renders with the island's own `draw`; the client adopts server DOM nodes in place |
-| Automatic tiers | Tier 0: **0 B JS, 0 B WASM**. Tier 1 (tabs, copy, toggle, theme): `blood-tap.min.js`, **0 B WASM**. Tier 2: `blood-boot-prod.min.js` (or `blood-boot.min.js` for HMR/trace) + lazy `motion`/`net`/`host` chunks + WASM |
+| Automatic tiers | Tier 0: **0 B JS, 0 B WASM**. Tier 1 (tabs, copy, toggle, theme): `blood-tap.min.js` (plus blocking pre-paint `blood-theme.min.js` when `Head.theme` or a remembered `DocAttr` is used), **0 B WASM**. Tier 2: `blood-boot-prod.min.js` (or `blood-boot.min.js` for HMR/trace) + lazy `motion`/`net`/`host` chunks + WASM |
 | Fast reconciler & views | 56 B flat-arena `Tree`, boxed live state (`std.hot`), `BWOP` v4 single-decode UTF-16 string arena, prefix/suffix scan, `O(M log M)` LIS, automatic template cloning, opt-in `View.memo`, zero-`Attrs` `View.tag`/`cls`/`cls_text`/`void_tag`, and semantic HTML helpers (`table`, `select`/`option`, `details`, `dl`, `figure`, `h4`–`h6`, `kbd`, `time`, etc.) |
 | VDOM-free escape hatch | `pkg/web/slots` (`web.slots`): `Template.Builder`, `Template`, `List`, `Branch`, and `web.slots.dispatch` (zero dependency on `View`/`Reconciler`), paired with `blood-boot-slots-pure.min.js` |
-| Motion, net, and browser hooks | Dirty-spring motion (`View.spring`, `View.follow`, `View.show`, `View.presence`, `Num`), `Cmds.fetch`, `App.listen` + `Subs` (`response`, `responses`, `events`, `route`, `after`, `every`, `shortcut`, `visible`, `online`), opt-in `Remote`/`Query`/`Keyed`/`TestApp`, and lazy `blood-host.min.js` hooks (observers, dialogs/popovers, scroll, measure, storage, clipboard, pointer capture, broadcasts, `requestAnimationFrame`) |
+| Motion, net, and browser hooks | Dirty-spring and FLIP motion (`View.spring`, `View.follow`, `View.show`, `View.presence`, `View.flip` with `FlipOptions`/`FlipAxis`, `MountOptions.motion`, `Num`), `Cmds.fetch` (`Request.with_cache`), `PointerEvent.is_self`, `View.on_load`/`View.on_error`, `App.listen` + `Subs` (`response`, `responses`, `events`, `route`, `after`, `every`, `shortcut`, `visible`, `online`), opt-in `Remote`/`Query`/`Keyed`/`TestApp`, and lazy `blood-host.min.js` hooks (observers, dialogs/popovers, scroll, measure, storage, clipboard, pointer capture, broadcasts, `requestAnimationFrame`) |
 | Sockets, files, frames, and `Intl` | Bidirectional WebSockets (`Subs.socket` / `web.http.ws_upgrade`), local file reading and `multipart/form-data` (`Cmds.read_files` / `Multipart`), safe `Cmds.download`, opaque-origin sandboxed iframes (`View.sandbox_frame` / `Cmds.set_sandbox_html`), and batched browser `Intl` formatting (`Cmds.format_intl` / `Subs.intl`) — all via lazy `blood-host.min.js` |
 | Typed RPC | `Endpoint`, `Mutation`, and `RpcError` (`pkg/web/rpc.blood`, in `namespace web`) over JSON or `web.Wire`, paired with `web.http.handle_json` / `handle_wire` |
 | Auth & sessions | `web.auth` (`caps: []`: opaque sessions, PATs/API tokens, Argon2id PHC hashing, OAuth 2.0 PKCE S256, guards), `web.auth.sql` (portable SQLite/PostgreSQL persistence of SHA-256 token hashes), and `__Host-` session cookies + CSRF checks in `web.http` |
 | Sync | `sync` (pure push/pull/poke `Room`, `Overlay`, `ServerCore`), `web.sync` (`Cmds`/`Subs`/`Wire` bridge), and `sync.sql` (portable multi-room `sql.Db` store with atomic `sql.Tx` push/pull, bounded event tail, and deduplication) |
 | Dev server + HMR | `pkg/web/dev` + `js/blood-dev.js`: state-preserving WASM, CSS, and server hot reload |
-| Graphics, audio, and edge | `Canvas2d`, `GpuBuffer`, `AudioBuffer` (`Cmds.{canvas2d,gpu,audio}`), and `web.worker` v1/v2 (`BWW2` step-based Cloudflare Worker contract: D1, R2 streaming & multipart, scheduled cron, Pipelines, WebCrypto RS256/JWKS JWT and HMAC-SHA256 verification) |
+| Graphics, audio, and edge | `Canvas2d`, `GpuBuffer`, `AudioBuffer` (`Cmds.{canvas2d,gpu,audio}`, adapters lazy-loaded on first use via `./blood-{canvas2d,gpu,audio}.min.js`, `data-bw-cap-*`, or `<meta name="bw-cap-*">`), and `web.worker` v1/v2 (`BWW2` step-based Cloudflare Worker contract: concurrent `Step.all`/`Step.race`, D1, R2 streaming & multipart, scheduled cron, Pipelines, WebCrypto RS256/JWKS JWT and HMAC-SHA256 verification) |
 
 ## Measured sizes
 
-Measured Dec 31, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.30`, `--opt z --lto full`, direct compiler output without `wasm-opt`):
+Measured Jan 2, 2027 (`bun scripts/sizes.mjs`, Blood `0.0.30`, `--opt z --lto full`, direct compiler output without `wasm-opt`):
 
 ### JS runtime
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 2,350 B | 1,175 B | **1,021 B** |
-| `blood-boot-slots-pure.min.js` | Tier 2, pure `web.slots` (no VDOM or lazy chunks) | 18,531 B | 7,313 B | **6,551 B** |
-| `blood-boot-prod.min.js` | Tier 2 default (boot + core; no HMR, trap names, or trace) | 32,430 B | 11,824 B | **10,590 B** |
-| `blood-boot.min.js` | Tier 2 dev/HMR (boot + core + HMR swap + `bw:trace`) | 34,944 B | 12,815 B | **11,469 B** |
-| `blood-motion.min.js` | Lazy, when an island uses motion | 2,283 B | 1,019 B | **912 B** |
-| `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes/timers | 6,809 B | 2,712 B | **2,412 B** |
+| `blood-theme.min.js` | Pre-paint `data-*` bootstrap (`blocking="render"`, 0 WASM) | 353 B | 264 B | **208 B** |
+| `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 2,351 B | 1,176 B | **1,024 B** |
+| `blood-boot-slots-pure.min.js` | Tier 2, pure `web.slots` (no VDOM or lazy chunks) | 15,979 B | 6,545 B | **5,883 B** |
+| `blood-boot-prod.min.js` | Tier 2 default (boot + core; no HMR, trap names, or trace) | 35,910 B | 13,759 B | **12,420 B** |
+| `blood-boot.min.js` | Tier 2 dev/HMR (boot + core + HMR swap + `bw:trace`) | 39,585 B | 15,242 B | **13,753 B** |
+| `blood-motion.min.js` | Lazy, when an island uses motion | 17,803 B | 6,807 B | **6,178 B** |
+| `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes/timers | 7,340 B | 2,900 B | **2,580 B** |
 | `blood-host.min.js` | Lazy, when an island uses browser hooks/observers | 38,588 B | 13,514 B | **12,145 B** |
-| `blood-canvas2d.min.js` | Optional Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
-| `blood-gpu.min.js` | Optional WebGL2 | 9,221 B | 3,018 B | **2,716 B** |
-| `blood-audio.min.js` | Optional Web Audio | 11,966 B | 4,342 B | **3,966 B** |
-| `blood-worklet.min.js` | Optional `AudioWorklet` | 4,685 B | 1,492 B | **1,327 B** |
-| `blood-worker.min.js` | Cloudflare Worker (never sent to browsers) | 47,693 B | 14,855 B | **13,274 B** |
+| `blood-canvas2d.min.js` | Optional Canvas 2D (lazy on first use) | 5,981 B | 2,147 B | **1,931 B** |
+| `blood-gpu.min.js` | Optional WebGL2 (lazy on first use) | 9,530 B | 3,198 B | **2,881 B** |
+| `blood-audio.min.js` | Optional Web Audio (lazy on first use) | 12,263 B | 4,450 B | **4,058 B** |
+| `blood-worklet.min.js` | Optional `AudioWorklet` | 5,102 B | 1,601 B | **1,429 B** |
+| `blood-worker.min.js` | Cloudflare Worker (never sent to browsers) | 49,948 B | 15,675 B | **14,013 B** |
 
 ### WASM islands
 
 | Module | Raw | Gzip (-9) | Brotli (-11) |
 | --- | ---: | ---: | ---: |
-| `slots-counter.wasm` (`web.slots.dispatch`) | 17,975 B | 8,954 B | **8,204 B** |
-| `counter.wasm` (`web.host.dispatch_bare`) | 61,028 B | 27,788 B | **24,396 B** |
-| `todo-mini.wasm` (`web.host.dispatch_bare`, keyed list + forms) | 75,256 B | 33,325 B | **29,153 B** |
-| `crud.wasm` (`web.host.dispatch`, routes, auth, forms, 1k rows) | 195,080 B | 82,957 B | **70,971 B** |
-| `todo.release.wasm` (full-stack To-Do showcase) | 292,846 B | 120,010 B | **100,801 B** |
+| `slots-counter.wasm` (`web.slots.dispatch`) | 15,115 B | 7,742 B | **7,150 B** |
+| `slots-todo.wasm` (`web.slots.dispatch`, keyed list + filters) | 38,701 B | 18,409 B | **16,443 B** |
+| `counter.wasm` (`web.host.dispatch_bare`) | 60,001 B | 27,539 B | **24,315 B** |
+| `todo-mini.wasm` (`web.host.dispatch_bare`, keyed list + forms) | 75,779 B | 33,672 B | **29,571 B** |
+| `crud.wasm` (`web.host.dispatch`, routes, auth, forms, 1k rows) | 159,354 B | 68,382 B | **58,472 B** |
+| `todo.release.wasm` (full-stack To-Do showcase) | 293,923 B | 121,983 B | **102,386 B** |
 
-Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **36,506 B** raw, **16,267 B** gzip (-9), and **14,755 B** (14.41 KiB) Brotli (-11). Pass `--wasm-opt` to `bun scripts/sizes.mjs` to also measure `wasm-opt -Oz` when Binaryen is installed.
+Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **31,094 B** raw, **14,287 B** gzip (-9), and **13,033 B** (12.73 KiB) Brotli (-11). Pass `--wasm-opt` to `bun scripts/sizes.mjs` to also measure `wasm-opt -Oz` when Binaryen is installed.
 
 `web.host.dispatch_bare` is for single-`App` production islands that do not need HMR snapshot/restore, springs, or `net`/SSE/timer/route/shortcut effects. It supports `init`, `App.on_mount`, DOM events, `Cmds.send`, `Cmds.focus`, and `Cmds.skip_draw`; other `Cmds.*` calls are ignored, so use `web.host.dispatch` for those. For tiny standalone islands or large flat keyed lists, use `pkg/web/slots` (`web.slots.dispatch`).
 
@@ -68,7 +70,7 @@ Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **36,506 B** r
 | Route | Tier | JS | WASM |
 | --- | --- | --- | --- |
 | `/privacy`, `/404.html` | 0 | **0 B** (no `<script>` tag) | **0 B** |
-| `/` | 1 | `blood-tap` (1,021 B br) | **0 B** |
+| `/` | 1 | `blood-tap` (1,024 B br) | **0 B** |
 | `/demo` | 2 | `blood-tap` + `blood-boot-prod` | 2 lazy islands (`counter`, `todo-mini`) |
 
 ## Layout
@@ -82,7 +84,7 @@ Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **36,506 B** r
 - `pkg/sync/` (`caps: []`), `pkg/sync/sql/`, and `pkg/web/sync/` (`caps: []`) — transport-neutral push/pull/poke sync core, portable multi-room `sql.Db` store, and `blood-web` adapter
 - `pkg/web/http/` — HTTP server helpers (SSR bytes/gzip, precompressed `.br`/`.gz` static files, `serve_runtime` / `serve_runtime_prefix`, SSE, CSRF, `__Host-` session cookies, RPC, sync)
 - `pkg/web/dev/` — dev supervisor with WASM, CSS, and server hot reload
-- `pkg/web/build/` — static site builder (`Site`, defaulting to `blood-boot-prod.min.js`) and `rewrite_css_urls`
+- `pkg/web/build/` — static site builder (`Site`, defaulting to `blood-boot-prod.min.js`), `minify_css`, and `rewrite_css_urls`
 - `pkg/web/cli/` — pure-Blood `blood-web` CLI (`build`, `dev`, `new`) with automatic `bw_call` / `bw_worker_call` entry generation
 - `js/` — dependency-free runtime, minified bundles, `test-v4.mjs`, `test-worker.mjs`, `test.mjs`, and `serve.mjs`
 - `examples/`
@@ -117,7 +119,7 @@ Package {
 - **Build:** use the Blood version this commit pins in `workspace.blood` (`0.0.30`), and the same `blood build ... --target wasm32-unknown-unknown` flags as [below](#build--test). `examples/counter` and `examples/slots-counter` are small packages to start from.
 - **Update:** to move to another commit, change `rev` and run `blood pkg lock`. To follow `dev` instead, run `blood pkg add https://github.com/anomalyco/blood-web.git --branch dev --path pkg/web`; `package.lock` still pins one commit until you run `blood pkg update web`.
 - **Companion packages:** add the same `.Git` source with its `path` and `name`, e.g. `--path pkg/web/slots --name web.slots`, `--path pkg/web/runtime --name web.runtime`, `--path pkg/web/build --name web.build`, `--path pkg/web/http --name web.http`, `--path pkg/web/auth --name web.auth`, `--path pkg/web/auth/sql --name web.auth.sql`, `--path pkg/sync --name sync`, `--path pkg/sync/sql --name sync.sql`, or `--path pkg/web/sync --name web.sync`.
-- **JS runtime (no manual copying):** `web.runtime` embeds `blood-tap`, `blood-boot-prod`, `blood-boot`, `blood-boot-slots-pure`, `blood-motion`, `blood-net`, and `blood-host`. `web.build.Site` falls back to them automatically when `js/` is absent (defaulting to `blood-boot-prod.min.js`), and live servers can call `web.http.serve_runtime_prefix(req, "/assets/")` alongside `web.runtime.boot_url()` / `tap_url()` / `slots_boot_url()`. Browser islands depending only on `web` pay zero bytes. Optional adapters (`blood-{canvas2d,gpu,audio,worklet,worker}.min.js`) are copied from `js/` at the same commit when used.
+- **JS runtime (no manual copying):** `web.runtime` embeds `blood-theme`, `blood-tap`, `blood-boot-prod`, `blood-boot`, `blood-boot-slots-pure`, `blood-motion`, `blood-net`, and `blood-host`. `web.build.Site` falls back to them automatically when `js/` is absent (defaulting to `blood-boot-prod.min.js`), and live servers can call `web.http.serve_runtime_prefix(req, "/assets/")` alongside `web.runtime.boot_url()` / `tap_url()` / `theme_url()` / `slots_boot_url()`. Browser islands depending only on `web` pay zero bytes. Optional adapters (`blood-{canvas2d,gpu,audio,worklet,worker}.min.js`) are copied from `js/` at the same commit when used; `canvas2d`, `gpu`, and `audio` are lazy-loaded on first use (override with `data-bw-cap-{canvas2d,gpu,audio}` or `<meta name="bw-cap-...">`).
 
 ## Build & test
 
@@ -129,6 +131,7 @@ blood test --engine native
 # WASM islands
 mkdir -p target
 blood build slots_counter.bw_call -o target/slots-counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+blood build slots_todo.bw_call -o target/slots-todo.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
 blood build counter.bw_call -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
 blood build todo_mini.bw_call -o target/todo-mini.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
 blood build crud.bw_call -o target/crud.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full

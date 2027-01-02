@@ -37,7 +37,7 @@ pub struct PageReport {
     pub html_bytes: u64
     /// Total eager raw JS referenced by this page (`runtime_js.raw + user_js.raw`).
     pub js_bytes: u64
-    /// Eager framework runtime JS injected on this page (`blood-tap` and/or `blood-boot`).
+    /// Eager framework runtime JS injected on this page (`blood-theme`, `blood-tap`, and/or `blood-boot`).
     pub runtime_js: ByteSize
     /// Lazy framework runtime JS chunks reachable from this page (`blood-motion`, `blood-net`, `blood-host`).
     pub lazy_js: ByteSize
@@ -57,13 +57,16 @@ pub struct Report {
     pub runtime_emitted: bool
     pub runtime_url: str
     pub runtime_bytes: u64
+    pub theme_emitted: bool = false
+    pub theme_url: str = ""
+    pub theme_bytes: u64 = 0u64
     pub tap_emitted: bool
     pub tap_url: str
     pub tap_bytes: u64
     pub boot_emitted: bool
     pub boot_url: str
     pub boot_bytes: u64
-    /// Eager framework runtime JS emitted (`blood-tap` + `blood-boot`).
+    /// Eager framework runtime JS emitted (`blood-theme` + `blood-tap` + `blood-boot`).
     pub runtime_js: ByteSize
     /// Lazy framework runtime JS chunks emitted (`blood-motion` + `blood-net` + `blood-host`).
     pub lazy_js: ByteSize
@@ -171,6 +174,13 @@ pub fn Report.format_table(r: Report) -> str {
     if !r.runtime_emitted {
         out.push_str("  runtime=none (0B)\n")
     } else {
+        if r.theme_emitted {
+            out.push_str("  theme=")
+            out.push_str(r.theme_url)
+            out.push_str(" (")
+            out.push_u64(r.theme_bytes)
+            out.push_str("B)")
+        }
         if r.tap_emitted {
             out.push_str("  tap=")
             out.push_str(r.tap_url)
@@ -264,14 +274,15 @@ priv fn add_header_to_blocks(mut blocks: Vec<HeaderBlock>, pattern: str, name: s
 /// and `/*.wasm` rules; custom `rules` are grouped by pattern and override matching header names
 /// case-insensitively.
 pub fn render_headers(include_defaults: bool, rules: [HeaderRule]) -> str {
-    if include_defaults && rules.is_empty() {
-        return cloudflare_headers()
-    }
     let blocks: Vec<HeaderBlock> = []
     if include_defaults {
         add_header_to_blocks(mut blocks, "/*", "X-Content-Type-Options", "nosniff")
         add_header_to_blocks(mut blocks, "/*", "Referrer-Policy", "strict-origin-when-cross-origin")
         add_header_to_blocks(mut blocks, "/*", "X-Frame-Options", "DENY")
+        add_header_to_blocks(mut blocks, "/*", "Cross-Origin-Opener-Policy", "same-origin")
+        add_header_to_blocks(mut blocks, "/*", "Cross-Origin-Resource-Policy", "same-origin")
+        add_header_to_blocks(mut blocks, "/*", "Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        add_header_to_blocks(mut blocks, "/*", "Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         add_header_to_blocks(mut blocks, "/assets/*", "Cache-Control", "public, max-age=31536000, immutable")
         // Only `/*.wasm` to avoid duplicate comma-joined Content-Type on Cloudflare; single-segment hosts can override via `Site.header`.
         add_header_to_blocks(mut blocks, "/*.wasm", "Content-Type", "application/wasm")
@@ -371,13 +382,13 @@ priv fn render_sitemap(s: Site) -> str {
 /// same-origin document prefetch at `eagerness: "moderate"`.
 priv fn render_speculation_rules(exclude: [str]) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"prefetch\":[{\"source\":\"document\",\"where\":{\"and\":[{\"href_matches\":\"/*\"},{\"not\":{\"href_matches\":[\"/api/*\",\"/auth/*\",\"/logout*\"")
+    out.push_str("{\"prefetch\":[{\"source\":\"document\",\"where\":{\"and\":[{\"href_matches\":\"/*\"},{\"not\":{\"href_matches\":[\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/checkout/*\"")
     for i in 0..exclude.len() {
         if exclude[i].is_empty() { continue }
         out.push_byte(',')
         std.json.push_str(mut out, exclude[i])
     }
-    out.push_str("]}},{\"not\":{\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch]\"}}]},\"eagerness\":\"moderate\"}]}\n")
+    out.push_str("]}},{\"not\":{\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch], [target=_blank], [data-bw-no-prefetch], [href^=\\\"#\\\"]\"}}]},\"eagerness\":\"moderate\"}]}\n")
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -409,10 +420,8 @@ priv fn render_manifest(
     s: Site,
     reports: Vec<PageReport>,
     runtime_url: str,
-    tap_url: str,
-    boot_url: str,
+    rt: EmittedRuntimes,
     runtime_js: ByteSize,
-    lazy_js: ByteSize,
     user_js: ByteSize,
     wasm: ByteSize,
 ) -> str {
@@ -421,14 +430,16 @@ priv fn render_manifest(
     std.json.push_str(mut out, s.base_path)
     out.push_str(",\n  \"runtime\": ")
     std.json.push_str(mut out, runtime_url)
+    out.push_str(",\n  \"theme_runtime\": ")
+    std.json.push_str(mut out, rt.theme_url)
     out.push_str(",\n  \"tap_runtime\": ")
-    std.json.push_str(mut out, tap_url)
+    std.json.push_str(mut out, rt.tap_url)
     out.push_str(",\n  \"boot_runtime\": ")
-    std.json.push_str(mut out, boot_url)
+    std.json.push_str(mut out, rt.primary_boot_url)
     out.push_str(",\n  \"bytes\": {\"runtime_js\":")
     push_size_json(mut out, runtime_js)
     out.push_str(",\"lazy_js\":")
-    push_size_json(mut out, lazy_js)
+    push_size_json(mut out, rt.lazy_total)
     out.push_str(",\"user_js\":")
     push_size_json(mut out, user_js)
     out.push_str(",\"wasm\":")

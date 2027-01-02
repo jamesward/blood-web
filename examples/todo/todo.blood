@@ -39,23 +39,23 @@ pub service Todos {
     fn list() -> Vec<Item>
 }
 
+priv fn seed_items() -> Vec<Item> {
+    [
+        Item { id: 1u64, title: "Measure bare WASM counter", done: true },
+        Item { id: 2u64, title: "Ship keyed reconciler", done: true },
+        Item { id: 3u64, title: "Port a landing page", done: false },
+    ]
+}
+
 pub layer TodosSeed: Todos {
     fn list() -> Vec<Item> {
-        [
-            Item { id: 1u64, title: "Measure bare WASM counter", done: true },
-            Item { id: 2u64, title: "Ship keyed reconciler", done: true },
-            Item { id: 3u64, title: "Port a landing page", done: false },
-        ]
+        seed_items()
     }
 }
 
 pub fn State.seeded() -> State {
     State {
-        items: [
-            Item { id: 1u64, title: "Measure bare WASM counter", done: true },
-            Item { id: 2u64, title: "Ship keyed reconciler", done: true },
-            Item { id: 3u64, title: "Port a landing page", done: false },
-        ],
+        items: seed_items(),
         draft: "",
         filter: .All,
         next_id: 4u64,

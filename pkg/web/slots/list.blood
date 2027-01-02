@@ -219,7 +219,11 @@ priv fn slot_list_sync_with<Item: std.Storable, Src, Ctx: std.Storable, Msg: std
     let plen = list.entries.len()
     let nlen = src.len()
     let parent_node_id = list.parent_node_id
-    if plen == 0u64 && nlen == 0u64 { return }
+    if plen == 0u64 && nlen == 0u64 {
+        // Clear stale SSR rows inside an adopted ChildSlot when the client mounts an empty list.
+        if arena.is_adopting() { arena.ops.clear_children(parent_node_id) }
+        return
+    }
 
     if nlen == 0u64 {
         let first_did = list.entries[0u64].base_node_id

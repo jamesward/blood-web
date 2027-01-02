@@ -120,6 +120,38 @@ test "delete_expired_sessions matches sliding, absolute, and negative max_expire
     }
 }
 
+test "delete_expired_tokens removes expired and negative tokens while keeping non-expiring and unexpired" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let h_never = web.auth.hash_token("tok-never")
+        let h_never_rev = web.auth.hash_token("tok-never-rev")
+        let h_future = web.auth.hash_token("tok-future")
+        let h_future_rev = web.auth.hash_token("tok-future-rev")
+        let h_exact = web.auth.hash_token("tok-exact")
+        let h_past_rev = web.auth.hash_token("tok-past-rev")
+        let h_neg = web.auth.hash_token("tok-neg")
+
+        put_token(.{ id: "never", user_id: "u1", name: "n", preview: "p", token_hash: h_never.clone(), created_at_ms: 0i64, expires_at_ms: 0i64 })?
+        put_token(.{ id: "never-rev", user_id: "u1", name: "nr", preview: "p", token_hash: h_never_rev.clone(), created_at_ms: 0i64, expires_at_ms: 0i64, revoked: true })?
+        put_token(.{ id: "future", user_id: "u1", name: "f", preview: "p", token_hash: h_future.clone(), created_at_ms: 0i64, expires_at_ms: 200i64 })?
+        put_token(.{ id: "future-rev", user_id: "u1", name: "fr", preview: "p", token_hash: h_future_rev.clone(), created_at_ms: 0i64, expires_at_ms: 200i64, revoked: true })?
+        put_token(.{ id: "exact", user_id: "u1", name: "e", preview: "p", token_hash: h_exact.clone(), created_at_ms: 0i64, expires_at_ms: 100i64 })?
+        put_token(.{ id: "past-rev", user_id: "u1", name: "pr", preview: "p", token_hash: h_past_rev.clone(), created_at_ms: 0i64, expires_at_ms: 50i64, revoked: true })?
+        put_token(.{ id: "neg", user_id: "u1", name: "ng", preview: "p", token_hash: h_neg.clone(), created_at_ms: 0i64, expires_at_ms: -1i64 })?
+
+        assert delete_expired_tokens(100i64)? == 3u64
+        assert delete_expired_tokens(100i64)? == 0u64
+
+        assert get_token_by_hash(h_never)? is .Some(_)
+        assert get_token_by_hash(h_never_rev)? is .Some(_)
+        assert get_token_by_hash(h_future)? is .Some(_)
+        assert get_token_by_hash(h_future_rev)? is .Some(_)
+        assert get_token_by_hash(h_exact)? is .None
+        assert get_token_by_hash(h_past_rev)? is .None
+        assert get_token_by_hash(h_neg)? is .None
+    }
+}
+
 test "API tokens CRUD, revoke, and authenticate_credential over sql.Db" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         // Unmigrated database maps sql.Error to StoreFailed.
@@ -161,6 +193,14 @@ test "API tokens CRUD, revoke, and authenticate_credential over sql.Db" {
         let mal_res: Result<web.auth.Principal, web.auth.Error> =
             try { authenticate_credential(.MalformedBearer, 2000i64)? }
         assert mal_res == .Err(.InvalidToken)
+
+        let empty_cookie: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.Cookie(""), 2000i64)? }
+        assert empty_cookie == .Err(.Unauthenticated)
+
+        let empty_bearer: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.Bearer(""), 2000i64)? }
+        assert empty_bearer == .Err(.InvalidToken)
 
         let tok = web.auth.ApiToken {
             id: "t1",
@@ -208,6 +248,29 @@ test "API tokens CRUD, revoke, and authenticate_credential over sql.Db" {
         let rev_res: Result<web.auth.Principal, web.auth.Error> =
             try { authenticate_credential(.Bearer(api_tok.raw), 2000i64)? }
         assert rev_res == .Err(.InvalidToken)
+
+        // Expiring API token succeeds strictly before expires_at_ms and fails with Expired at/after.
+        let exp_tok = web.auth.mint_token(sample_entropy(21u8), .{ prefix: "pat_" })?
+        put_token(web.auth.ApiToken {
+            id: "t_exp",
+            user_id: "alice",
+            name: "short-lived",
+            preview: exp_tok.preview.clone(),
+            token_hash: exp_tok.hash_hex.clone(),
+            scopes: ["sync:read"],
+            roles: [],
+            actor_kind: .Service,
+            created_at_ms: 1000i64,
+            expires_at_ms: 4000i64,
+            revoked: false,
+        })?
+        assert authenticate_credential(.Bearer(exp_tok.raw.clone()), 3999i64)?.user_id == "alice"
+        let tok_exp_eq: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.Bearer(exp_tok.raw.clone()), 4000i64)? }
+        assert tok_exp_eq == .Err(.Expired)
+        let tok_exp_gt: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.Bearer(exp_tok.raw), 4001i64)? }
+        assert tok_exp_gt == .Err(.Expired)
     }
 }
 

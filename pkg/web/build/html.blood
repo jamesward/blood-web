@@ -63,8 +63,73 @@ priv fn is_safe_island_name(name: str) -> bool {
     is_safe_rel_segment(name)
 }
 
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Parses a decimal (`&#NNN;`) or hexadecimal (`&#xHHH;` / `&#XHHH;`) character reference starting
+/// at `at` (where `raw.byte(at) == '&'`). Returns `(scalar, next_index)` only for non-zero Unicode
+/// scalar values (`1..=0x10FFFF`, excluding UTF-16 surrogates `0xD800..=0xDFFF`).
+priv fn parse_numeric_char_ref(raw: str, at: u64) -> Option<(u32, u64)> {
+    let n = raw.len()
+    if at + 3u64 >= n || raw.byte(at + 1u64) != '#' { return .None }
+    let j = at + 2u64
+    let is_hex = raw.byte(j) == 'x' || raw.byte(j) == 'X'
+    if is_hex { j += 1u64 }
+    let start = j
+    let cp: u32 = 0u32
+    let overflow = false
+    while j < n {
+        let d = raw.byte(j)
+        if is_hex {
+            if hex_nibble(d) is .Some(v) {
+                if !overflow {
+                    cp = cp * 16u32 + v.to_u32()
+                    if cp > 0x10FFFFu32 { overflow = true }
+                }
+                j += 1u64
+            } else {
+                break
+            }
+        } else if d >= '0' && d <= '9' {
+            if !overflow {
+                cp = cp * 10u32 + (d - '0').to_u32()
+                if cp > 0x10FFFFu32 { overflow = true }
+            }
+            j += 1u64
+        } else {
+            break
+        }
+    }
+    if j == start || j >= n || raw.byte(j) != ';' { return .None }
+    if overflow || cp == 0u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return .None }
+    .Some((cp, j + 1u64))
+}
+
+priv fn push_utf8_scalar(cp: u32, mut out: std.bytes.Bytes) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
 /// Decodes the basic HTML attribute character references (`&amp;`, `&quot;`, `&#39;`, `&apos;`,
-/// `&lt;`, `&gt;`) in a single pass so escaped `data-bw-island` values match registered names.
+/// `&lt;`, `&gt;`) plus valid decimal/hex numeric character references (`&#NNN;`, `&#xHHH;`) in a
+/// single pass so escaped attribute values match their decoded text.
 priv fn decode_html_attr(raw: str) -> str {
     if !raw.contains("&") { return raw.clone() }
     let n = raw.len()
@@ -91,6 +156,9 @@ priv fn decode_html_attr(raw: str) -> str {
             } else if css_at(raw, i, "&gt;") {
                 out.push_byte('>')
                 i += 4u64
+            } else if parse_numeric_char_ref(raw, i) is .Some((cp, next_i)) {
+                push_utf8_scalar(cp, mut out)
+                i = next_i
             } else {
                 out.push_byte('&')
                 i += 1u64

@@ -1,0 +1,59 @@
+/// Internal unsigned LEB128 encode and decode helpers shared by `pkg/crdt` and `pkg/crdt/rich`;
+/// no stability promise.
+namespace crdt.internal
+
+/// Appends `v` as unsigned LEB128 to `out`.
+@inline
+pub fn write_u32_leb(mut out: Vec<u8>, v: u32) {
+    let x: u32 = v
+    while x >= 0x80 {
+        out.push(((x & 0x7f) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+/// Appends `v` as unsigned LEB128 to `out`.
+@inline
+pub fn write_u64_leb(mut out: Vec<u8>, v: u64) {
+    let x: u64 = v
+    while x >= 0x80 {
+        out.push(((x & 0x7f) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+/// Reads an unsigned 32-bit LEB128 integer from `bs[off..end]`, advancing `off`.
+@inline
+pub fn read_u32_leb(bs: [u8], mut off: u64, end: u64) -> Result<u32, crdt.Error> {
+    let res: u32 = 0
+    let shift: u32 = 0
+    for step: u64 in 0..5 {
+        if off >= end { return .Err(.UnexpectedEof) }
+        let b: u8 = bs[off]
+        off += 1
+        if step == 4 && b > 0x0f { return .Err(.InvalidVarint) }
+        res = res | (((b & 0x7f).to_u32()) << shift)
+        if b < 0x80 { return .Ok(res) }
+        shift += 7
+    }
+    .Err(.InvalidVarint)
+}
+
+/// Reads an unsigned 64-bit LEB128 integer from `bs[off..end]`, advancing `off`.
+@inline
+pub fn read_u64_leb(bs: [u8], mut off: u64, end: u64) -> Result<u64, crdt.Error> {
+    let res: u64 = 0
+    let shift: u64 = 0
+    for step: u64 in 0..10 {
+        if off >= end { return .Err(.UnexpectedEof) }
+        let b: u8 = bs[off]
+        off += 1
+        if step == 9 && b > 0x01 { return .Err(.InvalidVarint) }
+        res = res | (((b & 0x7f).to_u64()) << shift)
+        if b < 0x80 { return .Ok(res) }
+        shift += 7
+    }
+    .Err(.InvalidVarint)
+}

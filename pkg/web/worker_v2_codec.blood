@@ -430,6 +430,20 @@ pub fn decode_scheduled_event(raw: [u8]) -> ScheduledEvent fails { web.WireError
     }
 }
 
+priv fn put_calls(mut out: web.WireOut, calls: [Call]) {
+    out.u32(calls.len().to_u32())
+    for i in 0..calls.len() { put_call(mut out, calls[i]) }
+}
+
+priv fn take_calls(mut src: web.WireIn) -> Vec<Call> fails { web.WireError } {
+    let count = src.u32()?
+    if count > MAX_BATCH_CALLS { fail .BadData }
+    let n = count.to_u64()
+    let calls = Vec.with_capacity<Call>(n)
+    for _i in 0..n { calls.push(take_call(mut src)?) }
+    calls
+}
+
 /// Encodes a `Step` as a `BWW2` frame.
 pub fn encode_step(s: Step) -> Vec<u8> {
     let out = web.WireOut.new()
@@ -439,6 +453,8 @@ pub fn encode_step(s: Step) -> Vec<u8> {
     match s.kind {
         .Call(c) => { out.u8(0u8); put_call(mut out, c) },
         .Reply(r) => { out.u8(1u8); put_reply(mut out, r) },
+        .All(calls) => { out.u8(2u8); put_calls(mut out, calls) },
+        .Race(calls) => { out.u8(3u8); put_calls(mut out, calls) },
     }
     out.into_vec()
 }
@@ -453,15 +469,14 @@ pub fn decode_step(raw: [u8]) -> Step fails { web.WireError } {
     let kind: StepKind = match src.u8()? {
         0u8 => .Call(take_call(mut src)?),
         1u8 => .Reply(take_reply(mut src)?),
+        2u8 => .All(take_calls(mut src)?),
+        3u8 => .Race(take_calls(mut src)?),
         _ => fail .BadTag,
     }
     Step { effects: move effects, kind: move kind }
 }
 
-/// Encodes an `Outcome` as a `BWW2` frame.
-pub fn encode_outcome(o: Outcome) -> Vec<u8> {
-    let out = web.WireOut.new()
-    put_frame_head(mut out, MSG_OUTCOME)
+priv fn put_outcome(mut out: web.WireOut, o: Outcome) {
     match o {
         .Body(r) => {
             out.u8(1u8)
@@ -529,7 +544,21 @@ pub fn encode_outcome(o: Outcome) -> Vec<u8> {
         .TextResult(r) => { out.u8(14u8); match r { .Ok(s) => { out.u8(0u8); out.str(s) }, .Err(e) => { out.u8(1u8); out.str(e) } } }
         .BoolResult(r) => { out.u8(15u8); match r { .Ok(b) => { out.u8(0u8); out.bool(b) }, .Err(e) => { out.u8(1u8); out.str(e) } } }
         .BytesResult(r) => { out.u8(16u8); match r { .Ok(b) => { out.u8(0u8); out.bytes(b) }, .Err(e) => { out.u8(1u8); out.str(e) } } }
+        .All(items) => {
+            out.u8(17u8); out.u32(items.len().to_u32())
+            for i in 0..items.len() { put_outcome(mut out, items[i]) }
+        }
+        .Race { index, outcome } => {
+            out.u8(18u8); out.u32(index); put_outcome(mut out, outcome.view())
+        }
     }
+}
+
+/// Encodes an `Outcome` as a `BWW2` frame.
+pub fn encode_outcome(o: Outcome) -> Vec<u8> {
+    let out = web.WireOut.new()
+    put_frame_head(mut out, MSG_OUTCOME)
+    put_outcome(mut out, o)
     out.into_vec()
 }
 
@@ -566,10 +595,7 @@ priv fn take_outcome_r2(mut src: web.WireIn, tag: u8) -> Outcome fails { web.Wir
     }
 }
 
-/// Decodes an `Outcome` from a `BWW2` frame.
-pub fn decode_outcome(raw: [u8]) -> Outcome fails { web.WireError } {
-    let src = web.WireIn.new(raw)
-    take_frame_head(mut src, MSG_OUTCOME)?
+priv fn take_outcome(mut src: web.WireIn, allow_batch: bool) -> Outcome fails { web.WireError } {
     let tag = src.u8()?
     if tag >= 9u8 && tag <= 12u8 { return take_outcome_r2(mut src, tag)? }
     match tag {
@@ -609,6 +635,29 @@ pub fn decode_outcome(raw: [u8]) -> Outcome fails { web.WireError } {
         14u8 => if take_res_tag(mut src)? { .TextResult(.Ok(src.str()?)) } else { .TextResult(.Err(src.str()?)) },
         15u8 => if take_res_tag(mut src)? { .BoolResult(.Ok(src.bool()?)) } else { .BoolResult(.Err(src.str()?)) },
         16u8 => if take_res_tag(mut src)? { .BytesResult(.Ok(src.bytes()?)) } else { .BytesResult(.Err(src.str()?)) },
+        17u8 => {
+            if !allow_batch { fail .BadData }
+            let count = src.u32()?
+            if count > MAX_BATCH_CALLS { fail .BadData }
+            let n = count.to_u64()
+            let items = Vec.with_capacity<Outcome>(n)
+            for _i in 0..n { items.push(take_outcome(mut src, false)?) }
+            .All(move items)
+        }
+        18u8 => {
+            if !allow_batch { fail .BadData }
+            let index = src.u32()?
+            if index >= MAX_BATCH_CALLS { fail .BadData }
+            let inner = take_outcome(mut src, false)?
+            .Race { index, outcome: Box.new(move inner) }
+        }
         _ => fail .BadTag,
     }
+}
+
+/// Decodes an `Outcome` from a `BWW2` frame.
+pub fn decode_outcome(raw: [u8]) -> Outcome fails { web.WireError } {
+    let src = web.WireIn.new(raw)
+    take_frame_head(mut src, MSG_OUTCOME)?
+    take_outcome(mut src, true)?
 }

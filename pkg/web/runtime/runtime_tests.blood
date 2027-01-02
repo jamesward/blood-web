@@ -7,7 +7,8 @@ priv fn sha256_prefix12(body: str) -> str {
     hex[0u64..12u64].clone()
 }
 
-test "all 7 embedded assets match exact byte lengths and SHA-256 prefixes" {
+test "all 8 embedded assets match exact byte lengths and SHA-256 prefixes" {
+    assert THEME_JS.len() == THEME_LEN
     assert TAP_JS.len() == TAP_LEN
     assert MOTION_JS.len() == MOTION_LEN
     assert NET_JS.len() == NET_LEN
@@ -19,7 +20,7 @@ test "all 7 embedded assets match exact byte lengths and SHA-256 prefixes" {
     assert BOOT_PROD_HASHED_JS.len() == BOOT_PROD_HASHED_LEN
 
     let assets = all()
-    assert assets.len() == 7u64
+    assert assets.len() == 8u64
     for i in 0..assets.len() {
         let a = assets[i]
         assert a.hash.len() == 12u64
@@ -100,6 +101,13 @@ test "lookup matches exact hashed and unhashed names and rejects traversal or un
 }
 
 test "URL helpers normalize prefix slashes and select prod or dev boot" {
+    assert theme_url() == "/assets/${THEME_HASHED_NAME}"
+    assert theme_url("/assets") == "/assets/${THEME_HASHED_NAME}"
+    assert theme_url("/assets/") == "/assets/${THEME_HASHED_NAME}"
+    assert theme_url("/") == "/${THEME_HASHED_NAME}"
+    assert theme_url("") == "/${THEME_HASHED_NAME}"
+    assert theme_url("/static/") == "/static/${THEME_HASHED_NAME}"
+
     assert tap_url() == "/assets/${TAP_HASHED_NAME}"
     assert tap_url("/assets") == "/assets/${TAP_HASHED_NAME}"
     assert tap_url("/assets/") == "/assets/${TAP_HASHED_NAME}"
@@ -120,4 +128,29 @@ test "URL helpers normalize prefix slashes and select prod or dev boot" {
     assert motion_url("") == "/${MOTION_HASHED_NAME}"
     assert net_url("/static/") == "/static/${NET_HASHED_NAME}"
     assert host_url("/static") == "/static/${HOST_HASHED_NAME}"
+}
+
+test "build_csp emits manifest-src, deduplicates, and rejects invalid sources" {
+    let empty: [str; 0] = []
+    assert is_valid_csp_source("https://cdn.example.com")
+    assert is_valid_csp_source("wss://ws.example.com")
+    assert !is_valid_csp_source("")
+    assert !is_valid_csp_source("https://a.test https://b.test")
+    assert !is_valid_csp_source("https://a.test;script-src")
+    assert !is_valid_csp_source("https://a.test,https://b.test")
+    assert !is_valid_csp_source("https://a.test\r\n")
+    assert !is_valid_csp_source("https://a.test\x7f")
+    assert !is_valid_csp_source("https://é.test")
+
+    let s = build_csp(.Static, true, empty, ["https://api.example.com"])
+    assert s == "default-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+    let t = build_csp(.Tap, true, ["https://img.example.com", "data:", "'self'", "https://img.example.com", "bad;tok"], ["https://api.example.com", "'self'", "bad tok"])
+    assert t == "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data: https://img.example.com; font-src 'self'; manifest-src 'self'; connect-src 'self' https://api.example.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+    let i = build_csp(.Island, true, empty, empty)
+    assert i == "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+    let i_strict = build_csp(.Island, false, empty, empty)
+    assert i_strict == "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 }

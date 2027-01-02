@@ -50,6 +50,8 @@ function encodeOpen(name, reduced = 0, props = new Uint8Array(0)) {
   const MAGIC = 0x504f5742; // "BWOP"
   const ABI_OPEN = 1, ABI_COMMIT = 3, ABI_CLOSE = 9;
   const targets = [
+    ["target/slots-counter.wasm", "slots-counter"],
+    ["target/slots-todo.wasm", "slots-todo"],
     ["target/counter.wasm", "counter"],
     ["target/todo-mini.wasm", "todo-mini"],
     ["target/crud.wasm", "crud"],
@@ -65,6 +67,7 @@ function encodeOpen(name, reduced = 0, props = new Uint8Array(0)) {
     const inst = await WebAssembly.instantiate(mod, {});
     const ex = inst.exports;
     assert(typeof ex.bw_call === "function", `${file} must export bw_call`);
+    assert(ex.memory instanceof WebAssembly.Memory, `${file} must export memory`);
     assert(typeof ex.blood_alloc === "function" && typeof ex.blood_free === "function", `${file} must export blood_alloc/blood_free`);
     const rt = createRuntime(ex, bytes.byteLength);
     const openRes = rt.call(ABI_OPEN, 1, encodeOpen(partName), "OPEN", true);
@@ -881,6 +884,7 @@ if (existsSync(dist)) {
   };
 
   const leaves = [
+    ["THEME", "theme"],
     ["TAP", "tap"],
     ["MOTION", "motion"],
     ["NET", "net"],
@@ -931,4 +935,813 @@ if (existsSync(dist)) {
     assert(strConst(`${id}_HASHED_NAME`) === `blood-${slug}.${hash}.js`, `assets.blood ${id}_HASHED_NAME mismatch`);
   }
   console.log("PASS pkg/web/runtime/assets.blood matches js/blood-*.min.js and rewritten hashes");
+}
+
+// 7. blood-theme.min.js classic IIFE pre-paint bootstrap
+{
+  const root = resolve(import.meta.dir, "..");
+  const code = readFileSync(join(root, "js/blood-theme.min.js"), "utf8");
+  assert(!/\b(?:export|import)\b/.test(code), "blood-theme.min.js must be a classic script with no export/import");
+  assert(code.trim().startsWith("(()=>{"), "blood-theme.min.js must be an IIFE");
+
+  const runTheme = (attr, store, { throwStorage = false, noScript = false } = {}) => {
+    const attrs = new Map();
+    const style = {};
+    const doc = {
+      currentScript: noScript ? null : { getAttribute: (k) => (k === "data-bw-theme" ? attr : null) },
+      documentElement: {
+        setAttribute: (k, v) => attrs.set(k, v),
+        style,
+      },
+    };
+    const ls = throwStorage
+      ? { getItem() { throw new Error("SecurityError"); } }
+      : { getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null) };
+    // Execute as a classic script (not an ES module).
+    const fn = new Function("document", "localStorage", code);
+    fn(doc, ls);
+    return { attrs, style };
+  };
+
+  // Restores data-theme and sets style.colorScheme for dark and light.
+  const dark = runTheme("data-theme", { "bw:data-theme": "dark" });
+  assert(dark.attrs.get("data-theme") === "dark", "should restore data-theme=dark");
+  assert(dark.style.colorScheme === "dark", "should set colorScheme=dark");
+
+  const light = runTheme("DATA-THEME", { "bw:DATA-THEME": "light" });
+  assert(light.attrs.get("DATA-THEME") === "light", "should preserve ASCII case for data-theme");
+  assert(light.style.colorScheme === "light", "should set colorScheme=light case-insensitively");
+
+  // Non-dark/light theme value sets attribute without touching colorScheme.
+  const sepia = runTheme("data-theme", { "bw:data-theme": "sepia" });
+  assert(sepia.attrs.get("data-theme") === "sepia", "should restore custom data-theme");
+  assert(sepia.style.colorScheme === undefined, "should not set colorScheme for non-dark/light");
+
+  // Empty string stored in localStorage sets "" (matching blood-tap.js).
+  const emptyVal = runTheme("data-density", { "bw:data-density": "" });
+  assert(emptyVal.attrs.has("data-density") && emptyVal.attrs.get("data-density") === "", "empty stored value should set empty attribute");
+
+  // Multiple comma-separated attrs, whitespace trimmed, invalid names rejected.
+  const multi = runTheme(
+    " data-theme , onclick, style, class, data-, data-foo bar, data-density , data-accent-2, data-bad_name ",
+    {
+      "bw:data-theme": "dark",
+      "bw:onclick": "alert(1)",
+      "bw:style": "color:red",
+      "bw:class": "evil",
+      "bw:data-": "x",
+      "bw:data-foo bar": "x",
+      "bw:data-density": "compact",
+      "bw:data-accent-2": "crimson",
+      "bw:data-bad_name": "x",
+    },
+  );
+  assert(multi.attrs.size === 3, `expected 3 valid attrs, got ${multi.attrs.size}`);
+  assert(multi.attrs.get("data-theme") === "dark", "multi: data-theme");
+  assert(multi.attrs.get("data-density") === "compact", "multi: data-density");
+  assert(multi.attrs.get("data-accent-2") === "crimson", "multi: data-accent-2");
+  assert(multi.style.colorScheme === "dark", "multi: colorScheme");
+
+  // Missing localStorage item is a no-op.
+  const missing = runTheme("data-theme", {});
+  assert(missing.attrs.size === 0 && missing.style.colorScheme === undefined, "missing item must be a no-op");
+
+  // Throwing localStorage (private/sandboxed mode) does not throw.
+  const blocked = runTheme("data-theme", {}, { throwStorage: true });
+  assert(blocked.attrs.size === 0 && blocked.style.colorScheme === undefined, "throwing localStorage must not throw");
+
+  // Empty/null data-bw-theme and missing currentScript are no-ops.
+  assert(runTheme("", { "bw:data-theme": "dark" }).attrs.size === 0, "empty data-bw-theme must be a no-op");
+  assert(runTheme(null, { "bw:data-theme": "dark" }).attrs.size === 0, "null data-bw-theme must be a no-op");
+  assert(runTheme("data-theme", { "bw:data-theme": "dark" }, { noScript: true }).attrs.size === 0, "missing currentScript must be a no-op");
+
+  console.log("PASS blood-theme.min.js classic IIFE bootstrap");
+}
+
+// 13. blood-gpu.js: OP_UNIFORM_MAT4, OP_UNIFORM_1FV, OP_UNIFORM_4FV reuse scratch Float32Arrays
+{
+  const matCalls = [], fv1Calls = [], fv4Calls = [];
+  const gl = {
+    isContextLost: () => false,
+    createVertexArray: () => ({}),
+    createShader: () => ({}),
+    shaderSource() {},
+    compileShader() {},
+    getShaderParameter: () => true,
+    deleteShader() {},
+    createProgram: () => ({}),
+    attachShader() {},
+    linkProgram() {},
+    getProgramParameter: () => true,
+    useProgram() {},
+    getUniformLocation: (_p, name) => name,
+    uniformMatrix4fv(loc, transpose, vals) {
+      matCalls.push({ loc, transpose, ref: vals, copy: [...vals] });
+    },
+    uniform1fv(loc, vals) {
+      fv1Calls.push({ loc, buf: vals.buffer, len: vals.length, copy: [...vals] });
+    },
+    uniform4fv(loc, vals) {
+      fv4Calls.push({ loc, buf: vals.buffer, len: vals.length, copy: [...vals] });
+    },
+  };
+  const canvas = { getContext: () => gl, addEventListener() {} };
+  const f32Bytes = (arr) => {
+    const b = new Uint8Array(arr.length * 4);
+    const dv = new DataView(b.buffer);
+    arr.forEach((v, i) => dv.setFloat32(i * 4, v, true));
+    return b;
+  };
+  const te = new TextEncoder();
+  const mkFrame = (ops, data) => {
+    const out = new Uint8Array(16 + ops.length + data.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x4c475742, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, ops.length, true);
+    dv.setUint32(12, data.length, true);
+    out.set(ops, 16);
+    out.set(data, 16 + ops.length);
+    return out;
+  };
+  const data = te.encode("m"); // off=0, len=1
+  const m1 = Array.from({ length: 16 }, (_, i) => i + 0.5);
+  const m2 = Array.from({ length: 16 }, (_, i) => 100 - i);
+  const big = Array.from({ length: 24 }, (_, i) => i * 0.25);
+  const ops = [
+    3, 1, 0, 0, // CREATE_FRAG_PROGRAM 1 ""
+    4, 1,       // USE_PROGRAM 1
+    19, 0, 1, ...f32Bytes(m1), // UNIFORM_MAT4 (unaligned offset)
+    19, 0, 1, ...f32Bytes(m2),
+    27, 0, 1, 3, ...f32Bytes([1.5, -2.25, 3.75]), // UNIFORM_1FV n=3
+    28, 0, 1, 4, ...f32Bytes([4, 5, 6, 7]),       // UNIFORM_4FV n=4 (fits same scratch)
+    28, 0, 1, 24, ...f32Bytes(big),               // UNIFORM_4FV n=24 (grows scratch)
+    27, 0, 1, 2, ...f32Bytes([9, 10]),            // UNIFORM_1FV n=2 (reuses grown scratch)
+  ];
+  applyGpu(canvas, mkFrame(ops, data));
+  assert(matCalls.length === 2 && matCalls[0].ref === matCalls[1].ref, "mat4 reuses scratch Float32Array(16)");
+  assert(matCalls[0].copy.join() === m1.join() && matCalls[1].copy.join() === m2.join(), "mat4 values exact");
+  assert(fv1Calls[0].buf === fv4Calls[0].buf, "1fv and 4fv share scratch buffer when fitting");
+  assert(fv1Calls[0].len === 3 && fv1Calls[0].copy.join() === "1.5,-2.25,3.75", "1fv values exact");
+  assert(fv4Calls[0].len === 4 && fv4Calls[0].copy.join() === "4,5,6,7", "4fv values exact");
+  assert(fv4Calls[1].len === 24 && fv4Calls[1].copy.join() === big.join(), "4fv grown values exact");
+  assert(fv1Calls[1].buf === fv4Calls[1].buf && fv1Calls[1].len === 2 && fv1Calls[1].copy.join() === "9,10", "grown scratch reused");
+  console.log("PASS blood-gpu.js uniform scratch Float32Array reuse");
+}
+
+// 14. blood-dev.js: rapid CSS swaps supersede pending <link>, ignore stale callbacks,
+//     remove all matching old <link>s on load, and remove failed pending <link> on error.
+{
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./blood-dev.js", import.meta.url), "utf8");
+  const head = {
+    children: [],
+    appendChild(el) { el.parentNode = head; head.children.push(el); },
+  };
+  const mkLink = (href = "") => {
+    const el = {
+      rel: "stylesheet",
+      href,
+      parentNode: null,
+      onload: null,
+      onerror: null,
+      getAttribute(k) { return k === "href" ? el.href : null; },
+      remove() {
+        const i = head.children.indexOf(el);
+        if (i !== -1) head.children.splice(i, 1);
+        el.parentNode = null;
+      },
+    };
+    return el;
+  };
+  const old1 = mkLink("/app.css");
+  const old2 = mkLink("/app.css?v=0");
+  const other = mkLink("/other.css");
+  head.appendChild(old1);
+  head.appendChild(old2);
+  head.appendChild(other);
+
+  const esListeners = new Map();
+  class FakeEventSource {
+    addEventListener(type, fn) { esListeners.set(type, fn); }
+  }
+  const fakeWin = { addEventListener() {}, dispatchEvent() {} };
+  const fakeDoc = {
+    head,
+    getElementById: () => null,
+    addEventListener() {},
+    createElement: () => mkLink(),
+    querySelectorAll: () => head.children.filter((l) => l.rel === "stylesheet"),
+  };
+  new Function("window", "document", "EventSource", "CustomEvent", src)(
+    fakeWin, fakeDoc, FakeEventSource, class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+  );
+  const sendCss = (path, v) => esListeners.get("css")({ data: JSON.stringify({ path, v }) });
+
+  // Rapid swap v1 -> v2 before v1 loads removes v1 and ignores its stale onload/onerror.
+  sendCss("/app.css", 1);
+  const v1 = head.children.find((l) => l.href === "/app.css?v=1");
+  const staleLoad = v1.onload;
+  const staleErr = v1.onerror;
+  sendCss("/app.css", 2);
+  const v2 = head.children.find((l) => l.href === "/app.css?v=2");
+  assert(!head.children.includes(v1), "superseded pending link removed");
+  staleLoad();
+  staleErr();
+  assert(head.children.includes(old1) && head.children.includes(v2), "stale callbacks ignored");
+
+  // v2 load removes ALL matching old links and leaves unrelated links untouched.
+  v2.onload();
+  assert(
+    head.children.map((l) => l.href).join(",") === "/other.css,/app.css?v=2",
+    `expected only /other.css and v2, got ${head.children.map((l) => l.href).join(",")}`,
+  );
+
+  // Failed v3 removes v3 and keeps live v2.
+  sendCss("/app.css", 3);
+  const v3 = head.children.find((l) => l.href === "/app.css?v=3");
+  v3.onerror();
+  assert(
+    head.children.map((l) => l.href).join(",") === "/other.css,/app.css?v=2",
+    `expected failed v3 removed, got ${head.children.map((l) => l.href).join(",")}`,
+  );
+  console.log("PASS blood-dev.js rapid CSS swap cleanup");
+}
+
+// blood-canvas2d.js: put_rgba (op 43) rejects overflow / out-of-bounds dimensions before allocating.
+{
+  const mkC2 = (ops, data) => {
+    const buf = new Uint8Array(16 + ops.length + data.length);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, 0x32435742, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, ops.length, true);
+    dv.setUint32(12, data.length, true);
+    buf.set(ops, 16);
+    buf.set(data, 16 + ops.length);
+    return buf;
+  };
+  const puts = [];
+  const ctx = {
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData: (img, x, y) => puts.push({ w: img.width, h: img.height, x, y, px: [...img.data] }),
+  };
+  const canvas = { getContext: () => ctx };
+  const putOp = (x, y, w, h, off, len) => [
+    43, ...encodeVarint(x), ...encodeVarint(y), ...encodeVarint(w), ...encodeVarint(h),
+    ...encodeVarint(off), ...encodeVarint(len),
+  ];
+  const data = [10, 20, 30, 255];
+  // Huge w*h*4 overflow, off+n > data.length, off > data.length all skipped without throwing/allocating.
+  applyCanvas2d(canvas, mkC2(putOp(0, 0, 0xffffffff, 0xffffffff, 0, 4), data));
+  applyCanvas2d(canvas, mkC2(putOp(0, 0, 2, 1, 0, 8), data));
+  applyCanvas2d(canvas, mkC2(putOp(0, 0, 1, 1, 4, 4), data));
+  assert(puts.length === 0, "out-of-bounds put_rgba must be ignored");
+  // Valid 1x1 pixel succeeds.
+  applyCanvas2d(canvas, mkC2(putOp(3, 4, 1, 1, 0, 4), data));
+  assert(puts.length === 1 && puts[0].x === 3 && puts[0].y === 4 && puts[0].px.join(",") === "10,20,30,255", "valid put_rgba applies");
+  console.log("PASS blood-canvas2d.js put_rgba bounds");
+}
+
+// blood-audio.js: playing a ready sample purges queuedPlays for the same voiceId; worklet fetch sync throw doesn't escape.
+{
+  const origWin = globalThis.window;
+  const started = [];
+  let resolvePending;
+  const pendingBuf = { tag: "pending" };
+  const mkCtx = () => ({
+    currentTime: 0,
+    state: "running",
+    destination: {},
+    createGain: () => ({ gain: { value: 1, setValueAtTime() {} }, connect() {}, disconnect() {} }),
+    createBuffer: (ch, n, sr) => ({ tag: "ready", ch, n, sr, getChannelData: () => new Float32Array(n) }),
+    createBufferSource: () => {
+      const s = { buffer: null, loop: false, playbackRate: { value: 1 }, connect() {}, disconnect() {}, start() { started.push(s.buffer.tag); }, stop() {} };
+      return s;
+    },
+    decodeAudioData: async () => pendingBuf,
+    audioWorklet: { addModule: async () => {} },
+  });
+  globalThis.window = {
+    AudioContext: function () { return mkCtx(); },
+    fetch: (url) => {
+      if (url === "/boom.wasm") throw new Error("sync fetch boom");
+      return new Promise((res) => { resolvePending = res; });
+    },
+  };
+  try {
+    const { applyAudio } = await import(`./blood-audio.js?t=${Date.now()}`);
+    const f32 = (v) => { const b = new ArrayBuffer(4); new DataView(b).setFloat32(0, v, true); return [...new Uint8Array(b)]; };
+    const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+    const mkAu = (ops, data) => {
+      const buf = new Uint8Array(16 + ops.length + data.length);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, 0x55415742, true);
+      dv.setUint16(4, 1, true);
+      dv.setUint32(8, ops.length, true);
+      dv.setUint32(12, data.length, true);
+      buf.set(ops, 16);
+      buf.set(data, 16 + ops.length);
+      return buf;
+    };
+    const te = new TextEncoder();
+    const u = te.encode("/slow.wav");
+    const pcm = new Uint8Array(4); // 1 float32 sample
+    const data = [...u, ...pcm];
+    const ops = [
+      10, 1, 0, u.length, // load_url(id=1, "/slow.wav")
+      5, 1, 7, ...f32(1), ...f32(1), ...f32(0), 0, ...f32(0), // play(id=1, voice=7) -> queued
+      4, 2, ...encodeVarint(48000), 1, 1, u.length, // load_pcm_f32(id=2, sr=48000, ch=1, n=1)
+      5, 2, 7, ...f32(1), ...f32(1), ...f32(0), 0, ...f32(0), // play(id=2, voice=7) -> ready, must purge queued id=1
+    ];
+    applyAudio(mkAu(ops, data));
+    assert(started.join(",") === "ready", `expected only ready started, got ${started}`);
+    resolvePending({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) });
+    await new Promise((r) => setTimeout(r, 0));
+    assert(started.join(",") === "ready", `pending sample must not replace newer ready voice, got ${started}`);
+
+    // worklet_start with synchronously throwing fetch must not escape applyAudio.
+    const w1 = te.encode("/w.js"), w2 = te.encode("/boom.wasm");
+    const wOps = [11, 0, w1.length, w1.length, w2.length, ...u32(0), ...u32(0), ...u32(0), ...f32(1)];
+    applyAudio(mkAu(wOps, [...w1, ...w2]));
+    await new Promise((r) => setTimeout(r, 0));
+    console.log("PASS blood-audio.js queuedPlays purge + worklet sync throw");
+  } finally {
+    globalThis.window = origWin;
+  }
+}
+
+// blood-{canvas2d,gpu,audio}.js: bounds-checked readers reject truncated ops, overlong/overflowing varints, and OOB arena refs.
+{
+  const mk = (magic, ops, data = [], trailing = 0) => {
+    const buf = new Uint8Array(16 + ops.length + data.length + trailing);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, magic, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, ops.length, true);
+    dv.setUint32(12, data.length, true);
+    buf.set(ops, 16);
+    buf.set(data, 16 + ops.length);
+    return buf;
+  };
+  const expectRange = (label, fn) => {
+    let threw = null;
+    try { fn(); } catch (e) { threw = e; }
+    assert(threw instanceof RangeError, `${label}: expected RangeError, got ${threw}`);
+  };
+  const C2 = 0x32435742, GL = 0x4c475742, AU = 0x55415742;
+  const overlong6 = [0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
+  const overflow5 = [0xff, 0xff, 0xff, 0xff, 0x10];
+
+  // canvas2d
+  const c2Puts = [];
+  const c2Ctx = {
+    fillStyle: "",
+    fillRect() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData: (img) => c2Puts.push(img),
+  };
+  const c2Canvas = { getContext: () => c2Ctx };
+  expectRange("c2 truncated f32 (even with data after opsEnd)", () => applyCanvas2d(c2Canvas, mk(C2, [29, 0, 0], [0, 0, 0, 0])));
+  expectRange("c2 truncated u8", () => applyCanvas2d(c2Canvas, mk(C2, [51], [1])));
+  expectRange("c2 truncated varint", () => applyCanvas2d(c2Canvas, mk(C2, [27, 0x80], [0])));
+  expectRange("c2 overlong varint", () => applyCanvas2d(c2Canvas, mk(C2, [27, ...overlong6, 0], [])));
+  expectRange("c2 overflowing varint", () => applyCanvas2d(c2Canvas, mk(C2, [27, ...overflow5, 0], [])));
+  expectRange("c2 OOB str ref", () => applyCanvas2d(c2Canvas, mk(C2, [27, 1, 3], [65, 66, 67], 8)));
+  expectRange("c2 OOB empty str off", () => applyCanvas2d(c2Canvas, mk(C2, [27, 4, 0], [65, 66, 67])));
+  expectRange("c2 truncated fill_rects_batch", () => applyCanvas2d(c2Canvas, mk(C2, [47, 2, 0, 0, 0, 0])));
+  // put_rgba with len past data.length (while w*h*4 fits) is still skipped without throwing.
+  applyCanvas2d(c2Canvas, mk(C2, [43, 0, 0, 1, 1, 0, 9], [1, 2, 3, 4]));
+  assert(c2Puts.length === 0, "c2 put_rgba with OOB len must be ignored");
+
+  // gpu
+  const gl = {
+    isContextLost: () => false,
+    createVertexArray: () => ({}),
+    createBuffer: () => ({}),
+    bindBuffer() {},
+    bufferData() {},
+    disable() {},
+    enable() {},
+    blendFuncSeparate() {},
+    viewport() {},
+    TRIANGLES: 4,
+    ARRAY_BUFFER: 1,
+    STATIC_DRAW: 2,
+    DYNAMIC_DRAW: 3,
+    BLEND: 5,
+  };
+  const glCanvas = { getContext: () => gl, addEventListener() {} };
+  expectRange("gpu truncated f32", () => applyGpu(glCanvas, mk(GL, [12, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+  expectRange("gpu truncated u8 set_blend", () => applyGpu(glCanvas, mk(GL, [13], [1])));
+  expectRange("gpu truncated u8 create_buffer dynamic", () => applyGpu(glCanvas, mk(GL, [5, 1, 0, 0], [1])));
+  expectRange("gpu truncated u8 draw_arrays mode", () => applyGpu(glCanvas, mk(GL, [22], [0])));
+  expectRange("gpu truncated i32 uniform_1i", () => applyGpu(glCanvas, mk(GL, [18, 0, 0, 1, 2], [0, 0, 0, 0])));
+  expectRange("gpu truncated varint", () => applyGpu(glCanvas, mk(GL, [4, 0x80], [0])));
+  expectRange("gpu overlong varint", () => applyGpu(glCanvas, mk(GL, [4, ...overlong6])));
+  expectRange("gpu overflowing varint", () => applyGpu(glCanvas, mk(GL, [4, ...overflow5])));
+  expectRange("gpu OOB blob ref", () => applyGpu(glCanvas, mk(GL, [5, 1, 1, 4, 0], [1, 2, 3, 4], 8)));
+  expectRange("gpu OOB str ref", () => applyGpu(glCanvas, mk(GL, [14, 0, 5, 0, 0, 0, 0], [65, 66])));
+  expectRange("gpu huge uniform_1fv rejected before alloc", () => applyGpu(glCanvas, mk(GL, [27, 0, 0, ...encodeVarint(0xffffffff)])));
+  expectRange("gpu truncated uniform_mat4", () => applyGpu(glCanvas, mk(GL, [19, 0, 0, 0, 0, 0, 0])));
+
+  // audio
+  const { applyAudio } = await import(`./blood-audio.js?bounds=${Date.now()}`);
+  expectRange("audio truncated u8", () => applyAudio(mk(AU, [2], [1])));
+  expectRange("audio truncated f32", () => applyAudio(mk(AU, [3, 0, 0], [0, 0, 0, 0])));
+  expectRange("audio truncated u32 worklet_start", () => applyAudio(mk(AU, [11, 0, 0, 0, 0, 1, 2, 3], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+  expectRange("audio truncated varint", () => applyAudio(mk(AU, [9, 0x80], [0])));
+  expectRange("audio overlong varint", () => applyAudio(mk(AU, [9, ...overlong6])));
+  expectRange("audio overflowing varint", () => applyAudio(mk(AU, [9, ...overflow5])));
+  expectRange("audio OOB str ref (even with trailing bytes)", () => applyAudio(mk(AU, [10, 1, 0, 4], [65, 66], 8)));
+  expectRange("audio OOB load_pcm_f32 (even with trailing bytes)", () => applyAudio(mk(AU, [4, 1, ...encodeVarint(48000), 1, 2, 0], [0, 0, 0, 0], 16)));
+  expectRange("audio OOB load_pcm_f32 offset", () => applyAudio(mk(AU, [4, 1, ...encodeVarint(48000), 1, 1, 4], [0, 0, 0, 0], 16)));
+  console.log("PASS blood-{canvas2d,gpu,audio}.js bounds-checked readers");
+}
+
+// blood-worklet.js: rejects failed blood_seq_open / blood_alloc and frees bufPtr once on closeWasm().
+{
+  const origAWP = globalThis.AudioWorkletProcessor;
+  const origReg = globalThis.registerProcessor;
+  const origWA = globalThis.WebAssembly;
+  let Proc = null;
+  let nextExports = null;
+  class FakeModule {}
+  class FakeInstance {
+    constructor() { this.exports = nextExports; }
+  }
+  globalThis.AudioWorkletProcessor = class {
+    constructor() {
+      this.msgs = [];
+      this.port = { onmessage: null, postMessage: (m) => this.msgs.push(m) };
+    }
+  };
+  globalThis.registerProcessor = (_name, ctor) => { Proc = ctor; };
+  globalThis.WebAssembly = { ...origWA, Module: FakeModule, Instance: FakeInstance };
+  try {
+    await import(`./blood-worklet.js?t=${Date.now()}`);
+    assert(typeof Proc === "function", "worklet processor registered");
+
+    // 1. blood_seq_open returning 0, -1, or 0n fails cleanly without calling alloc or close.
+    for (const bad of [0, -1, 0n]) {
+      let allocs = 0, closes = 0;
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => bad,
+        blood_alloc: () => { allocs++; return 64; },
+        blood_seq_close: () => { closes++; },
+      };
+      const p = new Proc({ processorOptions: { wasmModule: new FakeModule() } });
+      assert(!p.ready && p.stopped, `open=${String(bad)} must stop processor`);
+      assert(allocs === 0 && closes === 0, `open=${String(bad)} must not alloc/close`);
+      assert(p.msgs.length === 1 && p.msgs[0].type === "error", `open=${String(bad)} posts error`);
+    }
+
+    // 2. blood_alloc returning 0 closes the opened handle and does not call blood_free.
+    {
+      const closed = [], freed = [];
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 7n,
+        blood_alloc: () => 0,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+      };
+      const p = new Proc({ processorOptions: { wasmModule: new FakeModule() } });
+      assert(!p.ready && p.stopped && p.bufPtr === 0, "alloc=0 must stop processor");
+      assert(closed.length === 1 && closed[0] === 7n, "alloc=0 closes handle once");
+      assert(freed.length === 0, "alloc=0 must not call blood_free");
+      assert(p.msgs.length === 1 && p.msgs[0].type === "error", "alloc=0 posts error");
+    }
+
+    // 3. Normal init + stop + double closeWasm frees bufPtr and closes handle exactly once.
+    {
+      const closed = [], freed = [], cmds = [];
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 3,
+        blood_alloc: () => 128,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+        blood_seq_cmd: (h, c) => cmds.push([h, c]),
+      };
+      const p = new Proc({ processorOptions: { wasmModule: new FakeModule() } });
+      assert(p.ready && !p.stopped && p.bufPtr === 128, "valid worklet init");
+      p.port.onmessage({ data: { type: "stop" } });
+      p.closeWasm();
+      assert(p.stopped && p.bufPtr === 0, "stop resets bufPtr");
+      assert(closed.length === 1 && closed[0] === 3, "close called once");
+      assert(freed.length === 1 && freed[0][0] === 128 && freed[0][1] === 2688, "blood_free(128, 2688) called once");
+    }
+    console.log("PASS blood-worklet.js open/alloc checks + bufPtr cleanup");
+  } finally {
+    globalThis.AudioWorkletProcessor = origAWP;
+    globalThis.registerProcessor = origReg;
+    globalThis.WebAssembly = origWA;
+  }
+}
+
+// blood-audio.js: createScriptSeqNode fallback mirrors blood-worklet.js open/alloc checks + bufPtr cleanup.
+{
+  const origWin = globalThis.window;
+  const origAC = globalThis.AudioContext;
+  const origAWN = globalThis.AudioWorkletNode;
+  const origFetch = globalThis.fetch;
+  const origWA = globalThis.WebAssembly;
+  let nextExports = null;
+  let lastScriptNode = null;
+  const mkGain = () => ({ gain: { value: 1 }, connect() {}, disconnect() {} });
+  class FakeAudioContext {
+    constructor() {
+      this.state = "running";
+      this.sampleRate = 48000;
+      this.currentTime = 0;
+      this.destination = {};
+    }
+    createGain() { return mkGain(); }
+    createScriptProcessor() {
+      lastScriptNode = { connect() {}, disconnect() {}, onaudioprocess: null, port: null };
+      return lastScriptNode;
+    }
+  }
+  const fakeFetch = async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(8) });
+  globalThis.AudioContext = FakeAudioContext;
+  globalThis.AudioWorkletNode = undefined;
+  globalThis.fetch = fakeFetch;
+  globalThis.window = { AudioContext: FakeAudioContext, fetch: fakeFetch };
+  globalThis.WebAssembly = {
+    ...origWA,
+    compile: async () => ({}),
+    instantiate: async () => ({ exports: nextExports }),
+  };
+  const mkAudioFrame = (ops, data = []) => {
+    const buf = new Uint8Array(16 + ops.length + data.length);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, 0x55415742, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, ops.length, true);
+    dv.setUint32(12, data.length, true);
+    buf.set(ops, 16);
+    buf.set(data, 16 + ops.length);
+    return buf;
+  };
+  const startFrame = (wasmUrl) => {
+    const wb = new TextEncoder().encode(wasmUrl);
+    const ops = [
+      11, 0, 0, 0, wb.length,
+      0, 0, 0, 0, // trackId
+      0, 0, 0, 0, // variantId
+      0, 0, 0, 0, // phaseId
+      0, 0, 0x80, 0x3f, // gain = 1.0f
+    ];
+    return mkAudioFrame(ops, wb);
+  };
+  const stopFrame = mkAudioFrame([12, 0, 0, 0]);
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  try {
+    const { applyAudio } = await import(`./blood-audio.js?scriptseq=${Date.now()}`);
+
+    // 1. blood_seq_open returning 0, -1, or 0n fails without alloc/close/free.
+    for (const bad of [0, -1, 0n]) {
+      let allocs = 0, closes = 0, frees = 0;
+      const msgs = [];
+      lastScriptNode = null;
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => bad,
+        blood_alloc: () => { allocs++; return 64; },
+        blood_free: () => { frees++; },
+        blood_seq_close: () => { closes++; },
+      };
+      applyAudio(startFrame("/seq.wasm"), (m) => msgs.push(m));
+      await flush();
+      assert(lastScriptNode === null, `scriptseq open=${String(bad)} must not create node`);
+      assert(allocs === 0 && closes === 0 && frees === 0, `scriptseq open=${String(bad)} must not alloc/close/free`);
+      assert(msgs.length === 1 && msgs[0] === "x:blood_seq_open failed", `scriptseq open=${String(bad)} msg=${msgs}`);
+    }
+
+    // 2. Missing blood_alloc closes handle once without calling blood_free.
+    {
+      const closed = [], freed = [], msgs = [];
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 5n,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+      };
+      applyAudio(startFrame("/seq.wasm"), (m) => msgs.push(m));
+      await flush();
+      assert(closed.length === 1 && closed[0] === 5n, "missing alloc closes handle once");
+      assert(freed.length === 0, "missing alloc must not free");
+      assert(msgs.length === 1 && msgs[0] === "x:blood_alloc export missing", `missing alloc msg=${msgs}`);
+    }
+
+    // 3. blood_alloc returning 0 closes handle once without calling blood_free.
+    {
+      const closed = [], freed = [], msgs = [];
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 7n,
+        blood_alloc: () => 0,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+      };
+      applyAudio(startFrame("/seq.wasm"), (m) => msgs.push(m));
+      await flush();
+      assert(closed.length === 1 && closed[0] === 7n, "alloc=0 closes handle once");
+      assert(freed.length === 0, "alloc=0 must not free");
+      assert(msgs.length === 1 && msgs[0] === "x:blood_alloc failed", `alloc=0 msg=${msgs}`);
+    }
+
+    // 4. Error after alloc (e.g. blood_seq_cmd throws) closes handle and frees bufPtr once.
+    {
+      const closed = [], freed = [], msgs = [];
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 9,
+        blood_alloc: () => 256,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+        blood_seq_cmd: () => { throw new Error("init cmd boom"); },
+      };
+      applyAudio(startFrame("/seq.wasm"), (m) => msgs.push(m));
+      await flush();
+      assert(closed.length === 1 && closed[0] === 9, "post-alloc error closes handle once");
+      assert(freed.length === 1 && freed[0][0] === 256 && freed[0][1] === 2688, "post-alloc error frees bufPtr once");
+      assert(msgs.length === 1 && msgs[0] === "x:init cmd boom", `post-alloc error msg=${msgs}`);
+    }
+
+    // 5. Normal init + stop + repeated stop closes handle and frees bufPtr exactly once.
+    {
+      const closed = [], freed = [], cmds = [], msgs = [];
+      lastScriptNode = null;
+      nextExports = {
+        memory: { buffer: new ArrayBuffer(65536) },
+        blood_seq_open: () => 3,
+        blood_alloc: () => 128,
+        blood_free: (ptr, n) => freed.push([ptr, n]),
+        blood_seq_close: (h) => closed.push(h),
+        blood_seq_cmd: (h, c) => cmds.push([h, c]),
+      };
+      applyAudio(startFrame("/seq.wasm"), (m) => msgs.push(m));
+      await flush();
+      const node = lastScriptNode;
+      assert(node && node.port && msgs.length === 0, "valid scriptseq init");
+      applyAudio(stopFrame);
+      node.port.postMessage({ type: "stop" });
+      applyAudio(stopFrame);
+      assert(closed.length === 1 && closed[0] === 3, "scriptseq close called once");
+      assert(freed.length === 1 && freed[0][0] === 128 && freed[0][1] === 2688, "scriptseq blood_free(128, 2688) called once");
+      assert(cmds.filter(([, c]) => c === 0).length === 1, "scriptseq stop cmd sent once");
+    }
+    console.log("PASS blood-audio.js createScriptSeqNode open/alloc checks + bufPtr cleanup");
+  } finally {
+    globalThis.window = origWin;
+    globalThis.AudioContext = origAC;
+    globalThis.AudioWorkletNode = origAWN;
+    globalThis.fetch = origFetch;
+    globalThis.WebAssembly = origWA;
+  }
+}
+
+// Deterministic seeded xorshift32 fuzz test for BWC2, BWGL, and BWAU decoders (500 frames each).
+{
+  let seed = 0x5f3759df;
+  const rnd = () => {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return seed >>> 0;
+  };
+  const mkFuzzFrame = (magic, maxOp, i) => {
+    const mode = i % 5;
+    if (mode === 0) {
+      // Short / truncated or bad-header frame.
+      const len = rnd() % 24;
+      const b = new Uint8Array(len);
+      for (let k = 0; k < len; k++) b[k] = rnd() & 255;
+      if (len >= 6 && (rnd() & 1)) {
+        const dv = new DataView(b.buffer);
+        dv.setUint32(0, magic, true);
+        dv.setUint16(4, rnd() & 3, true);
+      }
+      return b;
+    }
+    const opsLen = rnd() % 96;
+    const dataLen = rnd() % 64;
+    const trailing = (rnd() & 1) ? (rnd() % 16) : 0;
+    const buf = new Uint8Array(16 + opsLen + dataLen + trailing);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, magic, true);
+    dv.setUint16(4, 1, true);
+    if (mode === 1) {
+      // Mutated header lengths (including near-u32-max).
+      dv.setUint32(8, (rnd() & 1) ? (0xffffffff - (rnd() % 32)) : (rnd() % 256), true);
+      dv.setUint32(12, (rnd() & 1) ? 0xffffffff : (rnd() % 256), true);
+    } else {
+      dv.setUint32(8, opsLen, true);
+      dv.setUint32(12, dataLen, true);
+    }
+    for (let k = 16; k < buf.length; k++) {
+      const r = rnd();
+      buf[k] = (mode === 2 && (r & 3) === 0) ? 0xff : (mode === 3 && (r & 3) === 0) ? (r % 8) : (r & 255);
+    }
+    if (opsLen > 0) buf[16] = rnd() % (maxOp + 2);
+    return buf;
+  };
+  const isExpectedErr = (e, prefix) =>
+    e instanceof RangeError ||
+    (e && e.constructor === Error && typeof e.message === "string" &&
+      e.message.startsWith(prefix) &&
+      /^blood-(canvas2d|gpu|audio): (bad |unsupported |truncated frame|unknown )/.test(e.message));
+
+  const noop = () => {};
+  const grad = { addColorStop: noop };
+  const c2Ctx = new Proxy({
+    createLinearGradient: () => grad,
+    createRadialGradient: () => grad,
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+  }, {
+    get: (t, k) => (k in t ? t[k] : noop),
+    set: (t, k, v) => { t[k] = v; return true; },
+  });
+  const mkC2Canvas = () => ({
+    width: 1, height: 1,
+    getContext: () => c2Ctx,
+    ownerDocument: { createElement: () => mkC2Canvas() },
+  });
+  const c2Canvas = mkC2Canvas();
+
+  const gl = new Proxy({
+    isContextLost: () => false,
+    createVertexArray: () => ({}),
+    createBuffer: () => ({}),
+    createTexture: () => ({}),
+    createFramebuffer: () => ({}),
+    createShader: () => ({}),
+    createProgram: () => ({}),
+    getShaderParameter: () => true,
+    getProgramParameter: () => true,
+    getUniformLocation: () => ({}),
+    getParameter: () => null,
+    checkFramebufferStatus: () => 0x8cd5,
+    FRAMEBUFFER_COMPLETE: 0x8cd5,
+    TEXTURE0: 0x84c0,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE_3D: 0x806f,
+    TRIANGLES: 4,
+  }, {
+    get: (t, k) => (k in t ? t[k] : noop),
+  });
+  const glCanvas = { width: 1, height: 1, getContext: () => gl, addEventListener: noop };
+
+  const origWin = globalThis.window;
+  const origAC = globalThis.AudioContext;
+  const origFetch = globalThis.fetch;
+  const origErr = console.error;
+  const mkParam = () => ({ value: 1, cancelAndHoldAtTime: noop, cancelScheduledValues: noop, setValueAtTime: noop, linearRampToValueAtTime: noop });
+  class FuzzAudioContext {
+    constructor() { this.state = "running"; this.sampleRate = 48000; this.currentTime = 0; this.destination = {}; }
+    createGain() { return { gain: mkParam(), connect: noop, disconnect: noop }; }
+    createStereoPanner() { return { pan: mkParam(), connect: noop, disconnect: noop }; }
+    createBuffer(ch, frames) {
+      const chans = Array.from({ length: ch }, () => new Float32Array(frames));
+      return { getChannelData: (i) => chans[i] };
+    }
+    createBufferSource() { return { buffer: null, loop: false, playbackRate: mkParam(), connect: noop, disconnect: noop, start: noop, stop: noop, onended: null }; }
+    decodeAudioData() { return Promise.reject(new Error("fuzz")); }
+  }
+  const fuzzFetch = () => Promise.resolve({ ok: false });
+  globalThis.AudioContext = FuzzAudioContext;
+  globalThis.fetch = fuzzFetch;
+  globalThis.window = { AudioContext: FuzzAudioContext, fetch: fuzzFetch };
+  console.error = noop;
+  try {
+    const { applyAudio } = await import(`./blood-audio.js?fuzz=${Date.now()}`);
+    const t0 = performance.now();
+    for (let i = 0; i < 500; i++) {
+      const f = mkFuzzFrame(0x32435742, 54, i);
+      try { applyCanvas2d(c2Canvas, f); }
+      catch (e) { assert(isExpectedErr(e, "blood-canvas2d: "), `BWC2 fuzz #${i}: unexpected ${e?.stack || e}`); }
+    }
+    for (let i = 0; i < 500; i++) {
+      const f = mkFuzzFrame(0x4c475742, 32, i);
+      try { applyGpu(glCanvas, f); }
+      catch (e) { assert(isExpectedErr(e, "blood-gpu: "), `BWGL fuzz #${i}: unexpected ${e?.stack || e}`); }
+    }
+    for (let i = 0; i < 500; i++) {
+      const f = mkFuzzFrame(0x55415742, 12, i);
+      try { applyAudio(f, noop); }
+      catch (e) { assert(isExpectedErr(e, "blood-audio: "), `BWAU fuzz #${i}: unexpected ${e?.stack || e}`); }
+    }
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    const ms = performance.now() - t0;
+    console.log(`PASS blood-{canvas2d,gpu,audio}.js xorshift32 fuzz (1500 frames in ${ms.toFixed(1)} ms)`);
+  } finally {
+    console.error = origErr;
+    globalThis.window = origWin;
+    globalThis.AudioContext = origAC;
+    globalThis.fetch = origFetch;
+  }
 }

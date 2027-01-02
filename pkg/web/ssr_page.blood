@@ -1,0 +1,226 @@
+/// Full-document SSR entry points (`render_view`, `render_html`, `render_page`, `page`,
+/// `page_bytes`) and runtime attribute scanning (`scan_runtime_attrs`).
+namespace web
+
+/// Renders a typed SSR HTML fragment directly to a UTF-8 string (zero `Tree` allocation).
+pub fn render_view<M>(body: (mut View<M>) -> ()) -> str {
+    let v = view_from_core<M>(ViewCore.new_ssr(4096u64))
+    body(mut v)
+    let View { core, routed: _ } = v
+    ViewCore.into_ssr_html(move core)
+}
+
+/// Renders an SSR HTML fragment directly to a UTF-8 string (zero `Tree` allocation).
+pub fn render_html(body: (mut View<()>) -> ()) -> str {
+    let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
+    body(mut v)
+    let View { core, routed: _ } = v
+    ViewCore.into_ssr_html(move core)
+}
+
+/// Renders a full HTML document directly into a UTF-8 byte buffer (zero `Tree` allocation).
+pub fn page_bytes(head: Head, body: (mut View<()>) -> ()) -> Vec<u8> {
+    let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
+    write_page_head(head, mut v.core.ssr.out)
+    body(mut v)
+    ViewCore.flush_ssr(mut v.core)
+    v.core.ssr.out.push_str("</body></html>")
+    let View { core, routed: _ } = v
+    ViewCore.into_ssr_bytes(move core)
+}
+
+/// Full-document SSR output together with runtime features recorded during rendering.
+@derive(Eq, Show)
+pub struct RenderedPage {
+    pub html: str
+    pub has_tap: bool
+    pub island_count: u64
+    pub theme_attrs: Vec<str> = []
+}
+
+priv fn is_literal_text_tag(tag: str) -> bool { eq_ci(tag, "script") || eq_ci(tag, "style") }
+
+priv fn is_raw_text_tag(tag: str) -> bool {
+    is_literal_text_tag(tag) || eq_ci(tag, "textarea") || eq_ci(tag, "title")
+}
+
+/// Whether island SSR wraps `View.html` in a `<span>`. Shared by SSR and adoption.
+@derive(Copy, Eq, Show)
+priv enum HtmlPlace {
+    Wrapped
+    /// Directly inside an element whose content is text, or where HTML parsers drop or move a `<span>`.
+    Bare
+    /// Anywhere inside `<svg>` or `<math>`, where a `<span>` ends the graphic.
+    Foreign
+}
+
+priv const BARE_HTML_TAGS: [str; 13] = [
+    "script", "style", "textarea", "title",
+    "option", "optgroup", "select", "table", "thead", "tbody", "tfoot", "tr", "colgroup",
+]
+
+/// Place of the children of a `tag` element (raw ASCII/UTF-8 bytes) that is itself at `outer`.
+pub fn HtmlPlace.inside_bytes(outer: HtmlPlace, tag: [u8]) -> HtmlPlace {
+    if outer is .Foreign { return if bytes_eq_ci(tag, "foreignobject") { .Wrapped } else { .Foreign } }
+    if bytes_eq_ci(tag, "svg") || bytes_eq_ci(tag, "math") { return .Foreign }
+    for t in BARE_HTML_TAGS {
+        if bytes_eq_ci(tag, t) { return .Bare }
+    }
+    .Wrapped
+}
+
+/// Place of the children of a `tag` element that is itself at `outer`.
+pub fn HtmlPlace.inside(outer: HtmlPlace, tag: str) -> HtmlPlace {
+    if outer is .Foreign { return if eq_ci(tag, "foreignobject") { .Wrapped } else { .Foreign } }
+    if eq_ci(tag, "svg") || eq_ci(tag, "math") { return .Foreign }
+    for t in BARE_HTML_TAGS {
+        if eq_ci(tag, t) { return .Bare }
+    }
+    .Wrapped
+}
+
+priv fn skip_raw_text_end(html: str, start: u64, tag: str) -> u64 {
+    let n = html.len()
+    let tlen = tag.len()
+    let i = start
+    while i + 2u64 + tlen < n {
+        if html.byte(i) == '<' && html.byte(i + 1u64) == '/' {
+            let after = i + 2u64 + tlen
+            let matched = for k in 0..tlen {
+                if to_lower_ascii(html.byte(i + 2u64 + k)) != to_lower_ascii(tag.byte(k)) {
+                    break false
+                }
+            } else { true }
+            if matched {
+                let b = html.byte(after)
+                if b == '>' || is_ascii_ws(b) || b == '/' {
+                    let j = after
+                    while j < n && html.byte(j) != '>' { j += 1u64 }
+                    return if j < n { j + 1u64 } else { n }
+                }
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Scans real HTML start-tag attributes in `html[start..]` for `data-bw-tap`, `data-bw-island`,
+/// and remembered `doc-attr` names (`data-bw-tap="doc-attr"` + `data-bw-remember="1"`), ignoring
+/// text nodes, comments, attribute values, and raw-text elements (`script`, `style`, `textarea`,
+/// `title`). Kept out of `SsrSink` so client Wasm builds pay 0 bytes.
+pub fn scan_runtime_attrs_into(html: str, start: u64, mut theme_attrs: Vec<str>) -> (bool, u64) {
+    let n = html.len()
+    let i = start
+    let has_tap = false
+    let islands: u64 = 0u64
+    while i < n {
+        if html.byte(i) != '<' { i += 1u64; continue }
+        if i + 1u64 >= n { break }
+        let b1 = html.byte(i + 1u64)
+        if b1 == '!' {
+            if i + 3u64 < n && html.byte(i + 2u64) == '-' && html.byte(i + 3u64) == '-' {
+                let end = html.find_from("-->", i + 4u64) ?? n
+                i = if end < n { end + 3u64 } else { n }
+            } else {
+                let end = html.find_from(">", i + 2u64) ?? n
+                i = if end < n { end + 1u64 } else { n }
+            }
+            continue
+        }
+        if b1 == '/' || !((b1 >= 'a' && b1 <= 'z') || (b1 >= 'A' && b1 <= 'Z')) { i += 1u64; continue }
+        let ts = i + 1u64
+        i = ts
+        while i < n {
+            let b = html.byte(i)
+            if is_ascii_ws(b) || b == '>' || b == '/' { break }
+            i += 1u64
+        }
+        let tag = html[ts..i]
+        let tag_has_island = false
+        let tag_doc = false
+        let tag_rem = false
+        let name_s: u64 = 0u64
+        let name_e: u64 = 0u64
+        while i < n {
+            while i < n && (is_ascii_ws(html.byte(i)) || html.byte(i) == '/') { i += 1u64 }
+            if i >= n || html.byte(i) == '>' { break }
+            let ns = i
+            while i < n {
+                let b = html.byte(i)
+                if is_ascii_ws(b) || b == '=' || b == '>' || b == '/' { break }
+                i += 1u64
+            }
+            let ne = i
+            let vs = i
+            let ve = i
+            while i < n && is_ascii_ws(html.byte(i)) { i += 1u64 }
+            if i < n && html.byte(i) == '=' {
+                i += 1u64
+                while i < n && is_ascii_ws(html.byte(i)) { i += 1u64 }
+                if i < n && (html.byte(i) == '"' || html.byte(i) == '\'') {
+                    let q = html.byte(i); i += 1u64; vs = i
+                    while i < n && html.byte(i) != q { i += 1u64 }
+                    ve = i
+                    if i < n { i += 1u64 }
+                } else {
+                    vs = i
+                    while i < n && !is_ascii_ws(html.byte(i)) && html.byte(i) != '>' { i += 1u64 }
+                    ve = i
+                }
+            }
+            if ne > ns {
+                let aname = html[ns..ne]
+                if eq_ci(aname, "data-bw-tap") {
+                    has_tap = true
+                    if html[vs..ve] == "doc-attr" { tag_doc = true }
+                } else if eq_ci(aname, "data-bw-island") && !tag_has_island {
+                    tag_has_island = true; islands += 1u64
+                } else if eq_ci(aname, "data-bw-remember") && html[vs..ve] == "1" {
+                    tag_rem = true
+                } else if eq_ci(aname, "data-bw-name") && name_s == 0u64 {
+                    name_s = vs; name_e = ve
+                }
+            }
+        }
+        if tag_doc && tag_rem && name_e > name_s && is_valid_theme_attr(html[name_s..name_e]) { push_theme_attr(mut theme_attrs, html[name_s..name_e].clone()) }
+        if i < n && html.byte(i) == '>' { i += 1u64 }
+        if is_raw_text_tag(tag) { i = skip_raw_text_end(html, i, tag) }
+    }
+    (has_tap, islands)
+}
+
+/// Scans real HTML start-tag attributes in `html[start..]` for `data-bw-tap` and `data-bw-island`.
+pub fn scan_runtime_attrs(html: str, start: u64 = 0u64) -> (bool, u64) {
+    let unused: Vec<str> = []
+    scan_runtime_attrs_into(html, start, mut unused)
+}
+
+/// Renders a full HTML document and reports `data-bw-tap`, `data-bw-island`, and remembered
+/// `data-*` theme attributes (from `head.theme` plus `<body>` `doc-attr` elements).
+pub fn render_page(head: Head, body: (mut View<()>) -> ()) -> RenderedPage {
+    let include_tap = head.include_tap
+    let theme_attrs: Vec<str> = []
+    for i in 0..head.theme.len() { push_theme_attr(mut theme_attrs, head.theme[i]) }
+    let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
+    write_page_head(head, mut v.core.ssr.out)
+    let body_start = v.core.ssr.out.len()
+    body(mut v)
+    ViewCore.flush_ssr(mut v.core)
+    v.core.ssr.out.push_str("</body></html>")
+    let View { core, routed: _ } = v
+    let html = ViewCore.into_ssr_html(move core)
+    let (has_tap, island_count) = scan_runtime_attrs_into(html, body_start, mut theme_attrs)
+    RenderedPage { html, has_tap: has_tap || include_tap, island_count, theme_attrs }
+}
+
+/// Renders a full HTML document directly into a UTF-8 `str` (zero `Tree` allocation).
+pub fn page(head: Head, body: (mut View<()>) -> ()) -> str {
+    let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
+    write_page_head(head, mut v.core.ssr.out)
+    body(mut v)
+    ViewCore.flush_ssr(mut v.core)
+    v.core.ssr.out.push_str("</body></html>")
+    let View { core, routed: _ } = v
+    ViewCore.into_ssr_html(move core)
+}

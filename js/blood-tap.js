@@ -63,7 +63,7 @@ if (!d._bwTap) {
     if (k == "tab") selectTab(el, 1);
     if (k == "copy") {
       const swap = !el.firstElementChild && el.textContent.trim();
-      navigator.clipboard?.writeText?.(get(el, k)).then(() => {
+      navigator.clipboard?.writeText?.(get(el, k))?.then(() => {
         if (swap) el._bwO ||= el.textContent, el.textContent = get(el, "done") || "Copied";
         set(el, "data-bw-copied", 1);
         clearTimeout(el._bwT);

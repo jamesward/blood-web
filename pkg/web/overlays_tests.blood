@@ -1,0 +1,179 @@
+/// Tests for Tier 0 zero-JS native overlays (`View.popover`, `View.popover_button`,
+/// `View.dialog`, `View.dialog_button`, `View.disclosure`) and `View.sized_img`.
+namespace web
+
+priv fn ov_render_tree(body: (mut View<()>) -> ()) -> (str, bool, bool, u64) {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    body(mut v)
+    let has_tap = v.core.has_tap
+    let has_island = v.core.has_island
+    let fault_count = v.core.faults.len()
+    let out = std.bytes.Bytes.new()
+    render_tree_html(v.core.tree, mut out)
+    (std.bytes.Bytes.into_str_lossy(move out), has_tap, has_island, fault_count)
+}
+
+priv fn ov_assert_parity(expected: str, body: (mut View<()>) -> ()) {
+    let ssr = render_html(body)
+    let (vdom, vdom_tap, vdom_island, _) = ov_render_tree(body)
+    assert ssr == expected
+    assert vdom == expected
+    assert !vdom_tap
+    assert !vdom_island
+
+    let rendered = render_page(Head { title: "Tier 0" }, body)
+    assert !rendered.has_tap
+    assert rendered.island_count == 0u64
+    assert rendered.html.contains(expected)
+    assert !rendered.html.contains("<script")
+}
+
+test "popover and popover_button emit native attributes with SSR/VDOM parity" {
+    ov_assert_parity(
+        "<button type=\"button\" popovertarget=\"menu\">Menu</button><div id=\"menu\" popover=\"auto\"><p>Item</p></div>",
+    ) { v =>
+        v.popover_button("menu", "Menu")
+        v.popover("menu") { v => v.p { v => v.text("Item") } }
+    }
+
+    ov_assert_parity(
+        "<button id=\"open-btn\" class=\"btn\" type=\"button\" popovertarget=\"tip\" popovertargetaction=\"show\">Show</button><button class=\"btn\" disabled type=\"button\" popovertarget=\"tip\" popovertargetaction=\"hide\">Hide</button><div id=\"tip\" class=\"pop\" role=\"tooltip\" popover=\"hint\">Info</div><div id=\"drawer\" popover=\"manual\">Pinned</div>",
+    ) { v =>
+        v.popover_button("tip", "Show", action: .Show, class: "btn", id: "open-btn")
+        v.popover_button("tip", "Hide", action: .Hide, class: "btn", disabled: true)
+        v.popover("tip", mode: .Hint, class: "pop", role: "tooltip") { v => v.text("Info") }
+        v.popover("drawer", mode: .Manual) { v => v.text("Pinned") }
+    }
+}
+
+test "dialog and dialog_button emit Invoker Commands and closedby without redundant ARIA" {
+    ov_assert_parity(
+        "<button type=\"button\" commandfor=\"confirm\" command=\"show-modal\">Open</button><dialog id=\"confirm\" class=\"modal\" aria-labelledby=\"confirm-title\" closedby=\"any\"><h2 id=\"confirm-title\">Delete?</h2><button class=\"close\" type=\"button\" commandfor=\"confirm\" command=\"request-close\">Cancel</button><button id=\"ok\" disabled type=\"button\" commandfor=\"confirm\" command=\"close\">Done</button></dialog>",
+    ) { v =>
+        v.dialog_button("confirm", .ShowModal, "Open")
+        v.dialog("confirm", class: "modal", labelled_by: "confirm-title") { v =>
+            v.h2(id: "confirm-title") { v => v.text("Delete?") }
+            v.dialog_button("confirm", .RequestClose, "Cancel", class: "close")
+            v.dialog_button("confirm", .Close, "Done", id: "ok", disabled: true)
+        }
+    }
+
+    ov_assert_parity(
+        "<dialog id=\"d1\" aria-label=\"Settings\" closedby=\"closerequest\"></dialog><dialog id=\"d2\" closedby=\"none\"></dialog>",
+    ) { v =>
+        v.dialog("d1", closed_by: .CloseRequest, label: "Settings") { _ => }
+        v.dialog("d2", closed_by: .Explicit) { _ => }
+    }
+}
+
+test "disclosure emits details, summary, optional exclusive name, and boolean open" {
+    ov_assert_parity(
+        "<details><summary>More</summary><p>Details</p></details>",
+    ) { v =>
+        v.disclosure("More") { v => v.p { v => v.text("Details") } }
+    }
+
+    ov_assert_parity(
+        "<details id=\"q1\" class=\"faq\" name=\"faq\" open><summary>What &amp; why?</summary><p>Fast.</p></details><details class=\"faq\" name=\"faq\"><summary>Zero JS?</summary><p>Yes.</p></details>",
+    ) { v =>
+        v.disclosure("What & why?", group: "faq", open: true, class: "faq", id: "q1") { v =>
+            v.p { v => v.text("Fast.") }
+        }
+        v.disclosure("Zero JS?", group: "faq", class: "faq") { v =>
+            v.p { v => v.text("Yes.") }
+        }
+    }
+}
+
+test "sized_img emits alt, dimensions, lazy defaults, and LCP priority hints" {
+    // Below-the-fold default (lazy + async), including empty alt for decorative images.
+    ov_assert_parity(
+        "<img src=\"/img/rule.png\" alt=\"\" width=\"800\" height=\"4\" loading=\"lazy\" decoding=\"async\">",
+    ) { v =>
+        v.sized_img("/img/rule.png", "", 800u32, 4u32)
+    }
+
+    // LCP hero image (eager + sync + fetchpriority=high) with responsive srcset and sizes.
+    ov_assert_parity(
+        "<img id=\"hero\" class=\"cover\" src=\"/img/hero.webp\" alt=\"A &quot;hero&quot;\" width=\"1200\" height=\"630\" srcset=\"/img/hero-600.webp 600w, /img/hero-1200.webp 1200w\" sizes=\"(max-width: 800px) 100vw, 1200px\" loading=\"eager\" decoding=\"sync\" fetchpriority=\"high\">",
+    ) { v =>
+        v.sized_img(
+            "/img/hero.webp",
+            "A \"hero\"",
+            1200u32,
+            630u32,
+            priority: true,
+            class: "cover",
+            id: "hero",
+            srcset: "/img/hero-600.webp 600w, /img/hero-1200.webp 1200w",
+            sizes: "(max-width: 800px) 100vw, 1200px",
+        )
+    }
+
+    // Commas inside a CDN URL token stay valid; zero dimensions are omitted.
+    ov_assert_parity(
+        "<img src=\"https://cdn.example.com/w_400,q_80/a.jpg\" alt=\"Photo\" srcset=\"https://cdn.example.com/w_400,q_80/a.jpg 400w, https://cdn.example.com/w_800,q_80/a.jpg 800w\" loading=\"lazy\" decoding=\"async\">",
+    ) { v =>
+        v.sized_img(
+            "https://cdn.example.com/w_400,q_80/a.jpg",
+            "Photo",
+            0u32,
+            0u32,
+            srcset: "https://cdn.example.com/w_400,q_80/a.jpg 400w, https://cdn.example.com/w_800,q_80/a.jpg 800w",
+        )
+    }
+}
+
+test "sized_img blocks unsafe src, srcset, and ASCII control bytes" {
+    let expected_no_src = "<img alt=\"x\" width=\"10\" height=\"10\" loading=\"lazy\" decoding=\"async\">"
+    ov_assert_parity(expected_no_src) { v =>
+        v.sized_img("javascript:alert(1)", "x", 10u32, 10u32)
+    }
+    ov_assert_parity(expected_no_src) { v =>
+        v.sized_img("/img/a\nb.png", "x", 10u32, 10u32)
+    }
+
+    let expected_no_srcset = "<img src=\"/ok.png\" alt=\"x\" width=\"10\" height=\"10\" loading=\"lazy\" decoding=\"async\">"
+    ov_assert_parity(expected_no_srcset) { v =>
+        v.sized_img("/ok.png", "x", 10u32, 10u32, srcset: "/a.png 1x, javascript:alert(1) 2x")
+    }
+    ov_assert_parity(expected_no_srcset) { v =>
+        v.sized_img("/ok.png", "x", 10u32, 10u32, srcset: "/a.png, data:image/svg+xml,<svg/>")
+    }
+    ov_assert_parity(expected_no_srcset) { v =>
+        v.sized_img("/ok.png", "x", 10u32, 10u32, srcset: "/a.png 1x,\t/b.png 2x")
+    }
+    ov_assert_parity(expected_no_srcset) { v =>
+        v.sized_img("/ok.png", "x", 10u32, 10u32, srcset: " , , ", sizes: "100vw\r\n")
+    }
+
+    let (_, _, _, faults) = ov_render_tree { v =>
+        v.sized_img("javascript:alert(1)", "x", 10u32, 10u32, srcset: "javascript:void(0) 1x")
+    }
+    assert faults == 2u64
+}
+
+test "combined Tier 0 page using all four helpers emits zero JS and zero islands" {
+    let page = render_page(Head { title: "All Tier 0" }) { v =>
+        v.sized_img("/hero.webp", "Hero", 1200u32, 600u32, priority: true)
+        v.popover_button("nav-pop", "Links")
+        v.popover("nav-pop") { v => v.link("/docs") { v => v.text("Docs") } }
+        v.dialog_button("about", .ShowModal, "About")
+        v.dialog("about", label: "About") { v =>
+            v.p { v => v.text("Pure HTML.") }
+            v.dialog_button("about", .Close, "Close")
+        }
+        v.disclosure("FAQ 1", group: "faq", open: true) { v => v.text("One") }
+        v.disclosure("FAQ 2", group: "faq") { v => v.text("Two") }
+    }
+    assert !page.has_tap
+    assert page.island_count == 0u64
+    assert !page.html.contains("data-bw-tap")
+    assert !page.html.contains("data-bw-island")
+    assert !page.html.contains("<script")
+    assert page.html.contains("fetchpriority=\"high\"")
+    assert page.html.contains("popover=\"auto\"")
+    assert page.html.contains("command=\"show-modal\"")
+    assert page.html.contains("closedby=\"any\"")
+    assert page.html.contains("name=\"faq\"")
+}

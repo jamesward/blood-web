@@ -257,10 +257,24 @@ test "emit_host_subs diffs add/unchanged/remove and scopes keys cleanly" {
     assert h1.len() == 2u64
     assert h1[0u64].0 == HC_SUB_SET && h1[1u64].0 == HC_SUB_SET
 
-    // Identical second commit emits zero ops.
+    // Identical second commit emits zero ops and keeps the existing Vec (no realloc/clone).
+    st.active_host_subs.reserve(16u64)
+    let cap_before = st.active_host_subs.cap()
     let o2 = OpBuffer.new()
     emit_host_subs(mut st, s1.core.host_decls, mut o2)
     assert o2.is_empty()
+    assert st.active_host_subs.cap() == cap_before
+
+    // Reordered identical set emits zero ops and refreshes the snapshot order.
+    let s2 = subs_collect<BhMsg>(false)
+    s2.scope("child", { move m => m }) { sub =>
+        sub.media("(min-width: 640px)") { on => .Media(on) }
+    }
+    s2.media("(min-width: 640px)") { on => .Media(on) }
+    let o2b = OpBuffer.new()
+    emit_host_subs(mut st, s2.core.host_decls, mut o2b)
+    assert o2b.is_empty()
+    assert st.active_host_subs.len() == 2u64
 
     // Removing the scoped child emits one HC_SUB_DEL.
     let s3 = subs_collect<BhMsg>(false)
@@ -269,6 +283,19 @@ test "emit_host_subs diffs add/unchanged/remove and scopes keys cleanly" {
     emit_host_subs(mut st, s3.core.host_decls, mut o3)
     let h3 = collect_host_ops(o3.encode())
     assert h3.len() == 1u64 && h3[0u64].0 == HC_SUB_DEL
+    assert st.active_host_subs.len() == 1u64
+
+    // Changing a declaration's spec (same kind/key) emits DEL + SET and updates active_host_subs.
+    let changed: Vec<HostSubDecl> = [HostSubDecl {
+        kind: st.active_host_subs[0u64].kind,
+        key: st.active_host_subs[0u64].key.clone(),
+        spec: [9u8, 9u8],
+    }]
+    let o4 = OpBuffer.new()
+    emit_host_subs(mut st, changed, mut o4)
+    let h4 = collect_host_ops(o4.encode())
+    assert h4.len() == 2u64 && h4[0u64].0 == HC_SUB_DEL && h4[1u64].0 == HC_SUB_SET
+    assert st.active_host_subs[0u64].spec == [9u8, 9u8]
 }
 
 test "IN_HOST routes declarative subs and one-shot replies through App.listen" {
@@ -301,7 +328,7 @@ test "IN_HOST routes declarative subs and one-shot replies through App.listen" {
     let _ = web.host.dispatch(bh_app(), web.internal.HOST_CLOSE, h, 1u32, empty, mut out)
 }
 
-test "PointerEvent v3, CloseEvent, ToggleEvent, and ScrollEvent Wire round-trips" {
+test "PointerEvent v4, CloseEvent, ToggleEvent, and ScrollEvent Wire round-trips" {
     let pe = PointerEvent {
         button: 2u8, x: 150.5, y: 80.0, kind: .Touch,
         buttons: 3u16, pointer_id: -42i32,
@@ -550,4 +577,121 @@ test "MountOptions.client_only skips draw and keeps data-bw-feat; Head.body_styl
 
     let styled = page(Head { title: "T", body_style: "background:#000;content:\"a&b\"" }) { _v => }
     assert styled.contains("</head><body style=\"background:#000;content:&quot;a&amp;b&quot;\">")
+}
+
+test "MountOptions.wake_key emits data-bw-key only when non-empty" {
+    let v1 = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v1.mount(App.new("wk", s2_never_draw, s2_on), src: "/wk.wasm", boot: .Interact, wake_key: "mod+k", client_only: true)
+    let View { core: c1, routed: _ } = v1
+    let h1 = ViewCore.into_ssr_html(move c1)
+    assert h1.contains("data-bw-boot=\"interact\"")
+    assert h1.contains("data-bw-key=\"mod+k\"")
+
+    let v2 = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v2.mount(App.new("wk", s2_never_draw, s2_on), src: "/wk.wasm", boot: .Interact, client_only: true)
+    let View { core: c2, routed: _ } = v2
+    let h2 = ViewCore.into_ssr_html(move c2)
+    assert !h2.contains("data-bw-key")
+}
+
+@derive(Eq, Show, Default, Wire)
+priv struct LeState {
+    pub log: Vec<str> = []
+}
+
+@derive(Copy)
+priv enum LeMsg { Loaded, Failed, OnLoaded, OnFailed }
+
+priv fn le_on(mut s: LeState, move m: LeMsg, mut _c: Cmds<LeMsg>) {
+    match m {
+        .Loaded => s.log.push("load"),
+        .Failed => s.log.push("error"),
+        .OnLoaded => s.log.push("on_load"),
+        .OnFailed => s.log.push("on_error"),
+    }
+}
+
+priv fn le_draw(s: LeState, mut v: View<LeMsg>) {
+    v.el("img", key: "a") { v =>
+        v.attr("src", "/a.png")
+        v.attr("alt", "")
+        v.on_load(.Loaded)
+        v.on_error(.Failed)
+    }
+    v.el("img", key: "b") { v =>
+        v.attr("src", "/b.png")
+        v.attr("alt", "")
+        v.on(LOAD) { _ => .Some(.OnLoaded) }
+        v.on(ERROR) { _ => .Some(.OnFailed) }
+    }
+    v.span { v => v.text("${s.log.len()}") }
+}
+
+priv fn le_app() -> App<LeState, LeMsg> { App.new("le", le_draw, le_on) }
+
+priv fn le_dom_event(epoch: u32, key: str, ord: u64, ev: u8) -> Vec<u8> {
+    let empty: [u8; 0] = []
+    let hid = wire_mix(wire_mix(Id.root().child(key).raw(), ord), ev.to_u64())
+    let w = WireOut.new()
+    w.u8(web.internal.IN_DOM); w.u32(epoch); w.u8(ev); w.u64(hid); w.bytes(empty)
+    w.into_vec()
+}
+
+test "LOAD and ERROR route on void img via on_load/on_error and View.on" {
+    assert EV_LOAD == 42u8 && EV_ERROR == 43u8
+    assert LOAD.code == 42u8 && ERROR.code == 43u8
+
+    // SSR renders clean void <img> tags without handler attributes.
+    let ssr = view_from_core<LeMsg>(ViewCore.new_ssr(256u64))
+    le_draw(LeState {}, mut ssr)
+    let View { core, routed: _ } = ssr
+    let html = ViewCore.into_ssr_html(move core)
+    assert html.contains("<img src=\"/a.png\" alt=\"\">")
+    assert !html.contains("</img>")
+
+    let empty: [u8; 0] = []
+    let out: [u8; 4096] = [0u8; 4096]
+    let h = web.host.dispatch(le_app(), web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    let ow = WireOut.new()
+    ow.str("le"); ow.u8(0u8); ow.bytes(empty)
+    assert web.host.dispatch(le_app(), web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut out) == 1u64
+    let _ = web.host.dispatch(le_app(), web.internal.HOST_COMMIT, h, 1u32, empty, mut out)
+
+    let _ = web.host.dispatch(le_app(), web.internal.HOST_EVENT, h, 1u32, le_dom_event(1u32, "a", 0u64, EV_LOAD), mut out)
+    let _ = web.host.dispatch(le_app(), web.internal.HOST_EVENT, h, 1u32, le_dom_event(2u32, "a", 1u64, EV_ERROR), mut out)
+    let _ = web.host.dispatch(le_app(), web.internal.HOST_EVENT, h, 1u32, le_dom_event(3u32, "b", 0u64, EV_LOAD), mut out)
+    let _ = web.host.dispatch(le_app(), web.internal.HOST_EVENT, h, 1u32, le_dom_event(4u32, "b", 1u64, EV_ERROR), mut out)
+
+    let sn = web.host.dispatch(le_app(), web.internal.HOST_SNAPSHOT, h, 1u32, empty, mut out)
+    let st = read_snap_state<LeState>(out[0u64..sn].to_vec())?
+    assert st.log == ["load", "error", "on_load", "on_error"]
+    let _ = web.host.dispatch(le_app(), web.internal.HOST_CLOSE, h, 1u32, empty, mut out)
+}
+
+test "Subs.intersect clamps and sanitizes threshold into [0.0, 1.0]" {
+    let cases: [(f32, f32); 9] = [
+        (std.f32.NAN, 0.0),
+        (std.f32.INFINITY, 0.0),
+        (-std.f32.INFINITY, 0.0),
+        (-0.5, 0.0),
+        (std.f32.from_bits(0x8000_0000u32), 0.0),
+        (0.0, 0.0),
+        (0.25, 0.25),
+        (1.0, 1.0),
+        (1.5, 1.0),
+    ]
+    let sub = Subs.new<()>()
+    for i in 0..cases.len() {
+        sub.intersect("k${i}", .Root, IntersectOptions { threshold: cases[i].0, root_margin: "8px" }) { _ => () }
+    }
+    assert sub.core.host_decls.len() == cases.len()
+    for i in 0..cases.len() {
+        let d = sub.core.host_decls[i]
+        assert d.kind == HK_INTERSECT
+        let r = WireIn.new(d.spec)
+        assert r.u8()? == 1u8
+        let got = r.f32()?
+        assert std.f32.to_bits(got) == std.f32.to_bits(cases[i].1)
+        assert r.str()? == "8px"
+    }
 }

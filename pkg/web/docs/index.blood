@@ -36,16 +36,22 @@ priv const EXCERPT: u64 = 150
 
 pub fn Index.build(pages: [Page], base: str = "") -> Index {
     let out: Vec<Entry> = []
+    let seen_terms: std.Set<str> = std.Set.new()
+    let seen_words: std.Set<str> = std.Set.new()
     for p in pages {
+        seen_terms.clear()
+        seen_words.clear()
         let e = entry(p.path(), p.nav, "")
         e.text = p.description.clone()
         for b in p.blocks {
             if b is .Heading { level, id, text } && level <= 3 {
                 out.push(move e)
+                seen_terms.clear()
+                seen_words.clear()
                 e = entry("${p.path()}#${id}", p.nav, plain(text))
-                add_terms(text, "", mut e.terms)
+                add_terms(text, "", mut seen_terms, mut e.terms)
             } else {
-                add_block(b, mut e)
+                add_block(b, mut seen_terms, mut seen_words, mut e)
             }
         }
         out.push(move e)
@@ -54,53 +60,61 @@ pub fn Index.build(pages: [Page], base: str = "") -> Index {
     Index { base: base.clone(), entries: move out }
 }
 
-priv fn add_block(b: Block, mut e: Entry) {
+priv fn add_block(b: Block, mut seen_terms: std.Set<str>, mut seen_words: std.Set<str>, mut e: Entry) {
     match b {
         .Para(text) => {
             if e.text.len() < EXCERPT {
                 if !e.text.is_empty() { e.text.push(" ") }
                 e.text.push(plain(text))
             }
-            add_terms(text, "", mut e.terms)
-            add_words(plain(text), .All, mut e.words)
+            add_terms(text, "", mut seen_terms, mut e.terms)
+            add_words(plain(text), .All, mut seen_words, mut e.words)
         },
         .List { items, .. } => {
             for item in items {
-                for kid in item { add_block(kid, mut e) }
+                for kid in item { add_block(kid, mut seen_terms, mut seen_words, mut e) }
             }
         },
-        .Callout { body, .. } => { for kid in body { add_block(kid, mut e) } },
-        .Table { rows, .. } => {
+        .Callout { body, .. } => {
+            for kid in body { add_block(kid, mut seen_terms, mut seen_words, mut e) }
+        },
+        .Table { head, rows, .. } => {
+            for cell in head {
+                add_terms(cell, "", mut seen_terms, mut e.terms)
+                add_words(plain(cell), .All, mut seen_words, mut e.words)
+            }
             for row in rows {
                 for i in 0..row.len() {
-                    add_terms(row[i], if i == 0 { "=" } else { "" }, mut e.terms)
-                    add_words(plain(row[i]), .All, mut e.words)
+                    add_terms(row[i], if i == 0 { "=" } else { "" }, mut seen_terms, mut e.terms)
+                    add_words(plain(row[i]), .All, mut seen_words, mut e.words)
                 }
             }
         },
-        .Code(listings) => { for l in listings { add_words(l.text, .Names, mut e.words) } },
+        .Code(listings) => {
+            for l in listings { add_words(l.text, .Names, mut seen_words, mut e.words) }
+        },
         _ => (),
     }
 }
 
-priv fn add_terms(spans: [Inline], mark: str, mut out: str) {
+priv fn add_terms(spans: [Inline], mark: str, mut seen: std.Set<str>, mut out: str) {
     for s in spans {
         match s {
             .Code(t) => {
                 let name = std.text.ascii_lower_str(t)
-                add_once("${mark}${name} ", mut out)
+                add_once("${mark}${name} ", mut seen, mut out)
                 let parts = name.split(".")
-                add_once("${mark}${parts[parts.len() - 1]} ", mut out)
+                add_once("${mark}${parts[parts.len() - 1]} ", mut seen, mut out)
             },
-            .Strong(kids) | .Em(kids) => add_terms(kids, mark, mut out),
-            .Link { body, .. } => add_terms(body, mark, mut out),
+            .Strong(kids) | .Em(kids) => add_terms(kids, mark, mut seen, mut out),
+            .Link { body, .. } => add_terms(body, mark, mut seen, mut out),
             _ => (),
         }
     }
 }
 
-priv fn add_once(s: str, mut out: str) {
-    if !out.contains(s) { out.push(s) }
+priv fn add_once(s: str, mut seen: std.Set<str>, mut out: str) {
+    if seen.insert_str_view(s) { out.push(s) }
 }
 
 /// Examples only add names like `typed_form` and `FromForm`. Their other words would match
@@ -108,14 +122,14 @@ priv fn add_once(s: str, mut out: str) {
 @derive(Copy)
 priv enum Pick { All, Names }
 
-priv fn add_words(text: str, pick: Pick, mut out: str) {
+priv fn add_words(text: str, pick: Pick, mut seen: std.Set<str>, mut out: str) {
     let low = std.text.ascii_lower_str(text)
     let from: u64 = 0
     for i in 0..(low.len() + 1) {
         if i < low.len() && is_word(low.byte(i)) { continue }
         // Only a whole word is safe to cut out. Between two, `from` can be inside a character.
         if i >= from + 3 {
-            if pick is .All || is_name(text[from..i]) { add_once(" ${low[from..i]}", mut out) }
+            if pick is .All || is_name(text[from..i]) { add_once(" ${low[from..i]}", mut seen, mut out) }
         }
         from = i + 1
     }
@@ -138,11 +152,19 @@ priv fn excerpt(s: str) -> str {
     "${s[..cut]}…"
 }
 
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0cu8
+}
+
 /// Positions of the best `max` matches, best first. Every word of `query` has to match.
 pub fn Index.find(ix: Index, query: str, max: u64) -> Vec<u64> {
+    let low = std.text.ascii_lower_str(query)
     let words: Vec<str> = []
-    for w in std.text.ascii_lower_str(query).split(" ") {
-        if !w.is_empty() { words.push(w.clone()) }
+    let from: u64 = 0
+    for i in 0..(low.len() + 1) {
+        if i < low.len() && !is_ascii_ws(low.byte(i)) { continue }
+        if i > from { words.push(low[from..i].clone()) }
+        from = i + 1
     }
     let best: Vec<(u64, u64)> = []
     for i in 0..ix.entries.len() {
@@ -168,6 +190,29 @@ priv fn stem(w: str) -> str {
     w.clone()
 }
 
+/// Scores `w` against the space-separated inline-code tokens in `Entry.terms`.
+/// Applies exact and prefix boosts to every token (not only the first), and prefers `=`-marked
+/// table-row definitions over ordinary mentions.
+priv fn term_score(terms: str, w: str) -> u64 {
+    let best: u64 = 0
+    for raw in terms.split(" ") {
+        if raw.is_empty() { continue }
+        let marked = raw.starts_with("=")
+        let tok = if marked { raw[1..] } else { raw[..] }
+        let s: u64 = if tok == w {
+            if marked { 13 } else { 10 }
+        } else if tok.starts_with(w) {
+            if marked { 12 } else { 9 }
+        } else if tok.contains(w) {
+            6
+        } else {
+            0
+        }
+        if s > best { best = s }
+    }
+    best
+}
+
 /// With no words, only whole pages match, which makes the empty palette a page list.
 priv fn rank(e: Entry, words: [str]) -> u64 {
     if words.is_empty() { return if e.heading.is_empty() { 1 } else { 0 } }
@@ -179,8 +224,8 @@ priv fn rank(e: Entry, words: [str]) -> u64 {
         let here: u64 = 0
         if e.words.contains(" ${stem(w)}") { here = 1 }
         if text.contains(w) { here = 2 }
-        if e.terms.contains(w) { here = if e.terms.starts_with(w) { 9 } else { 6 } }
-        if e.terms.contains("=${w}") { here = 12 }
+        let ts = term_score(e.terms, w)
+        if ts > here { here = ts }
         if heading.is_empty() && e.path.contains(w) { here = 14 }
         if page.contains(w) { here = if heading.is_empty() { 20 } else { 4 } }
         if heading.contains(w) { here = 16 }
@@ -232,4 +277,40 @@ test "find prefers the table that explains a name" {
     let b = parse("b", "---\ntitle: B\ndescription: d\n---\n\n## Calls\n\n| Call | Use |\n| --- | --- |\n| `run` | Starts it |\n")?
     let ix = Index.build([a, b])
     assert ix.url(ix.find("run", 8)[0]) == "/b/#calls"
+}
+
+test "build deduplicates exact tokens per section without dropping substrings" {
+    let p = parse("a", "---\ntitle: A\ndescription: d\n---\nformat form format `my_run` `run` `run`.\n\n## Next\n\nformat `run`.\n")?
+    let ix = Index.build([p])
+    assert ix.entries[0].words == " format form my_run run"
+    assert ix.entries[0].terms == "my_run run "
+    assert ix.entries[1].words == " format run"
+    assert ix.entries[1].terms == "run "
+}
+
+test "find indexes table headers, splits ASCII whitespace, and boosts every term token" {
+    let tbl = parse("tbl", "---\ntitle: T\ndescription: d\n---\n\n## Grid\n\n| `hdr_tok` | ColumnLabel |\n| --- | --- |\n| one | two |\n")?
+    let ix_tbl = Index.build([tbl])
+    assert ix_tbl.url(ix_tbl.find("hdr_tok", 8)[0]) == "/tbl/#grid"
+    assert ix_tbl.url(ix_tbl.find("columnlabel", 8)[0]) == "/tbl/#grid"
+    assert ix_tbl.url(ix_tbl.find("  hdr_tok\tcolumnlabel\r\n", 8)[0]) == "/tbl/#grid"
+    assert ix_tbl.find(" \t\r\n ", 8).len() == 1
+
+    // Exact term (`run`) beats prefix (`runner`), and a non-first prefix term beats a substring.
+    let sub = parse("sub", "---\ntitle: Sub\ndescription: d\n---\nUse `my_run`.\n")?
+    let pre = parse("pre", "---\ntitle: Pre\ndescription: d\n---\nUse `alpha` and `runner`.\n")?
+    let exact = parse("exact", "---\ntitle: Exact\ndescription: d\n---\nUse `alpha` and `run`.\n")?
+    let ix = Index.build([sub, pre, exact])
+    let hits = ix.find("run", 8)
+    assert hits.len() == 3
+    assert ix.url(hits[0]) == "/exact/"
+    assert ix.url(hits[1]) == "/pre/"
+    assert ix.url(hits[2]) == "/sub/"
+
+    // Table-row exact definition (`=run`) beats table-row prefix (`=runner`).
+    let tr_pre = parse("trp", "---\ntitle: P\ndescription: d\n---\n| Name | Use |\n| --- | --- |\n| `runner` | x |\n")?
+    let tr_ex = parse("tre", "---\ntitle: E\ndescription: d\n---\n| Name | Use |\n| --- | --- |\n| `run` | y |\n")?
+    let ix_tr = Index.build([tr_pre, tr_ex])
+    let tr_hits = ix_tr.find("run", 8)
+    assert tr_hits.len() == 2 && ix_tr.url(tr_hits[0]) == "/tre/" && ix_tr.url(tr_hits[1]) == "/trp/"
 }

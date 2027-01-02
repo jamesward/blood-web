@@ -48,6 +48,59 @@ priv fn match_route_island(rules: [RouteIsland], route: str) -> Option<RouteIsla
     best
 }
 
+priv fn resolve_dir_for_overlap(flavor: std.path.PathFlavor, path: str) -> str needs { std.sys.Fs } {
+    let trimmed = std.path.trim_dir_in(flavor, path)
+    let direct: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(trimmed)? }
+    if direct is .Ok(r) {
+        return std.path.normalize_in(flavor, std.path.trim_dir_in(flavor, r))
+    }
+    let base = if std.path.OsPath.from_str(trimmed).is_absolute_in(flavor) {
+        trimmed.clone()
+    } else {
+        let cwd: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(".")? }
+        match cwd {
+            .Ok(c) => std.path.join_in(flavor, c, trimmed),
+            .Err(_) => trimmed.clone(),
+        }
+    }
+    let cur = std.path.normalize_in(flavor, base)
+    let tail: Vec<str> = []
+    loop {
+        let name = std.path.file_name_in(flavor, cur) ?? ""
+        let parent = std.path.parent_in(flavor, cur) ?? ""
+        if name.is_empty() || parent.is_empty() || parent == cur { break }
+        tail.push(name)
+        cur = parent
+        let anc: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(cur)? }
+        if anc is .Ok(r) {
+            cur = r
+            break
+        }
+    }
+    let i = tail.len()
+    while i > 0u64 {
+        i -= 1u64
+        cur = std.path.join_in(flavor, cur, tail[i])
+    }
+    std.path.normalize_in(flavor, std.path.trim_dir_in(flavor, cur))
+}
+
+priv fn validate_public_overlap_fs(
+    flavor: std.path.PathFlavor,
+    out_dir: str,
+    public_dir: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if public_dir.is_empty() { return }
+    let res_out = resolve_dir_for_overlap(flavor, out_dir)
+    let res_pub = resolve_dir_for_overlap(flavor, public_dir)
+    if res_out == res_pub
+        || std.path.is_under_in(flavor, res_pub, res_out)
+        || std.path.is_under_in(flavor, res_out, res_pub)
+    {
+        fail std.sys.io(.Invalid, out_dir)
+    }
+}
+
 priv fn validate_site(s: Site, flavor: std.path.PathFlavor) -> str fails { std.sys.IoError } {
     if s.clean {
         if !is_safe_clean_dir_in(flavor, s.out_dir) {
@@ -57,10 +110,13 @@ priv fn validate_site(s: Site, flavor: std.path.PathFlavor) -> str fails { std.s
         fail std.sys.io(.Invalid, s.out_dir)
     }
     let out_dir = std.path.trim_dir_in(flavor, s.out_dir)
-    if s.clean && !s.public_dir.is_empty() {
+    if !s.public_dir.is_empty() {
         let norm_out = std.path.normalize_in(flavor, out_dir)
         let norm_pub = std.path.normalize_in(flavor, std.path.trim_dir_in(flavor, s.public_dir))
-        if norm_out == norm_pub || std.path.is_under_in(flavor, norm_pub, norm_out) {
+        if norm_out == norm_pub
+            || std.path.is_under_in(flavor, norm_pub, norm_out)
+            || std.path.is_under_in(flavor, norm_out, norm_pub)
+        {
             fail std.sys.io(.Invalid, s.out_dir)
         }
     }
@@ -250,6 +306,19 @@ priv fn write_site_into(
 ) -> (Report, str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(write_dir)?
 
+    // Snapshot the prior build's hashed `assets/` entries before copying `public/` or overwriting
+    // `build-manifest.json` so `retain_previous_assets` keeps a one-build (N-1) ring.
+    let keep_prev: std.BTreeSet<str> = if s.prune && s.retain_previous_assets && s.emit_manifest && !is_staged {
+        let prev_man = if s.manifest_path.is_empty() {
+            std.path.join_in(flavor, write_dir, "build-manifest.json")
+        } else {
+            s.manifest_path.clone()
+        }
+        read_previous_manifest_assets(prev_man, s.base_path)?
+    } else {
+        std.BTreeSet.new()
+    }
+
     let tracked: Vec<TrackedFile> = []
     let emitted: std.BTreeSet<str> = std.BTreeSet.new()
 
@@ -264,6 +333,9 @@ priv fn write_site_into(
     for i in 0..s.page_warnings.len() {
         warnings.push(s.page_warnings[i].clone())
     }
+    if s.prune && s.retain_previous_assets && !s.emit_manifest {
+        warnings.push("retain_previous_assets ignored because emit_manifest is false")
+    }
 
     // Resolve `data-bw-island` tags missing `data-bw-src` before tracking/writing assets so
     // bundles auto-discovered from `islands_dir` are hashed, emitted, and counted in `Report.wasm`.
@@ -272,13 +344,17 @@ priv fn write_site_into(
     let (user_js_total, wasm_total) = collect_tracked_user_files(s, mut tracked)
 
     // 2. Resolve per-page runtime needs and emit only the required bundles.
+    let needs_theme = false
     let needs_tap = false
+    let has_island = false
     let page_boot_files: Vec<str> = Vec.with_capacity(s.pages.len())
     let page_preloads: Vec<str> = Vec.with_capacity(s.pages.len())
     for i in 0..s.pages.len() {
         let p = s.pages[i]
+        if !p.theme_attrs.is_empty() { needs_theme = true }
         if p.has_tap { needs_tap = true }
         if p.island_count > 0u64 {
+            has_island = true
             let matched = match_route_island(s.route_islands, p.route)
             let boot_file = match p.runtime {
                 .Some(kind) => kind.file_path(),
@@ -302,7 +378,7 @@ priv fn write_site_into(
         }
     }
 
-    let rt = emit_runtimes(mut s, needs_tap, page_boot_files, mut warnings)?
+    let rt = emit_runtimes(mut s, RuntimeNeeds { theme: needs_theme, tap: needs_tap }, page_boot_files, mut warnings)?
 
     // 3. Write content-hashed assets (including hashed runtime and lazy chunks).
     for i in 0..s.assets.len() {
@@ -315,8 +391,10 @@ priv fn write_site_into(
 
     // 4. Write pages (injecting hashed runtime scripts and route-island preloads only where used).
     let reports: Vec<PageReport> = []
+    let built_pages: Vec<(str, str)> = if s.check_html { Vec.with_capacity(s.pages.len()) } else { [] }
     for i in 0..s.pages.len() {
         let p = s.pages[i]
+        let include_theme = !p.theme_attrs.is_empty() && rt.theme_emitted
         let include_tap = p.has_tap && rt.tap_emitted
         let boot_key = page_boot_files[i]
         let eb_opt: Option<EmittedBoot> = if !boot_key.is_empty() { rt.boots.get_cloned_str(boot_key) } else { .None }
@@ -324,7 +402,12 @@ priv fn write_site_into(
             .Some(eb) => eb.url.clone(),
             .None => "",
         }
-        let scripts = PageScripts { include_tap, boot_src: page_boot }
+        let scripts = PageScripts {
+            include_tap,
+            boot_src: page_boot,
+            theme_src: if include_theme { rt.theme_url.clone() } else { "" },
+            theme_attrs: if include_theme { p.theme_attrs.clone() } else { [] },
+        }
         let src_html = if i < page_htmls.len() {
             match page_htmls[i] {
                 .Some(rewritten) => rewritten,
@@ -341,6 +424,7 @@ priv fn write_site_into(
         let _ = emitted.insert(p.out_rel.clone())
 
         let p_rt = ByteSize {}
+        if include_theme { p_rt.add(rt.theme_size) }
         if include_tap { p_rt.add(rt.tap_size) }
         let p_lazy = match eb_opt {
             .Some(eb) => {
@@ -372,6 +456,9 @@ priv fn write_site_into(
             wasm: p_wasm,
             island_count: p.island_count,
         })
+        if s.check_html {
+            built_pages.push((p.route.clone(), move html))
+        }
     }
 
     // 5. Write raw files.
@@ -383,9 +470,16 @@ priv fn write_site_into(
         let _ = emitted.insert(r.out_rel.clone())
     }
 
-    let runtime_emitted = rt.tap_emitted || rt.boot_emitted
-    let runtime_url = if rt.boot_emitted { rt.primary_boot_url.clone() } else { rt.tap_url.clone() }
+    let runtime_emitted = rt.theme_emitted || rt.tap_emitted || rt.boot_emitted
+    let runtime_url = if rt.boot_emitted {
+        rt.primary_boot_url.clone()
+    } else if rt.tap_emitted {
+        rt.tap_url.clone()
+    } else {
+        rt.theme_url.clone()
+    }
     let runtime_js_total = ByteSize {}
+    runtime_js_total.add(rt.theme_size)
     runtime_js_total.add(rt.tap_size)
     runtime_js_total.add(rt.boot_total)
 
@@ -404,10 +498,31 @@ priv fn write_site_into(
         write_file(std.path.join_in(flavor, write_dir, "speculation-rules.json"), rules_json)?
         let _ = emitted.insert("speculation-rules.json")
     }
+    let emit_csp = s.emit_csp && s.emit_cf_headers
     let write_headers = s.emit_cf_headers || !s.headers.is_empty()
     if write_headers {
-        let hdr = if emit_prefetch {
-            let rules = prefetch_header_rules(s)
+        let hdr = if emit_csp || emit_prefetch {
+            let rules: Vec<HeaderRule> = []
+            if emit_csp {
+                let site_tier: Tier = if has_island {
+                    .Island
+                } else if needs_tap || needs_theme {
+                    .Tap
+                } else {
+                    .Static
+                }
+                rules.push(HeaderRule {
+                    pattern: "/*",
+                    name: "Content-Security-Policy",
+                    value: csp_for_tier(site_tier, s.csp),
+                })
+            }
+            if emit_prefetch {
+                let pf = prefetch_header_rules(s)
+                for i in 0..pf.len() {
+                    rules.push(pf[i].clone())
+                }
+            }
             for i in 0..s.headers.len() {
                 rules.push(s.headers[i].clone())
             }
@@ -421,8 +536,7 @@ priv fn write_site_into(
     let external_manifest = ""
     if s.emit_manifest {
         let man = render_manifest(
-            s, reports, runtime_url, rt.tap_url, rt.primary_boot_url,
-            runtime_js_total, rt.lazy_total, user_js_total, wasm_total,
+            s, reports, runtime_url, rt, runtime_js_total, user_js_total, wasm_total,
         )
         if s.manifest_path.is_empty() {
             write_file(std.path.join_in(flavor, write_dir, "build-manifest.json"), man)?
@@ -432,10 +546,26 @@ priv fn write_site_into(
         }
     }
 
+    // 6b. Opt-in Wasm byte budget and post-injection HTML/link/a11y/CSP checks.
+    if s.max_wasm_bytes > 0u64 {
+        check_wasm_budgets(tracked, s.max_wasm_bytes, mut warnings)
+    }
+    if s.check_html {
+        let html_warnings = check_site_html(built_pages, emitted, s.base_path, s.check_html_ignore.view_of())
+        for i in 0..html_warnings.len() {
+            warnings.push(html_warnings[i].clone())
+        }
+    }
+
+    // 6c. Opt-in `.gz` and `.br` sidecars for emitted compressible files (> 256 B).
+    if s.precompress {
+        precompress_emitted(flavor, write_dir, mut emitted)?
+    }
+
     // 7. Prune stale outputs from the previous build in O(n) and record the new `.bw-manifest`.
     if s.prune {
         let retained: Vec<str> = if !is_staged {
-            prune_stale_outputs(flavor, write_dir, s.assets, emitted, mut warnings)?
+            prune_stale_outputs(flavor, write_dir, s.assets, emitted, keep_prev, mut warnings)?
         } else {
             []
         }
@@ -462,6 +592,9 @@ priv fn write_site_into(
         runtime_emitted,
         runtime_url,
         runtime_bytes: runtime_js_total.raw,
+        theme_emitted: rt.theme_emitted,
+        theme_url: rt.theme_url,
+        theme_bytes: rt.theme_size.raw,
         tap_emitted: rt.tap_emitted,
         tap_url: rt.tap_url,
         tap_bytes: rt.tap_size.raw,

@@ -1,0 +1,241 @@
+/// Redacting `std.Show` implementations for `web.worker` v2 (`BWW2`) types.
+namespace web.worker
+priv fn show_field<T: std.Show>(mut s: str, prefix: str, v: T) {
+    s.push(prefix)
+    std.Show.show(v, mut s)
+}
+
+priv fn show_redacted_env(env: [(str, str)], mut s: str) {
+    s.push("[")
+    for i in 0..env.len() {
+        if i > 0u64 { s.push(", ") }
+        show_field(mut s, "(", env[i].0)
+        s.push(", \"<redacted>\")")
+    }
+    s.push("]")
+}
+
+priv fn show_redacted_env_opt(env: [(str, Option<str>)], mut s: str) {
+    s.push("[")
+    for i in 0..env.len() {
+        if i > 0u64 { s.push(", ") }
+        show_field(mut s, "(", env[i].0)
+        match env[i].1 {
+            .Some(_) => s.push(", Some(\"<redacted>\"))"),
+            .None => s.push(", None)"),
+        }
+    }
+    s.push("]")
+}
+
+impl std.Show for FetchEvent {
+    fn show(x: Self, mut s: str) {
+        show_field(mut s, "FetchEvent { method: ", x.method)
+        show_field(mut s, ", url: ", x.url)
+        show_field(mut s, ", host: ", x.host)
+        show_field(mut s, ", path: ", x.path)
+        show_field(mut s, ", query: ", x.query)
+        show_field(mut s, ", headers: ", x.headers)
+        show_field(mut s, ", has_body: ", x.has_body)
+        show_field(mut s, ", content_length: ", x.content_length)
+        show_field(mut s, ", now_ms: ", x.now_ms)
+        show_field(mut s, ", seed: ", x.seed)
+        show_field(mut s, ", cf_json: ", x.cf_json)
+        s.push(", env: ")
+        show_redacted_env(x.env, mut s)
+        s.push(" }")
+    }
+}
+
+impl std.Show for ScheduledEvent {
+    fn show(x: Self, mut s: str) {
+        show_field(mut s, "ScheduledEvent { cron: ", x.cron)
+        show_field(mut s, ", scheduled_time_ms: ", x.scheduled_time_ms)
+        show_field(mut s, ", now_ms: ", x.now_ms)
+        show_field(mut s, ", seed: ", x.seed)
+        s.push(", env: ")
+        show_redacted_env(x.env, mut s)
+        s.push(" }")
+    }
+}
+
+impl std.Show for JwtVerifyOptions {
+    fn show(x: Self, mut s: str) {
+        s.push("JwtVerifyOptions { token: \"<redacted>\"")
+        show_field(mut s, ", jwks_url: ", x.jwks_url)
+        show_field(mut s, ", issuer: ", x.issuer)
+        show_field(mut s, ", audience: ", x.audience)
+        show_field(mut s, ", skew_s: ", x.skew_s)
+        show_field(mut s, ", max_lifetime_s: ", x.max_lifetime_s)
+        show_field(mut s, ", jwks_ttl_ms: ", x.jwks_ttl_ms)
+        show_field(mut s, ", jwks_cooldown_ms: ", x.jwks_cooldown_ms)
+        s.push(" }")
+    }
+}
+
+impl std.Show for Call {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .ReadBody { max_bytes } => { show_field(mut s, "Call.ReadBody { max_bytes: ", max_bytes); s.push(" }") }
+            .ReadFormData { max_bytes } => { show_field(mut s, "Call.ReadFormData { max_bytes: ", max_bytes); s.push(" }") }
+            .EnvGet { names } => { show_field(mut s, "Call.EnvGet { names: ", names); s.push(" }") }
+            .Fetch(o) => { show_field(mut s, "Call.Fetch(", o); s.push(")") }
+            .Sleep { ms } => { show_field(mut s, "Call.Sleep { ms: ", ms); s.push(" }") }
+            .Now => s.push("Call.Now"),
+            .RandomUuid => s.push("Call.RandomUuid"),
+            .D1Exec { binding, stmt } => {
+                show_field(mut s, "Call.D1Exec { binding: ", binding)
+                show_field(mut s, ", stmt: ", stmt)
+                s.push(" }")
+            }
+            .D1Batch { binding, stmts } => {
+                show_field(mut s, "Call.D1Batch { binding: ", binding)
+                show_field(mut s, ", stmts: ", stmts)
+                s.push(" }")
+            }
+            .R2Get { binding, key, max_bytes } => {
+                show_field(mut s, "Call.R2Get { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", max_bytes: ", max_bytes)
+                s.push(" }")
+            }
+            .R2Head { binding, key } => {
+                show_field(mut s, "Call.R2Head { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                s.push(" }")
+            }
+            .R2Put { binding, key, body, options } => {
+                show_field(mut s, "Call.R2Put { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", body: ", body)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2PutRequest { binding, key, max_bytes, options } => {
+                show_field(mut s, "Call.R2PutRequest { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", max_bytes: ", max_bytes)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2PutBlob { binding, key, handle, options } => {
+                show_field(mut s, "Call.R2PutBlob { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", handle: ", handle)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2Copy { binding, src_key, dst_key, options } => {
+                show_field(mut s, "Call.R2Copy { binding: ", binding)
+                show_field(mut s, ", src_key: ", src_key)
+                show_field(mut s, ", dst_key: ", dst_key)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2Sha256 { binding, key } => {
+                show_field(mut s, "Call.R2Sha256 { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                s.push(" }")
+            }
+            .R2Delete { binding, keys } => {
+                show_field(mut s, "Call.R2Delete { binding: ", binding)
+                show_field(mut s, ", keys: ", keys)
+                s.push(" }")
+            }
+            .R2List { binding, options } => {
+                show_field(mut s, "Call.R2List { binding: ", binding)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2MultipartCreate { binding, key, options } => {
+                show_field(mut s, "Call.R2MultipartCreate { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2MultipartUploadPart { binding, key, upload_id, part_number, max_bytes } => {
+                show_field(mut s, "Call.R2MultipartUploadPart { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", upload_id: ", upload_id)
+                show_field(mut s, ", part_number: ", part_number)
+                show_field(mut s, ", max_bytes: ", max_bytes)
+                s.push(" }")
+            }
+            .R2MultipartComplete { binding, key, upload_id, parts } => {
+                show_field(mut s, "Call.R2MultipartComplete { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", upload_id: ", upload_id)
+                show_field(mut s, ", parts: ", parts)
+                s.push(" }")
+            }
+            .R2MultipartAbort { binding, key, upload_id } => {
+                show_field(mut s, "Call.R2MultipartAbort { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", upload_id: ", upload_id)
+                s.push(" }")
+            }
+            .PipelineSend { binding, records_json } => {
+                show_field(mut s, "Call.PipelineSend { binding: ", binding)
+                show_field(mut s, ", records_json: ", records_json)
+                s.push(" }")
+            }
+            .JwtVerifyRs256(o) => { show_field(mut s, "Call.JwtVerifyRs256(", o); s.push(")") }
+            .HmacSha256Sign { key: _, data } => {
+                show_field(mut s, "Call.HmacSha256Sign { key: \"<redacted>\", data: ", data)
+                s.push(" }")
+            }
+            .HmacSha256Verify { key: _, data, sig: _ } => {
+                show_field(mut s, "Call.HmacSha256Verify { key: \"<redacted>\", data: ", data)
+                s.push(", sig: \"<redacted>\" }")
+            }
+            .Sha256 { data } => { show_field(mut s, "Call.Sha256 { data: ", data); s.push(" }") }
+            .Custom { name, payload } => {
+                show_field(mut s, "Call.Custom { name: ", name)
+                show_field(mut s, ", payload: ", payload)
+                s.push(" }")
+            }
+        }
+    }
+}
+
+impl std.Show for Outcome {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Body(.Ok(_)) => s.push("Outcome.Body(Ok(\"<redacted>\"))"),
+            .Body(.Err(e)) => { show_field(mut s, "Outcome.Body(Err(", e); s.push("))") }
+            .FormData(v) => { show_field(mut s, "Outcome.FormData(", v); s.push(")") }
+            .Env(entries) => { s.push("Outcome.Env("); show_redacted_env_opt(entries, mut s); s.push(")") }
+            .Fetch(v) => {
+                show_field(mut s, "Outcome.Fetch(FetchReply { status: ", v.status)
+                show_field(mut s, ", headers: ", v.headers)
+                s.push(", body: \"<redacted>\"")
+                show_field(mut s, ", error: ", v.error)
+                s.push(" })")
+            }
+            .Now(v) => { show_field(mut s, "Outcome.Now(", v); s.push(")") }
+            .Text(v) => { show_field(mut s, "Outcome.Text(", v); s.push(")") }
+            .D1(v) => { show_field(mut s, "Outcome.D1(", v); s.push(")") }
+            .D1Batch(v) => { show_field(mut s, "Outcome.D1Batch(", v); s.push(")") }
+            .R2Object(.Ok(.Some((meta, _)))) => {
+                show_field(mut s, "Outcome.R2Object(Ok(Some((", meta)
+                s.push(", \"<redacted>\"))))")
+            }
+            .R2Object(.Ok(.None)) => s.push("Outcome.R2Object(Ok(None))"),
+            .R2Object(.Err(e)) => { show_field(mut s, "Outcome.R2Object(Err(", e); s.push("))") }
+            .R2Meta(v) => { show_field(mut s, "Outcome.R2Meta(", v); s.push(")") }
+            .R2Hash(v) => { show_field(mut s, "Outcome.R2Hash(", v); s.push(")") }
+            .R2List(v) => { show_field(mut s, "Outcome.R2List(", v); s.push(")") }
+            .Unit(v) => { show_field(mut s, "Outcome.Unit(", v); s.push(")") }
+            .TextResult(v) => { show_field(mut s, "Outcome.TextResult(", v); s.push(")") }
+            .BoolResult(v) => { show_field(mut s, "Outcome.BoolResult(", v); s.push(")") }
+            .BytesResult(.Ok(_)) => s.push("Outcome.BytesResult(Ok(\"<redacted>\"))")
+            .BytesResult(.Err(e)) => { show_field(mut s, "Outcome.BytesResult(Err(", e); s.push("))") }
+            .All(vs) => { show_field(mut s, "Outcome.All(", vs); s.push(")") }
+            .Race { index, outcome } => {
+                show_field(mut s, "Outcome.Race { index: ", index)
+                show_field(mut s, ", outcome: ", outcome.view())
+                s.push(" }")
+            }
+        }
+    }
+}

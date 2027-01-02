@@ -1,0 +1,166 @@
+/// Edge-case SQLite tests for `sync.sql` (sparse retry spans, zero-retention trims,
+/// empty `append_events`, `read_pull` at `since == seq`, and `i64::MAX` watermark bounds).
+namespace sync.sql
+
+test "begin_push replays sparse retry span > 256 in request order without duplicates" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let u1 = sync.UserId.new(1u64)
+        let c1 = sync.ClientId.new(101u64, 202u64)
+
+        sql.tx_write { mut tx =>
+            let _ = ensure_room_tx(tx, "sparse")?
+            advance_client(tx, "sparse", u1, c1, 300u64)?
+            record_rejection(tx, "sparse", u1, c1, 1u64, "bad-1")?
+            record_rejection(tx, "sparse", u1, c1, 150u64, "bad-150")?
+            record_rejection(tx, "sparse", u1, c1, 300u64, "bad-300")?
+        }?
+
+        let out = run_push("sparse", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [
+                .{ id: 300u64, op: .Bad("ignored") },
+                .{ id: 2u64, op: .Noop },
+                .{ id: 1u64, op: .Bad("ignored") },
+                .{ id: 300u64, op: .Bad("ignored") },
+            ],
+        })?
+        assert out.response.through == 300u64
+        assert out.poke is .None
+        assert out.response.rejected == [
+            sync.RejectedOp { id: 300u64, reason: "bad-300" },
+            sync.RejectedOp { id: 1u64, reason: "bad-1" },
+        ]
+    }
+}
+
+test "trim_tail and trim_rejections with 0 clear only the target scope" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let u1 = sync.UserId.new(1u64)
+        let c1 = sync.ClientId.new(1u64, 1u64)
+        let c2 = sync.ClientId.new(2u64, 2u64)
+
+        let _ = run_push("r1", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [.{ id: 1u64, op: .Add("a") }, .{ id: 2u64, op: .Bad("no-1") }, .{ id: 3u64, op: .Add("b") }],
+        })?
+        let _ = run_push("r1", u1, .{
+            client: c2,
+            schema: SCHEMA,
+            ops: [.{ id: 1u64, op: .Bad("no-2") }],
+        })?
+        let _ = run_push("r2", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [.{ id: 1u64, op: .Add("keep") }],
+        })?
+
+        sql.tx_write { mut tx =>
+            trim_tail(tx, "r1", 2u64, 0u64)?
+            trim_rejections(tx, "r1", u1, c1, 0u64)?
+        }?
+
+        sql.tx { mut tx =>
+            assert load_tail<TestEvent>(tx, "r1", 0u64)?.is_empty()
+            assert load_tail<TestEvent>(tx, "r2", 0u64)?.len() == 1u64
+            assert load_rejections(tx, "r1", u1, c1)?.is_empty()
+            assert load_rejections(tx, "r1", u1, c2)?.len() == 1u64
+        }?
+    }
+}
+
+test "append_events with empty slice is a no-op and returns None" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let empty: Vec<TestEvent> = []
+        let poke = sql.tx_write { mut tx =>
+            append_events<TestEvent>(tx, "empty-room", empty, 10u64)?
+        }?
+        assert poke is .None
+        assert room_seq("empty-room")? == 0u64
+
+        let poke2 = sql.tx_write { mut tx =>
+            let _ = append_events<TestEvent>(tx, "empty-room", [TestEvent { text: "one", owner: 1u64 }], 10u64)?
+            append_events<TestEvent>(tx, "empty-room", empty, 10u64)?
+        }?
+        assert poke2 is .None
+        assert room_seq("empty-room")? == 1u64
+    }
+}
+
+test "read_pull at since == seq returns empty Changes unless gen is stale or force_snapshot is set" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let u1 = sync.UserId.new(1u64)
+        let c1 = sync.ClientId.new(3u64, 4u64)
+
+        // Unseen room: seq == 0, since == 0.
+        let r0 = sql.tx { mut tx =>
+            read_pull<TestEvent>(tx, "rp", u1, .{ client: c1, schema: SCHEMA, since: 0u64 }, SCHEMA)?
+        }?
+        assert r0 == .Changes { gen: 1u64, seq: 0u64, through: 0u64, from_seq: 0u64, events: [] }
+
+        let _ = run_push("rp", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [.{ id: 1u64, op: .Add("x") }, .{ id: 2u64, op: .Add("y") }],
+        })?
+
+        // Even after trimming the entire tail, since == seq is still up to date.
+        sql.tx_write { mut tx =>
+            trim_tail(tx, "rp", 2u64, 0u64)?
+        }?
+        let r_eq = sql.tx { mut tx =>
+            read_pull<TestEvent>(tx, "rp", u1, .{ client: c1, schema: SCHEMA, since: 2u64, gen: 1u64 }, SCHEMA)?
+        }?
+        assert r_eq == .Changes { gen: 1u64, seq: 2u64, through: 2u64, from_seq: 2u64, events: [] }
+
+        // Stale gen and force_snapshot still return NeedSnapshot at since == seq.
+        let r_stale = sql.tx { mut tx =>
+            read_pull<TestEvent>(tx, "rp", u1, .{ client: c1, schema: SCHEMA, since: 2u64, gen: 99u64 }, SCHEMA)?
+        }?
+        assert r_stale == .NeedSnapshot { gen: 1u64, seq: 2u64, through: 2u64 }
+
+        let r_force = sql.tx { mut tx =>
+            read_pull<TestEvent>(tx, "rp", u1, .{ client: c1, schema: SCHEMA, since: 2u64, gen: 1u64, force_snapshot: true }, SCHEMA)?
+        }?
+        assert r_force == .NeedSnapshot { gen: 1u64, seq: 2u64, through: 2u64 }
+    }
+}
+
+test "begin_push at through == i64::MAX allows retries and rejects i64::MAX + 1 with Usage" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let u1 = sync.UserId.new(1u64)
+        let c1 = sync.ClientId.new(5u64, 6u64)
+
+        sql.tx_write { mut tx =>
+            let _ = ensure_room_tx(tx, "maxr")?
+            advance_client(tx, "maxr", u1, c1, MAX_SQL_I64_U64)?
+        }?
+
+        let retry = run_push("maxr", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [.{ id: MAX_SQL_I64_U64, op: .Noop }],
+        })?
+        assert retry.response.through == MAX_SQL_I64_U64
+
+        let got_usage = false
+        let _ = run_push("maxr", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [.{ id: MAX_SQL_I64_U64 + 1u64, op: .Add("overflow") }],
+        }) catch {
+            sql.Error.Usage => {
+                got_usage = true
+                sync.PushOutcome { response: .{ through: 0u64, rejected: [] }, poke: .None }
+            },
+            e => fail e,
+        }
+        assert got_usage
+    }
+}

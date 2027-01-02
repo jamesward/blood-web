@@ -38,7 +38,7 @@ On the server, `apply_push` calls your function once for every new change. It sk
 
 Your data and the answer are saved in one transaction, so you never get one without the other.
 
-`room_push` and `room_pull` connect this to your routes. They check the request, call your code and send the reply. After a save, `room_push` also tells the other tabs to fetch what's new.
+`room_push` and `room_pull` connect this to your routes. They check the request, call your code and send the reply. After a save, `room_push` also tells the other tabs to fetch what's new. If a custom push handler catches `sync.sql.BatchTooLarge { max, got }`, return `web.http.sync_batch_too_large_response(max, got)` for a `413 Payload Too Large` JSON reply with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 
 > [!WARNING]
 > Check a change before you save it. `.Refuse` turns the change down, but it doesn't undo what your function has already written to the database.

@@ -456,6 +456,100 @@ async function runSuite(modPath) {
       WebAssembly.instantiate = origInst;
     }
   }
+  // 6. v1 STREAM timer lifecycle: cancel() clears pending setTimeout and closes handle;
+  //    delayMs === 0 skips setTimeout; delayMs > 0 delivers delayed chunks cleanly.
+  {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const origInst = WebAssembly.instantiate;
+    try {
+      // 6a. Canceling a delayed STREAM clears its timer and closes the WASM handle.
+      {
+        const scheduled = [];
+        const cleared = [];
+        let closed = 0;
+        let resumes = 0;
+        let nextId = 1000;
+        globalThis.setTimeout = (fn, ms) => {
+          const id = ++nextId;
+          scheduled.push({ id, ms, fn });
+          return id;
+        };
+        globalThis.clearTimeout = (id) => { cleared.push(id); };
+        WebAssembly.instantiate = async () => {
+          const ex = makeStubExports(() => {
+            resumes++;
+            return "STREAM 1 200 60000\n\nfirst";
+          });
+          ex.bw_http_close = () => { closed++; };
+          return { exports: ex };
+        };
+        const worker = createWorker(EMPTY_MOD);
+        const res = await worker.fetch(new Request("https://example.test/sse"), {}, {});
+        const reader = res.body.getReader();
+        const c1 = await reader.read();
+        assert.equal(td.decode(c1.value), "first");
+        const pendingRead = reader.read();
+        await Promise.resolve();
+        assert.equal(scheduled.length, 1, "pull() should schedule one delay timer");
+        assert.equal(scheduled[0].ms, 60000);
+        await reader.cancel();
+        const c2 = await pendingRead;
+        assert.equal(c2.done, true);
+        assert.deepEqual(cleared, [scheduled[0].id], "cancel() must clear the pending setTimeout");
+        assert.equal(closed, 1, "cancel() must close the WASM handle");
+        assert.equal(resumes, 1, "canceled stream must not resume WASM");
+      }
+
+      // 6b. delayMs === 0 resolves without scheduling setTimeout.
+      {
+        let timerCalls = 0;
+        let closed = 0;
+        let step = 0;
+        globalThis.setTimeout = (...args) => { timerCalls++; return origSetTimeout(...args); };
+        globalThis.clearTimeout = origClearTimeout;
+        WebAssembly.instantiate = async () => {
+          const ex = makeStubExports(() => {
+            step++;
+            if (step === 1) return "STREAM 1 200 0\n\na";
+            if (step === 2) return "STREAM 2 200 0\n\nb";
+            return "REPLY 200\n\nc";
+          });
+          ex.bw_http_close = () => { closed++; };
+          return { exports: ex };
+        };
+        const worker = createWorker(EMPTY_MOD);
+        const res = await worker.fetch(new Request("https://example.test/fast"), {}, {});
+        assert.equal(await res.text(), "abc");
+        assert.equal(timerCalls, 0, "delayMs === 0 must not call setTimeout");
+        assert.equal(closed, 1);
+      }
+
+      // 6c. delayMs > 0 firing normally delivers the next chunk and closes on REPLY.
+      {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        let closed = 0;
+        let step = 0;
+        WebAssembly.instantiate = async () => {
+          const ex = makeStubExports(() => {
+            step++;
+            return step === 1 ? "STREAM 1 200 5\n\nhello " : "REPLY 200\n\nworld";
+          });
+          ex.bw_http_close = () => { closed++; };
+          return { exports: ex };
+        };
+        const worker = createWorker(EMPTY_MOD);
+        const res = await worker.fetch(new Request("https://example.test/delayed"), {}, {});
+        assert.equal(await res.text(), "hello world");
+        assert.equal(closed, 1);
+      }
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      WebAssembly.instantiate = origInst;
+    }
+  }
 }
 
 // --- BWW2 v2 test helpers (independent encoder/decoder matching pkg/web/worker_v2_codec.blood) ---
@@ -534,6 +628,12 @@ function stepFrame(effects, kindTag, fill) {
 }
 const stepCall = (tag, fill = () => {}, effects = []) => stepFrame(effects, 0, (w) => { w.u8(tag); fill(w); });
 const stepReply = (tag, fill = () => {}, effects = []) => stepFrame(effects, 1, (w) => { w.u8(tag); fill(w); });
+const stepBatch = (kindTag, calls, effects = []) => stepFrame(effects, kindTag, (w) => {
+  w.u32(calls.length);
+  for (const [tag, fill] of calls) { w.u8(tag); if (fill) fill(w); }
+});
+const stepAll = (calls, effects = []) => stepBatch(2, calls, effects);
+const stepRace = (calls, effects = []) => stepBatch(3, calls, effects);
 const replyText = (status, text, headers = [], effects = []) =>
   stepReply(1, (w) => w.u16(status).pairs(headers).bytes(te.encode(text)), effects);
 
@@ -552,7 +652,10 @@ function decodeSchedEv(u) {
 }
 
 function decodeOutcome(u) {
-  const r = new R(u).head(4);
+  return readOutcome(new R(u).head(4));
+}
+
+function readOutcome(r) {
   const tag = r.u8();
   switch (tag) {
     case 1: return r.u8() === 0 ? { ok: true, v: r.bytes() } : { ok: false, err: r.bodyErr() };
@@ -582,6 +685,8 @@ function decodeOutcome(u) {
     case 14: return r.u8() === 0 ? { ok: true, v: r.str() } : { ok: false, err: r.str() };
     case 15: return r.u8() === 0 ? { ok: true, v: r.bool() } : { ok: false, err: r.str() };
     case 16: return r.u8() === 0 ? { ok: true, v: r.bytes() } : { ok: false, err: r.str() };
+    case 17: { const n = r.u32(); const items = []; for (let i = 0; i < n; i++) items.push(readOutcome(r)); return { kind: "all", items }; }
+    case 18: return { kind: "race", index: r.u32(), outcome: readOutcome(r) };
     default: throw new Error(`unexpected outcome tag ${tag}`);
   }
 }
@@ -970,6 +1075,36 @@ async function runV2Suite(modPath) {
       }),
     });
     assert.deepEqual(fdHugeCap, { ok: true, v: { fields: [["a", "1"], ["b", "2"]], files: [] } });
+
+    // ReadFormData with maxBytes == 0 falls back to configured maxRequestBytes / MAX_REQUEST_BYTES (default 1 MiB), not unbounded.
+    const fdZeroOk = await oneCall(stepCall(2, (w) => w.u64(0n)), {
+      options: { maxRequestBytes: 16 },
+      request: new Request("https://example.test/up", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "a=1&b=2",
+      }),
+    });
+    assert.deepEqual(fdZeroOk, { ok: true, v: { fields: [["a", "1"], ["b", "2"]], files: [] } });
+
+    const fdZeroTooBig = await oneCall(stepCall(2, (w) => w.u64(0n)), {
+      options: { maxRequestBytes: 4 },
+      request: new Request("https://example.test/up", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "a=1&b=2",
+      }),
+    });
+    assert.deepEqual(fdZeroTooBig, { ok: false, err: "TooLarge" });
+
+    const fdZeroDefaultTooBig = await oneCall(stepCall(2, (w) => w.u64(0n)), {
+      request: new Request("https://example.test/up", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", "content-length": String(1024 * 1024 + 1) },
+        body: "x",
+      }),
+    });
+    assert.deepEqual(fdZeroDefaultTooBig, { ok: false, err: "TooLarge" });
   }
 
   // 8. Fetch binary + cacheTtlS + timeout + maxBytes.
@@ -1814,9 +1949,166 @@ async function runV2Suite(modPath) {
       }
     }
   }
+
+  // 15. Step.all and Step.race (concurrency, ordering, partial errors, loser abort, guards, budget).
+  {
+    const fetchCall = (url, timeoutMs = 0) => [4, (w) =>
+      w.str("GET").str(url).pairs([]).bytes(new Uint8Array(0)).u32(timeoutMs).u32(0).u32(0)];
+    const origFetch = globalThis.fetch;
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      // Empty Step.all -> Outcome.All([]).
+      assert.deepEqual(await oneCall(stepAll([])), { kind: "all", items: [] });
+
+      // Empty Step.race -> Outcome.Unit(.Err("empty_race")).
+      assert.deepEqual(await oneCall(stepRace([])), { ok: false, err: "empty_race" });
+
+      // Step.all: concurrent execution, order preserved when call 1 finishes before call 0,
+      // and partial error outcome preserved without failing the batch.
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let releaseSlow;
+      const slowGate = new Promise((r) => { releaseSlow = r; });
+      const finishOrder = [];
+      globalThis.fetch = async (url) => {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        try {
+          if (String(url).endsWith("/slow")) {
+            await slowGate;
+            finishOrder.push("slow");
+            return new Response("from-slow", { status: 200 });
+          }
+          if (String(url).endsWith("/fast")) {
+            finishOrder.push("fast");
+            releaseSlow();
+            return new Response("from-fast", { status: 201 });
+          }
+          throw new Error("upstream down");
+        } finally {
+          inFlight--;
+        }
+      };
+      const allOut = await oneCall(stepAll([
+        fetchCall("https://api.test/slow"),
+        fetchCall("https://api.test/fast"),
+        fetchCall("https://api.test/fail"),
+      ]));
+      assert.equal(allOut.kind, "all");
+      assert.equal(allOut.items.length, 3);
+      assert.ok(maxInFlight >= 2, `${modPath}: expected concurrent Step.all fetches`);
+      assert.deepEqual(finishOrder, ["fast", "slow"]);
+      assert.equal(allOut.items[0].status, 200);
+      assert.equal(td.decode(allOut.items[0].body), "from-slow");
+      assert.equal(allOut.items[1].status, 201);
+      assert.equal(td.decode(allOut.items[1].body), "from-fast");
+      assert.equal(allOut.items[2].status, 0);
+      assert.match(allOut.items[2].error, /upstream down/);
+
+      // Step.all with two body-consuming calls: first reads body, second gets AlreadyUsed deterministically.
+      const dupAll = await oneCall(
+        stepAll([[1, (w) => w.u32(64)], [1, (w) => w.u32(64)]]),
+        { request: new Request("https://example.test/up", { method: "POST", body: "hello" }) },
+      );
+      assert.equal(dupAll.kind, "all");
+      assert.equal(dupAll.items[0].ok, true);
+      assert.equal(td.decode(dupAll.items[0].v), "hello");
+      assert.deepEqual(dupAll.items[1], { ok: false, err: "AlreadyUsed" });
+
+      // Step.race: faster call wins with exact index; losing Fetch (both with and without timeoutMs)
+      // receives abort signal; no unhandled rejection.
+      const aborted = new Set();
+      globalThis.fetch = (url, init) => new Promise((resolve, reject) => {
+        const u = String(url);
+        if (u.endsWith("/winner")) {
+          setTimeout(() => resolve(new Response("won", { status: 200 })), 5);
+          return;
+        }
+        const sig = init && init.signal;
+        const onAbort = () => {
+          aborted.add(u);
+          reject(sig.reason || new Error("aborted"));
+        };
+        if (sig && sig.aborted) { onAbort(); return; }
+        if (sig) sig.addEventListener("abort", onAbort, { once: true });
+      });
+      const raceOut = await oneCall(stepRace([
+        fetchCall("https://api.test/loser-plain"),
+        fetchCall("https://api.test/winner"),
+        fetchCall("https://api.test/loser-timeout", 10_000),
+        [5, (w) => w.u32(10_000)], // losing Sleep timer must be cancelled immediately
+      ]));
+      assert.equal(raceOut.kind, "race");
+      assert.equal(raceOut.index, 1);
+      assert.equal(raceOut.outcome.status, 200);
+      assert.equal(td.decode(raceOut.outcome.body), "won");
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(aborted.has("https://api.test/loser-plain"), `${modPath}: plain losing fetch not aborted`);
+      assert.ok(aborted.has("https://api.test/loser-timeout"), `${modPath}: timeout losing fetch not aborted`);
+      assert.equal(unhandled.length, 0, `${modPath}: unexpected unhandledRejection`);
+
+      // Step.race duplicate body-read guard (ReadBody + ReadFormData) does not consume the body.
+      const r2PutOptsEmpty = (w) => w.str("").str("").str("").pairs([]).str("").str("");
+      let stepIdx = 0;
+      let guardOut1;
+      let guardOut2;
+      let bodyAfter;
+      await withV2((op, _id, input) => {
+        if (op === 1) {
+          stepIdx = 1;
+          return stepRace([[1, (w) => w.u32(64)], [2, (w) => w.u64(64n)]]);
+        }
+        if (stepIdx === 1) {
+          stepIdx = 2;
+          guardOut1 = decodeOutcome(input);
+          return stepRace([[1, (w) => w.u32(64)], [13, (w) => { w.str("B").str("k").u64(64n); r2PutOptsEmpty(w); }]]);
+        }
+        if (stepIdx === 2) {
+          stepIdx = 3;
+          guardOut2 = decodeOutcome(input);
+          return stepCall(1, (w) => w.u32(64));
+        }
+        bodyAfter = decodeOutcome(input);
+        return replyText(200, "ok");
+      }, {}, async (w) => {
+        const res = await w.fetch(new Request("https://example.test/up", { method: "POST", body: "still-here" }));
+        assert.equal(res.status, 200);
+      });
+      assert.deepEqual(guardOut1, { ok: false, err: "duplicate_body_read" });
+      assert.deepEqual(guardOut2, { ok: false, err: "duplicate_body_read" });
+      assert.equal(bodyAfter.ok, true);
+      assert.equal(td.decode(bodyAfter.v), "still-here");
+
+      // > MAX_BATCH_CALLS (65) rejected on decode for both Step.all and Step.race, and WK_CLOSE fires.
+      const over65 = Array.from({ length: 65 }, () => [6]);
+      for (const frame of [stepAll(over65), stepRace(over65)]) {
+        await withV2(() => frame, {}, async (w, stub) => {
+          await assert.rejects(() => w.fetch(new Request("https://example.test/")), /MAX_BATCH_CALLS/);
+          assert.equal(stub.closed.length, 1);
+        });
+      }
+
+      // maxSteps counts batch calls (at least 1 for empty batches).
+      const ok2 = await oneCall(stepAll([[6], [6]]), { options: { maxSteps: 2 } });
+      assert.equal(ok2.items.length, 2);
+      await withV2(() => stepAll([[6], [6], [6]]), { maxSteps: 2 }, async (w, stub) => {
+        await assert.rejects(() => w.fetch(new Request("https://example.test/")), /exceeded maxSteps \(2\)/);
+        assert.equal(stub.closed.length, 1);
+      });
+      await withV2(() => stepAll([]), { maxSteps: 2 }, async (w, stub) => {
+        await assert.rejects(() => w.fetch(new Request("https://example.test/")), /exceeded maxSteps \(2\)/);
+        assert.equal(stub.closed.length, 1);
+      });
+    } finally {
+      globalThis.fetch = origFetch;
+      process.off("unhandledRejection", onUnhandled);
+    }
+  }
 }
 await runSuite("./blood-worker.js");
 await runSuite("./blood-worker.min.js");
 await runV2Suite("./blood-worker.js");
 await runV2Suite("./blood-worker.min.js");
-console.log("ok: test-worker.mjs (14/14 groups passed on .js and .min.js: 5 v1 + 9 v2)");
+console.log("ok: test-worker.mjs (16/16 groups passed on .js and .min.js: 6 v1 + 10 v2)");

@@ -1,0 +1,163 @@
+/// Unit tests for `minify_css` and `Site.minify_css`.
+namespace web.build
+
+test "minify_css strips comments, keeps bang comments, and prevents token merging" {
+    assert minify_css("") == ""
+    assert minify_css("  \t\n\r\x0c  ") == ""
+    assert minify_css("/* only a comment */") == ""
+    assert minify_css("  /* lead */ a { /* mid */ color: /* v */ red; } /* tail */  ") == "a{color:red}"
+    assert minify_css("/*! MIT License */\n/* drop */\na { color: red; }") == "/*! MIT License */a{color:red}"
+    assert minify_css("a { color: red; }\n/*! Apache-2.0 */\nb { margin: 0; }") == "a{color:red}/*! Apache-2.0 */b{margin:0}"
+    assert minify_css("a { color: red; /*! keep */ }") == "a{color:red;/*! keep */}"
+    assert minify_css("div /*! x */ p { color: red; }") == "div /*! x */ p{color:red}"
+
+    // Stripped comments between adjacent token chars must not merge tokens.
+    assert minify_css("a/*x*/b { color: red; }") == "a b{color:red}"
+    assert minify_css("a { width: 1/*x*/px; }") == "a{width:1 px}"
+    assert minify_css("a { x: foo/*x*/(1); }") == "a{x:foo (1)}"
+    assert minify_css("a/*x*/:hover { color: red; }") == "a:hover{color:red}"
+    assert minify_css("a /*x*/ :hover { color: red; }") == "a :hover{color:red}"
+    assert minify_css("a/*x*/.b { color: red; }") == "a.b{color:red}"
+    assert minify_css("a { x: 1/*x*/.5; }") == "a{x:1 .5}"
+    assert minify_css("a { x: :/*x*/:; }") == "a{x: ::}"
+    assert minify_css("a { x: ///*x*/*; }") == "a{x:// *}"
+    // Unterminated comment at EOF does not panic.
+    assert minify_css("a { color: red; } /* unterminated") == "a{color:red}"
+}
+
+test "minify_css preserves strings, escapes, url(), and UTF-8 verbatim" {
+    assert minify_css("a::before { content: \"a  b /* keep */ \\\" c\"; }") == "a::before{content:\"a  b /* keep */ \\\" c\"}"
+    assert minify_css("a::before { content: 'x  y /* keep */ \\' z'; }") == "a::before{content:'x  y /* keep */ \\' z'}"
+    assert minify_css("a { content: \"  { ; : , }  \"; }") == "a{content:\"  { ; : , }  \"}"
+
+    let svg = "a { background: url(data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'><path d='M0 0'/></svg>); }"
+    assert minify_css(svg) == "a{background:url(data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'><path d='M0 0'/></svg>)}"
+    assert minify_css("a { src: URL( \"./a  b).woff2\" ); }") == "a{src:URL( \"./a  b).woff2\" )}"
+    assert minify_css("a { background: url(a\\)b.png) no-repeat; }") == "a{background:url(a\\)b.png) no-repeat}"
+    assert minify_css("a { x: my-url(1, 2); }") == "a{x:my-url(1,2)}"
+
+    // Backslash escapes outside strings and arbitrary UTF-8.
+    assert minify_css(".sm\\:flex { display: flex; }") == ".sm\\:flex{display:flex}"
+    assert minify_css(".a\\ b { color: red; }") == ".a\\ b{color:red}"
+    assert minify_css("/* é */ .café > .naïve { content: \"日本語  🎉\"; }") == ".café>.naïve{content:\"日本語  🎉\"}"
+    assert minify_css("café/*x*/naïve { color: red; }") == "café naïve{color:red}"
+}
+
+test "minify_css keeps significant spaces in selectors, math, media queries, and custom properties" {
+    // Descendant space before pseudo-classes/elements is preserved; tight pseudo-classes stay tight.
+    assert minify_css("div :hover { color: red; }") == "div :hover{color:red}"
+    assert minify_css("a ::before { content: \"\"; }") == "a ::before{content:\"\"}"
+    assert minify_css("a:not(.x), div > :first-child ~ p { color: red; }") == "a:not(.x),div>:first-child~p{color:red}"
+    assert minify_css("@page :first { margin: 0; }") == "@page :first{margin:0}"
+
+    // Math expressions keep spaces around + and -.
+    assert minify_css(".box { width: calc(100% - 1rem); height: calc(1px + 2px); }") == ".box{width:calc(100% - 1rem);height:calc(1px + 2px)}"
+    assert minify_css(".box { font-size: clamp(1rem, 2vw + 0.5rem, 2rem); max-width: min(100% - 2rem, 60ch); }") == ".box{font-size:clamp(1rem,2vw + 0.5rem,2rem);max-width:min(100% - 2rem,60ch)}"
+    assert minify_css(".box { margin: 0 -1rem; grid-template-columns: 1fr 1fr; }") == ".box{margin:0 -1rem;grid-template-columns:1fr 1fr}"
+
+    // Media queries keep spaces around `and` and range operators inside parens.
+    assert minify_css("@media (min-width: 40rem) and (hover: hover) { a { color: red; } }") == "@media (min-width:40rem) and (hover:hover){a{color:red}}"
+    assert minify_css("@media (width > 40rem) and (width <= 80rem) { a { color: red; } }") == "@media (width > 40rem) and (width <= 80rem){a{color:red}}"
+
+    // Whitespace-only custom property values and fallbacks stay non-empty.
+    assert minify_css(":root { --empty: ; --x: 1; }") == ":root{--empty: ;--x:1}"
+    assert minify_css(":root { --empty: ; }") == ":root{--empty: }"
+    assert minify_css(":root { --empty:   }") == ":root{--empty: }"
+    assert minify_css(":root { --empty: /* c */ ; }") == ":root{--empty: }"
+    assert minify_css("a { color: var(--a, ); }") == "a{color:var(--a, )}"
+
+    // Trailing and redundant semicolons.
+    assert minify_css("a { ; color: red;; ; background: blue;; }") == "a{color:red;background:blue}"
+    assert minify_css("a { color: red; /* trailing */ }") == "a{color:red}"
+    assert minify_css("@layer base, layout, components;;") == "@layer base,layout,components;"
+
+    // Idempotent on complex input.
+    let sample = "/*! MIT */\n@layer base {\n  :root { --space: ; --w: calc(100% - 2rem); }\n  div :hover { content: \"a  b\"; }\n}\n"
+    let once = minify_css(sample)
+    assert minify_css(once) == once
+}
+
+test "Site.add_css_bundle respects Site.minify_css" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.css", "/* reset */\nbody {\n  margin: 0;\n  padding: 0;\n}\n")?
+        std.sys.write_text("b.css", "/*! MIT */\ndiv :hover { width: calc(100% - 1rem); }\n")?
+
+        let on = Site.new("dist-min-on")
+        assert on.minify_css
+        let on_url = on.add_css_bundle("site.css", ["a.css", "b.css"])?
+        on.add_page("/", web.Head { title: "On", styles: [on_url.clone()] }) { _v => () }
+        let _ = on.build()?
+        let on_css = std.sys.Fs.read_text("dist-min-on${on_url}")?
+        assert on_css == "body{margin:0;padding:0}/*! MIT */div :hover{width:calc(100% - 1rem)}"
+
+        let off = Site.new("dist-min-off")
+        off.minify_css = false
+        let off_url = off.add_css_bundle("site.css", ["a.css", "b.css"])?
+        off.add_page("/", web.Head { title: "Off", styles: [off_url.clone()] }) { _v => () }
+        let _ = off.build()?
+        let off_css = std.sys.Fs.read_text("dist-min-off${off_url}")?
+        assert off_css == "/* reset */\nbody {\n  margin: 0;\n  padding: 0;\n}\n\n/*! MIT */\ndiv :hover { width: calc(100% - 1rem); }\n"
+        assert on_url != off_url
+    }
+}
+
+test "minify_css preserves hex-escape terminator whitespace and colon-comment pseudo-elements" {
+    assert minify_css(".\\31  a { color: red; }") == ".\\31  a{color:red}"
+    assert minify_css(".\\31 a { color: red; }") == ".\\31 a{color:red}"
+    assert minify_css(".\\31\r\n a { color: red; }") == ".\\31  a{color:red}"
+    assert minify_css("a:/**/:before { color: red; }") == "a::before{color:red}"
+}
+
+test "Site.add_css_bytes respects Site.minify_css while add_asset_bytes stays verbatim" {
+    provide { std.sys.MemFs } {
+        let src = "/* header */\nbody {\n  margin: 0;\n  color: red;\n}\n"
+
+        let on = Site.new("dist-css-bytes-on")
+        let min_url = on.add_css_bytes("app.css", std.bytes.of_str(src))
+        let raw_url = on.add_asset_bytes("raw.css", std.bytes.of_str(src))
+        let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8, ' ', '{', ' ', '}']
+        let bad_url = on.add_css_bytes("bad.css", bad_utf8.clone())
+        on.add_page("/", web.Head { title: "On" }) { _v => () }
+        let _ = on.build()?
+
+        assert std.sys.Fs.read_text("dist-css-bytes-on${min_url}")? == "body{margin:0;color:red}"
+        assert std.sys.Fs.read_text("dist-css-bytes-on${raw_url}")? == src
+        assert std.sys.Fs.read("dist-css-bytes-on${bad_url}")? == bad_utf8
+
+        let off = Site.new("dist-css-bytes-off")
+        off.minify_css = false
+        let off_url = off.add_css_bytes("app.css", std.bytes.of_str(src))
+        off.add_page("/", web.Head { title: "Off" }) { _v => () }
+        let _ = off.build()?
+
+        assert std.sys.Fs.read_text("dist-css-bytes-off${off_url}")? == src
+        assert off_url != min_url
+    }
+}
+
+test "tape: minify_css never traps and is idempotent on ASCII and UTF-8" (_seed: u64, mut t: std.Tape) {
+    let tokens = [
+        " ", "\t", "\n", "\r", "\r\n", "\x0c",
+        "/*", "/*!", "*/", "/", "*",
+        "{", "}", ";", ":", "::", ",", "(", ")", "[", "]",
+        ">", "+", "-", "~", ".", "#", "@", "!", "=",
+        "\\", "\\31", "\\a", "\"", "'",
+        "url(", "URL(", "calc(", "var(--a", "--x",
+        "a", "b", "1", "0", "px", "and", "é", "🎉",
+    ]
+    for i in 0u64..24u64 {
+        let s = if (i & 3u64) == 0u64 {
+            std.draw.ascii_str(mut t, 64u64)
+        } else {
+            let n = std.draw.pick_tag(mut t, 20u64, 0u64)
+            let out = ""
+            for _ in 0u64..n {
+                out.push(tokens[std.draw.pick_tag(mut t, tokens.len(), 0u64)])
+            }
+            out
+        }
+        let once = minify_css(s)
+        let twice = minify_css(once)
+        assert twice == once
+    }
+}

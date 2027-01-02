@@ -139,6 +139,7 @@ pub struct Room<S, Op, Event = Op> {
     priv awaiting_reconcile: bool,
     priv restored_max_op_id: u64,
     priv fresh_client_id: ClientId,
+    priv max_pending: u64,
 }
 
 /// Constructs a new [[Room]] in its initial closed state. Call [[Room.start]] to emit the initial
@@ -176,6 +177,7 @@ pub fn Room.new<S, Op, Event>(
         awaiting_reconcile: false,
         restored_max_op_id: 0u64,
         fresh_client_id: ClientId.new(0u64, 0u64),
+        max_pending: 0u64,
     }
 }
 
@@ -245,6 +247,111 @@ pub fn Room.wanted_seq<S, Op, Event>(r: Room<S, Op, Event>) -> u64 {
 @inline
 pub fn Room.pending_len<S, Op, Event>(r: Room<S, Op, Event>) -> u64 {
     r.overlay.len()
+}
+
+/// Borrows the ordered slice of pending operations in the optimistic overlay without cloning.
+@inline
+pub fn Room.pending_view<S, Op, Event>(r: Room<S, Op, Event>) -> [Pending<Op>] from { r } {
+    r.overlay.pending_view()
+}
+
+/// Borrows the in-flight `Push` operation batch without cloning (`.None` when none is in flight).
+@inline
+pub fn Room.in_flight_push_ops<S, Op, Event>(r: Room<S, Op, Event>) -> Option<[PushOp<Op>]> from { r } {
+    if r.in_flight_push is .Some(f) { .Some(f.ops.view_of()) } else { .None }
+}
+
+/// Returns `true` when the underlying [[Overlay]] recommends refreshing authoritative `base`.
+@inline
+pub fn Room.needs_refresh<S, Op, Event>(r: Room<S, Op, Event>) -> bool {
+    r.overlay.needs_refresh()
+}
+
+/// Allocation-free scalar metadata portion of [[RoomSnapshot]] for zero-clone serialization
+/// alongside [[Room.base]], [[Room.pending_view]], and [[Room.in_flight_push_ops]].
+@derive(Eq, std.Show)
+pub struct RoomSnapshotMeta {
+    pub client_id: ClientId,
+    pub entity_counter: u64,
+    pub config: RoomConfig,
+    pub next_op_id: u64,
+    pub needs_refresh: bool,
+    pub gen: u64,
+    pub base_seq: u64,
+    pub pulled_through: u64,
+    pub pushed_through: u64,
+    pub wanted_seq: u64,
+    pub pull_dirty: bool,
+    pub need_snapshot: bool,
+    pub next_attempt: u64,
+    pub in_flight_push_id: Option<AttemptId>,
+    pub in_flight_pull: Option<AttemptId>,
+    /// `0` = closed, `1` = opening, `2` = open.
+    pub live_kind: u8,
+    pub live_attempt: u64,
+    pub push_failures: u32,
+    pub pull_failures: u32,
+    pub live_failures: u32,
+    pub push_backoff: bool,
+    pub pull_backoff: bool,
+    pub last_error: Option<Error>,
+    /// `0` = none, `1` = auth (uses `pause_error`), `2` = schema (uses `pause_schema`).
+    pub pause_kind: u8,
+    pub pause_error: Option<Error>,
+    pub pause_schema: u32,
+    pub awaiting_reconcile: bool,
+    pub restored_max_op_id: u64,
+    pub fresh_client_id: ClientId,
+    pub push_acked_during_pull: bool,
+    pub pushed_gen: u64,
+}
+
+/// Captures the scalar metadata of [[RoomSnapshot]] without cloning `base`, `pending`, or
+/// in-flight push operations.
+pub fn Room.snapshot_meta<S, Op, Event>(r: Room<S, Op, Event>) -> RoomSnapshotMeta {
+    let (live_kind, live_attempt): (u8, u64) = match r.live {
+        .Closed => (0u8, 0u64),
+        .Opening { attempt } => (1u8, attempt.raw),
+        .Open { attempt } => (2u8, attempt.raw),
+    }
+    let (pause_kind, pause_error, pause_schema): (u8, Option<Error>, u32) = match r.pause {
+        .Running => (0u8, .None, 0u32),
+        .Auth { err } => (1u8, .Some(err), 0u32),
+        .Schema { server_schema } => (2u8, .None, server_schema),
+    }
+    RoomSnapshotMeta {
+        client_id: r.client_id,
+        entity_counter: r.entity_counter,
+        config: r.config,
+        next_op_id: r.overlay.next_op_id().raw,
+        needs_refresh: r.overlay.needs_refresh(),
+        gen: r.gen,
+        base_seq: r.base_seq,
+        pulled_through: r.pulled_through,
+        pushed_through: r.pushed_through,
+        wanted_seq: r.wanted_seq,
+        pull_dirty: r.pull_dirty,
+        need_snapshot: r.need_snapshot,
+        next_attempt: r.next_attempt,
+        in_flight_push_id: r.in_flight_push_id(),
+        in_flight_pull: r.in_flight_pull,
+        live_kind,
+        live_attempt,
+        push_failures: r.push_failures,
+        pull_failures: r.pull_failures,
+        live_failures: r.live_failures,
+        push_backoff: r.push_backoff,
+        pull_backoff: r.pull_backoff,
+        last_error: r.last_error,
+        pause_kind,
+        pause_error,
+        pause_schema,
+        awaiting_reconcile: r.awaiting_reconcile,
+        restored_max_op_id: r.restored_max_op_id,
+        fresh_client_id: r.fresh_client_id,
+        push_acked_during_pull: r.push_acked_during_pull,
+        pushed_gen: r.pushed_gen,
+    }
 }
 
 /// Returns `true` when a `Push` request is currently in flight.
@@ -380,6 +487,25 @@ pub fn Room.next_entity_id<S, Op, Event>(mut r: Room<S, Op, Event>) -> EntityId 
     EntityId.derive(r.client_id, r.entity_counter)
 }
 
+/// Returns the configured pending-outbox cap enforced by [[Room.try_submit]] (`0` = unlimited).
+@inline
+pub fn Room.max_pending<S, Op, Event>(r: Room<S, Op, Event>) -> u64 {
+    r.max_pending
+}
+
+/// Sets the pending-outbox cap enforced by [[Room.try_submit]] (`0` = unlimited).
+@inline
+pub fn Room.set_max_pending<S, Op, Event>(mut r: Room<S, Op, Event>, max_pending: u64) {
+    r.max_pending = max_pending
+}
+
+/// Returns `r` with its pending-outbox cap for [[Room.try_submit]] set to `max_pending` (`0` = unlimited).
+@inline
+pub fn Room.with_max_pending<S, Op, Event>(move r: Room<S, Op, Event>, max_pending: u64) -> Room<S, Op, Event> {
+    r.max_pending = max_pending
+    r
+}
+
 /// Submits a local optimistic operation, updating [[Room.get]] immediately and emitting a `Push`
 /// effect if none is currently in flight and the room is not paused/backing off.
 pub fn Room.submit<S: std.Clone + std.Storable, Op: Apply<S> + std.Clone + std.Storable, Event>(
@@ -392,383 +518,14 @@ pub fn Room.submit<S: std.Clone + std.Storable, Op: Apply<S> + std.Clone + std.S
     (id, step)
 }
 
-/// Handles a successful `Push` response.
-///
-/// - Explicit `rejected` entries are dropped from the overlay and reported once as
-///   [[Outcome.Rejected]] (even if an earlier `Pull` already dropped them).
-/// - Accepted entries stay in the overlay until a `Pull` arrives with `pull.through >= op.id`
-///   (zero flicker, and `base` is ONLY mutated by `Pull`).
-/// - Immediately allows pushing the next batch (`op.id > pushed_through`) and triggers a `Pull`
-///   whenever `pushed_through > pulled_through` without waiting for SSE.
-pub fn Room.on_push_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Event>(
+/// Like [[Room.submit]], but returns `.None` without mutating the room when `max_pending > 0`
+/// and [[Room.pending_len]] has already reached `max_pending`.
+pub fn Room.try_submit<S: std.Clone + std.Storable, Op: Apply<S> + std.Clone + std.Storable, Event>(
     mut r: Room<S, Op, Event>,
-    attempt: AttemptId,
-    resp: PushResponse,
-) -> Step<Op> {
-    let step: Step<Op> = Step.empty()
-    if !matches_push_attempt(r, attempt) {
-        return step
+    move op: Op,
+) -> Option<(OpId, Step<Op>)> {
+    if r.max_pending > 0u64 && r.overlay.len() >= r.max_pending {
+        return .None
     }
-    let .Some(flight) = std.mem.replace(mut r.in_flight_push, .None) else {
-        return step
-    }
-    r.push_failures = 0u32
-    r.push_backoff = false
-    if r.pull_failures == 0u32 {
-        r.last_error = .None
-    }
-
-    let prev_through: u64 = r.pushed_through
-    let max_ack: u64 = if r.restored_max_op_id > 0u64 { r.restored_max_op_id } else { std.u64.MAX }
-    let reported: Vec<u64> = []
-    for i in 0u64..resp.rejected.len() {
-        let rid: u64 = resp.rejected[i].id
-        if rid <= prev_through || rid > max_ack || reported.contains(rid) {
-            continue
-        }
-        reported.push(rid)
-        let dropped: Option<Op> = r.overlay.drop_id(OpId { raw: rid })
-        let op_opt: Option<Op> = match dropped {
-            .Some(op) => .Some(move op),
-            .None => find_flight_op(flight.ops, rid),
-        }
-        if op_opt is .Some(op) {
-            step.outcomes.push(.Rejected {
-                id: OpId { raw: rid },
-                op: move op,
-                reason: resp.rejected[i].reason.clone(),
-            })
-        }
-    }
-
-    let ack_through: u64 = if resp.through > max_ack { max_ack } else { resp.through }
-    if ack_through > r.pushed_through {
-        r.pushed_through = ack_through
-        r.pushed_gen = resp.gen
-    } else if ack_through == r.pushed_through && r.pushed_gen == 0u64 && resp.gen != 0u64 {
-        r.pushed_gen = resp.gen
-    }
-    if r.pulled_through > r.pushed_through {
-        r.pushed_through = r.pulled_through
-        r.pushed_gen = r.gen
-    }
-    if r.pushed_through > r.pulled_through {
-        r.pull_dirty = true
-        if r.pushed_through > prev_through && r.in_flight_pull.is_some() {
-            r.push_acked_during_pull = true
-        }
-    }
-    maybe_rotate_after_restore(mut r)
-    pump(mut r, mut step)
-    step
-}
-
-/// Handles a failed `Push` attempt. Never drops pending operations.
-pub fn Room.on_push_err<S, Op: std.Clone, Event>(
-    mut r: Room<S, Op, Event>,
-    attempt: AttemptId,
-    err: Error,
-) -> Step<Op> {
-    let step: Step<Op> = Step.empty()
-    if !matches_push_attempt(r, attempt) {
-        return step
-    }
-    r.in_flight_push = .None
-    if r.pulled_through > r.pushed_through {
-        r.pushed_through = r.pulled_through
-        r.pushed_gen = r.gen
-    }
-    if r.in_flight_pull.is_none() {
-        maybe_rotate_after_restore(mut r)
-    }
-    if apply_pause_if_fatal(mut r, err, mut step) {
-        return step
-    }
-    r.push_failures = r.push_failures.saturating_add(1u32)
-    r.last_error = .Some(err)
-    if has_unpushed_ops(r) {
-        r.push_backoff = true
-        let delay: u64 = backoff_ms(r.config.backoff, r.push_failures, jitter_seed(r, 1u64))
-        step.effects.push(.ScheduleRetry { kind: .PushRetry, delay_ms: delay })
-    } else {
-        r.push_backoff = false
-    }
-    step
-}
-
-/// Returns `true` when [[Room.on_pull_ok]] will apply `resp` to `base` (assuming a matching
-/// in-flight attempt), rather than ignoring it as stale, gapped, or wrong-lineage `Changes`.
-pub fn Room.will_apply_pull<S, Op, Event>(
-    r: Room<S, Op, Event>,
-    resp: PullResponse<S, Event>,
-) -> bool {
-    if is_gen_changed(r, resp.gen) {
-        return resp.body is .Snapshot { .. } && !should_defer_gen_snapshot(r, resp.gen, resp.through)
-    }
-    if resp.seq < r.base_seq || resp.through < r.pulled_through {
-        return false
-    }
-    match resp.body {
-        .Snapshot { .. } => true,
-        .Changes { from_seq, .. } => from_seq <= r.base_seq,
-    }
-}
-
-/// Handles a successful `Pull` response.
-///
-/// This is the ONLY transition that mutates `base` and drops accepted operations (`<= through`).
-/// When `resp.gen` is non-zero and either differs from a previously observed non-zero `gen` or
-/// arrives on a room seeded at `base_seq > 0` with unknown lineage (`gen == 0`), a `Snapshot` is
-/// accepted even if `resp.seq < base_seq` (backup restore / history reset): remaining pending ops
-/// are renumbered starting at `through + 1`, `pushed_through` and `pulled_through` reset to
-/// `through`, and any in-flight push is cleared so late old-lineage replies are ignored. `Changes`
-/// from a different or unverified lineage are ignored and schedule a full snapshot pull. Within the
-/// same lineage, stale responses (`resp.seq < base_seq || resp.through < pulled_through`) are
-/// ignored, and gapped `Changes` (`from_seq > base_seq`) schedule a full snapshot pull.
-pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Event: Apply<S>>(
-    mut r: Room<S, Op, Event>,
-    attempt: AttemptId,
-    move resp: PullResponse<S, Event>,
-) -> Step<Op> {
-    let step: Step<Op> = Step.empty()
-    if !matches_pull_attempt(r, attempt) {
-        return step
-    }
-    let prev_pull_failures: u32 = r.pull_failures
-    let prev_push_acked: bool = r.push_acked_during_pull
-    let prev_pulled: u64 = r.pulled_through
-    let defer_gen_snap: bool = should_defer_gen_snapshot(r, resp.gen, resp.through)
-    r.in_flight_pull = .None
-    r.push_acked_during_pull = false
-    r.pull_failures = 0u32
-    r.pull_backoff = false
-    if r.push_failures == 0u32 {
-        r.last_error = .None
-    }
-
-    let gen_changed: bool = is_gen_changed(r, resp.gen)
-    let ignored_stale: bool = false
-    let requested_snap: bool = false
-    if gen_changed {
-        let PullResponse { seq, through, body, gen } = move resp
-        match body {
-            .Snapshot { state } => {
-                if defer_gen_snap {
-                    r.need_snapshot = true
-                    r.pull_dirty = true
-                    requested_snap = prev_push_acked
-                } else {
-                    let drop_cap: u64 = pull_drop_cap(r, through)
-                    let _ = r.overlay.settle_snapshot(move state, drop_cap)
-                    finish_gen_change_snapshot(mut r, gen, seq, through)
-                    step.outcomes.push(.SnapshotApplied { seq })
-                }
-            },
-            .Changes { .. } => {
-                r.need_snapshot = true
-                r.pull_dirty = true
-                requested_snap = true
-            },
-        }
-    } else if resp.seq >= r.base_seq && resp.through >= r.pulled_through {
-        let PullResponse { seq, through, body, gen } = move resp
-        match body {
-            .Snapshot { state } => {
-                let drop_cap: u64 = pull_drop_cap(r, through)
-                let _ = r.overlay.settle_snapshot(move state, drop_cap)
-                if r.gen == 0u64 && gen != 0u64 { r.gen = gen }
-                r.base_seq = seq
-                r.need_snapshot = false
-                finish_pull_reconcile(mut r, through, drop_cap)
-                step.outcomes.push(.SnapshotApplied { seq })
-            },
-            .Changes { from_seq, events } => {
-                if from_seq > r.base_seq {
-                    r.need_snapshot = true
-                    r.pull_dirty = true
-                    requested_snap = true
-                } else {
-                    let drop_cap: u64 = pull_drop_cap(r, through)
-                    let _ = r.overlay.settle_changes(events.view_of(), r.base_seq, seq, drop_cap)
-                    if r.gen == 0u64 && gen != 0u64 { r.gen = gen }
-                    r.base_seq = seq
-                    finish_pull_reconcile(mut r, through, drop_cap)
-                }
-            },
-        }
-    } else {
-        ignored_stale = true
-        if r.awaiting_reconcile && resp.through < r.pulled_through {
-            // Stale replica or pruned client cursor: post-restore ops stay held behind
-            // `restored_max_op_id`, so let restored ops push (idempotent on a primary, or a
-            // visible `Gap` error if pruned) instead of hanging silently in `Syncing`.
-            r.awaiting_reconcile = false
-        }
-    }
-
-    if r.in_flight_push.is_none() && r.pulled_through > r.pushed_through {
-        r.pushed_through = r.pulled_through
-        r.pushed_gen = r.gen
-    }
-    maybe_rotate_after_restore(mut r)
-    if r.wanted_seq > r.base_seq || r.pushed_through > r.pulled_through || r.need_snapshot {
-        r.pull_dirty = true
-    }
-    let lagging_through: bool = !prev_push_acked && !requested_snap
-        && r.pushed_through > r.pulled_through && r.pulled_through == prev_pulled
-    let stale_restored: bool = ignored_stale && r.restored_max_op_id > 0u64 && has_restored_ops(r)
-        && r.in_flight_push.is_none() && !has_unpushed_ops(r)
-    if (lagging_through || stale_restored) && r.pause is .Running {
-        schedule_stale_pull_retry(mut r, prev_pull_failures, mut step)
-    }
-    pump(mut r, mut step)
-    if ignored_stale && r.restored_max_op_id > 0u64 && r.in_flight_push.is_none()
-        && r.in_flight_pull.is_none() && !r.pull_backoff && r.pause is .Running
-    {
-        schedule_stale_pull_retry(mut r, prev_pull_failures, mut step)
-    }
-    step
-}
-
-/// Handles a failed `Pull` attempt. Never drops pending operations.
-pub fn Room.on_pull_err<S, Op: std.Clone, Event>(
-    mut r: Room<S, Op, Event>,
-    attempt: AttemptId,
-    err: Error,
-) -> Step<Op> {
-    let step: Step<Op> = Step.empty()
-    if !matches_pull_attempt(r, attempt) {
-        return step
-    }
-    r.in_flight_pull = .None
-    r.push_acked_during_pull = false
-    r.pull_dirty = true
-    if apply_pause_if_fatal(mut r, err, mut step) {
-        return step
-    }
-    r.pull_failures = r.pull_failures.saturating_add(1u32)
-    r.last_error = .Some(err)
-    r.pull_backoff = true
-    let delay: u64 = backoff_ms(r.config.backoff, r.pull_failures, jitter_seed(r, 2u64))
-    step.effects.push(.ScheduleRetry { kind: .PullRetry, delay_ms: delay })
-    step
-}
-
-/// Marks the SSE live stream as connected, resets live-reconnect failures, arms the heartbeat
-/// watchdog, and triggers a catch-up pull in case pokes were missed while disconnected.
-pub fn Room.on_live_open<S, Op: std.Clone + std.Storable, Event>(
-    mut r: Room<S, Op, Event>,
-    attempt: AttemptId,
-) -> Step<Op> {
-    let step: Step<Op> = Step.empty()
-    if !matches_live_attempt(r, attempt) {
-        return step
-    }
-    r.live = .Open { attempt }
-    r.live_failures = 0u32
-    r.pull_dirty = true
-    step.effects.push(.ScheduleRetry { kind: .Heartbeat, delay_ms: r.config.heartbeat_timeout_ms })
-    pump(mut r, mut step)
-    step
-}
-
-/// Handles an SSE poke `{ seq }`. If a `Pull` is already in flight and `poke.seq > base_seq`,
-/// records `wanted_seq` and `pull_dirty` so a follow-up `Pull` runs as soon as it finishes.
-pub fn Room.on_poke<S, Op: std.Clone + std.Storable, Event>(
-    mut r: Room<S, Op, Event>,
-    poke: Poke,
-) -> Step<Op> {
-    let step: Step<Op> = Step.empty()
-    if r.live is .Open { .. } {
-        step.effects.push(.ScheduleRetry { kind: .Heartbeat, delay_ms: r.config.heartbeat_timeout_ms })
-    }
-    if poke.seq > r.wanted_seq {
-        r.wanted_seq = poke.seq
-    }
-    if poke.seq > r.base_seq {
-        r.pull_dirty = true
-        pump(mut r, mut step)
-    }
-    step
-}
-
-/// Handles a real SSE heartbeat ping (resets the heartbeat watchdog timer).
-pub fn Room.on_live_ping<S, Op, Event>(r: Room<S, Op, Event>) -> Step<Op> {
-    let step: Step<Op> = Step.empty()
-    if r.live is .Open { .. } && r.pause is .Running {
-        step.effects.push(.ScheduleRetry { kind: .Heartbeat, delay_ms: r.config.heartbeat_timeout_ms })
-    }
-    step
-}
-
-/// Handles SSE stream closure/error: schedules reconnect with backoff AND a fallback periodic pull
-/// so the room still converges when SSE is blocked or dead.
-pub fn Room.on_live_closed<S, Op: std.Clone, Event>(
-    mut r: Room<S, Op, Event>,
-    attempt: AttemptId,
-) -> Step<Op> {
-    let step: Step<Op> = Step.empty()
-    if !matches_live_attempt(r, attempt) {
-        return step
-    }
-    r.live = .Closed
-    if !(r.pause is .Running) {
-        return step
-    }
-    r.live_failures = r.live_failures.saturating_add(1u32)
-    let delay: u64 = backoff_ms(r.config.backoff, r.live_failures, jitter_seed(r, 3u64))
-    step.effects.push(.ScheduleRetry { kind: .LiveReconnect, delay_ms: delay })
-    step.effects.push(.ScheduleRetry { kind: .FallbackPoll, delay_ms: r.config.fallback_poll_ms })
-    step
-}
-
-/// Handles a timer previously scheduled via [[Effect.ScheduleRetry]].
-pub fn Room.on_timer<S, Op: std.Clone + std.Storable, Event>(
-    mut r: Room<S, Op, Event>,
-    kind: TimerKind,
-) -> Step<Op> {
-    let step: Step<Op> = Step.empty()
-    if !(r.pause is .Running) {
-        return step
-    }
-    match kind {
-        .PushRetry => {
-            r.push_backoff = false
-            pump(mut r, mut step)
-        },
-        .PullRetry => {
-            r.pull_backoff = false
-            r.pull_dirty = true
-            pump(mut r, mut step)
-        },
-        .LiveReconnect => {
-            open_live_if_closed(mut r, mut step)
-        },
-        .FallbackPoll => {
-            r.pull_dirty = true
-            pump(mut r, mut step)
-            if !(r.live is .Open { .. }) {
-                step.effects.push(.ScheduleRetry {
-                    kind: .FallbackPoll,
-                    delay_ms: r.config.fallback_poll_ms,
-                })
-            }
-        },
-        .Heartbeat => {
-            if r.live is .Open { .. } {
-                r.live = .Closed
-                r.live_failures = r.live_failures.saturating_add(1u32)
-                step.effects.push(.CloseLive)
-                let delay: u64 = backoff_ms(r.config.backoff, r.live_failures, jitter_seed(r, 3u64))
-                step.effects.push(.ScheduleRetry { kind: .LiveReconnect, delay_ms: delay })
-                step.effects.push(.ScheduleRetry {
-                    kind: .FallbackPoll,
-                    delay_ms: r.config.fallback_poll_ms,
-                })
-                r.pull_dirty = true
-                pump(mut r, mut step)
-            }
-        },
-    }
-    step
+    .Some(r.submit(move op))
 }

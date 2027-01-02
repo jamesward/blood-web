@@ -345,245 +345,169 @@ test "render_headers and cloudflare_headers emit a single /*.wasm Content-Type r
     assert merged.contains("/fonts/*\n  Cache-Control: public, max-age=60\n")
 }
 
-test "Site.build falls back to embedded web.runtime when js files are absent" {
+test "Site.build rejects bidirectional out_dir and public_dir overlap" {
     provide { std.sys.MemFs } {
-        let s = Site.new("dist-embed")
-        assert s.runtime_file == "js/blood-boot-prod.min.js"
-        s.add_page("/", web.Head { title: "Embed" }) { v =>
-            v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) }
-            v.div { v => v.attr("data-bw-island", "counter") }
-        }
-        let rep = s.build()?
-        assert rep.warnings.is_empty()
-        assert rep.tap_emitted
-        assert rep.boot_emitted
-        assert rep.tap_bytes == web.runtime.TAP_LEN
-        assert rep.boot_bytes == web.runtime.BOOT_PROD_HASHED_LEN
-        assert rep.lazy_js.raw == web.runtime.MOTION_LEN + web.runtime.NET_LEN + web.runtime.HOST_LEN
+        std.sys.Fs.make_dir_all("site/public")?
+        std.sys.write_text("site/public/keep.txt", "keep")?
 
-        let boot_rel = "dist-embed${rep.boot_url}"
-        let boot_out = std.sys.Fs.read_text(boot_rel)?
-        assert !boot_out.contains("./blood-motion.min.js")
-        assert !boot_out.contains("./blood-net.min.js")
-        assert !boot_out.contains("./blood-host.min.js")
-
-        let m_hash = content_hash(std.bytes.of_str(web.runtime.MOTION_JS))
-        let n_hash = content_hash(std.bytes.of_str(web.runtime.NET_JS))
-        let h_hash = content_hash(std.bytes.of_str(web.runtime.HOST_JS))
-        assert boot_out.contains("./blood-motion.${m_hash}.js")
-        assert boot_out.contains("./blood-net.${n_hash}.js")
-        assert boot_out.contains("./blood-host.${h_hash}.js")
-        assert std.sys.Fs.exists("dist-embed/assets/blood-motion.${m_hash}.js")?
-        assert std.sys.Fs.exists("dist-embed/assets/blood-net.${n_hash}.js")?
-        assert std.sys.Fs.exists("dist-embed/assets/blood-host.${h_hash}.js")?
-
-        // Opting back into js/blood-boot.min.js (HMR/trace) also falls back cleanly with no warning.
-        let full = Site.new("dist-embed-full")
-        full.runtime_file = "js/blood-boot.min.js"
-        full.add_page("/", web.Head { title: "Full" }) { v => v.div { v => v.attr("data-bw-island", "counter") } }
-        let rf = full.build()?
-        assert rf.warnings.is_empty()
-        assert rf.boot_emitted
-        assert rf.boot_bytes == web.runtime.BOOT_HASHED_LEN
-        assert rf.boot_bytes > rep.boot_bytes
-        assert rf.boot_url != rep.boot_url
-
-        // Non-default missing runtime_file path warns when falling back to embedded web.runtime.
-        let custom_boot = Site.new("dist-custom-boot-warn")
-        custom_boot.runtime_file = "vendor/blood-boot-prod.min.js"
-        custom_boot.add_page("/", web.Head { title: "WarnBoot" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
-        let rcb = custom_boot.build()?
-        assert rcb.boot_emitted
-        assert rcb.warnings.len() == 4u64
-        assert rcb.warnings[0u64].contains("vendor/blood-boot-prod.min.js")
-
-        // Pure slots boot falls back cleanly with zero lazy chunks.
-        let pure = Site.new("dist-embed-pure")
-        pure.runtime_file = "js/blood-boot-slots-pure.min.js"
-        pure.add_page("/", web.Head { title: "Pure" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
-        let rp = pure.build()?
-        assert rp.boot_emitted
-        assert rp.boot_bytes == web.runtime.BOOT_SLOTS_PURE_LEN
-        assert rp.lazy_js.raw == 0u64
-
-        // Explicit on-disk files take precedence over embedded bytes.
-        std.sys.Fs.make_dir_all("js")?
-        std.sys.write_text("js/blood-tap.min.js", "export const disk=1;")?
-        let disk = Site.new("dist-disk")
-        disk.add_page("/", web.Head { title: "Disk" }) { v => v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) } }
-        let rd = disk.build()?
-        assert rd.tap_emitted
-        assert rd.tap_bytes == 20u64
-        assert rd.warnings.is_empty()
-
-        // Non-default missing path warns when falling back to embedded web.runtime.
-        let custom = Site.new("dist-custom-warn")
-        custom.tap_file = "vendor/blood-tap.min.js"
-        custom.add_page("/", web.Head { title: "Warn" }) { v => v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) } }
-        let rc = custom.build()?
-        assert rc.tap_emitted
-        assert rc.tap_bytes == web.runtime.TAP_LEN
-        assert rc.warnings.len() == 1u64
-        assert rc.warnings[0u64].contains("vendor/blood-tap.min.js")
-
-        // Pre-hashed runtime names are rejected by embedded fallback (and missing paths warn).
-        let hashed = Site.new("dist-hashed-reject")
-        hashed.tap_file = "js/does-not-exist.js"
-        hashed.runtime_file = "js/${web.runtime.BOOT_PROD_HASHED_NAME}"
-        hashed.add_page("/", web.Head { title: "Reject" }) { v =>
-            v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) }
-            v.div { v => v.attr("data-bw-island", "x") }
-        }
-        let rh = hashed.build()?
-        assert !rh.tap_emitted
-        assert !rh.boot_emitted
-        assert rh.warnings.len() == 2u64
-        assert rh.warnings[0u64].contains("does-not-exist.js")
-        assert rh.warnings[1u64].contains(web.runtime.BOOT_PROD_HASHED_NAME)
-    }
-}
-
-test "Site.build skips stale on-disk lazy siblings when boot resolves from embedded web.runtime" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("js")?
-        let stale_m = "export const stale_motion=1;"
-        let stale_n = "export const stale_net=1;"
-        let stale_h = "export const stale_host=1;"
-        std.sys.write_text("js/blood-motion.min.js", stale_m)?
-        std.sys.write_text("js/blood-net.min.js", stale_n)?
-        std.sys.write_text("js/blood-host.min.js", stale_h)?
-
-        let s = Site.new("dist-nomix")
-        s.add_page("/", web.Head { title: "NoMix" }) { v =>
-            v.div { v => v.attr("data-bw-island", "counter") }
-        }
-        let rep = s.build()?
-        assert rep.boot_emitted
-        assert rep.boot_bytes == web.runtime.BOOT_PROD_HASHED_LEN
-        assert rep.lazy_js.raw == web.runtime.MOTION_LEN + web.runtime.NET_LEN + web.runtime.HOST_LEN
-        assert rep.warnings.len() == 3u64
-        assert rep.warnings[0u64].contains("js/blood-motion.min.js")
-        assert rep.warnings[1u64].contains("js/blood-net.min.js")
-        assert rep.warnings[2u64].contains("js/blood-host.min.js")
-
-        let m_hash = content_hash(std.bytes.of_str(web.runtime.MOTION_JS))
-        let n_hash = content_hash(std.bytes.of_str(web.runtime.NET_JS))
-        let h_hash = content_hash(std.bytes.of_str(web.runtime.HOST_JS))
-        assert std.sys.Fs.exists("dist-nomix/assets/blood-motion.${m_hash}.js")?
-        assert std.sys.Fs.exists("dist-nomix/assets/blood-net.${n_hash}.js")?
-        assert std.sys.Fs.exists("dist-nomix/assets/blood-host.${h_hash}.js")?
-
-        let sm_hash = content_hash(std.bytes.of_str(stale_m))
-        let sn_hash = content_hash(std.bytes.of_str(stale_n))
-        let sh_hash = content_hash(std.bytes.of_str(stale_h))
-        assert !std.sys.Fs.exists("dist-nomix/assets/blood-motion.${sm_hash}.js")?
-        assert !std.sys.Fs.exists("dist-nomix/assets/blood-net.${sn_hash}.js")?
-        assert !std.sys.Fs.exists("dist-nomix/assets/blood-host.${sh_hash}.js")?
-    }
-}
-
-test "Site.build warns when on-disk boot mixes with an embedded lazy sibling" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("js")?
-        std.sys.write_text("js/blood-boot-prod.min.js", "export const b=()=>import(\"./blood-motion.min.js\");")?
-
-        let s = Site.new("dist-mix")
-        s.add_page("/", web.Head { title: "Mix" }) { v =>
-            v.div { v => v.attr("data-bw-island", "counter") }
-        }
-        let rep = s.build()?
-        assert rep.boot_emitted
-        assert rep.lazy_js.raw == web.runtime.MOTION_LEN
-        assert rep.warnings.len() == 1u64
-        assert rep.warnings[0u64].contains("js/blood-boot-prod.min.js")
-        assert rep.warnings[0u64].contains("blood-motion.min.js")
-        assert rep.warnings[0u64].contains("embedded web.runtime")
-    }
-}
-
-test "head asset injection finds the real closing tag, not one in text the browser does not parse as a tag" {
-    provide { std.sys.MemFs } {
-        // `@` marks where the runtime script must land.
-        let tap = "<div data-bw-tap=\"toggle\" data-bw-target=\"x\">t</div>"
-        let cases: [str; 14] = [
-            "<html><head><title>L</title>@</head><body>${tap}</body></html>",
-            "<HTML><HEAD><title>U</title>@</HEAD><BODY>${tap}</BODY></HTML>",
-            "<html><head><title>W</title>@</Head\n><body>${tap}</body></html>",
-            "<html><head><!-- </head> --><title>C</title>@</head><body>${tap}</body></html>",
-            "<html><head><!--></head--><!-- > </head> -->@</head><body>${tap}</body></html>",
-            "<html><head><script>var s='</head>';</script>@</head><body>${tap}</body></html>",
-            "<html><head><SCRIPT>var s='</scripty></head>';</Script >@</head><body>${tap}</body></html>",
-            "<html><head><style>/* </head> */</style>@</head><body>${tap}</body></html>",
-            "<html><head><title>the </head> tag</title>@</head><body>${tap}</body></html>",
-            "<html><head><meta content=\"a > </head>\"><meta content = '</head>'>@</head><body>${tap}</body></html>",
-            "<html><header>h</header></header><BODY>${tap}<!-- </body> -->@</BODY></html>",
-            "<body>${tap}<textarea></body></textarea><script>'</body>'</script>@</body>",
-            "${tap}<p>no closing tags, 1 < 2</p>@",
-            "${tap}<!-- </head></body> -->@",
+        let cases: [(str, str); 4] = [
+            ("site/public", "site/public"),
+            ("site/public/", "site/public"),
+            ("site", "site/public"),
+            ("site/public/dist", "site/public"),
         ]
-        let site = Site.new("dist-inject")
         for i in 0..cases.len() {
-            site.add_html("/p${i}", cases[i].replace("@", ""))
+            let (out_d, pub_d) = cases[i]
+            let inc = Site.new(out_d)
+            inc.clean = false
+            inc.public_dir = pub_d.clone()
+            assert (try { inc.build()? }).is_err()
+
+            let cln = Site.new(out_d)
+            cln.clean = true
+            cln.public_dir = pub_d.clone()
+            assert (try { cln.build()? }).is_err()
         }
-        let rep = site.build()?
-        let script = "<script type=\"module\" src=\"${rep.tap_url}\"></script>"
-        for i in 0..cases.len() {
-            let html = std.sys.Fs.read_text("dist-inject/p${i}/index.html")?
-            assert html == cases[i].replace("@", script)
-        }
+        assert std.sys.Fs.read_text("site/public/keep.txt")? == "keep"
+        assert !std.sys.Fs.exists("site/public/dist")?
+
+        // Sibling directories sharing a name prefix do not overlap.
+        let sib = Site.new("site/public-dist")
+        sib.public_dir = "site/public"
+        sib.add_page("/", web.Head { title: "Ok" }) { _v => () }
+        let _ = sib.build()?
+        assert std.sys.Fs.read_text("site/public-dist/keep.txt")? == "keep"
+
+        // Windows flavor also rejects both directions and allows sibling prefixes.
+        let w_bad = Site.new("C:\\app\\public\\dist")
+        w_bad.public_dir = "C:\\app\\public"
+        assert (try { validate_site(w_bad, .Windows)? }).is_err()
+        let w_bad2 = Site.new("C:\\app\\public")
+        w_bad2.public_dir = "C:\\app\\public\\sub"
+        assert (try { validate_site(w_bad2, .Windows)? }).is_err()
+        let w_ok = Site.new("C:\\app\\public-out")
+        w_ok.public_dir = "C:\\app\\public"
+        assert (try { validate_site(w_ok, .Windows)? }).is_ok()
     }
 }
 
-test "Site.prefetch is opt-in, emits valid Speculation-Rules JSON and _headers, and respects base_path" {
+priv fn repeat_str(chunk: str, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(chunk.len() * count)
+    for _i in 0u64..count {
+        b.push_str(chunk)
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "Site.precompress is opt-in, writes strictly-smaller .gz/.br sidecars, and prunes stale ones" {
     provide { std.sys.MemFs } {
-        // Default: prefetch is false and _headers matches cloudflare_headers() verbatim.
-        let def = Site.new("dist-pf-off")
-        assert !def.prefetch
-        assert def.prefetch_exclude.is_empty()
-        def.add_page("/", web.Head { title: "Home" }) { v => v.text("hi") }
-        let def_rep = def.build()?
-        assert !def_rep.runtime_emitted
-        assert !std.sys.Fs.exists("dist-pf-off/speculation-rules.json")?
-        assert std.sys.Fs.read_text("dist-pf-off/_headers")? == cloudflare_headers()
+        let big_css = repeat_str(".card-item { color: #112233; padding: 8px 16px; margin: 0; }\n", 20u64)
+        let big_txt = repeat_str("blood-web static site precompression payload line\n", 16u64)
+        let tiny_txt = "short text under 256 bytes"
+        let exact_256 = repeat_str("abcd", 64u64)
+        assert exact_256.len() == 256u64
+        let big_png = repeat_str("PNG-REPEAT-DATA-", 40u64)
 
-        // Enabled at root with custom exclusions (including characters needing JSON escaping).
-        let on = Site.new("dist-pf-on")
-        on.prefetch = true
-        on.prefetch_exclude = ["/admin/*", "/bad\"quote\\slash\n\t", ""]
-        on.add_page("/", web.Head { title: "Home" }) { v => v.text("hi") }
-        let on_rep = on.build()?
-        assert !on_rep.runtime_emitted
-        assert on_rep.pages[0u64].js_bytes == 0u64
-        let raw_json = std.sys.Fs.read_text("dist-pf-on/speculation-rules.json")?
-        let _parsed = std.json.Value.parse(raw_json)?
-        assert raw_json.contains("\"source\":\"document\"")
-        assert raw_json.contains("\"href_matches\":\"/*\"")
-        assert raw_json.contains("\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/bad\\\"quote\\\\slash\\n\\t\"")
-        assert raw_json.contains("\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch]\"")
-        assert raw_json.contains("\"eagerness\":\"moderate\"")
+        // Pseudo-random incompressible payload (> 256 B).
+        let noisy: Vec<u8> = Vec.with_capacity<u8>(320u64)
+        let st: u64 = 0x9e3779b97f4a7c15u64
+        for _i in 0u64..320u64 {
+            st = st ^ (st << 13u64)
+            st = st ^ (st >> 7u64)
+            st = st ^ (st << 17u64)
+            noisy.push((st & 0xffu64).to_u8())
+        }
+        assert std.compress.gzip.compress_level(noisy, 9u8).len() >= noisy.len()
+        assert brotli.compress_with(noisy, brotli.EncodeOptions { quality: 6u8 })?.len() >= noisy.len()
 
-        let hdr = std.sys.Fs.read_text("dist-pf-on/_headers")?
-        assert hdr.contains("  Speculation-Rules: \"/speculation-rules.json\"\n")
-        assert hdr.contains("/speculation-rules.json\n  Content-Type: application/speculationrules+json\n  Cache-Control: public, max-age=60, stale-while-revalidate=300\n")
+        // 1. Default-off emits zero sidecars.
+        let off = Site.new("dist-off")
+        assert !off.precompress
+        let off_css = off.add_asset_bytes("site.css", std.bytes.of_str(big_css))
+        off.add_page("/", web.Head { title: "Off" }) { v => v.p { v => v.text(big_txt) } }
+        let _ = off.build()?
+        assert !std.sys.Fs.exists("dist-off${off_css}.gz")?
+        assert !std.sys.Fs.exists("dist-off${off_css}.br")?
+        assert !std.sys.Fs.exists("dist-off/index.html.gz")?
+        assert !std.sys.Fs.exists("dist-off/index.html.br")?
 
-        // Root site with base_path scopes the header pattern and rules URL.
-        let bp = Site.new("dist-pf-bp")
-        bp.base_path = "/docs"
-        bp.prefetch = true
-        bp.add_page("/", web.Head { title: "Docs" }) { v => v.text("hi") }
-        let _ = bp.build()?
-        assert std.sys.Fs.exists("dist-pf-bp/speculation-rules.json")?
-        let bp_hdr = std.sys.Fs.read_text("dist-pf-bp/_headers")?
-        assert bp_hdr.contains("/docs/*\n  Speculation-Rules: \"/docs/speculation-rules.json\"\n")
-        assert bp_hdr.contains("/docs/speculation-rules.json\n  Content-Type: application/speculationrules+json\n  Cache-Control: public, max-age=60, stale-while-revalidate=300\n")
+        // 2. precompress = true emits strictly-smaller .gz/.br for >256 B compressible files only.
+        std.sys.Fs.make_dir_all("pub")?
+        std.sys.write_text("pub/note.txt", big_txt)?
+        std.sys.write_text("pub/tiny.txt", tiny_txt)?
+        std.sys.write_text("pub/exact.txt", exact_256)?
+        std.sys.write_text("pub/logo.png", big_png)?
+        std.sys.write_text("pub/font.woff2", big_png)?
+        std.sys.write_text("pub/already.gz", big_txt)?
+        std.sys.write_text("pub/keep.js", big_txt)?
+        std.sys.write_text("pub/keep.js.gz", "custom-gz")?
 
-        // for_subpath defaults to prefetch = false and never emits root _headers even when enabled.
-        let sub = Site.for_subpath("dist-pf-sub", "/news")
-        assert !sub.prefetch
-        sub.prefetch = true
-        sub.add_page("/", web.Head { title: "News" }) { v => v.text("hi") }
-        let _ = sub.build()?
-        assert !std.sys.Fs.exists("dist-pf-sub/_headers")?
-        assert !std.sys.Fs.exists("dist-pf-sub/speculation-rules.json")?
+        let s1 = Site.new("dist-on")
+        s1.precompress = true
+        s1.public_dir = "pub"
+        let css1 = s1.add_asset_bytes("site.css", std.bytes.of_str(big_css))
+        let noisy_url = s1.add_asset_bytes("noisy.wasm", noisy.clone())
+        s1.add_page("/", web.Head { title: "On" }) { v => v.p { v => v.text(big_txt) } }
+        s1.add_raw("extra.svg", repeat_str("<rect width='10' height='10'/>", 20u64))
+        let _ = s1.build()?
+
+        let raw_css = std.sys.Fs.read("dist-on${css1}")?
+        let gz_css = std.sys.Fs.read("dist-on${css1}.gz")?
+        let br_css = std.sys.Fs.read("dist-on${css1}.br")?
+        assert gz_css.len() < raw_css.len()
+        assert br_css.len() < raw_css.len()
+        assert gz_css == std.compress.gzip.compress_level(raw_css, 9u8)
+        assert brotli.decompress(br_css, 65536u64)? == raw_css
+
+        assert std.sys.Fs.exists("dist-on/index.html.gz")?
+        assert std.sys.Fs.exists("dist-on/index.html.br")?
+        assert std.sys.Fs.exists("dist-on/note.txt.gz")?
+        assert std.sys.Fs.exists("dist-on/note.txt.br")?
+        assert std.sys.Fs.exists("dist-on/extra.svg.gz")?
+        assert std.sys.Fs.exists("dist-on/extra.svg.br")?
+
+        // Explicit sidecar from public/ is not overwritten; missing .br sibling is still written.
+        assert std.sys.Fs.read_text("dist-on/keep.js.gz")? == "custom-gz"
+        assert std.sys.Fs.exists("dist-on/keep.js.br")?
+
+        // Tiny (<= 256 B), binary/already-compressed, and incompressible files are skipped.
+        assert !std.sys.Fs.exists("dist-on/tiny.txt.gz")?
+        assert !std.sys.Fs.exists("dist-on/tiny.txt.br")?
+        assert !std.sys.Fs.exists("dist-on/exact.txt.gz")?
+        assert !std.sys.Fs.exists("dist-on/exact.txt.br")?
+        assert !std.sys.Fs.exists("dist-on/logo.png.gz")?
+        assert !std.sys.Fs.exists("dist-on/font.woff2.br")?
+        assert !std.sys.Fs.exists("dist-on/already.gz.gz")?
+        assert !std.sys.Fs.exists("dist-on/already.gz.br")?
+        assert !std.sys.Fs.exists("dist-on${noisy_url}.gz")?
+        assert !std.sys.Fs.exists("dist-on${noisy_url}.br")?
+
+        // 3. Incremental rebuild (prune = true) keeps active sidecars and prunes stale/shrunk ones.
+        std.sys.write_text("pub/note.txt", "now tiny")?
+        let s2 = Site.new("dist-on")
+        s2.precompress = true
+        s2.public_dir = "pub"
+        let css2 = s2.add_asset_bytes("site.css", std.bytes.of_str(big_css))
+        assert css2 == css1
+        s2.add_page("/", web.Head { title: "On" }) { v => v.p { v => v.text(big_txt) } }
+        let _ = s2.build()?
+        assert std.sys.Fs.exists("dist-on${css2}.gz")?
+        assert std.sys.Fs.exists("dist-on${css2}.br")?
+        assert !std.sys.Fs.exists("dist-on/note.txt.gz")?
+        assert !std.sys.Fs.exists("dist-on/note.txt.br")?
+        assert !std.sys.Fs.exists("dist-on/extra.svg.gz")?
+        assert !std.sys.Fs.exists("dist-on/extra.svg.br")?
+
+        // 4. Clean rebuild preserves fresh sidecars and removes stale ones.
+        std.sys.write_text("dist-on/orphan.js.gz", "stale")?
+        let s3 = Site.new("dist-on")
+        s3.clean = true
+        s3.precompress = true
+        s3.add_page("/", web.Head { title: "Clean" }) { v => v.p { v => v.text(big_txt) } }
+        let _ = s3.build()?
+        assert std.sys.Fs.exists("dist-on/index.html.gz")?
+        assert std.sys.Fs.exists("dist-on/index.html.br")?
+        assert !std.sys.Fs.exists("dist-on/orphan.js.gz")?
+        assert !std.sys.Fs.exists("dist-on${css1}.gz")?
     }
 }

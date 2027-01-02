@@ -48,8 +48,7 @@ A click sets `data-theme="light"` on the `<html>` element, and your CSS does the
 
 `remember: true` stores the choice in the browser and restores it on the next page. `DocAttr` works for any attribute that starts with `data-`, such as a text size or a compact layout.
 
-> [!WARNING]
-> The stored choice is restored after the first paint, so a visitor who picked the light theme sees a dark flash on each page load.
+When a page renders a remembered `DocAttr` or lists the attribute in `Head.theme` (such as `theme: ["data-theme"]`), `web.build.Site` and `web.http.auto_page` automatically inject `blood-theme.min.js` ({{theme}}) as a classic `blocking="render"` script before stylesheets. It restores the stored choice before first paint with no flash and stays allowed under `script-src 'self'`. On a page that wires scripts itself, `web.runtime.theme_url()` returns its hashed address.
 
 ## When to move on
 

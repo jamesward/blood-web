@@ -214,3 +214,36 @@ test "dispatch_bare rejects every strict prefix of IN_DOM and non-DOM events" {
 
     let _ = web.host.dispatch_bare(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut out)
 }
+
+test "PointerEvent v4 packs is_self in mods bit 4 and defaults short payloads to false" {
+    assert PointerEvent.schema() == wire_hash(FNV_OFFSET, "web.PointerEvent:v4")
+    assert PointerEvent.schema() != wire_hash(FNV_OFFSET, "web.PointerEvent:v3")
+
+    let direct = PointerEvent {
+        button: 0u8, x: 12.0, y: 24.0, kind: .Mouse,
+        buttons: 1u16, pointer_id: 7i32,
+        local_x: 2.0, local_y: 4.0, width: 100.0, height: 40.0,
+        shift: true, ctrl: false, alt: false, meta: true, is_self: true,
+    }
+    let raw_direct = encode_raw(direct)
+    assert raw_direct.len() == 33u64
+    assert raw_direct[16u64] == (1u8 | 8u8 | 16u8)
+    assert decode<PointerEvent>(encode(direct))? == direct
+
+    let bubbled = PointerEvent {
+        button: 0u8, x: 12.0, y: 24.0, kind: .Pen,
+        buttons: 1u16, pointer_id: 7i32,
+        shift: true, ctrl: true, alt: true, meta: true, is_self: false,
+    }
+    let raw_bubbled = encode_raw(bubbled)
+    assert raw_bubbled.len() == 33u64
+    assert raw_bubbled[16u64] == 15u8
+    let got_bubbled = decode<PointerEvent>(encode(bubbled))?
+    assert got_bubbled == bubbled && !got_bubbled.is_self
+
+    // Short 10-byte non-extended payload (button + x + y + kind) defaults is_self to false.
+    let short = WireOut.new()
+    short.u8(0u8); short.f32(5.0); short.f32(6.0); short.u8(PointerKind.Touch.code())
+    let got_short = decode_raw<PointerEvent>(short.into_vec())?
+    assert got_short.kind == .Touch && !got_short.is_self
+}

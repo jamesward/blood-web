@@ -92,7 +92,7 @@ A map or a text editor may have nothing useful to draw on the server. With `clie
 ```blood sample=samples/ui/islands.blood#clientonly
 ```
 
-Give that space a fixed height in CSS, or the page will jump when the island appears.
+Give that space a fixed height in CSS, or the page will jump when the island appears. If a `client_only` island (or one that only starts animating after the first render) uses motion, pass `motion: true` to `v.mount` (`MountOptions.motion`) so the browser preloads the motion script alongside the island.
 
 ## Waking an island from another one
 

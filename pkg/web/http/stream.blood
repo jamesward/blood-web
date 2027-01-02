@@ -51,7 +51,10 @@ pub struct StreamOptions {
     pub status: u16 = 200u16
     pub cache_control: str = "private, no-store"
     pub referrer_policy: str = "same-origin"
-    /// Optional explicit `Content-Security-Policy`; when empty, `csp_for(tier)` is used.
+    /// Allow `'unsafe-inline'` in `style-src` on `Tier.Island` when `csp` is empty.
+    pub inline_style: bool = true
+    /// Optional explicit `Content-Security-Policy`; when empty,
+    /// `csp_for(tier, CspOptions { inline_style })` is used.
     pub csp: str = ""
 }
 
@@ -75,7 +78,8 @@ pub fn stream_head(tier: Tier, options: StreamOptions = StreamOptions {}) -> htt
     set_header_or_default(mut head, "X-Content-Type-Options", "", "nosniff")
     set_header_or_default(mut head, "Referrer-Policy", options.referrer_policy, DEFAULT_REFERRER_POLICY)
     set_header_or_default(mut head, "X-Frame-Options", "", "DENY")
-    set_header_or_default(mut head, "Content-Security-Policy", options.csp, csp_for(tier))
+    let default_csp = csp_for(tier, CspOptions { inline_style: options.inline_style })
+    set_header_or_default(mut head, "Content-Security-Policy", options.csp, default_csp)
     head
 }
 

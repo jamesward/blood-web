@@ -17,6 +17,7 @@ impl Default for Dialog.Role {
     fn default() -> Self { .Dialog }
 }
 
+/// Returns the ARIA `role` attribute value for `r`.
 pub fn Dialog.Role.as_str(r: Dialog.Role) -> str {
     match r {
         .Dialog => "dialog",
@@ -71,12 +72,15 @@ priv enum ShellSlots {
     HeaderBodyFooter
 }
 
+/// Creates a closed `Dialog` state.
 pub fn Dialog.new() -> Dialog {
     Dialog { open: false, id_bits: 0u64 }
 }
 
+/// Returns `true` while the dialog is open.
 pub fn Dialog.is_open(d: Dialog) -> bool { d.open }
 
+/// Returns the last recorded `web.Id` of the `<dialog>` element, if any.
 pub fn Dialog.id(d: Dialog) -> Option<web.Id> {
     if d.id_bits == 0u64 { .None } else { .Some(web.Id.from_bits(d.id_bits)) }
 }

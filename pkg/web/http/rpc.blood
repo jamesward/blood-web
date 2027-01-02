@@ -23,14 +23,17 @@ pub enum RpcReply<Out, Err> {
     Err(u16, Err)
 }
 
+/// Wraps `value` as a `200 OK` RPC reply.
 pub fn RpcReply.ok<Out, Err>(move value: Out) -> RpcReply<Out, Err> {
     .Ok(move value)
 }
 
+/// Wraps `value` as a `201 Created` RPC reply.
 pub fn RpcReply.created<Out, Err>(move value: Out) -> RpcReply<Out, Err> {
     .OkStatus(201u16, move value)
 }
 
+/// Wraps `error` as a typed domain-error RPC reply with HTTP `status`.
 pub fn RpcReply.err<Out, Err>(status: u16, move error: Err) -> RpcReply<Out, Err> {
     .Err(status, move error)
 }

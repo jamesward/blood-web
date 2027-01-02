@@ -299,3 +299,29 @@ test "HMR reset assigns fresh ClientId from Env.seed and rejects duplicate seed"
     assert cid2 != cid1
     assert pull2.raw() > pull1.raw()
 }
+
+test "StartEdit focus path matches rendered edit-input and Enter commits rename" {
+    let t = mount_app()?
+    drain_initial_pull(mut t)
+
+    t.send(.Draft("Original"))
+    t.send(.SubmitNew(web.Form.new()))
+    let id = t.state().room.get().to_vec()[0u64].id
+
+    // StartEdit emits a focus command for root.child("rows").child(id.key()).child("edit-input").
+    let s = init(.{ todos: [.{ id, title: "Original", done: false, created_at: 1i64 }] })
+    let c = web.Cmds.new<Msg>()
+    on(mut s, .StartEdit(id), mut c)
+    assert s.editing == .Some(id) && c.host_count() == 1u64
+
+    t.send(.StartEdit(id))
+    assert t.state().editing == .Some(id)
+
+    let edit_path = "rows/${id.key()}/edit-input"
+    assert !t.input("${id.key()}/edit-input", "Wrong")
+    assert t.input(edit_path, "  Renamed  ")
+    assert t.key_down(edit_path, "Enter")
+    assert t.state().editing is .None
+    let updated = t.state().room.get().items.get(id) ?? fail NotFound {}
+    assert updated.title == "Renamed"
+}

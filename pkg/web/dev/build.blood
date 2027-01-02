@@ -62,10 +62,39 @@ priv fn effective_watch_dirs(cfg: Config) -> Vec<str> {
     out
 }
 
-priv fn compute_contract_hash(root_dir: str) -> str needs { std.sys.Fs } {
-    let a = std.sys.Fs.read_text(resolve_under(root_dir, "examples/fullstack-todo/contract/todos.blood")) ?? ""
-    let b = std.sys.Fs.read_text(resolve_under(root_dir, "examples/fullstack-todo/contract/api.blood")) ?? ""
-    let h = web.wire_hash(web.wire_hash(web.FNV_OFFSET, a), b)
+priv fn effective_wasm_url(cfg: Config) -> str {
+    if cfg.wasm_url.is_empty() { "/__bw_dev/todo.wasm" } else { cfg.wasm_url.clone() }
+}
+
+priv fn is_safe_bin_prefix(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn effective_server_bin_prefix(cfg: Config) -> str {
+    if cfg.server_bin_prefix.is_empty() { "todo-server" } else { cfg.server_bin_prefix.clone() }
+}
+
+priv fn compute_contract_hash(cfg: Config) -> str needs { std.sys.Fs } {
+    let h = web.FNV_OFFSET
+    if cfg.contract_files.is_empty() {
+        let a = std.sys.Fs.read_text(resolve_under(cfg.root_dir, "examples/fullstack-todo/contract/todos.blood")) ?? ""
+        let b = std.sys.Fs.read_text(resolve_under(cfg.root_dir, "examples/fullstack-todo/contract/api.blood")) ?? ""
+        h = web.wire_hash(web.wire_hash(h, a), b)
+    } else {
+        for i in 0..cfg.contract_files.len() {
+            let txt = std.sys.Fs.read_text(resolve_under(cfg.root_dir, cfg.contract_files[i])) ?? ""
+            h = web.wire_hash(h, txt)
+        }
+    }
     let out = web.WireOut.new()
     out.u64(h)
     let hex = web.hex_encode(out.view_of())
@@ -143,8 +172,12 @@ priv fn build_wasm(cfg: Config) -> Result<u64, str> needs { std.sys.Process, std
 priv fn build_server(cfg: Config, seq: u64) -> Result<(str, u64), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     // Keep a single stable output path for `dev_x64` in-place patching, then copy to versioned bin
     // so Linux never hits ETXTBSY while the previous child is running.
-    let stage = "${cfg.server_out_dir}/todo-server.dev"
-    let bin = "${cfg.server_out_dir}/todo-server.${seq}"
+    let prefix = effective_server_bin_prefix(cfg)
+    if !is_safe_bin_prefix(prefix) {
+        return .Err("invalid server_bin_prefix: must be a single filename component ([A-Za-z0-9._-])")
+    }
+    let stage = "${cfg.server_out_dir}/${prefix}.dev"
+    let bin = "${cfg.server_out_dir}/${prefix}.${seq}"
     let cmd = std.sys.command(cfg.blood_bin)
     std.sys.in_dir(mut cmd, cfg.root_dir)
     std.sys.arg(mut cmd, "--db")
@@ -245,15 +278,84 @@ priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChi
     .Err("new server child did not pass /__health within 6s")
 }
 
-priv fn classify_path(path: str) -> (bool, bool, bool, bool) {
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+priv fn path_matches_file(norm_path: str, root_dir: str, file: str) -> bool {
+    if file.is_empty() { return false }
+    let f = file.replace("\\", "/")
+    let full = resolve_under(root_dir, file).replace("\\", "/")
+    if norm_path == full || norm_path == f { return true }
+    !is_abs_path(root_dir) && !is_abs_path(file) && norm_path.ends_with("/${f}")
+}
+
+priv fn strip_dot_slash(s: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() && s.byte(i) == '.' && s.byte(i + 1u64) == '/' {
+        i += 2u64
+    }
+    if i == 0u64 { s.clone() } else { s[i..s.len()].clone() }
+}
+
+priv fn path_in_dir(norm_path: str, root_dir: str, dir: str) -> bool {
+    if dir.is_empty() { return false }
+    let d = strip_dot_slash(trim_trailing_slashes(dir.replace("\\", "/")))
+    if d.is_empty() || d == "." { return true }
+    let p = strip_dot_slash(norm_path)
+    let full = strip_dot_slash(trim_trailing_slashes(resolve_under(root_dir, dir).replace("\\", "/")))
+    let full_prefix = if full == "/" { "/" } else { "${full}/" }
+    let d_prefix = if d == "/" { "/" } else { "${d}/" }
+    if p.starts_with(full_prefix) || p.starts_with(d_prefix) { return true }
+    // Only fall back to segment matching when an absolute watcher path is compared against a
+    // still-relative root_dir; relative paths like "./ui/api/x.blood" stay strictly root-anchored.
+    is_abs_path(p) && !is_abs_path(root_dir) && !is_abs_path(dir) && p.contains("/${d}/")
+}
+
+priv fn path_in_any_dir(norm_path: str, root_dir: str, dirs: [str]) -> bool {
+    for i in 0..dirs.len() {
+        if path_in_dir(norm_path, root_dir, dirs[i]) { return true }
+    }
+    false
+}
+
+priv fn classify_path(cfg: Config, path: str) -> (bool, bool, bool, bool) {
     // returns (contract, client, server, css)
     if path.ends_with(".css") { return (false, false, false, true) }
     if !path.ends_with(".blood") { return (false, false, false, false) }
     if path.ends_with("_tests.blood") { return (false, false, false, false) }
-    if path.contains("/contract/") { return (true, false, false, false) }
-    if path.contains("/pkg/web/dev/") { return (false, false, false, false) }
-    if path.contains("/server/") || path.contains("/pkg/web/http/") { return (false, false, true, false) }
-    if path.contains("/ui/") || path.contains("/pkg/web/") { return (false, true, false, false) }
+    if cfg.contract_files.is_empty() && cfg.server_dirs.is_empty() && cfg.client_dirs.is_empty() {
+        if path.contains("/contract/") { return (true, false, false, false) }
+        if path.contains("/pkg/web/dev/") { return (false, false, false, false) }
+        if path.contains("/server/") || path.contains("/pkg/web/http/") { return (false, false, true, false) }
+        if path.contains("/ui/") || path.contains("/pkg/web/") { return (false, true, false, false) }
+        return (false, false, false, false)
+    }
+    let norm = path.replace("\\", "/")
+    if !cfg.contract_files.is_empty() {
+        for i in 0..cfg.contract_files.len() {
+            if path_matches_file(norm, cfg.root_dir, cfg.contract_files[i]) {
+                return (true, false, false, false)
+            }
+        }
+    } else if norm.contains("/contract/") {
+        return (true, false, false, false)
+    }
+    if norm.contains("/pkg/web/dev/") { return (false, false, false, false) }
+    let is_server = if !cfg.server_dirs.is_empty() {
+        path_in_any_dir(norm, cfg.root_dir, cfg.server_dirs.view_of())
+    } else {
+        norm.contains("/server/") || norm.contains("/pkg/web/http/")
+    }
+    if is_server { return (false, false, true, false) }
+    let is_client = if !cfg.client_dirs.is_empty() {
+        path_in_any_dir(norm, cfg.root_dir, cfg.client_dirs.view_of())
+    } else {
+        norm.contains("/ui/") || norm.contains("/pkg/web/")
+    }
+    if is_client { return (false, true, false, false) }
     (false, false, false, false)
 }
 
@@ -267,8 +369,26 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
         std.sys.IoError { .. } => false,
     }
 
+    // Open and attach the recursive file watcher (inotify+epoll on Linux, FSEvents on macOS)
+    // before the initial builds so edits made while compiling are queued instead of lost.
+    let wcfg = watch.Config {
+        ignore: [".git", "target", ".blood", "node_modules"],
+        coalesce_ms: 30u64,
+        gitignore: false,
+    }
+    let watcher_res: Result<watch.Watch, std.sys.IoError> = try { watch.Watch.open(move wcfg)? }
+    let .Ok(watcher) = watcher_res else {
+        std.sys.Stdio.eprintln("[web.dev] failed to open file watcher")
+        return
+    }
+    let watch_dirs = effective_watch_dirs(cfg)
+    for i in 0..watch_dirs.len() {
+        let _ = watcher.attach(watch_dirs[i])
+    }
+    std.sys.Stdio.eprintln("[web.dev] watching ${watch_dirs.len()} directories")
+
     // Initial builds
-    let ch = compute_contract_hash(cfg.root_dir)
+    let ch = compute_contract_hash(cfg)
     if !cfg.skip_initial_build || !(std.sys.Fs.exists(resolve_under(cfg.root_dir, cfg.wasm_out)) ?? false) {
         std.sys.Stdio.eprintln("[web.dev] building initial client wasm32 --dev…")
         match build_wasm(cfg) {
@@ -310,24 +430,6 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
         },
     }
 
-    // Open pure-Blood recursive file watcher (inotify+epoll on Linux, FSEvents on macOS).
-    let wcfg = watch.Config {
-        ignore: [".git", "target", ".blood", "node_modules"],
-        coalesce_ms: 30u64,
-        gitignore: false,
-    }
-    let watcher_res: Result<watch.Watch, std.sys.IoError> = try { watch.Watch.open(move wcfg)? }
-    let .Ok(watcher) = watcher_res else {
-        std.sys.Stdio.eprintln("[web.dev] failed to open file watcher")
-        match move active_child { .Some(c) => c.abort(), .None => () }
-        return
-    }
-    let watch_dirs = effective_watch_dirs(cfg)
-    for i in 0..watch_dirs.len() {
-        let _ = watcher.attach(watch_dirs[i])
-    }
-    std.sys.Stdio.eprintln("[web.dev] watching ${watch_dirs.len()} directories")
-
     let events: Vec<watch.Event> = []
     loop {
         if Context.should_stop() { break }
@@ -347,7 +449,7 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
         let now = std.perf.now_ns()
         if now >= sup_until {
             for i in 0..events.len() {
-                let (ct, cl, sv, cs) = classify_path(events[i].path)
+                let (ct, cl, sv, cs) = classify_path(cfg, events[i].path)
                 if ct { do_contract = true }
                 if cl { do_client = true }
                 if sv { do_server = true }
@@ -365,7 +467,7 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
             std.sys.Stdio.eprintln("[web.dev] css swapped (v=${seq})")
         }
 
-        let new_ch = compute_contract_hash(cfg.root_dir)
+        let new_ch = compute_contract_hash(cfg)
 
         if do_contract {
             let seq = Context.next_seq()
@@ -385,7 +487,7 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
                             match move old { .Some(oc) => oc.abort(), .None => () }
                             if !old_bin.is_empty() { remove_if_exists(resolve_under(cfg.root_dir, old_bin)) }
                             emit_dev("swap", std.json.encode(SwapEv {
-                                url: "/__bw_dev/todo.wasm?v=${seq}",
+                                url: "${effective_wasm_url(cfg)}?v=${seq}",
                                 build_id: seq,
                                 wasm_ms: wms,
                                 server_ms: sms,
@@ -422,7 +524,7 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
                     client_ok = true
                     Context.record_wasm(wms, new_ch)
                     emit_dev("wasm", std.json.encode(WasmEv {
-                        url: "/__bw_dev/todo.wasm?v=${seq}",
+                        url: "${effective_wasm_url(cfg)}?v=${seq}",
                         build_id: seq,
                         elapsed_ms: wms,
                         contract_hash: new_ch.clone(),
@@ -500,7 +602,7 @@ pub fn run(config: Config)
     // Open signal watcher before forking worker threads so they inherit the blocked mask.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    let ch = compute_contract_hash(config.root_dir)
+    let ch = compute_contract_hash(config)
     let state = Shared.new_mutex<SharedState>(SharedState.new(ch))
     defer state.release_mutex()
 

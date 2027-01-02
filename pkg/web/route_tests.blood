@@ -306,3 +306,30 @@ test "derive_route refuses duplicate parameterized patterns with identical param
     let s = make_route_schema([va.clone(), vb.clone()], types)
     assert !same_route_pattern(s, va, pa, vb, pb)
 }
+
+test "route_scan handles root, trailing slash, query/hash, invalid slashes, and >8 segment spill" {
+    assert route_scan("") is .None
+    assert route_scan("no-slash") is .None
+    assert route_scan("//") is .None
+    assert route_scan("/a//b") is .None
+    assert route_scan("/a//") is .None
+    assert route_scan("/a//?x=1") is .None
+
+    let .Some(root) = route_scan("/?x=1#top") else { assert false; return }
+    assert route_segs_len(root) == 0u64
+    assert !route_segs_eq(root, "/?x=1#top", 0u64, "")
+    assert route_segs_raw(root, "/?x=1#top", 0u64) == ""
+
+    let deep = "/s0/s1/s2/s3/s4/s5/s6/s7/s8/s9/?q=1#h"
+    let .Some(ds) = route_scan(deep) else { assert false; return }
+    assert route_segs_len(ds) == 10u64
+    for i in 0..10u64 {
+        let want = "s${i}"
+        assert route_segs_eq(ds, deep, i, want)
+        assert route_segs_raw(ds, deep, i) == want
+    }
+    assert !route_segs_eq(ds, deep, 10u64, "s10")
+    assert route_segs_raw(ds, deep, 10u64) == ""
+    assert !route_segs_eq(ds, "/short", 9u64, "s9")
+    assert route_segs_raw(ds, "/short", 9u64) == ""
+}

@@ -19,6 +19,8 @@ class BloodWasmSeqProcessor extends AudioWorkletProcessor {
     this.releasing = false;
     this.closed = false;
     this.packed = false;
+    this.handle = undefined;
+    this.bufPtr = 0;
     this.blockCounter = 0;
 
     const opts = (options && options.processorOptions) || {};
@@ -36,8 +38,13 @@ class BloodWasmSeqProcessor extends AudioWorkletProcessor {
       this.wasm = W;
       if (typeof W.blood_seq_open === "function") {
         this.packed = true;
-        this.handle = W.blood_seq_open(sr);
-        this.bufPtr = W.blood_alloc(PACKED_BUF_BYTES, 16) >>> 0;
+        const handle = W.blood_seq_open(sr);
+        if (!(handle > 0)) throw new Error("blood_seq_open failed");
+        this.handle = handle;
+        if (typeof W.blood_alloc !== "function") throw new Error("blood_alloc export missing");
+        const ptr = W.blood_alloc(PACKED_BUF_BYTES, 16) >>> 0;
+        if (!ptr) throw new Error("blood_alloc failed");
+        this.bufPtr = ptr;
         this.bindViews();
         this.ready = true;
         if (typeof W.blood_seq_cmd === "function") {
@@ -65,6 +72,7 @@ class BloodWasmSeqProcessor extends AudioWorkletProcessor {
         }
       }
     } catch (err) {
+      this.closeWasm();
       this.stopped = true;
       this.port.postMessage({
         type: "error",
@@ -142,9 +150,22 @@ class BloodWasmSeqProcessor extends AudioWorkletProcessor {
   closeWasm() {
     if (!this.packed || this.closed) return;
     this.closed = true;
-    try {
-      if (typeof this.wasm.blood_seq_close === "function") this.wasm.blood_seq_close(this.handle);
-    } catch {}
+    const W = this.wasm;
+    if (!W) return;
+    const handle = this.handle;
+    this.handle = undefined;
+    if (handle !== undefined) {
+      try {
+        if (typeof W.blood_seq_close === "function") W.blood_seq_close(handle);
+      } catch {}
+    }
+    const ptr = this.bufPtr;
+    this.bufPtr = 0;
+    if (ptr) {
+      try {
+        if (typeof W.blood_free === "function") W.blood_free(ptr, PACKED_BUF_BYTES);
+      } catch {}
+    }
   }
 
   bindViews() {
@@ -246,6 +267,7 @@ class BloodWasmSeqProcessor extends AudioWorkletProcessor {
       this.releasing = false;
       this.stopped = true;
       if (this.packed) this.closeWasm();
+      else W.blood_seq_stop?.();
       this.port.postMessage({ type: "released" });
       return false;
     }

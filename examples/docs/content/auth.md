@@ -157,7 +157,7 @@ A content security policy tells the browser what a page may load, so injected co
 | `.Tap` | Scripts from your site | Your site |
 | `.Island` | Scripts and WebAssembly from your site | Your site |
 
-To load an image or open a socket on another domain, write the policy yourself and set the header on the response.
+Every tier also includes `font-src 'self'` and `manifest-src 'self'`. `web.http.csp_for` and `web.build.csp_for_tier` share one builder (`web.runtime.build_csp`), so servers and static sites send the exact same policy. To allow images or connections on another domain, or to drop `'unsafe-inline'` from `style-src` on `.Island` pages, pass `CspOptions` (`img_src`, `connect_src`, `inline_style`) instead of writing the header by hand; invalid and duplicate entries are dropped.
 
 > [!WARNING]
 > Inline scripts are blocked on every page, and `.Static` and `.Tap` block inline styles too. Put your CSS in a file.

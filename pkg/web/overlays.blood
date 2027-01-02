@@ -1,0 +1,366 @@
+/// Tier 0 zero-JS native HTML overlays (`popover`, Invoker Commands `commandfor`/`command`,
+/// `<dialog closedby>`, exclusive `<details name>` disclosures) and CLS-safe, LCP-aware `<img>`.
+///
+/// None of these helpers emit `data-bw-tap` or `data-bw-island`, so pages using them stay
+/// Tier 0 (0 B JavaScript, 0 B WebAssembly).
+namespace web
+
+// ── Native Popover ───────────────────────────────────────────────────────────
+
+/// Native HTML `popover` attribute mode (top-layer, zero JS).
+@derive(Copy, Eq, Show)
+pub enum PopoverMode {
+    /// Light-dismisses on outside click or Escape and closes sibling `auto` popovers.
+    Auto
+    /// Stays open until explicitly hidden or toggled.
+    Manual
+    /// Ephemeral hint/tooltip popover that does not close unrelated `auto` popovers.
+    Hint
+}
+
+/// Action performed by a `View.popover_button` trigger (`popovertargetaction`).
+@derive(Copy, Eq, Show)
+pub enum PopoverAction {
+    /// Toggles the target popover (HTML default; omits `popovertargetaction`).
+    Toggle
+    /// Opens the target popover (`popovertargetaction="show"`).
+    Show
+    /// Closes the target popover (`popovertargetaction="hide"`).
+    Hide
+}
+
+/// Options for `View.popover`.
+@derive(Copy)
+pub struct PopoverOptions {
+    pub mode: PopoverMode = .Auto
+    pub class: view str = ""
+    pub role: view str = ""
+}
+
+/// Options for `View.popover_button`.
+@derive(Copy)
+pub struct PopoverButtonOptions {
+    pub action: PopoverAction = .Toggle
+    pub class: view str = ""
+    pub id: view str = ""
+    pub disabled: bool = false
+}
+
+/// Emits a native top-layer `<div id="..." popover="auto|manual|hint">` container with zero JS.
+pub fn View.popover<M>(
+    mut v: View<M>,
+    id: str,
+    options: PopoverOptions = PopoverOptions {},
+    body: (mut View<M>) -> (),
+) {
+    if v.route_done() { return }
+    let had_key = ViewCore.open_el(mut v.core, "div", Attrs {
+        id,
+        class: options.class,
+        role: options.role,
+    })
+    let mode = match options.mode {
+        .Auto => "auto",
+        .Manual => "manual",
+        .Hint => "hint",
+    }
+    ViewCore.set_attr_known(mut v.core, "popover", mode)
+    body(mut v)
+    ViewCore.close_el(mut v.core, had_key)
+}
+
+@inline(never)
+priv fn emit_popover_button(mut c: ViewCore, target: str, label: str, options: PopoverButtonOptions) {
+    if ViewCore.is_route(c) { return }
+    let had_key = ViewCore.open_el(mut c, "button", Attrs {
+        id: options.id,
+        class: options.class,
+        disabled: options.disabled,
+    })
+    ViewCore.set_attr_known(mut c, "type", "button")
+    ViewCore.set_attr_known(mut c, "popovertarget", target)
+    match options.action {
+        .Toggle => {},
+        .Show => ViewCore.set_attr_known(mut c, "popovertargetaction", "show"),
+        .Hide => ViewCore.set_attr_known(mut c, "popovertargetaction", "hide"),
+    }
+    ViewCore.push_text(mut c, label)
+    ViewCore.close_el(mut c, had_key)
+}
+
+/// Emits a `<button type="button" popovertarget="...">` that controls the popover with `id == target`.
+/// Omits `popovertargetaction` when `action` is `.Toggle` (the HTML default).
+pub fn View.popover_button<M>(
+    mut v: View<M>,
+    target: str,
+    label: str,
+    options: PopoverButtonOptions = PopoverButtonOptions {},
+) {
+    emit_popover_button(mut v.core, target, label, options)
+}
+
+// ── Native Dialog & Invoker Commands ─────────────────────────────────────────
+
+/// Native Invoker Command (`command` attribute) targeting a `<dialog>` element.
+@derive(Copy, Eq, Show)
+pub enum DialogCommand {
+    /// Opens the target `<dialog>` modally (`command="show-modal"`).
+    ShowModal
+    /// Closes the target `<dialog>` immediately (`command="close"`).
+    Close
+    /// Requests closing the target `<dialog>`, firing a cancelable `cancel` event (`command="request-close"`).
+    RequestClose
+}
+
+/// Native `<dialog closedby="...">` dismissal policy.
+@derive(Copy, Eq, Show)
+pub enum ClosedBy {
+    /// Light-dismiss on backdrop click, Escape/close request, or explicit controls (`closedby="any"`).
+    Any
+    /// Dismiss on Escape/close request or explicit controls (`closedby="closerequest"`).
+    CloseRequest
+    /// Dismiss only via explicit controls or script (`closedby="none"`).
+    Explicit
+}
+
+/// Options for `View.dialog_button`.
+@derive(Copy)
+pub struct CommandButtonOptions {
+    pub class: view str = ""
+    pub id: view str = ""
+    pub disabled: bool = false
+}
+
+/// Options for `View.dialog`.
+@derive(Copy)
+pub struct DialogOptions {
+    pub closed_by: ClosedBy = .Any
+    pub class: view str = ""
+    /// Accessible name (`aria-label`). Prefer `labelled_by` when a visible heading exists.
+    pub label: view str = ""
+    /// Element `id` of the dialog's visible heading (`aria-labelledby`).
+    pub labelled_by: view str = ""
+}
+
+@inline(never)
+priv fn emit_dialog_button(
+    mut c: ViewCore,
+    target: str,
+    command: DialogCommand,
+    label: str,
+    options: CommandButtonOptions,
+) {
+    if ViewCore.is_route(c) { return }
+    let had_key = ViewCore.open_el(mut c, "button", Attrs {
+        id: options.id,
+        class: options.class,
+        disabled: options.disabled,
+    })
+    let cmd = match command {
+        .ShowModal => "show-modal",
+        .Close => "close",
+        .RequestClose => "request-close",
+    }
+    ViewCore.set_attr_known(mut c, "type", "button")
+    ViewCore.set_attr_known(mut c, "commandfor", target)
+    ViewCore.set_attr_known(mut c, "command", cmd)
+    ViewCore.push_text(mut c, label)
+    ViewCore.close_el(mut c, had_key)
+}
+
+/// Emits a `<button type="button" commandfor="..." command="...">` using the native Invoker
+/// Commands API to open or close the `<dialog>` with `id == target` with zero JS.
+pub fn View.dialog_button<M>(
+    mut v: View<M>,
+    target: str,
+    command: DialogCommand,
+    label: str,
+    options: CommandButtonOptions = CommandButtonOptions {},
+) {
+    emit_dialog_button(mut v.core, target, command, label, options)
+}
+
+/// Emits a native `<dialog id="..." closedby="...">` element. Does not emit redundant
+/// `role="dialog"` or `aria-modal` attributes so the browser's top layer owns modal semantics.
+pub fn View.dialog<M>(
+    mut v: View<M>,
+    id: str,
+    options: DialogOptions = DialogOptions {},
+    body: (mut View<M>) -> (),
+) {
+    if v.route_done() { return }
+    let had_key = ViewCore.open_el(mut v.core, "dialog", Attrs {
+        id,
+        class: options.class,
+        label: options.label,
+    })
+    if !options.labelled_by.is_empty() {
+        ViewCore.set_attr_known(mut v.core, "aria-labelledby", options.labelled_by)
+    }
+    let closed_by = match options.closed_by {
+        .Any => "any",
+        .CloseRequest => "closerequest",
+        .Explicit => "none",
+    }
+    ViewCore.set_attr_known(mut v.core, "closedby", closed_by)
+    body(mut v)
+    ViewCore.close_el(mut v.core, had_key)
+}
+
+// ── Exclusive Accordion / Disclosure ─────────────────────────────────────────
+
+/// Options for `View.disclosure`.
+@derive(Copy)
+pub struct DisclosureOptions {
+    /// Shared `name` attribute for a native exclusive accordion group (omitted when empty).
+    pub group: view str = ""
+    /// Whether the disclosure starts expanded (emits the boolean `open` attribute).
+    pub open: bool = false
+    pub class: view str = ""
+    pub id: view str = ""
+}
+
+/// Emits `<details [name="..."] [open]><summary>...</summary>...</details>`.
+/// Pass the same non-empty `group` to sibling disclosures for a zero-JS exclusive accordion.
+pub fn View.disclosure<M>(
+    mut v: View<M>,
+    summary: str,
+    options: DisclosureOptions = DisclosureOptions {},
+    body: (mut View<M>) -> (),
+) {
+    if v.route_done() { return }
+    let had_key = ViewCore.open_el(mut v.core, "details", Attrs {
+        id: options.id,
+        class: options.class,
+    })
+    if !options.group.is_empty() {
+        ViewCore.set_attr_known(mut v.core, "name", options.group)
+    }
+    if options.open {
+        ViewCore.set_attr_known(mut v.core, "open", "")
+    }
+    v.cls_text("summary", "", summary)
+    body(mut v)
+    ViewCore.close_el(mut v.core, had_key)
+}
+
+// ── Sized / LCP-aware Image ──────────────────────────────────────────────────
+
+/// Options for `View.sized_img`.
+pub struct ImageOptions {
+    /// Set `true` for the above-the-fold LCP hero image (`loading="eager" decoding="sync"
+    /// fetchpriority="high"`). Defaults to `false` (`loading="lazy" decoding="async"`).
+    pub priority: bool = false
+    pub class: view str = ""
+    pub id: view str = ""
+    pub sizes: view str = ""
+    pub srcset: view str = ""
+}
+
+/// Validates an HTML `srcset` candidate list: rejects ASCII control bytes and requires at least
+/// one candidate, with every candidate URL passing `is_safe_head_url` (`http:`, `https:`, or
+/// relative URLs — rejecting `javascript:`, `data:`, `vbscript:`, `mailto:`, and `tel:`).
+/// Follows WHATWG `srcset` splitting so commas inside a URL token (e.g. CDN transforms) stay intact.
+priv fn is_safe_srcset(raw: str) -> bool {
+    if raw.is_empty() || has_ascii_control(raw) { return false }
+    let n = raw.len()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < n {
+        while i < n && (raw.byte(i) == ' ' || raw.byte(i) == ',') { i += 1u64 }
+        if i >= n { break }
+        let url_start = i
+        while i < n && raw.byte(i) != ' ' { i += 1u64 }
+        let url_end = i
+        let ended_with_comma = raw.byte(url_end - 1u64) == ','
+        while url_end > url_start && raw.byte(url_end - 1u64) == ',' {
+            url_end -= 1u64
+        }
+        if !is_safe_head_url(raw[url_start..url_end]) { return false }
+        count += 1u64
+        if !ended_with_comma {
+            let in_parens = false
+            while i < n {
+                let b = raw.byte(i)
+                i += 1u64
+                if b == '(' {
+                    in_parens = true
+                } else if b == ')' {
+                    in_parens = false
+                } else if b == ',' && !in_parens {
+                    break
+                }
+            }
+        }
+    }
+    count > 0u64
+}
+
+@inline(never)
+priv fn emit_sized_img(
+    mut c: ViewCore,
+    src: str,
+    alt: str,
+    width: u32,
+    height: u32,
+    options: ImageOptions,
+) {
+    if ViewCore.is_route(c) { return }
+    let had_key = ViewCore.open_el(mut c, "img", Attrs {
+        id: options.id,
+        class: options.class,
+    })
+    if has_ascii_control(src) {
+        c.faults.push(Fault { what: "unsafe url in src", path: "", part: "" })
+    } else {
+        ViewCore.set_url_attr_known(mut c, "src", src)
+    }
+    ViewCore.set_attr_known(mut c, "alt", alt)
+    if width > 0u32 {
+        ViewCore.set_attr_known(mut c, "width", "${width}")
+    }
+    if height > 0u32 {
+        ViewCore.set_attr_known(mut c, "height", "${height}")
+    }
+    if !options.srcset.is_empty() {
+        if is_safe_srcset(options.srcset) {
+            ViewCore.set_attr_known(mut c, "srcset", options.srcset)
+        } else {
+            c.faults.push(Fault { what: "unsafe url in srcset", path: "", part: "" })
+        }
+    }
+    if !options.sizes.is_empty() {
+        if has_ascii_control(options.sizes) {
+            c.faults.push(Fault { what: "unsafe attr value in sizes", path: "", part: "" })
+        } else {
+            ViewCore.set_attr_known(mut c, "sizes", options.sizes)
+        }
+    }
+    if options.priority {
+        ViewCore.set_attr_known(mut c, "loading", "eager")
+        ViewCore.set_attr_known(mut c, "decoding", "sync")
+        ViewCore.set_attr_known(mut c, "fetchpriority", "high")
+    } else {
+        ViewCore.set_attr_known(mut c, "loading", "lazy")
+        ViewCore.set_attr_known(mut c, "decoding", "async")
+    }
+    ViewCore.close_el(mut c, had_key)
+}
+
+/// Emits a CLS-safe `<img>` with an always-present `alt` attribute (including `alt=""` for
+/// decorative images), intrinsic `width` and `height` (omitted when `0`), and loading hints:
+/// `loading="lazy" decoding="async"` by default, or `loading="eager" decoding="sync"
+/// fetchpriority="high"` when `priority: true` for the LCP hero image.
+///
+/// Validates `src` via `is_safe_url` (and rejects ASCII control bytes) and validates every
+/// candidate URL in `srcset` against unsafe schemes and ASCII control bytes.
+pub fn View.sized_img<M>(
+    mut v: View<M>,
+    src: str,
+    alt: str,
+    width: u32,
+    height: u32,
+    options: ImageOptions = ImageOptions {},
+) {
+    emit_sized_img(mut v.core, src, alt, width, height, options)
+}

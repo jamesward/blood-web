@@ -1,0 +1,683 @@
+/// `InstanceTable`, `Mounts`, and de-monomorphized host-runner helpers for `web.host.dispatch*`.
+/// Non-generic framing, commit, and effect steps live in private helpers so multi-island
+/// Wasm bundles do not duplicate them per `(S, M, P)`.
+namespace web
+
+/// One live mounted app inside `InstanceTable` (strictly `std.Storable`, no `fn` pointers).
+priv struct MountEntry {
+    pub id: u32
+    pub part_name: str
+    pub state_box: u64
+    pub store: Store
+    pub rec: Reconciler
+    pub ops: OpBuffer
+    pub pending_cmds: Vec<HostCmd>
+    pub dirty: bool
+    pub has_tick: bool
+    pub tick_active: bool
+    pub restore_status: Option<(u8, str)>
+    pub pending_mount: Option<Env>
+}
+
+/// Single `std.hot` box per Wasm module holding every mounted app and the last reply for `HOST_READ`.
+priv struct InstanceTable {
+    pub islands: Vec<MountEntry>
+    pub last_out: Vec<u8>
+}
+
+pub fn InstanceTable.new() -> InstanceTable {
+    InstanceTable { islands: [], last_out: [] }
+}
+
+priv fn find_island(t: InstanceTable, id: u32) -> Option<u64> {
+    for i in 0..t.islands.len() {
+        if t.islands[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn island_has_tick(t: InstanceTable, id: u32) -> bool {
+    match find_island(t, id) {
+        .Some(i) => t.islands[i].has_tick,
+        .None => false,
+    }
+}
+
+/// Stack-local dispatcher passed to `mounts(mut m)`. Never stored in `std.hot`.
+pub struct Mounts {
+    priv op: u32
+    priv arg: u32
+    priv target_name: str
+    priv target_idx: Option<u64>
+    priv input: Vec<u8>
+    priv table: InstanceTable
+    priv handled: bool
+    priv with_motion: bool
+}
+
+priv fn mounts_matches(b: Mounts, name: str) -> bool {
+    if b.handled { return false }
+    match b.target_idx {
+        .Some(idx) => b.table.islands[idx].part_name == name,
+        .None => b.target_name == name,
+    }
+}
+
+priv fn record_host_cmds(mut store: Store, mut pending: Vec<HostCmd>, move host: Vec<HostCmd>) {
+    for hc in move host {
+        if hc.kind == 1u8 {
+            Store.track_fetch(mut store, hc.id)
+        } else if hc.kind == 2u8 {
+            Store.finish_fetch(mut store, hc.id)
+        }
+        pending.push(move hc)
+    }
+}
+
+/// Emits visibility/online subscription diffs and per-fetch timeout commands without
+/// altering `emit_effects` or `OP_CMD_FETCH` framing.
+priv fn emit_extra_effects(
+    mut store: Store,
+    sc: SubCore,
+    cmds: [HostCmd],
+    mut ops: OpBuffer,
+) {
+    if sc.wants_visible != store.active_visible {
+        store.active_visible = sc.wants_visible
+        ops.cmd_visible_sub(sc.wants_visible)
+    }
+    if sc.wants_online != store.active_online {
+        store.active_online = sc.wants_online
+        ops.cmd_online_sub(sc.wants_online)
+    }
+    for i in 0..cmds.len() {
+        if cmds[i].kind == 1u8 && cmds[i].timeout_ms > 0u32 {
+            ops.cmd_fetch_timeout(cmds[i].id, cmds[i].timeout_ms)
+        }
+    }
+}
+
+priv fn emit_all_effects(
+    mut store: Store,
+    aims: [AimReq],
+    sc: SubCore,
+    cmds: [HostCmd],
+    mut ops: OpBuffer,
+) {
+    emit_effects(mut store, aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
+    emit_extra_effects(mut store, sc, cmds, mut ops)
+    emit_host_subs(mut store, sc.host_decls, mut ops)
+}
+
+priv fn begin_commit_core(
+    mut entry: MountEntry,
+    adopt: bool,
+    begin_tick: Option<fn(mut Store) -> ()>,
+) -> ViewCore {
+    let store = std.mem.replace(mut entry.store, Store.new())
+    if begin_tick is .Some(bf) { bf(mut store) }
+    let spare = Reconciler.take_spare(mut entry.rec)
+    let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
+    let memo_ok = !adopt && entry.rec.mounted && !entry.rec.force_clear
+    ViewCore.new_render_with(move store, move spare, move memos, memo_ok)
+}
+
+@derive(Copy)
+priv struct CommitFlags {
+    pub adopt: bool
+    pub with_motion: bool
+    pub has_tick: bool = false
+}
+
+priv fn finish_commit_core(
+    mut entry: MountEntry,
+    move core: ViewCore,
+    sc: SubCore,
+    flags: CommitFlags,
+    rebuild_tick: Option<fn(mut Store, Tree, mut OpBuffer) -> ()>,
+) -> Vec<u8> {
+    let ViewCore { tree, store: next_store, memos: next_memos, memo_subs, aims, .. } = core
+    entry.rec.memos = move next_memos
+    Store.sweep(mut next_store)
+    let ops = std.mem.replace(mut entry.ops, OpBuffer.new())
+    if flags.adopt {
+        Reconciler.adopt_with_memos(mut entry.rec, move tree, move memo_subs, mut ops, flags.with_motion)
+    } else {
+        Reconciler.commit_with_memos(mut entry.rec, move tree, move memo_subs, mut ops, flags.with_motion)
+    }
+    if std.mem.replace(mut entry.restore_status, .None) is .Some((st, note)) {
+        ops.meta_restore(st, note)
+    }
+    let cmds = std.mem.replace(mut entry.pending_cmds, [])
+    if flags.with_motion {
+        emit_bindings(entry.rec.current, mut next_store, mut ops, true)
+    }
+    if rebuild_tick is .Some(rf) {
+        rf(mut next_store, entry.rec.current, mut ops)
+    }
+    emit_all_effects(mut next_store, aims, sc, cmds, mut ops)
+    if flags.has_tick {
+        entry.has_tick = true
+        entry.tick_active = true
+        if !Store.any_moving(next_store) { ops.need_frame(true) }
+    }
+    next_store.hydrated = true
+    entry.store = move next_store
+    entry.dirty = false
+    let encoded = ops.encode()
+    entry.ops = move ops
+    encoded
+}
+
+/// Why a skipped draw still has effects: a tick to wake, or (`no_work`) only `listen` to sync.
+@derive(Copy)
+priv struct SkipFlags {
+    pub wake_tick: bool
+    pub no_work: bool
+}
+
+priv fn emit_skip_effects(mut entry: MountEntry, sc: SubCore, flags: SkipFlags) -> Vec<u8> {
+    let SkipFlags { wake_tick, no_work } = flags
+    let cmds = std.mem.replace(mut entry.pending_cmds, [])
+    let ops = std.mem.replace(mut entry.ops, OpBuffer.new())
+    ops.clear(entry.rec.epoch)
+    let no_aims: [AimReq; 0] = []
+    emit_all_effects(mut entry.store, no_aims, sc, cmds, mut ops)
+    if wake_tick {
+        entry.tick_active = true
+        if !Store.any_moving(entry.store) { ops.need_frame(true) }
+    }
+    // The fork's: a moving spring already has its frame loop, so its `OP_NEED_FRAME` alone is not a
+    // change.
+    let only_frame = no_work && ops.count == 1u32 && Store.any_moving(entry.store)
+    let encoded = if ops.is_empty() || only_frame { [] } else { ops.encode() }
+    entry.ops = move ops
+    encoded
+}
+
+priv fn begin_dom_route(mut entry: MountEntry, handler_id: u64, ev_code: u8, move payload: Vec<u8>) -> ViewCore {
+    let store = std.mem.replace(mut entry.store, Store.new())
+    let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
+    ViewCore.new_route_with(move store, move memos, .Dom { handler_id, ev_code }, move payload)
+}
+
+priv fn finish_dom_route(mut entry: MountEntry, move core: ViewCore) -> bool {
+    let ViewCore { store: r_store, memos: r_memos, local_dirty, .. } = core
+    entry.store = move r_store
+    entry.rec.memos = move r_memos
+    local_dirty
+}
+
+priv fn prepare_sub_event(mut store: Store, move ev: InEvent) -> (SubTarget, Vec<u8>, bool) {
+    match move ev {
+        .Fetch { raw_id, payload } => {
+            Store.finish_fetch(mut store, raw_id)
+            (.Fetch { id: RequestId { raw: raw_id } }, move payload, false)
+        },
+        .Sse { key, payload } => (.Sse { key }, move payload, false),
+        .Timer { key } => {
+            let was_repeat = for i in 0..store.active_timers.len() {
+                if store.active_timers[i].key == key && store.active_timers[i].repeat {
+                    break true
+                }
+            } else { false }
+            if was_repeat {
+                store.active_timers.retain({ t => !(t.key == key && t.repeat) })
+            }
+            (.Timer { key }, [], was_repeat)
+        },
+        .Route { path } => (.Route, std.bytes.of_str(path), false),
+        .Shortcut { id, payload } => (.Shortcut { id }, move payload, false),
+        .Visible { on } => (.Visible { on }, [], false),
+        .Online { on } => (.Online { on }, [], false),
+        .Host { kind, key, payload } => (.Host { kind, key }, move payload, false),
+        .Dom { .. } => (.Route, [], false),
+    }
+}
+
+priv fn patch_post_mount(mut out: Vec<u8>) {
+    if out.len() >= 8u64 {
+        out[6u64] = out[6u64] | web.internal.FLAG_POST_MOUNT.to_u8()
+    }
+}
+
+/// Decodes the optional trailing host-facts block on `HOST_OPEN` / `HOST_RESTORE`.
+/// Falls back to defaults when absent or truncated; never traps on malformed input.
+priv fn decode_env(mut r: WireIn, reduced: bool) -> Env {
+    let motion: MotionPref = if reduced { .Reduced } else { .Full }
+    if r.remaining() < 9u64 { return Env { motion } }
+    let now_ms = r.i64() ?? 0i64
+    let dark = (r.u8() ?? 1u8) == 1u8
+    let path = r.str() ?? "/"
+    let query = r.str() ?? ""
+    let hash = r.str() ?? ""
+    let seed_hi = r.u64() ?? 0u64
+    let seed_lo = r.u64() ?? 0u64
+    // The fork's, after upstream's: what the browser is, and its time zone.
+    let user_agent = r.str() ?? ""
+    let touch_points = r.u32() ?? 0u32
+    let tz_offset_min = r.i32() ?? 0i32
+    Env {
+        now_ms,
+        motion,
+        dark,
+        path: if path.is_empty() { "/" } else { path },
+        query,
+        hash,
+        seed: (seed_hi, seed_lo),
+        user_agent,
+        touch_points,
+        tz_offset_min,
+    }
+}
+
+priv fn parse_open_frame(input: [u8], want_env: bool) -> (bool, Vec<u8>, Option<Env>) {
+    let r = WireIn.new(input)
+    let _name = r.str() ?? ""
+    let reduced = (r.u8() ?? 0u8) == 1u8
+    let prop_bytes = r.bytes() ?? []
+    let pending_mount: Option<Env> = if want_env {
+        .Some(decode_env(mut r, reduced))
+    } else {
+        .None
+    }
+    (reduced, move prop_bytes, move pending_mount)
+}
+
+priv fn push_open_entry(
+    mut b: Mounts,
+    name: str,
+    state_box: u64,
+    motion: MotionPref,
+    has_tick: bool,
+    move pending_mount: Option<Env>,
+) {
+    let store = Store.new()
+    store.reduced_motion = motion is .Reduced
+    b.table.islands.push(MountEntry {
+        id: b.arg,
+        part_name: name.clone(),
+        state_box,
+        store: move store,
+        rec: Reconciler.new(),
+        ops: OpBuffer.new(),
+        pending_cmds: [],
+        dirty: true,
+        has_tick,
+        tick_active: has_tick,
+        restore_status: .None,
+        pending_mount: move pending_mount,
+    })
+    b.table.last_out = [1u8]
+}
+
+priv fn finish_close_entry(mut b: Mounts, idx: u64) {
+    let _ = b.table.islands.remove(idx) catch { NotFound => return }
+    b.table.last_out = []
+}
+
+priv fn drain_messages<S: Storable, M: Storable, P>(
+    app: App<S, M, P>,
+    mut state: S,
+    mut store: Store,
+    mut pending: Vec<HostCmd>,
+    move initial: Vec<M>,
+    initial_skip: bool,
+) -> bool {
+    let queue = move initial
+    let on_fn = app.on
+    let all_skip = initial_skip
+    let rounds: u32 = 0u32
+    while !queue.is_empty() && rounds < 16u32 {
+        rounds += 1u32
+        let batch = move queue
+        queue = []
+        for msg in move batch {
+            let cmds = cmds_with_next_req<M>(store.next_req)
+            on_fn(mut state, move msg, mut cmds)
+            let Cmds { queued, host, next_req, skip } = cmds
+            store.next_req = next_req
+            if !skip { all_skip = false }
+            record_host_cmds(mut store, mut pending, move host)
+            for qm in move queued { queue.push(move qm) }
+        }
+    }
+    if !queue.is_empty() {
+        Store.push_fault(mut store, "Cmds.send exceeded 16 rounds; remaining messages dropped", app.name)
+    }
+    all_skip
+}
+
+priv fn collect_subs<S, M, P>(app: App<S, M, P>, state: S) -> SubCore {
+    if app.listen_fn is .Some(lf) {
+        let sub = subs_collect<M>(false)
+        lf(state, mut sub)
+        let Subs { core, routed: _, fallback: _ } = sub
+        return core
+    }
+    sub_core_collect(false)
+}
+
+priv fn route_subs<S, M: Storable, P>(app: App<S, M, P>, state: S, move target: SubTarget, move payload: Vec<u8>) -> Vec<M> {
+    if app.listen_fn is .Some(lf) {
+        let sub = subs_route<M>(move target, move payload)
+        lf(state, mut sub)
+        return subs_finish_route(move sub)
+    }
+    []
+}
+
+priv fn run_commit_with_state<S, M, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+    state: S,
+    flags: CommitFlags,
+) -> Vec<u8> {
+    let begin_tick: Option<fn(mut Store) -> ()> = match app.tick_hooks {
+        .Some(th) => .Some(th.begin),
+        .None => .None,
+    }
+    let rebuild_tick: Option<fn(mut Store, Tree, mut OpBuffer) -> ()> = match app.tick_hooks {
+        .Some(th) => .Some(th.rebuild),
+        .None => .None,
+    }
+    let v = view_from_core<M>(begin_commit_core(mut entry, flags.adopt, begin_tick))
+    let draw_fn = app.draw
+    draw_fn(state, mut v)
+    let View { core, routed: _ } = v
+    let sc = collect_subs(app, state)
+    let ff = CommitFlags { adopt: flags.adopt, with_motion: flags.with_motion, has_tick: app.tick_fn is .Some(_) }
+    finish_commit_core(mut entry, move core, sc, ff, rebuild_tick)
+}
+
+priv fn run_commit<S: Storable, M, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+    flags: CommitFlags,
+) -> Vec<u8> {
+    let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return [] }
+    let out = run_commit_with_state(mut entry, app, state, flags)
+    let _ = std.hot.try_box_put<S>(entry.state_box, move state)
+    out
+}
+
+priv fn run_on_mount<S: Storable, M: Storable, P>(
+    app: App<S, M, P>,
+    mut state: S,
+    mut store: Store,
+    mut pending: Vec<HostCmd>,
+    env: Env,
+) {
+    if app.mount_fn is .Some(mf) {
+        let cmds = cmds_with_next_req<M>(store.next_req)
+        mf(mut state, env, mut cmds)
+        let Cmds { queued, host, next_req, skip: _ } = cmds
+        store.next_req = next_req
+        record_host_cmds(mut store, mut pending, move host)
+        if !queued.is_empty() {
+            let _ = drain_messages(app, mut state, mut store, mut pending, move queued, true)
+        }
+    }
+}
+
+priv fn flush_pending_mount<S: std.Storable, M: std.Storable, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+) -> bool {
+    let .Some(env) = std.mem.replace(mut entry.pending_mount, .None) else { return false }
+    let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return false }
+    let store = std.mem.replace(mut entry.store, Store.new())
+    let pending = std.mem.replace(mut entry.pending_cmds, [])
+    run_on_mount(app, mut state, mut store, mut pending, env)
+    entry.store = move store
+    entry.pending_cmds = move pending
+    let _ = std.hot.try_box_put<S>(entry.state_box, move state)
+    entry.dirty = true
+    true
+}
+
+priv fn run_adopt<S: std.Storable, M: std.Storable, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+    with_motion: bool,
+) -> Vec<u8> {
+    let out = run_commit(mut entry, app, CommitFlags { adopt: true, with_motion })
+    if flush_pending_mount(mut entry, app) { patch_post_mount(mut out) }
+    out
+}
+
+priv fn run_host_commit<S: std.Storable, M: std.Storable, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+    input: [u8],
+    with_motion: bool,
+) -> Vec<u8> {
+    if !input.is_empty() && input[0u64] == 1u8 {
+        entry.rec.force_clear = true
+    }
+    let _ = flush_pending_mount(mut entry, app)
+    run_commit(mut entry, app, CommitFlags { adopt: false, with_motion })
+}
+
+priv fn run_event<S: Storable, M: Storable, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+    move input: Vec<u8>,
+    with_motion: bool,
+) -> Vec<u8> {
+    let .Ok(ev) = try { decode_in_event(move input)? } else { return [] }
+    let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return [] }
+
+    let routed: Vec<M> = []
+    let local_dirty = false
+    let timer_rearm = false
+
+    match move ev {
+        .Dom { ev_code, handler_id, payload } => {
+            let v = view_from_core<M>(begin_dom_route(mut entry, handler_id, ev_code, move payload))
+            let draw_fn = app.draw
+            draw_fn(state, mut v)
+            let View { core, routed: dom_routed } = v
+            local_dirty = finish_dom_route(mut entry, move core)
+            routed = move dom_routed
+        },
+        other => {
+            let (target, payload, rearm) = prepare_sub_event(mut entry.store, move other)
+            timer_rearm = rearm
+            routed = route_subs(app, state, move target, move payload)
+        },
+    }
+
+    if routed.is_empty() && !local_dirty && !timer_rearm {
+        let _ = std.hot.try_box_put<S>(entry.state_box, move state)
+        return []
+    }
+
+    let had_msg = !routed.is_empty()
+    let all_skip = drain_messages(app, mut state, mut entry.store, mut entry.pending_cmds, move routed, !local_dirty)
+    let wake_tick = had_msg && (app.tick_fn is .Some(_)) && !entry.tick_active
+    if all_skip && !local_dirty {
+        // Emit `listen` changes / pending commands / re-armed repeating timers / tick wake without
+        // re-running `draw`.
+        let no_work = entry.pending_cmds.is_empty() && !timer_rearm && !wake_tick
+        let sc = collect_subs(app, state)
+        let encoded = emit_skip_effects(mut entry, sc, SkipFlags { wake_tick, no_work })
+        let _ = std.hot.try_box_put<S>(entry.state_box, move state)
+        return encoded
+    }
+    entry.dirty = true
+    let out = run_commit_with_state(mut entry, app, state, CommitFlags { adopt: false, with_motion })
+    let _ = std.hot.try_box_put<S>(entry.state_box, move state)
+    out
+}
+
+priv fn mount_common<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
+    mut b: Mounts,
+    app: App<S, M, P>,
+) {
+    b.handled = true
+    if b.op == web.internal.HOST_OPEN {
+        let (reduced, prop_bytes, pending_mount) = parse_open_frame(b.input, app.mount_fn is .Some(_))
+        let props: P = if prop_bytes.is_empty() {
+            Default.default<P>()
+        } else {
+            decode<P>(prop_bytes) ?? Default.default<P>()
+        }
+        let .Some(state) = make_initial(app, move props) else { return }
+        let sbox = std.hot.box_new(move state)
+        let mpref: MotionPref = if reduced { .Reduced } else { .Full }
+        push_open_entry(mut b, app.name, sbox, mpref, app.tick_fn is .Some(_), move pending_mount)
+        return
+    }
+
+    let .Some(idx) = b.target_idx else { return }
+    let wm = b.with_motion
+    if b.op == web.internal.HOST_ADOPT {
+        b.table.last_out = run_adopt(mut b.table.islands[idx], app, wm)
+    } else if b.op == web.internal.HOST_COMMIT {
+        b.table.last_out = run_host_commit(mut b.table.islands[idx], app, b.input, wm)
+    } else if b.op == web.internal.HOST_EVENT {
+        b.table.last_out = run_event(mut b.table.islands[idx], app, std.mem.take(mut b.input), wm)
+    } else if b.op == web.internal.HOST_FRAME {
+        if wm && app.tick_fn is .Some(tf) && app.tick_hooks is .Some(th) {
+            let sbox = b.table.islands[idx].state_box
+            if std.hot.try_box_take<S>(sbox) is .Some(state) {
+                let ff = th.frame
+                let out: Vec<u8> = []
+                ff(mut b.table.islands[idx], mut state, tf, b.input, mut out)
+                b.table.last_out = move out
+                let _ = std.hot.try_box_put<S>(sbox, move state)
+            }
+        }
+    } else if b.op == web.internal.HOST_CLOSE {
+        if app.tick_hooks is .Some(th) { let df = th.drop_cells; df(mut b.table.islands[idx].store) }
+        let sbox = b.table.islands[idx].state_box
+        let _ = std.hot.try_box_drop<S>(sbox)
+        finish_close_entry(mut b, idx)
+    }
+}
+
+/// Registers an `App` inside `web.host.dispatch_all_prod` (or `dispatch_prod`) without HMR
+/// `HOST_SNAPSHOT`/`HOST_RESTORE`, so `S` does not need `Wire` and snapshot code is dropped under `--lto full`.
+pub fn Mounts.mount_prod<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
+    mut b: Mounts,
+    app: App<S, M, P>,
+) {
+    if !mounts_matches(b, app.name) { return }
+    mount_common(mut b, app)
+}
+
+// ── HMR snapshot / restore (only referenced by `Mounts.mount`) ───────────────
+
+/// Reconciles `store.in_flight` against the host's still-live `RequestId`s after `HOST_RESTORE`.
+/// Any request the host no longer holds receives a synthetic `NetError.Aborted` through `listen`
+/// so no pending request or optimistic state is stranded across a reload or swap.
+priv fn reconcile_in_flight<S: Storable, M: Storable, P>(
+    app: App<S, M, P>,
+    mut state: S,
+    mut store: Store,
+    mut pending: Vec<HostCmd>,
+    live_ids: [u64],
+) {
+    let missing = take_missing_in_flight(mut store, live_ids)
+    for i in 0..missing.len() {
+        let abort_pl: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let msgs = route_subs(app, state, .Fetch { id: RequestId { raw: missing[i] } }, move abort_pl)
+        if !msgs.is_empty() {
+            let _ = drain_messages(app, mut state, mut store, mut pending, move msgs, true)
+        }
+    }
+}
+
+
+priv fn mount_restore<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>(
+    mut b: Mounts,
+    app: App<S, M, P>,
+) {
+    let RestoreFrame {
+        fallback_props, live_ids, has_snap, old_ver, old_schema, old_state_bytes, store, rec, env,
+    } = parse_restore_frame(b.input, app.mount_fn is .Some(_))
+    let status: u8 = 2u8
+    let note = "fresh mount"
+    let state_opt: Option<S> = .None
+    if has_snap {
+        if old_ver == app.version && old_schema == Wire.schema<S>() {
+            let dec: Result<S, WireError> = try { decode_raw<S>(old_state_bytes)? }
+            match move dec {
+                .Ok(st) => {
+                    state_opt = .Some(move st)
+                    status = 0u8
+                    note = "state preserved"
+                },
+                .Err(_) => { note = "state decode failed; reset" },
+            }
+        } else if app.migrate_fn is .Some(mig) {
+            match mig(old_ver, move old_state_bytes) {
+                .Some(st) => {
+                    state_opt = .Some(move st)
+                    status = 1u8
+                    note = "state migrated v${old_ver} -> v${app.version}"
+                },
+                .None => { note = "migrate returned none; reset" },
+            }
+        } else {
+            note = "schema changed; reset"
+        }
+    }
+    let pending: Vec<HostCmd> = []
+    let state: S = match move state_opt {
+        .Some(s) => {
+            reconcile_in_flight(app, mut s, mut store, mut pending, live_ids)
+            s
+        },
+        .None => {
+            // Keep `store.next_req` monotonic so stale replies never collide with new requests.
+            store.in_flight.clear()
+            let props: P = if fallback_props.is_empty() {
+                Default.default<P>()
+            } else {
+                decode<P>(fallback_props) ?? Default.default<P>()
+            }
+            let .Some(s) = make_initial(app, move props) else { return }
+            if move env is .Some(e) {
+                run_on_mount(app, mut s, mut store, mut pending, e)
+            }
+            s
+        },
+    }
+    let sbox = std.hot.box_new(move state)
+    finish_restore_entry(mut b, app.name, sbox, move store, move rec, move pending, app.tick_fn is .Some(_), status, note)
+}
+
+pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>(
+    mut b: Mounts,
+    app: App<S, M, P>,
+) {
+    if !mounts_matches(b, app.name) { return }
+    if b.op == web.internal.HOST_RESTORE {
+        b.handled = true
+        mount_restore(mut b, app)
+        return
+    }
+    if b.op == web.internal.HOST_SNAPSHOT {
+        b.handled = true
+        let .Some(idx) = b.target_idx else { return }
+        let sbox = b.table.islands[idx].state_box
+        let sbytes: Vec<u8> = match std.hot.try_box_take<S>(sbox) {
+            .Some(st) => {
+                let enc = encode_raw<S>(st)
+                let _ = std.hot.try_box_put<S>(sbox, move st)
+                enc
+            },
+            .None => [],
+        }
+        b.table.last_out = encode_snapshot(b.table.islands[idx], app.name, app.version, Wire.schema<S>(), sbytes)
+        return
+    }
+    mount_common(mut b, app)
+}
+
+priv fn copy_last_out(data: [u8], mut out: [u8]) -> u64 {
+    let _ = copy_seg(mut out, 0u64, data)
+    data.len()
+}

@@ -1,0 +1,128 @@
+/// Cold-path attribute, handler, controlled-prop, and `OP_ANIMATE` diff/emit helpers.
+namespace web
+
+@inline(never)
+priv fn emit_set_attr(t: Tree, h: u32, a: AttrRec, mut ops: OpBuffer) {
+    let nlo = a.name.off.to_u64()
+    let vlo = a.val.off.to_u64()
+    let sv = t.strs.view_of()
+    ops.set_attr_b(h, sv[nlo..(nlo + a.name.len.to_u64())], sv[vlo..(vlo + a.val.len.to_u64())])
+}
+
+@inline(never)
+priv fn emit_del_attr(t: Tree, h: u32, name: StrSpan, mut ops: OpBuffer) {
+    let lo = name.off.to_u64()
+    ops.del_attr_b(h, t.strs.view_of()[lo..(lo + name.len.to_u64())])
+}
+
+@inline(never)
+priv fn emit_set_prop_str(t: Tree, h: u32, p: AttrRec, mut ops: OpBuffer) {
+    let nlo = p.name.off.to_u64()
+    let vlo = p.val.off.to_u64()
+    let sv = t.strs.view_of()
+    ops.set_prop_str_b(h, sv[nlo..(nlo + p.name.len.to_u64())], sv[vlo..(vlo + p.val.len.to_u64())])
+}
+
+@inline(never)
+priv fn emit_set_prop_bool(t: Tree, h: u32, name: StrSpan, val: bool, mut ops: OpBuffer) {
+    let lo = name.off.to_u64()
+    ops.set_prop_bool_b(h, t.strs.view_of()[lo..(lo + name.len.to_u64())], val)
+}
+
+@inline(never)
+priv fn emit_handlers(t: Tree, h: u32, off: u32, len: u16, mut ops: OpBuffer) {
+    let ho = off.to_u64()
+    op_set_handlers(mut ops, h, t.handlers.view_of()[ho..(ho + len.to_u64())])
+}
+
+@inline(never)
+priv fn emit_extra_anims(t: Tree, ei_u: u32, h: u32, mut ops: OpBuffer) {
+    let anims = t.extras[ei_u.to_u64()].anims
+    if !anims.is_empty() { op_animate(mut ops, h, anims.view_of()) }
+}
+
+priv fn ctx_emit_anims(t: Tree, ei_u: u32, h: u32, ctx: DiffContext, mut ops: OpBuffer) {
+    if ctx.hooks is .Some(hk) {
+        if hk.emit_anims is .Some(f) { f(t, ei_u, h, mut ops) }
+    }
+}
+
+/// Diffs spring bindings and compositor `OP_ANIMATE` specs behind `DiffHooks.diff_motion`
+/// so `with_motion == false` builds drop `BindSpec` equality, `anim_specs_eq`,
+/// `clear_dropped_tf_styles`, and `op_animate` completely. Returns `true` when bindings match.
+@inline(never)
+priv fn diff_motion_extras(old_t: Tree, oei_u: u32, new_t: Tree, nei_u: u32, h: u32, mut ops: OpBuffer) -> bool {
+    let empty_b: [BindSpec; 0] = []
+    let empty_a: [AnimSpec; 0] = []
+    let old_b: [BindSpec] = if oei_u != NO_NODE { old_t.extras[oei_u.to_u64()].bindings.view_of() } else { empty_b }
+    let new_b: [BindSpec] = if nei_u != NO_NODE { new_t.extras[nei_u.to_u64()].bindings.view_of() } else { empty_b }
+    let b_same = old_b == new_b
+    if !b_same && !old_b.is_empty() {
+        clear_dropped_tf_styles(h, old_b, new_b, mut ops)
+    }
+    let old_a: [AnimSpec] = if oei_u != NO_NODE { old_t.extras[oei_u.to_u64()].anims.view_of() } else { empty_a }
+    let new_a: [AnimSpec] = if nei_u != NO_NODE { new_t.extras[nei_u.to_u64()].anims.view_of() } else { empty_a }
+    if !anim_specs_eq(old_a, new_a) {
+        op_animate(mut ops, h, new_a)
+    }
+    nei_u == NO_NODE || b_same
+}
+
+@inline(never)
+priv fn diff_extras(old_t: Tree, oei_u: u32, mut new_t: Tree, ni: u64, nei_u: u32, h: u32, ctx: DiffContext, mut ops: OpBuffer) {
+    let has_old = oei_u != NO_NODE
+    let has_new = nei_u != NO_NODE
+    let oei = if has_old { oei_u.to_u64() } else { 0u64 }
+    let nei = if has_new { nei_u.to_u64() } else { 0u64 }
+    if has_old {
+        let empty: [u8; 0] = []
+        let osv = old_t.strs.view_of()
+        for i in 0..old_t.extras[oei].str_props.len() {
+            let op = old_t.extras[oei].str_props[i]
+            let kept = has_new && (for j in 0..new_t.extras[nei].str_props.len() {
+                if tree_span_eq(old_t, op.name, new_t, new_t.extras[nei].str_props[j].name) { break true }
+            } else { false })
+            if !kept {
+                let olo = op.name.off.to_u64()
+                ops.set_prop_str_b(h, osv[olo..(olo + op.name.len.to_u64())], empty)
+            }
+        }
+        for i in 0..old_t.extras[oei].bool_props.len() {
+            let op = old_t.extras[oei].bool_props[i]
+            let kept = has_new && (for j in 0..new_t.extras[nei].bool_props.len() {
+                if tree_span_eq(old_t, op.name, new_t, new_t.extras[nei].bool_props[j].name) { break true }
+            } else { false })
+            if !kept { emit_set_prop_bool(old_t, h, op.name, false, mut ops) }
+        }
+    }
+    if has_new {
+        let nsp = new_t.extras[nei].str_props.len()
+        for j in 0..nsp {
+            let np = new_t.extras[nei].str_props[j]
+            let same = has_old && (for i in 0..old_t.extras[oei].str_props.len() {
+                let op = old_t.extras[oei].str_props[i]
+                if tree_span_eq(old_t, op.name, new_t, np.name) && tree_span_eq(old_t, op.val, new_t, np.val) {
+                    break true
+                }
+            } else { false })
+            if !same { emit_set_prop_str(new_t, h, np, mut ops) }
+        }
+        let nbp = new_t.extras[nei].bool_props.len()
+        for j in 0..nbp {
+            let np = new_t.extras[nei].bool_props[j]
+            let same = has_old && (for i in 0..old_t.extras[oei].bool_props.len() {
+                let op = old_t.extras[oei].bool_props[i]
+                if tree_span_eq(old_t, op.name, new_t, np.name) && op.val == np.val {
+                    break true
+                }
+            } else { false })
+            if !same { emit_set_prop_bool(new_t, h, np.name, np.val, mut ops) }
+        }
+    }
+    let b_same = if ctx.hooks is .Some(hk) {
+        if hk.diff_motion is .Some(f) {
+            f(old_t, oei_u, new_t, nei_u, h, mut ops)
+        } else { true }
+    } else { true }
+    if b_same { new_t.nodes[ni].bindings_dirty = false }
+}

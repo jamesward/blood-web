@@ -67,6 +67,59 @@ priv fn matches_managed_hashed_leaf(base_name: str, managed_stems: std.Set<str>)
     false
 }
 
+/// Returns `true` when `leaf` has the form `<stem>.<12hex><ext>` or `<stem>.<12hex>`.
+priv fn is_hashed_leaf(leaf: str) -> bool {
+    let n = leaf.len()
+    let last_dot: u64 = n
+    for i in 0..n {
+        if leaf.byte(i) == '.' { last_dot = i }
+    }
+    if last_dot < n && last_dot >= 14u64 && leaf.byte(last_dot - 13u64) == '.' {
+        if is_hex12_at(leaf, last_dot - 12u64) { return true }
+    }
+    n >= 14u64 && leaf.byte(n - 13u64) == '.' && is_hex12_at(leaf, n - 12u64)
+}
+
+/// Reads the prior `build-manifest.json` (if present and a regular file within the size cap) and
+/// returns its validated single-segment hashed `assets/<leaf>` relative paths for the N-1 ring.
+/// Missing, non-regular, oversized, or malformed manifests return an empty set.
+priv fn read_previous_manifest_assets(
+    manifest_path: str,
+    fallback_base_path: str,
+) -> std.BTreeSet<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let st = std.sys.Fs.lstat(manifest_path) catch {
+        e => {
+            if e.kind is .NotFound { return out }
+            fail e
+        }
+    }
+    if !(st.kind is .File) || st.len > MAX_PRUNE_MANIFEST_BYTES { return out }
+    let text = std.sys.Fs.read_text(manifest_path) catch {
+        std.Malformed { .. } => return out,
+        e => fail e,
+    }
+    let doc = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return out,
+    }
+    let man_base = match doc.get_view("base_path") {
+        .Some(.Str { value }) => value.clone(),
+        _ => fallback_base_path.clone(),
+    }
+    let prefix = join_base(man_base, "/assets/")
+    let .Some(.Object { keys: _, values }) = doc.get_view("assets") else { return out }
+    for i in 0..values.len() {
+        if values[i] is .Str { value: url } {
+            if !url.starts_with(prefix) { continue }
+            let leaf = url[prefix.len()..url.len()]
+            if leaf.contains("/") || leaf.contains("\\") || has_encoded_backslash(leaf) { continue }
+            if !is_safe_rel_segment(leaf) || !is_hashed_leaf(leaf) { continue }
+            let _ = out.insert("assets/${leaf}")
+        }
+    }
+    out
+}
+
 /// Validates a relative path read from `.bw-manifest`.
 /// Rejects absolute paths, `..`, `.`, backslashes, `%5c`, empty segments, control chars,
 /// Windows-forbidden chars, DOS device names, and `.bw-manifest` itself.
@@ -338,6 +391,7 @@ priv fn prune_stale_hashed_assets(
     target: PruneTarget,
     assets: [AssetEntry],
     emitted: std.BTreeSet<str>,
+    keep_prev: std.BTreeSet<str>,
     mut guard: EmittedIds,
     mut warnings: Vec<str>,
 ) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -376,6 +430,11 @@ priv fn prune_stale_hashed_assets(
         if base != e.name && keep_leaves.contains_str(base) { continue }
         if matches_managed_hashed_leaf(base, managed_stems) {
             let rel = "assets/${e.name}"
+            let base_rel = "assets/${base}"
+            if keep_prev.contains(rel) || keep_prev.contains(base_rel) {
+                retained.push(move rel)
+                continue
+            }
             if remove_regular_leaf(target, assets_dir, e.name, rel, emitted, mut guard, mut warnings)? is .Failed {
                 retained.push(move rel)
             }
@@ -392,6 +451,7 @@ priv fn prune_stale_outputs(
     out_dir: str,
     assets: [AssetEntry],
     emitted: std.BTreeSet<str>,
+    keep_prev: std.BTreeSet<str>,
     mut warnings: Vec<str>,
 ) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let retained: Vec<str> = []
@@ -409,7 +469,7 @@ priv fn prune_stale_outputs(
     let target = PruneTarget { flavor, out_dir: out_dir.clone(), norm_out: norm_out.clone() }
     let guard = EmittedIds.new()
     let .Some(prev) = read_prune_manifest(flavor, out_dir, mut warnings)? else {
-        return prune_stale_hashed_assets(target, assets, emitted, mut guard, mut warnings)?
+        return prune_stale_hashed_assets(target, assets, emitted, keep_prev, mut guard, mut warnings)?
     }
 
     let ok_dirs: std.BTreeSet<str> = std.BTreeSet.new()
@@ -417,6 +477,10 @@ priv fn prune_stale_outputs(
     for i in 0..prev.len() {
         let rel = prev[i]
         if emitted.contains(rel) { continue }
+        if !keep_prev.is_empty() && (keep_prev.contains(rel) || keep_prev.contains(strip_compressed_ext(rel))) {
+            retained.push(rel.clone())
+            continue
+        }
         let parts = rel.split("/")
         if parts.is_empty() { continue }
         let .Some(parent_dir) = verify_real_dirs(flavor, out_dir, norm_out, parts, parts.len() - 1u64, mut ok_dirs)? else {

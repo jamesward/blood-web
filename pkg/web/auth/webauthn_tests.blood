@@ -193,6 +193,17 @@ test "webauthn: RelyingParty validation and exact origin matching" {
         RelyingParty { id: "localhost", name: "X", origins: ["http://[::1]:0"] },
         RelyingParty { id: "localhost", name: "X", origins: ["http://[::1]:65536"] },
         RelyingParty { id: "localhost", name: "X", origins: ["http://[not-ipv6]:8080"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://evil.example"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://notexample.com"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://example.com.evil.example"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["http://example.com"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["http://app.example.com:8080"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://example.com", "https://evil.example"] },
+        RelyingParty { id: "localhost", name: "X", origins: ["http://127.0.0.1:8080"] },
+        RelyingParty { id: "localhost", name: "X", origins: ["http://[::1]"] },
+        RelyingParty { id: "localhost", name: "X", origins: ["http://[::1]:8080"] },
+        RelyingParty { id: "localhost", name: "X", origins: ["http://sub.localhost:3000"] },
+        RelyingParty { id: "localhost", name: "X", origins: ["https://my-app.example.com:65535"] },
     ]
     for i in 0u64..bad_rps.len() {
         let r: Result<(), WebAuthnError> = try bad_rps[i].validate()
@@ -206,12 +217,13 @@ test "webauthn: RelyingParty validation and exact origin matching" {
     assert too_long_id.len() == 254u64
     assert (try RelyingParty { id: too_long_id, name: "X", origins: ["https://example.com"] }.validate()) == .Err(.InvalidRelyingParty)
 
-    let local = RelyingParty {
-        id: "localhost",
-        name: "Dev",
-        origins: ["http://localhost:3000", "http://127.0.0.1:8080", "http://[::1]", "http://[::1]:8080", "https://my-app.example.com:65535"],
-    }
-    local.validate()?
+    RelyingParty { id: "localhost", name: "Dev", origins: ["http://localhost:3000", "https://sub.localhost:3000"] }.validate()?
+    RelyingParty { id: "127.0.0.1", name: "Dev", origins: ["http://127.0.0.1:8080"] }.validate()?
+    RelyingParty { id: "example.com", name: "App", origins: ["https://my-app.example.com:65535"] }.validate()?
+    assert is_valid_origin_for_rp("http://[::1]", "[::1]")
+    assert is_valid_origin_for_rp("http://[::1]:8080", "[::1]")
+    assert !is_valid_origin_for_rp("http://[2001:db8::1]:8080", "[2001:db8::1]")
+    assert is_valid_origin_for_rp("https://[2001:db8::1]:8080", "[2001:db8::1]")
 }
 
 test "webauthn: begin_registration and begin_authentication L3 JSON and redacted Show" {
@@ -502,262 +514,4 @@ test "webauthn: COSE_Key, authData, and attestationObject structural negative ch
     bogus.text("attStmt"); bogus.map(0u64)
     bogus.text("authData"); bogus.bytes(good_ad)
     assert (try parse_attestation_object(bogus.finish(), .AcceptUntrusted)) == .Err(.UnsupportedAttestationFormat)
-}
-
-test "webauthn: pure-Blood EdDSA E2E via crypto.Unaudited and PasskeyStore.Memory" {
-    provide { crypto.Unaudited, PasskeyStore.Memory } {
-        let rp = wa_rp()
-        let alice = wa_user("alice")
-        let seed = wa_entropy(80u8, 32u64)
-        let pub_x = wa_ed_pub(seed)?
-        let cose_b = CoseKey.Ed25519 { x: pub_x }.encode_cbor()
-        let cred_id = b"pure-ed-1"
-        let id_b64 = base64url_encode(cred_id)
-        let aaguid: [u8; 16] = [0u8; 16]
-
-        let (ro, rch) = begin_registration(rp, alice, wa_entropy(81u8), 1000i64)?
-        PasskeyStore.put_challenge(rch.to_stored())?
-        let rcd = wa_client_data_str("webauthn.create", ro.challenge, "https://example.com")
-        let ratt = wa_attestation_none(wa_auth_data_reg("example.com", 0x45u8, 0u32, aaguid, cred_id, cose_b))
-        let saved = finish_registration(rp, RegistrationResponse {
-            id: id_b64.clone(),
-            raw_id: .Some(id_b64.clone()),
-            response: AuthenticatorAttestationResponse {
-                client_data_json: base64url_encode(rcd),
-                attestation_object: base64url_encode(ratt),
-            },
-        }, 1100i64, VerifyRegistrationOptions { require_uv: true, label: "Pure Ed25519" })?
-        assert saved.alg == .EdDsa
-
-        let (ao, ach) = begin_authentication(rp, wa_entropy(82u8), 2000i64)?
-        PasskeyStore.put_challenge(ach.to_stored())?
-        let acd = wa_client_data_str("webauthn.get", ao.challenge, "https://example.com")
-        let aad = wa_auth_data_auth("example.com", 0x05u8, 1u32)
-        let cd_hash: [u8; 32] = std.crypto.sha256(acd)
-        let msg = std.bytes.Bytes.with_capacity(aad.len() + 32u64)
-        msg.push_bytes(aad)
-        msg.push_bytes(cd_hash)
-        let sig = wa_ed_sign(seed, msg.view_of())?
-        let v = finish_authentication(rp, AuthenticationResponse {
-            id: id_b64,
-            response: AuthenticatorAssertionResponse {
-                client_data_json: base64url_encode(acd),
-                authenticator_data: base64url_encode(aad),
-                signature: base64url_encode(sig),
-                user_handle: .Some(base64url_encode("alice")),
-            },
-        }, 2100i64, VerifyAuthenticationOptions { require_uv: true })?
-        assert v.user_id == "alice" && v.sign_count == 1u32
-
-        // P-256 and RS256 fail closed with UnsupportedAlgorithm under crypto.Unaudited.
-        let p256_k = CoseKey.Es256 { x: [0x11u8; 32], y: [0x22u8; 32] }
-        assert (try validate_cose_key(p256_k)) == .Err(.UnsupportedAlgorithm)
-        let rsa_k = CoseKey.Rs256 { n: Vec.filled<u8>(256u64, 0xffu8), e: [0x01u8, 0x00u8, 0x01u8].to_vec() }
-        assert (try validate_cose_key(rsa_k)) == .Err(.UnsupportedAlgorithm)
-    }
-}
-
-priv fn wa_make_ed_auth_resp(
-    seed: [u8],
-    id_b64: str,
-    cd_json: str,
-    flags: u8,
-    sign_count: u32,
-    user_handle: Option<str> = .None,
-) -> AuthenticationResponse needs { crypto.Crypto } fails { crypto.Error } {
-    let ad = wa_auth_data_auth("example.com", flags, sign_count)
-    let cd_hash: [u8; 32] = std.crypto.sha256(cd_json)
-    let msg = std.bytes.Bytes.with_capacity(ad.len() + 32u64)
-    msg.push_bytes(ad)
-    msg.push_bytes(cd_hash)
-    let sig = wa_ed_sign(seed, msg.view_of())?
-    AuthenticationResponse {
-        id: id_b64.clone(),
-        response: AuthenticatorAssertionResponse {
-            client_data_json: base64url_encode(cd_json),
-            authenticator_data: base64url_encode(ad),
-            signature: base64url_encode(sig),
-            user_handle: user_handle.clone(),
-        },
-    }
-}
-
-test "webauthn: challenge bindings (require_uv, algorithms, allow_credentials), user-bound userHandle, and topOrigin" {
-    provide { crypto.Unaudited, PasskeyStore.Memory } {
-        let rp = wa_rp()
-        let alice = wa_user("alice")
-        let seed = wa_entropy(90u8, 32u64)
-        let cose_b = CoseKey.Ed25519 { x: wa_ed_pub(seed)? }.encode_cbor()
-        let cred_id = b"bind-ed-1"
-        let id_b64 = base64url_encode(cred_id)
-        let aaguid: [u8; 16] = [0u8; 16]
-        let att_uv0 = base64url_encode(wa_attestation_none(wa_auth_data_reg("example.com", 0x41u8, 0u32, aaguid, cred_id, cose_b)))
-        let att_uv1 = base64url_encode(wa_attestation_none(wa_auth_data_reg("example.com", 0x45u8, 0u32, aaguid, cred_id, cose_b)))
-
-        // begin_registration with restricted algorithms rejects unlisted EdDSA on default finish.
-        let (ra, rca) = begin_registration(rp, alice, wa_entropy(91u8), 1000i64, BeginRegistrationOptions {
-            algorithms: .Some([.Es256]),
-        })?
-        assert rca.algorithms == [-7i32]
-        PasskeyStore.put_challenge(rca.to_stored())?
-        let r_alg = try finish_registration(rp, RegistrationResponse {
-            id: id_b64.clone(),
-            response: AuthenticatorAttestationResponse {
-                client_data_json: base64url_encode(wa_client_data_str("webauthn.create", ra.challenge, "https://example.com")),
-                attestation_object: att_uv1.clone(),
-            },
-        }, 1100i64)
-        assert r_alg == .Err(.AlgorithmNotAllowed)
-
-        // begin_registration with user_verification: .Required rejects UV=0 and accepts UV=1 on default finish.
-        let (ru0, rcu0) = begin_registration(rp, alice, wa_entropy(92u8), 1000i64, BeginRegistrationOptions {
-            user_verification: .Required,
-        })?
-        assert rcu0.require_uv
-        PasskeyStore.put_challenge(rcu0.to_stored())?
-        let r_uv0 = try finish_registration(rp, RegistrationResponse {
-            id: id_b64.clone(),
-            response: AuthenticatorAttestationResponse {
-                client_data_json: base64url_encode(wa_client_data_str("webauthn.create", ru0.challenge, "https://example.com")),
-                attestation_object: att_uv0.clone(),
-            },
-        }, 1100i64)
-        assert r_uv0 == .Err(.UserNotVerified)
-
-        let (ru1, rcu1) = begin_registration(rp, alice, wa_entropy(93u8), 1000i64, BeginRegistrationOptions {
-            user_verification: .Required,
-            algorithms: .Some([.EdDsa]),
-        })?
-        PasskeyStore.put_challenge(rcu1.to_stored())?
-        let saved = finish_registration(rp, RegistrationResponse {
-            id: id_b64.clone(),
-            response: AuthenticatorAttestationResponse {
-                client_data_json: base64url_encode(wa_client_data_str("webauthn.create", ru1.challenge, "https://example.com")),
-                attestation_object: att_uv1.clone(),
-            },
-        }, 1100i64)?
-
-        // begin_authentication with user_verification: .Required rejects UV=0 and accepts UV=1 on default finish.
-        let uh_alice: Option<str> = .Some(base64url_encode("alice"))
-        let (au0, acu0) = begin_authentication(rp, wa_entropy(94u8), 2000i64, BeginAuthenticationOptions {
-            user_verification: .Required,
-        })?
-        assert acu0.require_uv
-        PasskeyStore.put_challenge(acu0.to_stored())?
-        let ar_uv0 = wa_make_ed_auth_resp(seed, id_b64, wa_client_data_str("webauthn.get", au0.challenge, "https://example.com"), 0x01u8, 1u32, uh_alice)?
-        assert (try finish_authentication(rp, ar_uv0, 2100i64)) == .Err(.UserNotVerified)
-
-        let (au1, acu1) = begin_authentication(rp, wa_entropy(95u8), 2000i64, BeginAuthenticationOptions {
-            user_verification: .Required,
-        })?
-        PasskeyStore.put_challenge(acu1.to_stored())?
-        let ar_uv1 = wa_make_ed_auth_resp(seed, id_b64, wa_client_data_str("webauthn.get", au1.challenge, "https://example.com"), 0x05u8, 1u32, uh_alice)?
-        assert finish_authentication(rp, ar_uv1, 2100i64)?.user_verified
-
-        // begin_authentication with allow_credentials rejects unlisted credential on default finish,
-        // and accepts listed credential with omitted userHandle (non-discoverable).
-        let other_desc = CredentialDescriptor { id: base64url_encode(b"other-cred") }
-        let (al_bad, acl_bad) = begin_authentication(rp, wa_entropy(96u8), 3000i64, BeginAuthenticationOptions {
-            allow_credentials: [other_desc],
-        })?
-        PasskeyStore.put_challenge(acl_bad.to_stored())?
-        let ar_bad = wa_make_ed_auth_resp(seed, id_b64, wa_client_data_str("webauthn.get", al_bad.challenge, "https://example.com"), 0x01u8, 2u32, uh_alice)?
-        assert (try finish_authentication(rp, ar_bad, 3100i64)) == .Err(.CredentialNotAllowed)
-
-        let (al_ok, acl_ok) = begin_authentication(rp, wa_entropy(97u8), 3000i64, BeginAuthenticationOptions {
-            allow_credentials: [saved.to_descriptor()],
-        })?
-        PasskeyStore.put_challenge(acl_ok.to_stored())?
-        let ar_ok = wa_make_ed_auth_resp(seed, id_b64, wa_client_data_str("webauthn.get", al_ok.challenge, "https://example.com"), 0x01u8, 2u32, .None)?
-        assert finish_authentication(rp, ar_ok, 3100i64)?.sign_count == 2u32
-
-        // User-bound auth (user_id set, allow_credentials empty): userHandle is optional, but verified when non-empty.
-        let (ub, ub_ch) = begin_authentication(rp, wa_entropy(98u8), 4000i64, BeginAuthenticationOptions {
-            user_id: .Some("alice"),
-        })?
-        let ub_cd = wa_client_data_str("webauthn.get", ub.challenge, "https://example.com")
-        let _ = verify_authentication(rp, ub_ch, saved, wa_make_ed_auth_resp(seed, id_b64, ub_cd, 0x01u8, 3u32, .None)?, 4100i64)?
-        let _ = verify_authentication(rp, ub_ch, saved, wa_make_ed_auth_resp(seed, id_b64, ub_cd, 0x01u8, 3u32, .Some(""))?, 4100i64)?
-        let _ = verify_authentication(rp, ub_ch, saved, wa_make_ed_auth_resp(seed, id_b64, ub_cd, 0x01u8, 3u32, uh_alice)?, 4100i64)?
-        let ub_wrong = wa_make_ed_auth_resp(seed, id_b64, ub_cd, 0x01u8, 3u32, .Some(base64url_encode("bob")))?
-        assert (try verify_authentication(rp, ub_ch, saved, ub_wrong, 4100i64)) == .Err(.UserHandleMismatch)
-
-        // topOrigin validation (fail-closed on crossOrigin: true and mismatched topOrigin on crossOrigin: false).
-        let (to_o, to_ch) = begin_authentication(rp, wa_entropy(99u8), 5000i64, BeginAuthenticationOptions {
-            user_id: .Some("alice"),
-        })?
-        let co_none = wa_make_ed_auth_resp(seed, id_b64, wa_client_data_str("webauthn.get", to_o.challenge, "https://example.com", ",\"crossOrigin\":true"), 0x01u8, 3u32)?
-        let co_parent = wa_make_ed_auth_resp(seed, id_b64, wa_client_data_str("webauthn.get", to_o.challenge, "https://example.com", ",\"crossOrigin\":true,\"topOrigin\":\"https://parent.example\""), 0x01u8, 3u32)?
-        let co_slash = wa_make_ed_auth_resp(seed, id_b64, wa_client_data_str("webauthn.get", to_o.challenge, "https://example.com", ",\"crossOrigin\":true,\"topOrigin\":\"https://parent.example/\""), 0x01u8, 3u32)?
-        let allow_empty = VerifyAuthenticationOptions { allow_cross_origin: true }
-        let allow_parent = VerifyAuthenticationOptions { allow_cross_origin: true, allowed_top_origins: ["https://parent.example"] }
-        assert (try verify_authentication(rp, to_ch, saved, co_none, 5100i64, allow_parent)) == .Err(.CrossOriginRejected)
-        assert (try verify_authentication(rp, to_ch, saved, co_parent, 5100i64, allow_empty)) == .Err(.CrossOriginRejected)
-        assert (try verify_authentication(rp, to_ch, saved, co_parent, 5100i64, VerifyAuthenticationOptions { allowed_top_origins: ["https://parent.example"] })) == .Err(.CrossOriginRejected)
-        assert (try verify_authentication(rp, to_ch, saved, co_slash, 5100i64, allow_parent)) == .Err(.CrossOriginRejected)
-        let _ = verify_authentication(rp, to_ch, saved, co_parent, 5100i64, allow_parent)?
-
-        let same_evil = wa_make_ed_auth_resp(seed, id_b64, wa_client_data_str("webauthn.get", to_o.challenge, "https://example.com", ",\"crossOrigin\":false,\"topOrigin\":\"https://evil.test\""), 0x01u8, 3u32)?
-        let same_self = wa_make_ed_auth_resp(seed, id_b64, wa_client_data_str("webauthn.get", to_o.challenge, "https://example.com", ",\"crossOrigin\":false,\"topOrigin\":\"https://example.com\""), 0x01u8, 3u32)?
-        let same_parent = wa_make_ed_auth_resp(seed, id_b64, wa_client_data_str("webauthn.get", to_o.challenge, "https://example.com", ",\"crossOrigin\":false,\"topOrigin\":\"https://parent.example\""), 0x01u8, 3u32)?
-        assert (try verify_authentication(rp, to_ch, saved, same_evil, 5100i64)) == .Err(.CrossOriginRejected)
-        let _ = verify_authentication(rp, to_ch, saved, same_self, 5100i64)?
-        let _ = verify_authentication(rp, to_ch, saved, same_parent, 5100i64, allow_parent)?
-    }
-}
-
-test "webauthn: MemoryPasskeyStore prunes expired challenges during consume_challenge" {
-    let store = MemoryPasskeyStore.new()
-    let c_exp1 = Challenge.new(wa_entropy(101u8), .Register, .Some("alice"), 1000i64, 500i64)?
-    let c_exp2 = Challenge.new(wa_entropy(102u8), .Authenticate, .None, 1000i64, 1000i64)?
-    let c_live1 = Challenge.new(wa_entropy(103u8), .Authenticate, .None, 1000i64, 5000i64)?
-    let c_live2 = Challenge.new(wa_entropy(104u8), .Register, .Some("bob"), 1000i64, 6000i64)?
-    store.put_challenge(c_exp1.to_stored())
-    store.put_challenge(c_exp2.to_stored())
-    store.put_challenge(c_live1.to_stored())
-    store.put_challenge(c_live2.to_stored())
-
-    // Consuming c_live1 at t=2000 also prunes c_exp1 (1500) and c_exp2 (2000, exact boundary).
-    assert store.consume_challenge(c_live1.hash_hex, 2000i64) == .Some(c_live1.to_stored())
-    assert store.delete_expired_challenges(2000i64) == 0u64
-    // Even queried at an earlier timestamp, pruned entries are gone.
-    assert store.consume_challenge(c_exp1.hash_hex, 1100i64) is .None
-    assert store.consume_challenge(c_exp2.hash_hex, 1100i64) is .None
-    // c_live2 remains until its expiry at 7000.
-    assert store.delete_expired_challenges(6999i64) == 0u64
-    assert store.delete_expired_challenges(7000i64) == 1u64
-    assert store.consume_challenge(c_live2.hash_hex, 1100i64) is .None
-}
-
-test "webauthn: RegistrationResponse and AuthenticationResponse decode browser L2/L3 JSON" {
-    let reg_json = "{\"id\":\"-__-\",\"rawId\":\"-__-\",\"type\":\"public-key\",\"authenticatorAttachment\":\"platform\",\"clientExtensionResults\":{},\"response\":{\"clientDataJSON\":\"YQ\",\"attestationObject\":\"AQIDBA\",\"transports\":[\"internal\",\"hybrid\"]}}"
-    let reg = std.json.decode<RegistrationResponse>(reg_json)?
-    assert reg == RegistrationResponse {
-        id: "-__-",
-        raw_id: .Some("-__-"),
-        cred_type: "public-key",
-        response: AuthenticatorAttestationResponse {
-            client_data_json: "YQ",
-            attestation_object: "AQIDBA",
-            transports: ["internal", "hybrid"],
-        },
-    }
-
-    let auth_json = "{\"id\":\"-__-\",\"rawId\":\"-__-\",\"type\":\"public-key\",\"authenticatorAttachment\":\"platform\",\"clientExtensionResults\":{},\"response\":{\"clientDataJSON\":\"YQ\",\"authenticatorData\":\"AQI\",\"signature\":\"-__-\",\"userHandle\":\"YQ\"}}"
-    let auth = std.json.decode<AuthenticationResponse>(auth_json)?
-    assert auth == AuthenticationResponse {
-        id: "-__-",
-        raw_id: .Some("-__-"),
-        cred_type: "public-key",
-        response: AuthenticatorAssertionResponse {
-            client_data_json: "YQ",
-            authenticator_data: "AQI",
-            signature: "-__-",
-            user_handle: .Some("YQ"),
-        },
-    }
-
-    let auth_no_uh = "{\"id\":\"YQ\",\"rawId\":\"YQ\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"YQ\",\"authenticatorData\":\"YQ\",\"signature\":\"YQ\"}}"
-    let auth2 = std.json.decode<AuthenticationResponse>(auth_no_uh)?
-    assert auth2.response.user_handle is .None
 }

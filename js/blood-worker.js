@@ -663,7 +663,9 @@ function streamBody(ex, handle, first, env, ctx, bodyText, runtime) {
   let action = first;
   let open = true;
   let wake = null;
+  let timer = null;
   const close = () => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
     if (!open) return;
     open = false;
     closeHandle(ex, handle);
@@ -677,9 +679,16 @@ function streamBody(ex, handle, first, env, ctx, bodyText, runtime) {
     async pull(ctl) {
       try {
         // An empty chunk enqueues nothing, and the stream only pulls again after an enqueue.
-        for (;;) {
-          await new Promise((resolve) => { wake = resolve; setTimeout(resolve, action.delayMs); });
+        for (let spin = 0;; spin++) {
           if (!open) return;
+          // Yield a cancellable task on repeated zero-delay empty chunks so cancel/I/O cannot starve.
+          if (action.delayMs > 0 || spin > 0) {
+            await new Promise((resolve) => {
+              wake = resolve;
+              timer = setTimeout(() => { timer = null; wake = null; resolve(); }, action.delayMs);
+            });
+            if (!open) return;
+          }
           action = await settle(ex, handle, callResume(ex, handle, action.reqId, 200, none), env, ctx, bodyText, runtime);
           if (!open) return;
           if (action.kind !== "STREAM" && action.kind !== "REPLY") {
@@ -702,7 +711,9 @@ function streamBody(ex, handle, first, env, ctx, bodyText, runtime) {
     },
     cancel() {
       close();
-      wake?.();
+      const w = wake;
+      wake = null;
+      w?.();
     },
   }, { highWaterMark: 0 });
 }
@@ -796,6 +807,8 @@ const tdFatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const EMPTY_U8 = new Uint8Array(0);
 const BWW2_MAGIC = 0x32575742;
 const BWW2_VERSION = 2;
+const BWW2_HEADER_BYTES = 8;
+const MAX_BATCH_CALLS = 64;
 const MSG_FETCH = 1;
 const MSG_SCHEDULED = 2;
 const MSG_STEP = 3;
@@ -921,14 +934,17 @@ class BinWriter {
   u32(v) { this.grow(4); this.dv.setUint32(this.pos, v >>> 0, true); this.pos += 4; }
   u64(v) { this.grow(8); this.dv.setBigUint64(this.pos, typeof v === "bigint" ? v : BigInt(v), true); this.pos += 8; }
   i64(v) { this.grow(8); this.dv.setBigInt64(this.pos, typeof v === "bigint" ? v : BigInt(v), true); this.pos += 8; }
-  bytes(b) {
-    const u = b || EMPTY_U8;
-    this.u32(u.byteLength);
-    if (u.byteLength > 0) {
+  raw(u) {
+    if (u && u.byteLength > 0) {
       this.grow(u.byteLength);
       this.buf.set(u, this.pos);
       this.pos += u.byteLength;
     }
+  }
+  bytes(b) {
+    const u = b || EMPTY_U8;
+    this.u32(u.byteLength);
+    this.raw(u);
   }
   str(s) { this.bytes(s ? te.encode(String(s)) : EMPTY_U8); }
   optStr(s) { if (s === null || s === undefined) this.u8(0); else { this.u8(1); this.str(s); } }
@@ -1110,6 +1126,66 @@ function readR2PutOpts(r) {
   };
 }
 
+function readCall(r) {
+  const t = r.u8();
+  switch (t) {
+    case 1: return { t, maxBytes: r.u32() };
+    case 2: return { t, maxBytes: r.u64() };
+    case 3: return { t, names: r.strs() };
+    case 4: return { t, method: r.str(), url: r.str(), headers: r.pairs(), body: r.bytes(), timeoutMs: r.u32(), maxBytes: r.u32(), cacheTtlS: r.u32() };
+    case 5: return { t, ms: r.u32() };
+    case 6: case 7: return { t };
+    case 8: return { t, binding: r.str(), stmt: readD1Stmt(r) };
+    case 9: {
+      const binding = r.str();
+      const n = r.u32();
+      const stmts = [];
+      for (let i = 0; i < n; i++) stmts.push(readD1Stmt(r));
+      return { t, binding, stmts };
+    }
+    case 10: return { t, binding: r.str(), key: r.str(), maxBytes: r.u32() };
+    case 11: case 16: return { t, binding: r.str(), key: r.str() };
+    case 12: return { t, binding: r.str(), key: r.str(), body: r.bytes(), options: readR2PutOpts(r) };
+    case 13: return { t, binding: r.str(), key: r.str(), maxBytes: r.u64(), options: readR2PutOpts(r) };
+    case 14: return { t, binding: r.str(), key: r.str(), handle: r.u32(), options: readR2PutOpts(r) };
+    case 15: return { t, binding: r.str(), srcKey: r.str(), dstKey: r.str(), options: readR2PutOpts(r) };
+    case 17: return { t, binding: r.str(), keys: r.strs() };
+    case 18: return { t, binding: r.str(), prefix: r.str(), cursor: r.str(), limit: r.u32(), delimiter: r.str() };
+    case 19: return { t, binding: r.str(), key: r.str(), options: readR2PutOpts(r) };
+    case 20: return { t, binding: r.str(), key: r.str(), uploadId: r.str(), partNumber: r.u32(), maxBytes: r.u64() };
+    case 21: {
+      const binding = r.str();
+      const key = r.str();
+      const uploadId = r.str();
+      const n = r.u32();
+      const parts = [];
+      for (let i = 0; i < n; i++) parts.push({ partNumber: r.u32(), etag: r.str() });
+      return { t, binding, key, uploadId, parts };
+    }
+    case 22: return { t, binding: r.str(), key: r.str(), uploadId: r.str() };
+    case 23: return { t, binding: r.str(), recordsJson: r.strs() };
+    case 24: return {
+      t, token: r.str(), jwksUrl: r.str(), issuer: r.str(), audience: r.str(),
+      skewS: r.u32(), maxLifetimeS: r.u32(), jwksTtlMs: r.u32(), jwksCooldownMs: r.u32(),
+    };
+    case 25: return { t, key: r.bytes(), data: r.bytes() };
+    case 26: return { t, key: r.bytes(), data: r.bytes(), sig: r.bytes() };
+    case 27: return { t, data: r.bytes() };
+    case 28: return { t, name: r.str(), payload: r.bytes() };
+    default: throw new Error(`blood-worker: bad Call tag ${t}`);
+  }
+}
+
+function readCalls(r) {
+  const n = r.u32();
+  if (n > MAX_BATCH_CALLS) {
+    throw new Error(`blood-worker: batch call count ${n} exceeds MAX_BATCH_CALLS (${MAX_BATCH_CALLS})`);
+  }
+  const calls = [];
+  for (let i = 0; i < n; i++) calls.push(readCall(r));
+  return calls;
+}
+
 function decodeStep(bytes) {
   const r = new BinReader(bytes);
   const magic = r.u32();
@@ -1128,59 +1204,9 @@ function decodeStep(bytes) {
     else throw new Error(`blood-worker: bad Effect tag ${et}`);
   }
   const kt = r.u8();
-  if (kt === 0) {
-    const t = r.u8();
-    let call;
-    switch (t) {
-      case 1: call = { t, maxBytes: r.u32() }; break;
-      case 2: call = { t, maxBytes: r.u64() }; break;
-      case 3: call = { t, names: r.strs() }; break;
-      case 4: call = { t, method: r.str(), url: r.str(), headers: r.pairs(), body: r.bytes(), timeoutMs: r.u32(), maxBytes: r.u32(), cacheTtlS: r.u32() }; break;
-      case 5: call = { t, ms: r.u32() }; break;
-      case 6: case 7: call = { t }; break;
-      case 8: call = { t, binding: r.str(), stmt: readD1Stmt(r) }; break;
-      case 9: {
-        const binding = r.str();
-        const n = r.u32();
-        const stmts = [];
-        for (let i = 0; i < n; i++) stmts.push(readD1Stmt(r));
-        call = { t, binding, stmts };
-        break;
-      }
-      case 10: call = { t, binding: r.str(), key: r.str(), maxBytes: r.u32() }; break;
-      case 11: case 16: call = { t, binding: r.str(), key: r.str() }; break;
-      case 12: call = { t, binding: r.str(), key: r.str(), body: r.bytes(), options: readR2PutOpts(r) }; break;
-      case 13: call = { t, binding: r.str(), key: r.str(), maxBytes: r.u64(), options: readR2PutOpts(r) }; break;
-      case 14: call = { t, binding: r.str(), key: r.str(), handle: r.u32(), options: readR2PutOpts(r) }; break;
-      case 15: call = { t, binding: r.str(), srcKey: r.str(), dstKey: r.str(), options: readR2PutOpts(r) }; break;
-      case 17: call = { t, binding: r.str(), keys: r.strs() }; break;
-      case 18: call = { t, binding: r.str(), prefix: r.str(), cursor: r.str(), limit: r.u32(), delimiter: r.str() }; break;
-      case 19: call = { t, binding: r.str(), key: r.str(), options: readR2PutOpts(r) }; break;
-      case 20: call = { t, binding: r.str(), key: r.str(), uploadId: r.str(), partNumber: r.u32(), maxBytes: r.u64() }; break;
-      case 21: {
-        const binding = r.str();
-        const key = r.str();
-        const uploadId = r.str();
-        const n = r.u32();
-        const parts = [];
-        for (let i = 0; i < n; i++) parts.push({ partNumber: r.u32(), etag: r.str() });
-        call = { t, binding, key, uploadId, parts };
-        break;
-      }
-      case 22: call = { t, binding: r.str(), key: r.str(), uploadId: r.str() }; break;
-      case 23: call = { t, binding: r.str(), recordsJson: r.strs() }; break;
-      case 24: call = {
-        t, token: r.str(), jwksUrl: r.str(), issuer: r.str(), audience: r.str(),
-        skewS: r.u32(), maxLifetimeS: r.u32(), jwksTtlMs: r.u32(), jwksCooldownMs: r.u32(),
-      }; break;
-      case 25: call = { t, key: r.bytes(), data: r.bytes() }; break;
-      case 26: call = { t, key: r.bytes(), data: r.bytes(), sig: r.bytes() }; break;
-      case 27: call = { t, data: r.bytes() }; break;
-      case 28: call = { t, name: r.str(), payload: r.bytes() }; break;
-      default: throw new Error(`blood-worker: bad Call tag ${t}`);
-    }
-    return { effects, kind: "call", call };
-  }
+  if (kt === 0) return { effects, kind: "call", call: readCall(r) };
+  if (kt === 2) return { effects, kind: "all", calls: readCalls(r) };
+  if (kt === 3) return { effects, kind: "race", calls: readCalls(r) };
   if (kt === 1) {
     const t = r.u8();
     let reply;
@@ -1512,7 +1538,53 @@ function prepareD1(db, s) {
   return s.params.length > 0 ? ps.bind(...s.params) : ps;
 }
 
-async function execV2Call(call, env, ctx, request, reqState, runtime) {
+function isBodyCall(call) {
+  return call.t === 1 || call.t === 2 || call.t === 13 || call.t === 20;
+}
+
+function combineSignals(a, b) {
+  if (!a) return { signal: b, cleanup: null };
+  if (!b) return { signal: a, cleanup: null };
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") {
+    return { signal: AbortSignal.any([a, b]), cleanup: null };
+  }
+  if (typeof AbortController === "undefined") return { signal: a, cleanup: null };
+  const ac = new AbortController();
+  const onA = () => ac.abort(a.reason);
+  const onB = () => ac.abort(b.reason);
+  if (a.aborted) ac.abort(a.reason);
+  else if (b.aborted) ac.abort(b.reason);
+  else {
+    a.addEventListener("abort", onA, { once: true });
+    b.addEventListener("abort", onB, { once: true });
+  }
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      a.removeEventListener("abort", onA);
+      b.removeEventListener("abort", onB);
+    },
+  };
+}
+
+function encodeAllOutcome(frames) {
+  let cap = BWW2_HEADER_BYTES + 1 + 4;
+  for (let i = 0; i < frames.length; i++) cap += frames[i].byteLength - BWW2_HEADER_BYTES;
+  const w = outcomeWriter(17, cap);
+  w.u32(frames.length);
+  for (let i = 0; i < frames.length; i++) w.raw(frames[i].subarray(BWW2_HEADER_BYTES));
+  return w.finish();
+}
+
+function encodeRaceOutcome(index, frame) {
+  const body = frame.subarray(BWW2_HEADER_BYTES);
+  const w = outcomeWriter(18, BWW2_HEADER_BYTES + 1 + 4 + body.byteLength);
+  w.u32(index);
+  w.raw(body);
+  return w.finish();
+}
+
+async function execV2Call(call, env, ctx, request, reqState, runtime, abortSignal) {
   switch (call.t) {
     case 1: { // ReadBody
       const w = outcomeWriter(1);
@@ -1535,19 +1607,17 @@ async function execV2Call(call, env, ctx, request, reqState, runtime) {
       if (!request) { writeBodyErr(w, 2, "no request"); return w.finish(); }
       if (reqState.bodyUsed || request.bodyUsed) { writeBodyErr(w, 1); return w.finish(); }
       reqState.bodyUsed = true;
+      const effMax = call.maxBytes > 0n
+        ? call.maxBytes
+        : BigInt(reqState.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES);
       const cl = parseContentLength(request);
-      if (call.maxBytes > 0n && cl !== null && cl > call.maxBytes) {
+      if (cl !== null && cl > effMax) {
         writeBodyErr(w, 0); return w.finish();
       }
       try {
-        let fd;
-        if (call.maxBytes > 0n) {
-          const limit = call.maxBytes > MAX_SAFE_BI ? Number.MAX_SAFE_INTEGER : Number(call.maxBytes);
-          const bytes = await readBoundedBytes(request, limit);
-          fd = await new Response(bytes, { headers: { "content-type": request.headers.get("content-type") || "" } }).formData();
-        } else {
-          fd = await request.formData();
-        }
+        const limit = effMax > MAX_SAFE_BI ? Number.MAX_SAFE_INTEGER : Number(effMax);
+        const bytes = await readBoundedBytes(request, limit);
+        const fd = await new Response(bytes, { headers: { "content-type": request.headers.get("content-type") || "" } }).formData();
         const fields = [];
         const files = [];
         let total = 0n;
@@ -1563,7 +1633,7 @@ async function execV2Call(call, env, ctx, request, reqState, runtime) {
             files.push({ field: k, name: v.name || "", contentType: v.type || "", size, handle });
           }
         }
-        if (call.maxBytes > 0n && total > call.maxBytes) {
+        if (total > effMax) {
           for (const f of files) reqState.blobs.delete(f.handle);
           writeBodyErr(w, 0); return w.finish();
         }
@@ -1591,18 +1661,19 @@ async function execV2Call(call, env, ctx, request, reqState, runtime) {
     case 4: { // Fetch
       const method = (call.method || "GET").toUpperCase();
       const maxBytes = call.maxBytes > 0 ? call.maxBytes : runtime.maxFetchBytes;
-      let signal;
+      let timeoutSignal;
       let timer = null;
       if (call.timeoutMs > 0) {
         const ms = Math.min(call.timeoutMs, MAX_TIMEOUT_MS);
         if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-          signal = AbortSignal.timeout(ms);
+          timeoutSignal = AbortSignal.timeout(ms);
         } else if (typeof AbortController !== "undefined") {
           const ac = new AbortController();
-          signal = ac.signal;
+          timeoutSignal = ac.signal;
           timer = setTimeout(() => ac.abort(new Error("timeout")), ms);
         }
       }
+      const { signal, cleanup } = combineSignals(timeoutSignal, abortSignal);
       const w = outcomeWriter(4, 256);
       try {
         const hasBody = method !== "GET" && method !== "HEAD" && call.body.byteLength > 0;
@@ -1629,12 +1700,22 @@ async function execV2Call(call, env, ctx, request, reqState, runtime) {
         w.u16(0); w.u32(0); w.bytes(EMPTY_U8); w.str(errMsg(e));
       } finally {
         if (timer !== null) clearTimeout(timer);
+        if (cleanup) cleanup();
       }
       return w.finish();
     }
     case 5: { // Sleep
       const ms = Math.min(call.ms, MAX_TIMEOUT_MS);
-      await new Promise((resolve) => setTimeout(resolve, ms));
+      if (!abortSignal || !abortSignal.aborted) {
+        await new Promise((resolve) => {
+          const onAbort = () => { clearTimeout(t); resolve(); };
+          const t = setTimeout(() => {
+            if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
+            resolve();
+          }, ms);
+          if (abortSignal) abortSignal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
       const w = outcomeWriter(5); w.i64(Date.now()); return w.finish();
     }
     case 6: { // Now
@@ -1860,7 +1941,7 @@ async function execV2Call(call, env, ctx, request, reqState, runtime) {
           ? runtime.actions[call.name]
           : null;
         if (!fn) return outErr(16, `unknown action: ${call.name}`);
-        const res = await fn(call.payload, { env, ctx, request });
+        const res = await fn(call.payload, abortSignal ? { env, ctx, request, signal: abortSignal } : { env, ctx, request });
         if (res === null || res === undefined) return outBytesOk(EMPTY_U8);
         if (res instanceof Uint8Array) return outBytesOk(res);
         if (res instanceof ArrayBuffer) return outBytesOk(new Uint8Array(res));
@@ -2118,6 +2199,53 @@ function callV2(ex, h, op, reqId, inputBytes) {
   }
 }
 
+async function execV2Step(step, env, ctx, request, reqState, runtime) {
+  if (step.kind === "call") {
+    return execV2Call(step.call, env, ctx, request, reqState, runtime);
+  }
+  const calls = step.calls;
+  if (step.kind === "all") {
+    if (calls.length === 0) return encodeAllOutcome([]);
+    const frames = await Promise.all(calls.map((c) => execV2Call(c, env, ctx, request, reqState, runtime)));
+    return encodeAllOutcome(frames);
+  }
+  // step.kind === "race"
+  if (calls.length === 0) return outErr(13, "empty_race");
+  let bodyCalls = 0;
+  for (let i = 0; i < calls.length; i++) {
+    if (isBodyCall(calls[i]) && ++bodyCalls > 1) return outErr(13, "duplicate_body_read");
+  }
+  const controllers = calls.map(() => (typeof AbortController !== "undefined" ? new AbortController() : null));
+  let settled = false;
+  const abortOthers = (winner) => {
+    for (let i = 0; i < controllers.length; i++) {
+      if (i !== winner && controllers[i] && !controllers[i].signal.aborted) {
+        try { controllers[i].abort(new Error("race_lost")); } catch {}
+      }
+    }
+  };
+  const win = await new Promise((resolve, reject) => {
+    for (let i = 0; i < calls.length; i++) {
+      const sig = controllers[i] ? controllers[i].signal : undefined;
+      execV2Call(calls[i], env, ctx, request, reqState, runtime, sig).then(
+        (frame) => {
+          if (settled) return;
+          settled = true;
+          abortOthers(i);
+          resolve({ index: i, frame });
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          abortOthers(i);
+          reject(err);
+        },
+      );
+    }
+  });
+  return encodeRaceOutcome(win.index, win.frame);
+}
+
 async function runV2Loop(ex, startOp, startBytes, maxSteps, env, ctx, request, runtime, reqState) {
   const st = getV2State(ex);
   st.nextReqId = (st.nextReqId % 0xffffffff) + 1;
@@ -2125,24 +2253,28 @@ async function runV2Loop(ex, startOp, startBytes, maxSteps, env, ctx, request, r
   let open = true;
   try {
     let raw = callV2(ex, st.h, startOp, reqId, startBytes);
-    for (let i = 0; i <= maxSteps; i++) {
+    let used = 0;
+    let first = true;
+    for (;;) {
       if (raw.byteLength === 0) {
         open = false;
-        throw new Error(startOp === WK_SCHEDULED && i === 0
+        throw new Error(startOp === WK_SCHEDULED && first
           ? "blood-worker: scheduled handler returned empty step (not registered or invalid event)"
           : "blood-worker: empty BWW2 step from bw_worker_call");
       }
+      first = false;
       const step = decodeStep(raw);
       if (step.effects.length > 0) runEffects(step.effects, env, ctx);
       if (step.kind === "reply") {
         open = false;
         return step.reply;
       }
-      if (i === maxSteps) throw new Error(`blood-worker: exceeded maxSteps (${maxSteps})`);
-      const outcome = await execV2Call(step.call, env, ctx, request, reqState, runtime);
+      const cost = step.kind === "call" ? 1 : Math.max(1, step.calls.length);
+      if (used + cost > maxSteps) throw new Error(`blood-worker: exceeded maxSteps (${maxSteps})`);
+      used += cost;
+      const outcome = await execV2Step(step, env, ctx, request, reqState, runtime);
       raw = callV2(ex, st.h, WK_RESUME, reqId, outcome);
     }
-    throw new Error(`blood-worker: exceeded maxSteps (${maxSteps})`);
   } finally {
     if (open && !retiredExports.has(ex)) {
       callWasm(ex, () => ex.bw_worker_call(WK_CLOSE, st.h, reqId, 0, 0, 0, 0));
@@ -2203,8 +2335,11 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
   return {
     async fetch(request, env = {}, ctx) {
       const e = await ready();
+      const maxReqBytes = optMaxReq !== null
+        ? optMaxReq
+        : nonNegativeLimit(env && env.MAX_REQUEST_BYTES, DEFAULT_MAX_REQUEST_BYTES);
       if (typeof e.bw_worker_call === "function") {
-        const reqState = { bodyUsed: false, blobs: new Map(), nextBlob: 1 };
+        const reqState = { bodyUsed: false, blobs: new Map(), nextBlob: 1, maxRequestBytes: maxReqBytes };
         try {
           const startBytes = encodeFetchEvent(request, env, envKeys);
           const reply = await runV2Loop(e, WK_FETCH, startBytes, maxSteps, env, ctx, request, runtime, reqState);
@@ -2217,9 +2352,6 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
           if (retiredExports.has(e) && ex === e) { ex = null; booting = null; }
         }
       }
-      const maxReqBytes = optMaxReq !== null
-        ? optMaxReq
-        : nonNegativeLimit(env && env.MAX_REQUEST_BYTES, DEFAULT_MAX_REQUEST_BYTES);
       let bodyText = "";
       if (request.method !== "GET" && request.method !== "HEAD") {
         try {

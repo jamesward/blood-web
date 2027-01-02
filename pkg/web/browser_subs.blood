@@ -64,8 +64,15 @@ pub fn Subs.intersect<M>(
         }
         return
     }
+    let threshold = if !std.f32.is_finite(o.threshold) || o.threshold <= 0.0 {
+        0.0
+    } else if o.threshold > 1.0 {
+        1.0
+    } else {
+        o.threshold
+    }
     let w = WireOut.with_capacity(20u64 + o.root_margin.len())
-    put_target(mut w, target); w.f32(o.threshold); w.str(o.root_margin)
+    put_target(mut w, target); w.f32(threshold); w.str(o.root_margin)
     decl_host_sub(mut sub, HK_INTERSECT, move fk, w.into_vec())
 }
 
@@ -437,14 +444,24 @@ priv fn format_feat_mask(fm: u8) -> str {
     out
 }
 
+priv fn host_sub_eq(a: HostSubDecl, b: HostSubDecl) -> bool {
+    a.kind == b.kind && a.key == b.key && std.bytes.eq(a.spec.view_of(), b.spec.view_of())
+}
+
 /// Diffs declarative `blood-host.js` subscriptions against `store.active_host_subs`.
-/// Emits nothing (and never triggers loading `blood-host.js`) when both are empty.
+/// Emits nothing (and never triggers loading `blood-host.js`) when both are empty,
+/// and avoids allocating or cloning when the active set is unchanged.
 priv fn emit_host_subs(mut store: Store, decls: [HostSubDecl], mut ops: OpBuffer) {
-    if store.active_host_subs.is_empty() && decls.is_empty() { return }
+    if store.active_host_subs.len() == decls.len() {
+        let same = for i in 0..decls.len() {
+            if !host_sub_eq(store.active_host_subs[i], decls[i]) { break false }
+        } else { true }
+        if same { return }
+    }
     for i in 0..store.active_host_subs.len() {
         let cur = store.active_host_subs[i]
         let keep = for j in 0..decls.len() {
-            if decls[j] == cur { break true }
+            if host_sub_eq(decls[j], cur) { break true }
         } else { false }
         if !keep {
             let w = WireOut.with_capacity(8u64 + cur.key.len())
@@ -452,17 +469,20 @@ priv fn emit_host_subs(mut store: Store, decls: [HostSubDecl], mut ops: OpBuffer
             ops.cmd_host(HC_SUB_DEL, w.view_of())
         }
     }
-    let next: Vec<HostSubDecl> = Vec.with_capacity<HostSubDecl>(decls.len())
     for j in 0..decls.len() {
         let d = decls[j]
         let exists = for i in 0..store.active_host_subs.len() {
-            if store.active_host_subs[i] == d { break true }
+            if host_sub_eq(store.active_host_subs[i], d) { break true }
         } else { false }
         if !exists {
             let w = WireOut.with_capacity(12u64 + d.key.len() + d.spec.len())
             w.u8(d.kind); w.str(d.key); w.bytes(d.spec)
             ops.cmd_host(HC_SUB_SET, w.view_of())
         }
+    }
+    let next: Vec<HostSubDecl> = Vec.with_capacity<HostSubDecl>(decls.len())
+    for j in 0..decls.len() {
+        let d = decls[j]
         next.push(HostSubDecl { kind: d.kind, key: d.key.clone(), spec: d.spec.clone() })
     }
     store.active_host_subs = move next

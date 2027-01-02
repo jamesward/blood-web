@@ -238,6 +238,13 @@ test "decode_sync_pull parses GET query, POST JSON, 400, 426, and sync_error_res
     assert gap.header("Cache-Control") == .Some("no-store")
     assert gap.header("X-Content-Type-Options") == .Some("nosniff")
 
+    let big = sync_batch_too_large_response(64u64, 100u64)
+    assert big.status == 413u16
+    assert big.header("Cache-Control") == .Some("no-store")
+    assert big.header("X-Content-Type-Options") == .Some("nosniff")
+    let big_body = std.text.from_utf8_lossy(big.body.as_bytes())
+    assert big_body.contains("\"batch_too_large\"") && big_body.contains("64") && big_body.contains("100")
+
     provide { std.sys.Random.Live, http.SseHub.Memory(.{}) } {
         assert sync_poke("todos", 42u64, "1") == 0u64
     }

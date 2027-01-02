@@ -358,10 +358,15 @@ pub fn CausalGraph.add_span(mut cg: CausalGraph, agent: u32, seq: u32, len: u32,
     if seq.to_u64() + len.to_u64() > MAX_LV.to_u64() {
         return .Err(.Overflow)
     }
-    let pl: u64 = parents.len()
-    for i: u64 in 0..pl {
-        if parents[i] >= lv_start {
+    let raw_pl: u64 = parents.len()
+    let sorted_unique: bool = true
+    for i: u64 in 0..raw_pl {
+        let p: u32 = parents[i]
+        if p >= lv_start {
             return .Err(.InvalidParent)
+        }
+        if i > 0 && p <= parents[i - 1] {
+            sorted_unique = false
         }
     }
     if seq < cg.agent_seqs[ai] {
@@ -370,8 +375,16 @@ pub fn CausalGraph.add_span(mut cg: CausalGraph, agent: u32, seq: u32, len: u32,
             return .Err(.ConflictingOp)
         }
     }
+    let norm: Vec<u32> = []
+    let ps: [u32] = if sorted_unique {
+        parents
+    } else {
+        normalize_parents(parents, lv_start, mut norm)?
+        norm.view_of()
+    }
+    let pl: u64 = ps.len()
     let en: u64 = cg.entries.len()
-    if pl == 1 && en > 0 && parents[0] + 1 == lv_start {
+    if pl == 1 && en > 0 && ps[0] + 1 == lv_start {
         let last: CgEntry = cg.entries[en - 1]
         if last.agent == agent && last.seq + last.span_len == seq {
             cg.entries.set(en - 1, CgEntry {
@@ -397,19 +410,19 @@ pub fn CausalGraph.add_span(mut cg: CausalGraph, agent: u32, seq: u32, len: u32,
         p_idx = 0
         p_len = 0
     } else if pl == 1 {
-        p_idx = parents[0]
+        p_idx = ps[0]
         p_len = 1
     } else if pl < 255 {
         p_idx = cg.parents_pool.len().to_u32()
         for i: u64 in 0..pl {
-            cg.parents_pool.push(parents[i])
+            cg.parents_pool.push(ps[i])
         }
         p_len = pl.to_u8()
     } else {
         p_idx = cg.parents_pool.len().to_u32()
         cg.parents_pool.push(pl.to_u32())
         for i: u64 in 0..pl {
-            cg.parents_pool.push(parents[i])
+            cg.parents_pool.push(ps[i])
         }
         p_len = 255
     }

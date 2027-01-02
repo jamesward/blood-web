@@ -1,4 +1,4 @@
-/// Native unit and `std.Tape` property tests for `web.Head` (Capo.js 14-tier ordering,
+/// Native unit and `std.Tape` property tests for `web.Head` (Capo.js tier ordering,
 /// `Icons`, `Social`, `preload_fonts`, `PaintHold`, escaping/XSS guards, and `render_page`).
 namespace web
 
@@ -6,12 +6,13 @@ priv fn pos_of(hay: str, needle: str) -> u64 {
     hay.find(needle) ?? std.u64.MAX
 }
 
-test "Head emits all 14 Capo.js tiers in deterministic priority order" {
+test "Head emits all Capo.js tiers in deterministic priority order" {
     // Deliberately insert `more` tags in reverse / scrambled priority order.
     let more: Vec<Head.Tag> = [
         Head.Tag { kind: "script", attrs: [("type", "application/ld+json")], body: "{\"@type\":\"WebSite\"}" },
         Head.Tag.link("prefetch", "/next.html"),
         Head.Tag.script("/app.js", true),
+        Head.Tag.link("modulepreload", "/boot.js"),
         Head.Tag.link("preload", "/hero.webp").attr("as", "image"),
         Head.Tag { kind: "style", attrs: [], body: "body{margin:0}" },
         Head.Tag.script("/sync.js", false),
@@ -52,6 +53,7 @@ test "Head emits all 14 Capo.js tiers in deterministic priority order" {
     let p_font = pos_of(html, "href=\"/fonts/mono.woff2\"")
     let p_wasm = pos_of(html, "href=\"/app.wasm\"")
     let p_hero = pos_of(html, "href=\"/hero.webp\"")
+    let p_modpreload = pos_of(html, "rel=\"modulepreload\"")
     let p_mod = pos_of(html, "src=\"/app.js\"")
     let p_prefetch = pos_of(html, "rel=\"prefetch\"")
     let p_desc = pos_of(html, "name=\"description\"")
@@ -65,7 +67,8 @@ test "Head emits all 14 Capo.js tiers in deterministic priority order" {
     assert p_csp < p_charset
     assert p_charset < p_viewport
     assert p_viewport < p_base
-    assert p_base < p_title
+    assert p_base < p_scheme
+    assert p_scheme < p_title
     assert p_title < p_preconnect
     assert p_preconnect < p_async
     assert p_async < p_import
@@ -77,12 +80,21 @@ test "Head emits all 14 Capo.js tiers in deterministic priority order" {
     assert p_inline_css < p_font
     assert p_font < p_wasm
     assert p_wasm < p_hero
-    assert p_hero < p_mod
+    assert p_hero < p_modpreload
+    assert p_modpreload < p_mod
     assert p_mod < p_prefetch
     assert p_prefetch < p_desc
-    assert p_desc < p_scheme
-    assert p_scheme < p_theme
+    assert p_desc < p_theme
     assert p_theme < p_canon
+
+    // Extra `more` tags for color-scheme and modulepreload also get their dedicated weights.
+    let scheme_tag = Head.Tag { kind: "meta", attrs: [("name", "Color-Scheme"), ("content", "light dark")], body: "" }
+    assert scheme_tag.weight() == HEAD_WEIGHT_COLOR_SCHEME
+    assert Head.Tag.link("modulepreload", "/boot.js").weight() == HEAD_WEIGHT_MODULEPRELOAD
+    assert HEAD_WEIGHT_COLOR_SCHEME < HEAD_WEIGHT_SYNC_SCRIPT
+    assert HEAD_WEIGHT_COLOR_SCHEME < HEAD_WEIGHT_STYLESHEET
+    assert HEAD_WEIGHT_PRELOAD < HEAD_WEIGHT_MODULEPRELOAD
+    assert HEAD_WEIGHT_MODULEPRELOAD < HEAD_WEIGHT_DEFER_SCRIPT
     assert p_canon < p_icon
     assert p_icon < p_og
     assert p_og < p_ld
@@ -176,9 +188,70 @@ test "Head.validate warns on LargeImage without image and unsafe URLs" {
         title: "Clean",
         canonical: "https://example.com/",
         social: Social { card: .LargeImage, image: "https://example.com/og.png" },
-        hold: .Some(PaintHold { class: "intro" }),
+        hold: .Some(PaintHold { class: "intro", timeout_ms: 0u32 }),
     })
     assert ok.is_empty()
+
+    let hold_warn = Head.validate(Head {
+        title: "Hold",
+        hold: .Some(PaintHold { class: "intro" }),
+    })
+    assert hold_warn.len() == 1u64
+    assert hold_warn[0u64].contains("inline <script>")
+    assert hold_warn[0u64].contains("strict CSP")
+
+    let w3 = Head.validate(Head {
+        preload: "javascript:alert(1)",
+        icons: Icons {
+            ico: "javascript:1",
+            png32: "/p.png\0",
+            svg: "tel:123",
+            apple: "data:image/png;base64,AA==",
+        },
+    })
+    assert w3.len() == 5u64
+    assert w3.contains("Head.preload omitted (unsafe URL)")
+    assert w3.contains("Head.icons.ico omitted (unsafe URL)")
+    assert w3.contains("Head.icons.png32 omitted (unsafe URL)")
+    assert w3.contains("Head.icons.svg omitted (unsafe URL)")
+    assert w3.contains("Head.icons.apple omitted (unsafe URL)")
+
+    let ok_extra = Head.validate(Head {
+        preload: "/app.wasm",
+        icons: Icons {
+            ico: "/favicon.ico",
+            png32: "/icon-32.png",
+            svg: "/icon.svg",
+            apple: "/apple-touch-icon.png",
+        },
+    })
+    assert ok_extra.is_empty()
+
+    let theme_warn = Head.validate(Head {
+        theme: ["data-theme", "onclick", "", "data-", "data-foo_bar", "DATA-Density-2"],
+    })
+    assert theme_warn.len() == 4u64
+    for i in 0..theme_warn.len() {
+        assert theme_warn[i] == "Head.theme entry omitted (invalid data-* attribute name)"
+    }
+    assert Head.validate(Head { theme: ["data-theme", "data-density"] }).is_empty()
+}
+
+test "Head.Tag treats void tag names case-insensitively" {
+    let html = page(Head {
+        title: "Void",
+        more: [
+            Head.Tag { kind: "META", attrs: [("name", "author"), ("content", "Ada")], body: "ignored" },
+            Head.Tag { kind: "Link", attrs: [("rel", "help"), ("href", "/help")], body: "ignored" },
+            Head.Tag { kind: "STYLE", attrs: [], body: "body{margin:0}" },
+        ],
+    }) { _v => () }
+    assert html.contains("<META name=\"author\" content=\"Ada\">")
+    assert !html.contains("</META>")
+    assert html.contains("<Link rel=\"help\" href=\"/help\">")
+    assert !html.contains("</Link>")
+    assert !html.contains("ignored")
+    assert html.contains("<STYLE>body{margin:0}</STYLE>")
 }
 
 test "Head rejects unsafe URLs, control chars, and PaintHold script breakout" {
@@ -385,4 +458,95 @@ test "tape: Head.more tags always emit in non-decreasing Capo.js weight order" (
             }
         }
     }
+}
+
+test "is_valid_theme_attr and render_page validate, dedup, and detect remembered doc-attr" {
+    assert is_valid_theme_attr("data-theme")
+    assert is_valid_theme_attr("DATA-Theme-2")
+    assert is_valid_theme_attr("data-a")
+    assert !is_valid_theme_attr("")
+    assert !is_valid_theme_attr("data-")
+    assert !is_valid_theme_attr("onclick")
+    assert !is_valid_theme_attr("style")
+    assert !is_valid_theme_attr("class")
+    assert !is_valid_theme_attr("data-foo bar")
+    assert !is_valid_theme_attr("data-foo_bar")
+    assert !is_valid_theme_attr("data-é")
+    assert !is_valid_theme_attr(" data-theme")
+
+    let rp = render_page(Head {
+        title: "Theme",
+        theme: ["data-theme", "onclick", "style", "data-foo bar", "data-density", "data-theme", "data-"],
+    }) { v =>
+        // Remembered doc-attr (duplicate of Head.theme + new valid + invalid).
+        v.tap_button(.DocAttr { name: "data-theme", value: "dark", remember: true }) { v => v.text("Dark") }
+        v.tap_button(.DocAttr { name: "data-accent", value: "red", remember: true }) { v => v.text("Red") }
+        v.tap_button(.DocAttr { name: "onclick", value: "x", remember: true }) { v => v.text("Bad") }
+        // Non-remembered doc-attr must not be collected.
+        v.tap_button(.DocAttr { name: "data-ephemeral", value: "1", remember: false }) { v => v.text("Tmp") }
+        // Decoys in text and textarea must be ignored.
+        v.p { v => v.text("<button data-bw-tap=\"doc-attr\" data-bw-name=\"data-decoy\" data-bw-remember=\"1\">") }
+        v.el("textarea") { v => v.html(Html.trusted("<button data-bw-tap=\"doc-attr\" data-bw-name=\"data-raw\" data-bw-remember=\"1\">")) }
+    }
+    assert rp.has_tap
+    assert rp.theme_attrs == ["data-theme", "data-density", "data-accent"]
+
+    // Head.theme alone does not set has_tap.
+    let only_theme = render_page(Head { title: "Only", theme: ["data-theme"] }) { v =>
+        v.p { v => v.text("Hello") }
+    }
+    assert !only_theme.has_tap
+    assert only_theme.island_count == 0u64
+    assert only_theme.theme_attrs == ["data-theme"]
+
+    // theme_head_insert_at places after leading meta/base and before title/link/style/</head>.
+    let doc = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><base href=\"/\"><title>T</title><link rel=\"stylesheet\" href=\"/a.css\"></head><body></body></html>"
+    let hend = doc.find("</head>") ?? doc.len()
+    let early = theme_head_insert_at(doc, hend)
+    let title_at = doc.find("<title>") ?? doc.len()
+    assert early == title_at
+    assert early <= hend
+}
+
+test "HTML ASCII whitespace tag delimiters accept form feed and reject vertical tab/NUL" {
+    // <head\x0b> and <head\x00> are not <head> tags in HTML5; <head\x0c> is.
+    let vt_head = "<html><head\x0b><title>T</title></head></html>"
+    let vt_end = vt_head.find("</head>") ?? vt_head.len()
+    assert theme_head_insert_at(vt_head, vt_end) == vt_end
+
+    let nul_head = "<html><head\x00><title>T</title></head></html>"
+    let nul_end = nul_head.find("</head>") ?? nul_head.len()
+    assert theme_head_insert_at(nul_head, nul_end) == nul_end
+
+    let ff_head = "<html><head\x0c>\x0c<meta\x0ccharset=\"utf-8\"><meta\x0bname=\"x\"><title>T</title></head></html>"
+    let ff_end = ff_head.find("</head>") ?? ff_head.len()
+    let stop_at = ff_head.find("<meta\x0b") ?? ff_head.len()
+    assert theme_head_insert_at(ff_head, ff_end) == stop_at
+
+    // Vertical tab between <head> and <meta> is not ASCII whitespace, so scanning stops at <head>.
+    let vt_gap = "<html><head>\x0b<meta charset=\"utf-8\"><title>T</title></head></html>"
+    let vt_gap_end = vt_gap.find("</head>") ?? vt_gap.len()
+    assert theme_head_insert_at(vt_gap, vt_gap_end) == (vt_gap.find("\x0b") ?? vt_gap.len())
+
+    // After '=', \x0c allows a quoted value containing '>'; \x0b starts an unquoted value.
+    let ff_eq = "<html><head x=\x0c\"a>b\"><title>T</title></head></html>"
+    let ff_eq_end = ff_eq.find("</head>") ?? ff_eq.len()
+    assert theme_head_insert_at(ff_eq, ff_eq_end) == (ff_eq.find("<title>") ?? ff_eq.len())
+
+    let vt_eq = "<html><head x=\x0b\"a>b\"><title>T</title></head></html>"
+    let vt_eq_end = vt_eq.find("</head>") ?? vt_eq.len()
+    assert theme_head_insert_at(vt_eq, vt_eq_end) == (vt_eq.find("b\">") ?? vt_eq.len())
+
+    // Raw-text closing tags and start-tag delimiters in scan_runtime_attrs.
+    assert scan_runtime_attrs("<script></script\x0b><div data-bw-island=\"x\"></script>") == (false, 0u64)
+    assert scan_runtime_attrs("<script></script\x00><div data-bw-island=\"x\"></script>") == (false, 0u64)
+    assert scan_runtime_attrs("<script></script\x0c><div data-bw-island=\"x\">") == (false, 1u64)
+    assert scan_runtime_attrs("<script\x0b><div data-bw-island=\"x\"></script>") == (false, 1u64)
+    assert scan_runtime_attrs("<script\x0c><div data-bw-island=\"x\"></script>") == (false, 0u64)
+    assert scan_runtime_attrs("<div\x0bdata-bw-island=\"x\">") == (false, 0u64)
+    assert scan_runtime_attrs("<div\x0cdata-bw-island=\"x\">") == (false, 1u64)
+
+    // Link rel token splitting uses HTML ASCII whitespace.
+    assert Head.Tag.link("alternate\x0cstylesheet", "/a.css").weight() == HEAD_WEIGHT_STYLESHEET
+    assert Head.Tag.link("alternate\x0bstylesheet", "/a.css").weight() == HEAD_WEIGHT_REST
 }

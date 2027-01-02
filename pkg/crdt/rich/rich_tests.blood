@@ -377,28 +377,28 @@ test "rich_bcrr_delta_sync_and_corrupt_rejection" {
 
 priv fn make_raw_bcrr(agents: [str], marks: [Mark], blocks: [BlockOp]) -> Vec<u8> {
     let out: Vec<u8> = [BCRR_MAGIC_0, BCRR_MAGIC_1, BCRR_MAGIC_2, BCRR_MAGIC_3, BCRR_VERSION, 0u8]
-    write_u32_leb(mut out, 0u32) // empty embedded BCRD
-    write_u32_leb(mut out, agents.len().to_u32())
+    crdt.internal.write_u32_leb(mut out, 0u32) // empty embedded BCRD
+    crdt.internal.write_u32_leb(mut out, agents.len().to_u32())
     for i: u64 in 0..agents.len() { write_str(mut out, agents[i]) }
     let rv: [u32] = [0u32, 1u32]
-    write_u32_leb(mut out, marks.len().to_u32())
+    crdt.internal.write_u32_leb(mut out, marks.len().to_u32())
     for i: u64 in 0..marks.len() {
         let m: Mark = marks[i].clone()
-        write_u64_leb(mut out, m.id.lamport)
-        write_u32_leb(mut out, m.id.agent)
-        write_u32_leb(mut out, m.id.seq)
+        crdt.internal.write_u64_leb(mut out, m.id.lamport)
+        crdt.internal.write_u32_leb(mut out, m.id.agent)
+        crdt.internal.write_u32_leb(mut out, m.id.seq)
         write_anchor(mut out, m.start, rv)
         write_anchor(mut out, m.end, rv)
         out.push(m.kind.to_tag())
         write_str(mut out, m.key)
         write_mark_value(mut out, m.value)
     }
-    write_u32_leb(mut out, blocks.len().to_u32())
+    crdt.internal.write_u32_leb(mut out, blocks.len().to_u32())
     for i: u64 in 0..blocks.len() {
         let b: BlockOp = blocks[i]
-        write_u64_leb(mut out, b.id.lamport)
-        write_u32_leb(mut out, b.id.agent)
-        write_u32_leb(mut out, b.id.seq)
+        crdt.internal.write_u64_leb(mut out, b.id.lamport)
+        crdt.internal.write_u32_leb(mut out, b.id.agent)
+        crdt.internal.write_u32_leb(mut out, b.id.seq)
         write_anchor(mut out, b.anchor, rv)
         write_block_kind(mut out, b.kind)
     }

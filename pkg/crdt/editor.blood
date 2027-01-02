@@ -139,39 +139,16 @@ pub fn RawFrontier.new() -> RawFrontier {
     RawFrontier { entries: Vec.new<NamedVersion>() }
 }
 
-priv fn push_u32_leb(mut out: Vec<u8>, v: u32) {
-    let x: u32 = v
-    while x >= 0x80 {
-        out.push(((x & 0x7f) | 0x80).to_u8())
-        x = x >> 7
-    }
-    out.push(x.to_u8())
-}
-
-priv fn take_u32_leb(bs: [u8], mut off: u64, end: u64) -> Result<u32, Error> {
-    let res: u32 = 0
-    let shift: u32 = 0
-    for step: u64 in 0..5 {
-        if off >= end { return .Err(.UnexpectedEof) }
-        let b: u8 = bs[off]
-        off += 1
-        if step == 4 && b > 0x0f { return .Err(.InvalidVarint) }
-        res = res | (((b & 0x7f).to_u32()) << shift)
-        if b < 0x80 { return .Ok(res) }
-        shift += 7
-    }
-    .Err(.InvalidVarint)
-}
 
 /// Encodes `f` into `out` as `count: uleb32`, followed by `(name_len: uleb32, utf8, seq: uleb32)`.
 pub fn RawFrontier.encode_into(f: RawFrontier, mut out: Vec<u8>) {
-    push_u32_leb(mut out, f.entries.len().to_u32())
+    crdt.internal.write_u32_leb(mut out, f.entries.len().to_u32())
     for i: u64 in 0..f.entries.len() {
         let e: NamedVersion = f.entries[i].clone()
         let nb: [u8] = e.agent
-        push_u32_leb(mut out, nb.len().to_u32())
+        crdt.internal.write_u32_leb(mut out, nb.len().to_u32())
         out.push_bytes(nb)
-        push_u32_leb(mut out, e.seq)
+        crdt.internal.write_u32_leb(mut out, e.seq)
     }
 }
 
@@ -185,17 +162,17 @@ pub fn RawFrontier.encode(f: RawFrontier) -> Vec<u8> {
 /// Decodes a `RawFrontier` starting at `off` within `bytes[..end]`, advancing `off`.
 pub fn RawFrontier.decode_at(bytes: [u8], mut off: u64, end: u64) -> Result<RawFrontier, Error> {
     if end > bytes.len() || off > end { return .Err(.UnexpectedEof) }
-    let count: u64 = take_u32_leb(bytes, mut off, end)?.to_u64()
+    let count: u64 = crdt.internal.read_u32_leb(bytes, mut off, end)?.to_u64()
     if count > end - off { return .Err(.UnexpectedEof) }
     let entries: Vec<NamedVersion> = Vec.with_capacity<NamedVersion>(count)
     for _i: u64 in 0..count {
-        let slen: u64 = take_u32_leb(bytes, mut off, end)?.to_u64()
+        let slen: u64 = crdt.internal.read_u32_leb(bytes, mut off, end)?.to_u64()
         if slen > end - off { return .Err(.UnexpectedEof) }
         let name: str = std.text.from_utf8_slice(bytes[off..(off + slen)]) catch {
             std.Malformed { .. } => return .Err(.InvalidUtf8)
         }
         off += slen
-        let seq: u32 = take_u32_leb(bytes, mut off, end)?
+        let seq: u32 = crdt.internal.read_u32_leb(bytes, mut off, end)?
         if seq > MAX_LV { return .Err(.Overflow) }
         entries.push(NamedVersion { agent: move name, seq })
     }

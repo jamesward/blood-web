@@ -130,11 +130,13 @@ priv fn head(f: showcase.site.Facts, title: str, description: str) -> web.Head {
 }
 
 /// Writes every page once with the facts so far.
-priv fn write_site(mut f: showcase.site.Facts) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_site(mut f: showcase.site.Facts) -> web.build.Report needs { std.sys.Fs } fails { std.sys.IoError } {
     let site = web.build.Site.new(OUT)
     site.clean = true
     site.prune = false
     site.emit_manifest = false
+    site.check_html = true
+    site.prefetch = true
     f.css_url = site.add_css_bundle("site.css", STYLES)?
     f.wasm_url = site.add_asset("showcase.wasm", "target/showcase.wasm")?
     f.slots_wasm_url = site.add_asset("slots-counter.wasm", "target/slots-counter.wasm")?
@@ -151,7 +153,7 @@ priv fn write_site(mut f: showcase.site.Facts) needs { std.sys.Fs } fails { std.
     let lost = head(f, "No page here: blood-web", "This page doesn’t exist.")
     lost.noindex = true
     site.add_page("/404.html", lost) { v => showcase.site.missing(f, mut v) }
-    let _ = site.build()?
+    site.build()?
 }
 
 /// The pages whose weight is printed on them, by file.
@@ -165,7 +167,7 @@ priv fn build() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std
     let f = first_facts()?
     let off = Unsettled { page: "", printed: 0u64, actual: 0u64 }
     for round in 0..ROUNDS {
-        write_site(mut f)?
+        let report = write_site(mut f)?
         let files = weigh_dir(OUT)?
         off.page = ""
         let now: Vec<showcase.site.Weight> = []
@@ -179,6 +181,9 @@ priv fn build() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std
             std.sys.Stdio.write_out("Sizes settled after ${round + 1u64} rounds. Home page: ${now[0u64].total().br} bytes.\n")?
             for i in 0..files.len() {
                 std.sys.Stdio.write_out("${files[i].size.raw}\t${files[i].size.br}\t${files[i].rel}\n")?
+            }
+            for i in 0..report.warnings.len() {
+                std.sys.Stdio.write_out("  warn: ${report.warnings[i]}\n")?
             }
             return
         }

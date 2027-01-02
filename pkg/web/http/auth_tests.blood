@@ -122,7 +122,11 @@ test "auth_error_response sets status, JSON body, and security headers" {
 
     let r_pw = auth_error_response(.InvalidPassword)
     assert r_pw.status == 401u16
-    assert r_pw.header("WWW-Authenticate") == .None
+    assert r_pw.header("WWW-Authenticate") == .Some("Bearer")
+    assert std.bytes.eq(r_pw.body.as_bytes(), "{\"error\":\"invalid_password\"}")
+
+    assert auth_error_response(.Expired).header("WWW-Authenticate") == .Some("Bearer")
+    assert auth_error_response(.InvalidToken).header("WWW-Authenticate") == .Some("Bearer")
 
     let r403 = auth_error_response(.CsrfRejected)
     assert r403.status == 403u16

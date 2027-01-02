@@ -52,8 +52,12 @@ priv struct ViewCore {
     /// Wraps `View.html` in the `<span>` that `OP_CREATE_HTML` creates (island SSR only,
     /// where `HtmlPlace` allows it).
     pub html_span: bool
+    /// Set by `View.animate(.Opacity, ..)` so `View.bind(.Opacity, ..)` skips scanning
+    /// `NodeExtra.anims` when no compositor opacity animation was registered in this draw.
+    pub has_opacity_anim: bool = false
 }
 
+/// Creates a render-mode `ViewCore` reusing an existing `Tree` and `MemoStore`.
 pub fn ViewCore.new_render_with(move store: Store, move tree: Tree, move memos: MemoStore, memo_enabled: bool) -> ViewCore {
     Store.begin_render(mut store)
     ViewCore {
@@ -81,6 +85,7 @@ pub fn ViewCore.new_render_with(move store: Store, move tree: Tree, move memos: 
     }
 }
 
+/// Creates a fresh render-mode or SSR `ViewCore` backed by `store`.
 pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
     if is_ssr {
         return ViewCore {
@@ -137,6 +142,7 @@ pub fn ViewCore.empty() -> ViewCore {
     }
 }
 
+/// Creates a direct-to-buffer SSR `ViewCore` with initial capacity `cap`.
 pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
     ViewCore {
         mode: .Ssr,
@@ -177,6 +183,7 @@ pub fn ViewCore.flush_ssr(mut c: ViewCore) {
     }
 }
 
+/// Flushes and consumes an SSR `ViewCore` into its UTF-8 byte buffer.
 pub fn ViewCore.into_ssr_bytes(move c: ViewCore) -> Vec<u8> {
     ViewCore.flush_ssr(mut c)
     let ViewCore { ssr, .. } = c
@@ -184,6 +191,7 @@ pub fn ViewCore.into_ssr_bytes(move c: ViewCore) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Flushes and consumes an SSR `ViewCore` into an HTML string.
 pub fn ViewCore.into_ssr_html(move c: ViewCore) -> str {
     ViewCore.flush_ssr(mut c)
     let ViewCore { ssr, .. } = c
@@ -191,6 +199,7 @@ pub fn ViewCore.into_ssr_html(move c: ViewCore) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+/// Creates a route-mode `ViewCore` reusing an existing `MemoStore`.
 pub fn ViewCore.new_route_with(move store: Store, move memos: MemoStore, move target: RouteTarget, move payload: Vec<u8>) -> ViewCore {
     let owner: u64 = match target {
         .Dom { handler_id, .. } => MemoStore.owner_of(memos, handler_id),
@@ -221,11 +230,14 @@ pub fn ViewCore.new_route_with(move store: Store, move memos: MemoStore, move ta
     }
 }
 
+/// Creates a route-mode `ViewCore` targeting a single event or subscription.
 pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payload: Vec<u8>) -> ViewCore {
     ViewCore.new_route_with(move store, MemoStore.new(), move target, move payload)
 }
 
+/// Returns `true` when executing an event-routing pass.
 pub fn ViewCore.is_route(c: ViewCore) -> bool { c.mode is .Route }
+/// Returns `true` when rendering server-side HTML.
 pub fn ViewCore.is_ssr(c: ViewCore) -> bool { c.mode is .Ssr }
 
 /// Whether to stream directly into `SsrSink`. Constant-folded to `false` on `wasm32` so
@@ -235,23 +247,27 @@ priv fn use_ssr_sink(c: ViewCore) -> bool {
     if std.os.target() is .Wasm { false } else { c.mode is .Ssr }
 }
 
+/// Returns the active scope `Id` at the top of the scope stack.
 pub fn ViewCore.scope_id(c: ViewCore) -> Id {
     let n = c.scope_stack.len()
     if n == 0u64 { Id.root() } else { c.scope_stack[n - 1u64].id }
 }
 
+/// Pushes a child scope derived from `key` and returns its `Id`.
 pub fn ViewCore.push_scope(mut c: ViewCore, key: str) -> Id {
     let id = c.scope_id().child(key)
     c.scope_stack.push(ScopeFrame { id, ordinal: 0u64 })
     id
 }
 
+/// Pops the innermost scope, keeping the root scope intact.
 pub fn ViewCore.pop_scope(mut c: ViewCore) {
     if c.scope_stack.len() > 1u64 {
         let _ = c.scope_stack.pop() ?? ScopeFrame { id: Id.root(), ordinal: 0u64 }
     }
 }
 
+/// Allocates the next deterministic handler ID in the current scope.
 pub fn ViewCore.next_handler_id(mut c: ViewCore, ev_code: u8) -> u64 {
     let top = c.scope_stack.len() - 1u64
     let ord = c.scope_stack[top].ordinal
@@ -260,6 +276,7 @@ pub fn ViewCore.next_handler_id(mut c: ViewCore, ev_code: u8) -> u64 {
     wire_mix(wire_mix(base, ord), ev_code.to_u64())
 }
 
+/// Opens an element with `Attrs` and returns whether it pushed a keyed scope.
 @inline(never)
 pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
     let has_key = !a.key.is_empty()
@@ -269,13 +286,7 @@ pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
         return has_key
     }
     if c.is_route() { return has_key }
-    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
-    let tsp = Tree.intern(mut c.tree, tag)
-    let ao = c.tree.attrs.len().to_u32()
-    let ho = c.tree.handlers.len().to_u32()
-    let idx = Tree.push_node(mut c.tree, parent, Node.new(.Elem, tsp, key_id, ao, ho))
-    c.open_stack.push(idx)
-    let iu = idx.to_u64()
+    let iu = open_cls_keyed(mut c, tag, "", key_id)
     if !a.id.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "id", a.id) }
     if !a.class.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "class", a.class) }
     if !a.role.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "role", a.role) }
@@ -301,6 +312,7 @@ pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
     has_key
 }
 
+/// Closes the current element and pops its scope when `had_key` is `true`.
 @inline(never)
 pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
     if use_ssr_sink(c) {
@@ -311,6 +323,7 @@ pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
     if had_key { c.pop_scope() }
 }
 
+/// Appends a text node, coalescing with an adjacent unbound `.Text` sibling.
 @inline(never)
 pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
     if s.is_empty() { return }
@@ -352,11 +365,15 @@ priv fn html_place(c: ViewCore) -> HtmlPlace {
     place
 }
 
+/// Appends trusted raw HTML, wrapping in `<span>` for island SSR when needed.
 pub fn ViewCore.push_raw_html(mut c: ViewCore, s: str) {
     if c.is_route() { return }
     if c.html_span && (html_place(c) is .Wrapped) {
-        let wrapped = std.bytes.of_str("<span>${s}</span>")
-        ViewCore.push_raw_bytes(mut c, wrapped)
+        let wrapped = std.bytes.Bytes.with_capacity(13u64 + s.len())
+        wrapped.push_str("<span>")
+        wrapped.push_str(s)
+        wrapped.push_str("</span>")
+        ViewCore.push_raw_bytes(mut c, wrapped.view_of())
         return
     }
     if use_ssr_sink(c) { SsrSink.push_raw_str(mut c.ssr, s); return }
@@ -369,6 +386,7 @@ pub fn ViewCore.push_raw_html(mut c: ViewCore, s: str) {
     let _ = Tree.push_node(mut c.tree, parent, Node.new(.RawHtml, sp, 0u64, 0u32, 0u32))
 }
 
+/// Appends trusted raw HTML bytes directly to the SSR sink or `Tree`.
 pub fn ViewCore.push_raw_bytes(mut c: ViewCore, html: [u8]) {
     if use_ssr_sink(c) { SsrSink.push_raw_bytes(mut c.ssr, html); return }
     if c.is_route() { return }
@@ -412,6 +430,7 @@ pub fn ViewCore.set_url_attr_known(mut c: ViewCore, name: str, val: str) {
     ViewCore.set_attr_known(mut c, name, val)
 }
 
+/// Validates `name` (and URL/`sandbox` values) and sets the attribute.
 @inline(never)
 pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
     if c.is_route() { return }
@@ -431,6 +450,7 @@ pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
     ViewCore.set_attr_known(mut c, name, val)
 }
 
+/// Appends a non-empty CSS class token to the open element.
 pub fn ViewCore.add_class(mut c: ViewCore, cls: str) {
     if use_ssr_sink(c) { SsrSink.add_class(mut c.ssr, cls); return }
     if c.is_route() || c.open_stack.is_empty() || cls.is_empty() { return }
@@ -438,6 +458,7 @@ pub fn ViewCore.add_class(mut c: ViewCore, cls: str) {
     Tree.add_class(mut c.tree, idx, cls)
 }
 
+/// Sets a controlled string DOM property on the open element.
 pub fn ViewCore.set_str_prop(mut c: ViewCore, name: str, val: str) {
     if use_ssr_sink(c) { SsrSink.set_str_prop(mut c.ssr, name, val); return }
     if c.is_route() || c.open_stack.is_empty() { return }
@@ -445,6 +466,7 @@ pub fn ViewCore.set_str_prop(mut c: ViewCore, name: str, val: str) {
     Tree.set_str_prop(mut c.tree, idx, name, val)
 }
 
+/// Sets a controlled boolean DOM property on the open element.
 pub fn ViewCore.set_bool_prop(mut c: ViewCore, name: str, val: bool) {
     if use_ssr_sink(c) { SsrSink.set_bool_prop(mut c.ssr, name, val); return }
     if c.is_route() || c.open_stack.is_empty() { return }
@@ -452,6 +474,7 @@ pub fn ViewCore.set_bool_prop(mut c: ViewCore, name: str, val: bool) {
     Tree.set_bool_prop(mut c.tree, idx, name, val)
 }
 
+/// Registers an event handler during render, or returns `true` if matched during route.
 pub fn ViewCore.register_handler(mut c: ViewCore, ev_code: u8, flags: u8) -> bool {
     if c.is_ssr() { return false }
     let hid = c.next_handler_id(ev_code)
@@ -469,8 +492,9 @@ pub fn ViewCore.register_handler(mut c: ViewCore, ev_code: u8, flags: u8) -> boo
     }
 }
 
-pub fn ViewCore.add_binding(mut c: ViewCore, move prop: Prop, num: Num) {
+/// Attaches a spring-driven `Num` property binding to the open element.
+pub fn ViewCore.add_binding(mut c: ViewCore, move prop: Prop, num: Num, compositor: bool = false) {
     if c.is_route() || c.is_ssr() || c.open_stack.is_empty() { return }
     let idx_u32 = c.open_stack[c.open_stack.len() - 1u64]
-    Tree.add_binding(mut c.tree, idx_u32, move prop, num)
+    Tree.add_binding(mut c.tree, idx_u32, move prop, num, compositor)
 }

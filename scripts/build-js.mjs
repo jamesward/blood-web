@@ -2,9 +2,11 @@
 // Usage: bun scripts/build-js.mjs [--all]
 //
 // Produces:
+//   js/blood-theme.min.js   Classic blocking pre-paint theme/doc-attr bootstrap (0 WASM)
 //   js/blood-tap.min.js     Tier 1 declarative runtime (0 WASM)
 //   js/blood-motion.min.js  Lazy motion chunk
 //   js/blood-net.min.js     Lazy net/SSE/timer/route/shortcut chunk
+//   js/blood-host.min.js    Lazy browser host-hook chunk (OP_CMD_HOST)
 //   js/blood-core.min.js    Core BWOP v4 runtime (lazy-imports *.min.js chunks)
 //   js/blood-boot.min.js             Single-request boot + core bundle (dev/HMR + lazy *.min.js)
 //   js/blood-boot-prod.min.js        Production boot + core (no HMR swap, TRAP_NAMES, or emitTrace)
@@ -51,7 +53,7 @@ function flagsPlugin(coreFlags, bootFlags) {
   };
 }
 
-async function buildOne(entry, outfile, keepLazy = false, flags = undefined, bootFlags = undefined) {
+async function buildOne(entry, outfile, keepLazy = false, flags = undefined, bootFlags = undefined, format = "esm") {
   const plugins = [];
   if (flags || bootFlags) plugins.push(flagsPlugin(flags, bootFlags));
   if (keepLazy || flags?.BW_EXT === false) plugins.push(lazyPlugin);
@@ -60,7 +62,7 @@ async function buildOne(entry, outfile, keepLazy = false, flags = undefined, boo
   const res = await Bun.build({
     entrypoints: [entry],
     target: "browser",
-    format: "esm",
+    format,
     minify: true,
     define,
     plugins,
@@ -70,14 +72,27 @@ async function buildOne(entry, outfile, keepLazy = false, flags = undefined, boo
     throw new Error(`build-js failed for ${entry}`);
   }
   let code = await res.outputs[0].text();
+  if (flags) {
+    // Bun keeps empty `case N:break;` labels for flag-disabled BWOP opcodes because of `default: throw`.
+    // Guard that FULL has zero empty cases, then drop them in slim builds so disabled opcodes throw cleanly.
+    const emptyCaseRe = /(?:case \d+:)+break;/g;
+    if (flags.BW_DEV && flags.BW_VDOM && flags.BW_EXT) {
+      if (emptyCaseRe.test(code)) throw new Error(`${outfile}: unexpected empty switch case in FULL build`);
+    } else {
+      code = code.replace(emptyCaseRe, "");
+    }
+  }
   if (keepLazy && (!code.includes("./blood-motion.min.js") || !code.includes("./blood-net.min.js") || !code.includes("./blood-host.min.js"))) {
     throw new Error(`${outfile}: expected external lazy imports for blood-motion.min.js, blood-net.min.js, and blood-host.min.js`);
   }
   if (!keepLazy && flags?.BW_EXT === false && (code.includes("blood-motion") || code.includes("blood-net") || code.includes("blood-host"))) {
     throw new Error(`${outfile}: unexpected lazy motion/net/host import retained`);
   }
-  if (bootFlags?.BW_REPLAY === false && code.includes("__bwReplayed")) {
+  if (bootFlags?.BW_REPLAY === false && (code.includes("__bwReplayed") || code.includes("data-bw-key"))) {
     throw new Error(`${outfile}: unexpected interact replay helper retained`);
+  }
+  if (format === "iife" && /\b(?:export|import)\b/.test(code)) {
+    throw new Error(`${outfile}: classic IIFE bundle must not contain export/import`);
   }
   if (!code.endsWith("\n")) code += "\n";
   writeFileSync(outfile, code, "utf8");
@@ -91,14 +106,15 @@ const FULL = { BW_DEV: true, BW_VDOM: true, BW_EXT: true };
 const PROD = { BW_DEV: false, BW_VDOM: true, BW_EXT: true };
 const SLOTS_PURE = { BW_DEV: false, BW_VDOM: false, BW_EXT: false };
 
+await buildOne("js/blood-theme.js", "js/blood-theme.min.js", false, undefined, undefined, "iife");
 await buildOne("js/blood-tap.js", "js/blood-tap.min.js");
 await buildOne("js/blood-motion.js", "js/blood-motion.min.js");
 await buildOne("js/blood-net.js", "js/blood-net.min.js");
 await buildOne("js/blood-host.js", "js/blood-host.min.js");
 await buildOne("js/blood-core.js", "js/blood-core.min.js", true, FULL);
-await buildOne("js/blood-boot.js", "js/blood-boot.min.js", true, FULL, { BW_REPLAY: true });
-await buildOne("js/blood-boot.js", "js/blood-boot-prod.min.js", true, PROD, { BW_REPLAY: true });
-await buildOne("js/blood-boot.js", "js/blood-boot-slots-pure.min.js", false, SLOTS_PURE, { BW_REPLAY: false });
+await buildOne("js/blood-boot.js", "js/blood-boot.min.js", true, FULL, { BW_DEV: true, BW_EXT: true, BW_REPLAY: true });
+await buildOne("js/blood-boot.js", "js/blood-boot-prod.min.js", true, PROD, { BW_DEV: false, BW_EXT: true, BW_REPLAY: true });
+await buildOne("js/blood-boot.js", "js/blood-boot-slots-pure.min.js", false, SLOTS_PURE, { BW_DEV: false, BW_EXT: false, BW_REPLAY: false });
 
 if (all) {
   for (const name of ["worker", "canvas2d", "gpu", "audio", "worklet"]) {
@@ -123,6 +139,7 @@ function bloodRawString(text) {
 function writeRuntimeAssets() {
   const read = (slug) => readFileSync(`js/blood-${slug}.min.js`, "utf8");
   const leaves = [
+    ["THEME", "theme"],
     ["TAP", "tap"],
     ["MOTION", "motion"],
     ["NET", "net"],

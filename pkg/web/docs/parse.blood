@@ -44,6 +44,7 @@ priv fn meta_value(meta: str, name: str) -> str {
 }
 
 /// Position in a batch. `closing` counts lists an `EndList` still has to close.
+@derive(Copy)
 priv struct Cursor {
     at: u64 = 0
     closing: u64 = 0
@@ -97,12 +98,15 @@ priv fn read_quote(batch: md.Batch, mut cur: Cursor, mut inl: md.Inlines, mut id
     let tone: Tone = .Note
     let body: Vec<Block> = []
     if cur.at < batch.events.len() && batch.events[cur.at] is .Para { text, .. } {
-        let raw = std.text.from_utf8_lossy(text.slice(batch.text))
+        let raw = text.slice(batch.text)
         if callout_tone(raw) is .Some(t) {
             tone = t
             cur.at += 1
-            let rest = match try raw.find("\n") { .Ok(nl) => raw[(nl + 1)..].clone(), .Err(_) => "" }
-            if !rest.is_empty() { body.push(.Para(read_inlines(std.bytes.of_str(rest), mut inl))) }
+            let nl: u64 = 0
+            while nl < raw.len() && raw[nl] != '\n' { nl += 1 }
+            if nl + 1 < raw.len() {
+                body.push(.Para(read_inlines(raw[(nl + 1)..], mut inl)))
+            }
         }
     }
     while cur.at < batch.events.len() {
@@ -112,10 +116,18 @@ priv fn read_quote(batch: md.Batch, mut cur: Cursor, mut inl: md.Inlines, mut id
     .Callout { tone, body }
 }
 
-priv fn callout_tone(raw: str) -> Option<Tone> {
-    if raw.starts_with("[!NOTE]") { return .Some(.Note) }
-    if raw.starts_with("[!TIP]") { return .Some(.Tip) }
-    if raw.starts_with("[!WARNING]") { return .Some(.Warning) }
+priv fn has_byte_prefix(raw: [u8], prefix: str) -> bool {
+    if raw.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if raw[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn callout_tone(raw: [u8]) -> Option<Tone> {
+    if has_byte_prefix(raw, "[!NOTE]") { return .Some(.Note) }
+    if has_byte_prefix(raw, "[!TIP]") { return .Some(.Tip) }
+    if has_byte_prefix(raw, "[!WARNING]") { return .Some(.Warning) }
     .None
 }
 
@@ -139,13 +151,34 @@ priv fn read_list(batch: md.Batch, mut cur: Cursor, kind: md.ListKind, mut inl: 
     .List { start, items }
 }
 
+priv const MAX_HL_MARKS: u64 = 1024
+
+priv fn push_hl_marks(spec: str, mut marks: Vec<u64>) {
+    for raw in spec.split(",") {
+        if marks.len() >= MAX_HL_MARKS { return }
+        let part = raw.trim()
+        if (try part.find("-")) is .Ok(dash) {
+            let lo: Option<u64> = try std.text.parse_u64(part[..dash].trim())
+            let hi: Option<u64> = try std.text.parse_u64(part[(dash + 1)..].trim())
+            if lo is .Some(start) && hi is .Some(end) && start > 0 && start <= end {
+                let line = start
+                while line <= end && marks.len() < MAX_HL_MARKS {
+                    marks.push(line)
+                    if line == end { break }
+                    line += 1
+                }
+            }
+        } else {
+            let n: Option<u64> = try std.text.parse_u64(part)
+            if n is .Some(line) && line > 0 { marks.push(line) }
+        }
+    }
+}
+
 priv fn read_listing(info: [u8], text: [u8]) -> Listing {
     let f = FenceInfo.parse(std.text.from_utf8_lossy(info))
     let marks: Vec<u64> = []
-    for part in f.get("hl").split(",") {
-        let n: Option<u64> = try std.text.parse_u64(part)
-        if n is .Some(line) { marks.push(line) }
-    }
+    push_hl_marks(f.get("hl"), mut marks)
     Listing {
         lang: f.lang.clone(),
         title: f.get("title"),

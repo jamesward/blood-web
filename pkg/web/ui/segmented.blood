@@ -114,9 +114,9 @@ pub fn segmented_step<M>(
             if index < items.len() && !items[index].disabled { .Some(index) } else { .None }
         },
         .Key { index, event: kev, group } => {
-            if kev.composing || has_nav_mod(kev) { return .None }
-            let .Some(next) = segmented_next_index(items, index, kev.key, options.wrap) else { return .None }
+            if kev.composing || has_nav_mod(kev) || !is_segmented_key(kev.key) { return .None }
             c.prevent_default()
+            let .Some(next) = segmented_next_index(items, index, kev.key, options.wrap) else { return .None }
             if !group.is_none() {
                 let seg_key = "seg-${next}"
                 c.focus(group.child(seg_key))

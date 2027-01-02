@@ -74,12 +74,27 @@ priv fn memo_index_handlers(mut m: MemoStore, key: u64, t: Tree) {
     }
 }
 
+priv fn memo_same_handlers(a: Tree, b: Tree) -> bool {
+    let n = a.handlers.len()
+    if n != b.handlers.len() { return false }
+    for i in 0..n {
+        if a.handlers[i].id != b.handlers[i].id { return false }
+    }
+    true
+}
+
 pub fn MemoStore.put(mut m: MemoStore, key: u64, rev: u64, move tree: Tree, root_did: u32) {
     if m.by_key.lookup(key) is .Some(si) {
-        if m.entries[si] is .Some(old) {
-            memo_unindex_handlers(mut m, key, old.tree)
+        let same_handlers = match m.entries[si] {
+            .Some(old) => memo_same_handlers(old.tree, tree),
+            .None => false,
         }
-        memo_index_handlers(mut m, key, tree)
+        if !same_handlers {
+            if m.entries[si] is .Some(old) {
+                memo_unindex_handlers(mut m, key, old.tree)
+            }
+            memo_index_handlers(mut m, key, tree)
+        }
         m.entries[si] = .Some(MemoEntry { key, rev, tree: move tree, root_did })
         let _ = m.revs.put(key, rev)
         return
@@ -177,21 +192,30 @@ pub fn View.memo<M>(mut v: View<M>, key: u64, rev: u64, body: (mut View<M>) -> (
 /// Stack-local opt-in hooks for `OP_CLONE_SEQ` template cloning and `View.memo`
 /// subtree caching. Never stored inside `Reconciler`, keeping it `std.Storable`.
 priv struct DiffHooks {
-    pub try_tpl: fn(mut TplCache, mut Tree, u64, mut u32, mut OpBuffer) -> Option<u32>
+    pub try_tpl: fn(mut TplCache, mut Tree, u64, mut u32, Option<fn(Tree, u32, u32, mut OpBuffer) -> ()>, mut OpBuffer) -> Option<u32>
     pub memo_create: fn(mut Tree, u64, bool, mut DiffContext, mut OpBuffer) -> u32
     pub memo_patch: fn(Tree, u64, mut Tree, u64, u32, mut DiffContext, mut OpBuffer) -> ()
     pub memo_adopt: fn(mut Tree, u64, u32, u32, HtmlPlace, mut DiffContext, mut OpBuffer) -> ()
     pub memo_free_sub: fn(Tree, u64, mut MemoStore) -> ()
     pub memo_free_sibs: fn(Tree, u32, mut MemoStore) -> ()
+    pub emit_anims: Option<fn(Tree, u32, u32, mut OpBuffer) -> ()>
+    pub diff_motion: Option<fn(Tree, u32, Tree, u32, u32, mut OpBuffer) -> bool>
 }
 
-priv fn try_tpl_clone(mut tpls: TplCache, mut tree: Tree, idx: u64, mut next_id: u32, mut ops: OpBuffer) -> Option<u32> {
+priv fn try_tpl_clone(
+    mut tpls: TplCache,
+    mut tree: Tree,
+    idx: u64,
+    mut next_id: u32,
+    emit_fn: Option<fn(Tree, u32, u32, mut OpBuffer) -> ()>,
+    mut ops: OpBuffer,
+) -> Option<u32> {
     if tpl_lookup_or_define(mut tpls, tree, idx, mut ops) is .Some(hit) {
         let base = next_id
         next_id += hit.node_count
         ops.clone_seq(hit.id, base, tree.nodes[idx].key_id)
         let cur = base
-        tpl_bind_dfs(mut tree, idx, mut cur, mut ops)
+        tpl_bind_dfs(mut tree, idx, mut cur, emit_fn, mut ops)
         return .Some(base)
     }
     .None
@@ -310,7 +334,7 @@ priv fn memo_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, pl
     }
 }
 
-priv fn full_diff_hooks() -> DiffHooks {
+priv fn full_diff_hooks(with_motion: bool) -> DiffHooks {
     DiffHooks {
         try_tpl: try_tpl_clone,
         memo_create: memo_create_detached,
@@ -318,5 +342,7 @@ priv fn full_diff_hooks() -> DiffHooks {
         memo_adopt,
         memo_free_sub: memo_free_subtree,
         memo_free_sibs: memo_free_siblings,
+        emit_anims: if with_motion { .Some(emit_extra_anims) } else { .None },
+        diff_motion: if with_motion { .Some(diff_motion_extras) } else { .None },
     }
 }

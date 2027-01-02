@@ -127,3 +127,40 @@ test "passkeys SQL CRUD, duplicate rejection, cross-user isolation, and CAS sign
         assert web.auth.PasskeyStore.get_passkey(p1.id)? is .None
     }
 }
+
+test "put_challenge upsert replaces conflicting hash_hex and malformed passkey rows fail Decode" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+
+        let ent = pk_entropy(9u8)
+        let c1 = web.auth.Challenge.new(ent, .Register, .Some("alice"), 1000i64, 500i64)?
+        c1.require_uv = false
+        c1.algorithms = [-7i32]
+        put_challenge(c1.to_stored())?
+
+        let c2 = web.auth.Challenge.new(ent, .Authenticate, .None, 2000i64, 9000i64)?
+        c2.require_uv = true
+        c2.allow_credentials = [web.auth.base64url_encode(b"cred-z")]
+        c2.algorithms = [-8i32, -257i32]
+        assert c1.hash_hex == c2.hash_hex
+        put_challenge(c2.to_stored())?
+
+        assert consume_challenge(c2.hash_hex, 5000i64)? == .Some(c2.to_stored())
+        assert consume_challenge(c2.hash_hex, 5000i64)? is .None
+
+        // Malformed auth_passkeys rows must fail with sql.Error.Decode.
+        let ins = "INSERT INTO auth_passkeys (id, user_id, label, public_key_b64, alg, sign_count, backup_eligible, backup_state, transports_json, aaguid_hex, created_at_ms, last_used_at_ms) VALUES (?, 'alice', 'bad', ?, ?, ?, 0, 0, ?, '00000000000000000000000000000000', 1000, NULL)"
+        let ok_b64 = web.auth.base64url_encode([0xa0u8])
+        let _ = mk_q(ins, [sql.text("bad-alg"), sql.text(ok_b64), sql.int(99999i64), sql.int(0i64), sql.text("[]")]).exec()?
+        let _ = mk_q(ins, [sql.text("bad-neg"), sql.text(ok_b64), sql.int(-7i64), sql.int(-1i64), sql.text("[]")]).exec()?
+        let _ = mk_q(ins, [sql.text("bad-hi"), sql.text(ok_b64), sql.int(-7i64), sql.int(std.u32.MAX.to_i64() + 1i64), sql.text("[]")]).exec()?
+        let _ = mk_q(ins, [sql.text("bad-b64"), sql.text("not!valid!b64"), sql.int(-7i64), sql.int(0i64), sql.text("[]")]).exec()?
+        let _ = mk_q(ins, [sql.text("bad-json"), sql.text(ok_b64), sql.int(-7i64), sql.int(0i64), sql.text("{oops")]).exec()?
+
+        let ids: [str; 5] = ["bad-alg", "bad-neg", "bad-hi", "bad-b64", "bad-json"]
+        for i in 0u64..ids.len() {
+            let r: Result<Option<web.auth.Passkey>, sql.Error> = try { get_passkey(ids[i])? }
+            assert r == .Err(.Decode)
+        }
+    }
+}

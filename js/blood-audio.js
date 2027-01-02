@@ -35,26 +35,28 @@ function audioCtor() {
   return null;
 }
 
+function onVisibilityChange() {
+  if (!ctx) return;
+  if (document.visibilityState === "hidden") {
+    if (ctx.state === "running" && typeof ctx.suspend === "function") {
+      resumeAfterHidden = true;
+      const p = ctx.suspend();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
+  } else if (resumeAfterHidden) {
+    resumeAfterHidden = false;
+    if (typeof ctx.resume === "function") {
+      const p = ctx.resume();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
+  }
+}
+
 function hookVisibility() {
   if (visibilityHooked) return;
   if (typeof document === "undefined" || typeof document.addEventListener !== "function") return;
   visibilityHooked = true;
-  document.addEventListener("visibilitychange", () => {
-    if (!ctx) return;
-    if (document.visibilityState === "hidden") {
-      if (ctx.state === "running" && typeof ctx.suspend === "function") {
-        resumeAfterHidden = true;
-        const p = ctx.suspend();
-        if (p && typeof p.catch === "function") p.catch(() => {});
-      }
-    } else if (resumeAfterHidden) {
-      resumeAfterHidden = false;
-      if (typeof ctx.resume === "function") {
-        const p = ctx.resume();
-        if (p && typeof p.catch === "function") p.catch(() => {});
-      }
-    }
-  });
+  document.addEventListener("visibilitychange", onVisibilityChange);
 }
 
 function ensureContext() {
@@ -94,14 +96,15 @@ function setMasterGain(gain) {
   if (master) master.gain.value = muted ? 0 : masterGainValue;
 }
 
-function loadPcm(id, sampleRate, channels, sampleCount, dataOff, bytes, opsEnd, dv) {
+function loadPcm(id, sampleRate, channels, sampleCount, dataOff, bytes, opsEnd, dataLen, dv) {
   const ch = channels > 0 ? Math.min(32, channels) : 1;
   let sr = sampleRate > 0 ? sampleRate : 48000;
   if (sr < 8000) sr = 8000;
   else if (sr > 96000) sr = 96000;
+  const dataEnd = opsEnd + dataLen;
   const base = opsEnd + dataOff;
-  if (base > bytes.byteLength) return;
-  const availSamples = Math.floor((bytes.byteLength - base) / 4);
+  if (base > dataEnd) return;
+  const availSamples = Math.floor((dataEnd - base) / 4);
   let frames = Math.floor(sampleCount / ch);
   const maxFrames = Math.floor(availSamples / ch);
   if (frames > maxFrames) frames = maxFrames;
@@ -202,7 +205,7 @@ function playSound(id, voiceId, gain, rate, pan, loopOn, delayS) {
   if (!c) return;
   const buf = buffers.get(id);
   if (!buf) return;
-  if (voices.has(voiceId)) stopVoice(voiceId, 0);
+  stopVoice(voiceId, 0);
   const src = c.createBufferSource();
   src.buffer = buf;
   src.loop = !!loopOn;
@@ -328,7 +331,7 @@ function loadWorkletWasm(url) {
   if (workletWasm.has(url)) return workletWasm.get(url);
   const fetchFn = (typeof window !== "undefined" && window.fetch) || (typeof fetch !== "undefined" ? fetch : null);
   if (typeof fetchFn !== "function") return Promise.reject(new Error("fetch unavailable"));
-  const p = Promise.resolve(fetchFn(url))
+  const p = Promise.resolve().then(() => fetchFn(url))
     .then((res) => {
       if (!res || res.ok === false) throw new Error("wasm fetch failed: " + url);
       return res.arrayBuffer();
@@ -349,7 +352,7 @@ async function createScriptSeqNode(c, mod, opts) {
   if (typeof W.__wasm_call_ctors === "function") W.__wasm_call_ctors();
   const sr = opts.sampleRate || 48000;
   const packed = typeof W.blood_seq_open === "function";
-  let handle = 0, bufPtr = 0, outLPtr = 0, outRPtr = 0, metersPtr = 0, eventsPtr = 0, statePtr = 0;
+  let handle = undefined, bufPtr = 0, outLPtr = 0, outRPtr = 0, metersPtr = 0, eventsPtr = 0, statePtr = 0;
   let memBuf = null, outL, outR, meters, events, state;
   let stopped = false, releasing = false, closed = false;
   const bindViews = () => {
@@ -371,32 +374,52 @@ async function createScriptSeqNode(c, mod, opts) {
   const closeWasm = () => {
     if (!packed || closed) return;
     closed = true;
-    try { if (typeof W.blood_seq_close === "function") W.blood_seq_close(handle); } catch {}
+    const h = handle;
+    handle = undefined;
+    if (h !== undefined) {
+      try { if (typeof W.blood_seq_close === "function") W.blood_seq_close(h); } catch {}
+    }
+    const ptr = bufPtr;
+    bufPtr = 0;
+    if (ptr) {
+      try { if (typeof W.blood_free === "function") W.blood_free(ptr, PACKED_BYTES); } catch {}
+    }
   };
-  if (packed) {
-    handle = W.blood_seq_open(sr);
-    bufPtr = W.blood_alloc(PACKED_BYTES, 16) >>> 0;
-    bindViews();
-    if (typeof W.blood_seq_cmd === "function") {
-      W.blood_seq_cmd(handle, 4, opts.variantId | 0, 0);
-      if (opts.autoStart) W.blood_seq_cmd(handle, 3, opts.trackId | 0, opts.phaseId | 0);
+  let node;
+  try {
+    if (packed) {
+      const h = W.blood_seq_open(sr);
+      if (!(h > 0)) throw new Error("blood_seq_open failed");
+      handle = h;
+      if (typeof W.blood_alloc !== "function") throw new Error("blood_alloc export missing");
+      const ptr = W.blood_alloc(PACKED_BYTES, 16) >>> 0;
+      if (!ptr) throw new Error("blood_alloc failed");
+      bufPtr = ptr;
+      bindViews();
+      if (typeof W.blood_seq_cmd === "function") {
+        W.blood_seq_cmd(handle, 4, opts.variantId | 0, 0);
+        if (opts.autoStart) W.blood_seq_cmd(handle, 3, opts.trackId | 0, opts.phaseId | 0);
+      }
+    } else {
+      W.blood_seq_init(sr);
+      if (typeof W.blood_alloc === "function" && typeof W.blood_free === "function") {
+        const reserve = W.blood_alloc(1 << 19, 16);
+        if (reserve) W.blood_free(reserve, 1 << 19);
+      }
+      outLPtr = W.blood_seq_out_l_ptr() >>> 0;
+      outRPtr = W.blood_seq_out_r_ptr() >>> 0;
+      metersPtr = W.blood_seq_meters_ptr() >>> 0;
+      eventsPtr = W.blood_seq_events_ptr() >>> 0;
+      statePtr = W.blood_seq_state_ptr() >>> 0;
+      bindViews();
+      if (typeof W.blood_seq_set_variant === "function") W.blood_seq_set_variant(opts.variantId | 0);
+      if (opts.autoStart) W.blood_seq_start(opts.trackId | 0, opts.phaseId | 0);
     }
-  } else {
-    W.blood_seq_init(sr);
-    if (typeof W.blood_alloc === "function" && typeof W.blood_free === "function") {
-      const reserve = W.blood_alloc(1 << 19, 16);
-      if (reserve) W.blood_free(reserve, 1 << 19);
-    }
-    outLPtr = W.blood_seq_out_l_ptr() >>> 0;
-    outRPtr = W.blood_seq_out_r_ptr() >>> 0;
-    metersPtr = W.blood_seq_meters_ptr() >>> 0;
-    eventsPtr = W.blood_seq_events_ptr() >>> 0;
-    statePtr = W.blood_seq_state_ptr() >>> 0;
-    bindViews();
-    if (typeof W.blood_seq_set_variant === "function") W.blood_seq_set_variant(opts.variantId | 0);
-    if (opts.autoStart) W.blood_seq_start(opts.trackId | 0, opts.phaseId | 0);
+    node = c.createScriptProcessor(2048, 0, 2);
+  } catch (err) {
+    closeWasm();
+    throw err;
   }
-  const node = c.createScriptProcessor(2048, 0, 2);
   const port = {
     onmessage: null,
     postMessage(msg) {
@@ -412,7 +435,10 @@ async function createScriptSeqNode(c, mod, opts) {
           case "jump": releasing = false; W.blood_seq_cmd(handle, 2, msg.phaseId | 0, 0); break;
           case "stepLead": W.blood_seq_cmd(handle, 5, 0, 0); break;
           case "release": releasing = true; W.blood_seq_cmd(handle, 1, 0, 0); break;
-          case "stop": W.blood_seq_cmd(handle, 0, 0, 0); closeWasm(); stopped = true; break;
+          case "stop":
+            stopped = true;
+            try { if (typeof W.blood_seq_cmd === "function") W.blood_seq_cmd(handle, 0, 0, 0); } finally { closeWasm(); }
+            break;
         }
         return;
       }
@@ -459,7 +485,8 @@ async function createScriptSeqNode(c, mod, opts) {
     if (releasing && state[1] === 0 && state[0] === 0) {
       releasing = false;
       stopped = true;
-      closeWasm();
+      if (packed) closeWasm();
+      else W.blood_seq_stop?.();
       port.onmessage?.({ data: { type: "released" } });
     }
   };
@@ -574,7 +601,10 @@ function workletCmd(cmd, a, b) {
   } catch {}
 }
 
-export function applyAudio(bytes, onMsg) {
+const owners = new Set();
+
+export function applyAudio(bytes, onMsg, owner) {
+  if (owner) owners.add(owner);
   if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes);
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (bytes.byteLength < 16 || dv.getUint32(0, true) !== MAGIC) {
@@ -588,16 +618,27 @@ export function applyAudio(bytes, onMsg) {
   if (opsEnd + dataLen > bytes.byteLength) throw new Error("blood-audio: truncated frame");
 
   let p = 16;
+  const need = (n) => {
+    if (n > opsEnd - p) throw new RangeError("blood-audio: truncated op");
+  };
   const u = () => {
     let v = 0, s = 0, b;
-    do { b = bytes[p++]; v |= (b & 127) << s; s += 7; } while (b & 128);
-    return v >>> 0;
+    for (;;) {
+      if (p >= opsEnd) throw new RangeError("blood-audio: truncated varint");
+      b = bytes[p++];
+      if (s === 28 && b > 15) throw new RangeError("blood-audio: varint overflow");
+      v |= (b & 127) << s;
+      if ((b & 128) === 0) return v >>> 0;
+      s += 7;
+    }
   };
-  const f = () => { const v = dv.getFloat32(p, true); p += 4; return v; };
-  const u8 = () => bytes[p++];
+  const f = () => { need(4); const v = dv.getFloat32(p, true); p += 4; return v; };
+  const u8 = () => { need(1); return bytes[p++]; };
+  const u32 = () => { need(4); const v = dv.getUint32(p, true); p += 4; return v; };
   const strAt = (off, len) => {
+    if (off > dataLen || len > dataLen - off) throw new RangeError("blood-audio: data out of range");
+    if (len === 0) return "";
     const base = opsEnd + off;
-    if (base + len > bytes.byteLength) return "";
     return td.decode(bytes.subarray(base, base + len));
   };
 
@@ -617,7 +658,8 @@ export function applyAudio(bytes, onMsg) {
         break;
       case 4: { // load_pcm_f32
         const id = u(), sr = u(), ch = u(), n = u(), off = u();
-        loadPcm(id, sr, ch, n, off, bytes, opsEnd, dv);
+        if (off > dataLen || n * 4 > dataLen - off) throw new RangeError("blood-audio: data out of range");
+        loadPcm(id, sr, ch, n, off, bytes, opsEnd, dataLen, dv);
         break;
       }
       case 5: { // play
@@ -652,9 +694,9 @@ export function applyAudio(bytes, onMsg) {
       }
       case 11: { // worklet_start
         const off1 = u(), len1 = u(), off2 = u(), len2 = u();
-        const trackId = dv.getUint32(p, true); p += 4;
-        const variantId = dv.getUint32(p, true); p += 4;
-        const phaseId = dv.getUint32(p, true); p += 4;
+        const trackId = u32();
+        const variantId = u32();
+        const phaseId = u32();
         const gain = f();
         startWorklet(strAt(off1, len1), strAt(off2, len2), trackId, variantId, phaseId, gain, onMsg);
         break;
@@ -670,6 +712,44 @@ export function applyAudio(bytes, onMsg) {
   }
   return count;
 }
+
+export function stopAudio(owner) {
+  if (owner) {
+    owners.delete(owner);
+    if (owners.size > 0) return;
+  } else {
+    owners.clear();
+  }
+  stopWorklet();
+  pendingUrls.clear();
+  queuedPlays.clear();
+  for (const vid of Array.from(voices.keys())) stopVoice(vid, 0);
+  buffers.clear();
+  workletWasm.clear();
+  masterGainValue = 1;
+  muted = false;
+  resumeAfterHidden = false;
+  if (visibilityHooked) {
+    visibilityHooked = false;
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+  }
+  if (master) {
+    try { master.disconnect(); } catch {}
+    master = null;
+  }
+  const c = ctx;
+  ctx = null;
+  if (c && typeof c.close === "function") {
+    try {
+      const p = c.close();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } catch {}
+  }
+}
+
+applyAudio.stop = stopAudio;
 
 if (typeof window !== "undefined") {
   window.__bw_caps = window.__bw_caps || {};

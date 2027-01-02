@@ -30,7 +30,7 @@ Easy to get wrong:
 ```
 ```blood sample=samples/ui/state.blood#test
 ```
-```blood api=pkg/web/test_app.blood#TestApp.new,TestApp.state,TestApp.send,TestApp.click,TestApp.input,TestApp.toggle,TestApp.submit,TestApp.tick,TestApp.pending_fetches,TestApp.reply_json,TestApp.render_html
+```blood api=pkg/web/test_app.blood#TestApp.new,TestApp.state,TestApp.send,TestApp.click,TestApp.double_click,TestApp.input,TestApp.change,TestApp.toggle,TestApp.key_down,TestApp.key_up,KeyOptions,TestApp.focus,TestApp.blur,TestApp.hover,TestApp.unhover,TestApp.submit,TestApp.tick,TestApp.pending_fetches,TestApp.reply_json,TestApp.render_html
 ```
 
 ### A component inside another
@@ -101,7 +101,7 @@ Keep the value in `State`, call `step` in `on` and `draw` in `draw`, with the sa
 
 ```blood api=pkg/web/subs.blood#Subs.response,Subs.events,Subs.after,Subs.every,Subs.shortcut,Subs.online,Subs.visible,Subs.scope
 ```
-```blood api=pkg/web/types.blood#ShortcutOptions
+```blood api=pkg/web/events.blood#ShortcutOptions
 ```
 ```blood api=pkg/web/browser_subs.blood#Subs.storage,Subs.clipboard,Subs.media,Subs.intersect,Subs.broadcast
 ```
@@ -131,6 +131,10 @@ Keep the value in `State`, call `step` in `on` and `draw` in `draw`, with the sa
 ```
 ```blood api=pkg/web/http/lib.blood#page,see_other,check_csrf
 ```
+```blood api=pkg/web/http/runtime.blood#RuntimeCache.new,RuntimeCache.serve,RuntimeCache.serve_prefix
+```
+```blood api=pkg/web/http/page_assets.blood#serve_assets,serve_assets_cached
+```
 ```blood api=pkg/web/http/rpc.blood#serve,serve_empty,RpcOptions
 ```
 ```blood api=pkg/web/http/auth.blood#require,RequireOptions,session_cookie_header
@@ -155,7 +159,7 @@ Both `begin_` functions return options and a challenge. Store the challenge, sen
 ```
 ```blood api=pkg/sync/sql/push.blood#Verdict,apply_push,apply_push_events
 ```
-```blood api=pkg/web/http/sync.blood#room_push,room_pull
+```blood api=pkg/web/http/sync.blood#room_push,room_pull,sync_batch_too_large_response
 ```
 
 ### A static site

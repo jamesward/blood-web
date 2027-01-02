@@ -22,6 +22,9 @@
 .demo-tasks input[type="checkbox"] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); }
 .demo-tasks li button { font-size: 0.8125rem; color: var(--ink-3); }
 .demo-tasks li button:hover { color: var(--ink); }
+@media (pointer: coarse) {
+  .demo-tasks form input { font-size: max(1rem, 16px); }
+}
 }
 
 /* ── The shopping list on the Components page ── */

@@ -113,14 +113,17 @@ pub enum Sortable.Outcome {
     Cancel { key: u64 }
 }
 
+/// Creates an idle `Sortable` state.
 pub fn Sortable.new() -> Sortable {
     Sortable.default()
 }
 
+/// Returns `true` while a keyboard grab or pointer drag is active.
 pub fn Sortable.is_dragging(s: Sortable) -> bool {
     !(s.mode is .Idle)
 }
 
+/// Returns the key of the currently grabbed or dragged item, if any.
 pub fn Sortable.active_key(s: Sortable) -> Option<u64> {
     match s.mode {
         .Idle => .None,
@@ -129,6 +132,7 @@ pub fn Sortable.active_key(s: Sortable) -> Option<u64> {
     }
 }
 
+/// Returns the current destination index of the active drag, if any.
 pub fn Sortable.over_index(s: Sortable) -> Option<u64> {
     match s.mode {
         .Idle => .None,
@@ -137,6 +141,7 @@ pub fn Sortable.over_index(s: Sortable) -> Option<u64> {
     }
 }
 
+/// Returns `true` when `key` is the currently grabbed or dragged item.
 pub fn Sortable.is_dragging_key(s: Sortable, key: u64) -> bool {
     if s.active_key() is .Some(cur) { cur == key } else { false }
 }
@@ -355,7 +360,12 @@ pub fn Sortable.step<M>(mut s: Sortable, move event: Sortable.Event, mut c: web.
             .None
         },
         .PointerDown { key, group, index, label, handle, event: pev } => {
-            if pev.button != 0u8 || (s.mode is .Pointer) { return .None }
+            if pev.button != 0u8 { return .None }
+            // Keep a second pointer from hijacking an active drag, while letting a fresh primary
+            // press from the same pointer_id replace a stale drag after a missed outside release.
+            if s.mode is .Pointer { pointer_id: pid, .. } && pid != pev.pointer_id {
+                return .None
+            }
             let name = spoken_label(label)
             s.mode = .Pointer {
                 key,
@@ -502,6 +512,19 @@ pub fn Sortable.row_attrs<M: std.Storable>(
         v.on(web.POINTER_ENTER) { ev =>
             .Some(send(.PointerEnter { group, index, count, pointer_id: ev.pointer_id, buttons: ev.buttons }))
         }
+        v.on(web.POINTER_UP) { ev => .Some(send(.PointerUp { pointer_id: ev.pointer_id })) }
+        v.on(web.POINTER_CANCEL) { ev => .Some(send(.PointerCancel { pointer_id: ev.pointer_id })) }
+    }
+}
+
+/// Attaches `POINTER_UP` and `POINTER_CANCEL` recovery listeners to the currently open list
+/// container while a pointer drag is active, catching releases in gaps or padding between rows.
+pub fn Sortable.container_attrs<M: std.Storable>(
+    s: Sortable,
+    mut v: web.View<M>,
+    send: (move Sortable.Event) -> M,
+) {
+    if s.mode is .Pointer {
         v.on(web.POINTER_UP) { ev => .Some(send(.PointerUp { pointer_id: ev.pointer_id })) }
         v.on(web.POINTER_CANCEL) { ev => .Some(send(.PointerCancel { pointer_id: ev.pointer_id })) }
     }

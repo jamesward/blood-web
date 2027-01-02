@@ -73,15 +73,36 @@ async function refreshSourcePane() {
   } catch {}
 }
 
-function swapCss(path, v) {
-  const old = [...document.querySelectorAll('link[rel="stylesheet"]')].find((l) =>
+const pendingCss = new Map();
+function cssLinksFor(path) {
+  return [...document.querySelectorAll('link[rel="stylesheet"]')].filter((l) =>
     (l.getAttribute("href") || "").split("?")[0] === path
   );
+}
+
+function swapCss(path, v) {
+  const prev = pendingCss.get(path);
+  if (prev) {
+    prev.onload = null;
+    prev.onerror = null;
+    prev.remove();
+  }
+  const existing = cssLinksFor(path);
   const next = document.createElement("link");
   next.rel = "stylesheet";
   next.href = `${path}?v=${v}`;
-  next.onload = () => { if (old) old.remove(); };
-  (old?.parentNode || document.head).appendChild(next);
+  pendingCss.set(path, next);
+  next.onload = () => {
+    if (pendingCss.get(path) !== next) return;
+    pendingCss.delete(path);
+    for (const l of cssLinksFor(path)) if (l !== next) l.remove();
+  };
+  next.onerror = () => {
+    if (pendingCss.get(path) !== next) return;
+    pendingCss.delete(path);
+    next.remove();
+  };
+  (existing[0]?.parentNode || document.head).appendChild(next);
 }
 
 async function swapAllWasm(url, meta) {

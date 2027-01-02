@@ -1,0 +1,417 @@
+/// Tests for embedded `web.runtime` fallback, head asset injection, `Site.prefetch`,
+/// Cloudflare security headers, and `Site.emit_csp` / `CspOptions`.
+namespace web.build
+
+test "Site.build falls back to embedded web.runtime when js files are absent" {
+    provide { std.sys.MemFs } {
+        let s = Site.new("dist-embed")
+        assert s.runtime_file == "js/blood-boot-prod.min.js"
+        s.add_page("/", web.Head { title: "Embed" }) { v =>
+            v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) }
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let rep = s.build()?
+        assert rep.warnings.is_empty()
+        assert rep.tap_emitted
+        assert rep.boot_emitted
+        assert rep.tap_bytes == web.runtime.TAP_LEN
+        assert rep.boot_bytes == web.runtime.BOOT_PROD_HASHED_LEN
+        assert rep.lazy_js.raw == web.runtime.MOTION_LEN + web.runtime.NET_LEN + web.runtime.HOST_LEN
+
+        let boot_rel = "dist-embed${rep.boot_url}"
+        let boot_out = std.sys.Fs.read_text(boot_rel)?
+        assert !boot_out.contains("./blood-motion.min.js")
+        assert !boot_out.contains("./blood-net.min.js")
+        assert !boot_out.contains("./blood-host.min.js")
+
+        let m_hash = content_hash(std.bytes.of_str(web.runtime.MOTION_JS))
+        let n_hash = content_hash(std.bytes.of_str(web.runtime.NET_JS))
+        let h_hash = content_hash(std.bytes.of_str(web.runtime.HOST_JS))
+        assert boot_out.contains("./blood-motion.${m_hash}.js")
+        assert boot_out.contains("./blood-net.${n_hash}.js")
+        assert boot_out.contains("./blood-host.${h_hash}.js")
+        assert std.sys.Fs.exists("dist-embed/assets/blood-motion.${m_hash}.js")?
+        assert std.sys.Fs.exists("dist-embed/assets/blood-net.${n_hash}.js")?
+        assert std.sys.Fs.exists("dist-embed/assets/blood-host.${h_hash}.js")?
+
+        // Opting back into js/blood-boot.min.js (HMR/trace) also falls back cleanly with no warning.
+        let full = Site.new("dist-embed-full")
+        full.runtime_file = "js/blood-boot.min.js"
+        full.add_page("/", web.Head { title: "Full" }) { v => v.div { v => v.attr("data-bw-island", "counter") } }
+        let rf = full.build()?
+        assert rf.warnings.is_empty()
+        assert rf.boot_emitted
+        assert rf.boot_bytes == web.runtime.BOOT_HASHED_LEN
+        assert rf.boot_bytes > rep.boot_bytes
+        assert rf.boot_url != rep.boot_url
+
+        // Non-default missing runtime_file path warns when falling back to embedded web.runtime.
+        let custom_boot = Site.new("dist-custom-boot-warn")
+        custom_boot.runtime_file = "vendor/blood-boot-prod.min.js"
+        custom_boot.add_page("/", web.Head { title: "WarnBoot" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let rcb = custom_boot.build()?
+        assert rcb.boot_emitted
+        assert rcb.warnings.len() == 4u64
+        assert rcb.warnings[0u64].contains("vendor/blood-boot-prod.min.js")
+
+        // Pure slots boot falls back cleanly with zero lazy chunks.
+        let pure = Site.new("dist-embed-pure")
+        pure.runtime_file = "js/blood-boot-slots-pure.min.js"
+        pure.add_page("/", web.Head { title: "Pure" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let rp = pure.build()?
+        assert rp.boot_emitted
+        assert rp.boot_bytes == web.runtime.BOOT_SLOTS_PURE_LEN
+        assert rp.lazy_js.raw == 0u64
+
+        // Explicit on-disk files take precedence over embedded bytes.
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/blood-tap.min.js", "export const disk=1;")?
+        let disk = Site.new("dist-disk")
+        disk.add_page("/", web.Head { title: "Disk" }) { v => v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) } }
+        let rd = disk.build()?
+        assert rd.tap_emitted
+        assert rd.tap_bytes == 20u64
+        assert rd.warnings.is_empty()
+
+        // Non-default missing path warns when falling back to embedded web.runtime.
+        let custom = Site.new("dist-custom-warn")
+        custom.tap_file = "vendor/blood-tap.min.js"
+        custom.add_page("/", web.Head { title: "Warn" }) { v => v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) } }
+        let rc = custom.build()?
+        assert rc.tap_emitted
+        assert rc.tap_bytes == web.runtime.TAP_LEN
+        assert rc.warnings.len() == 1u64
+        assert rc.warnings[0u64].contains("vendor/blood-tap.min.js")
+
+        // Pre-hashed runtime names are rejected by embedded fallback (and missing paths warn).
+        let hashed = Site.new("dist-hashed-reject")
+        hashed.tap_file = "js/does-not-exist.js"
+        hashed.runtime_file = "js/${web.runtime.BOOT_PROD_HASHED_NAME}"
+        hashed.add_page("/", web.Head { title: "Reject" }) { v =>
+            v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) }
+            v.div { v => v.attr("data-bw-island", "x") }
+        }
+        let rh = hashed.build()?
+        assert !rh.tap_emitted
+        assert !rh.boot_emitted
+        assert rh.warnings.len() == 2u64
+        assert rh.warnings[0u64].contains("does-not-exist.js")
+        assert rh.warnings[1u64].contains(web.runtime.BOOT_PROD_HASHED_NAME)
+    }
+}
+
+test "Site.build skips stale on-disk lazy siblings when boot resolves from embedded web.runtime" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        let stale_m = "export const stale_motion=1;"
+        let stale_n = "export const stale_net=1;"
+        let stale_h = "export const stale_host=1;"
+        std.sys.write_text("js/blood-motion.min.js", stale_m)?
+        std.sys.write_text("js/blood-net.min.js", stale_n)?
+        std.sys.write_text("js/blood-host.min.js", stale_h)?
+
+        let s = Site.new("dist-nomix")
+        s.add_page("/", web.Head { title: "NoMix" }) { v =>
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let rep = s.build()?
+        assert rep.boot_emitted
+        assert rep.boot_bytes == web.runtime.BOOT_PROD_HASHED_LEN
+        assert rep.lazy_js.raw == web.runtime.MOTION_LEN + web.runtime.NET_LEN + web.runtime.HOST_LEN
+        assert rep.warnings.len() == 3u64
+        assert rep.warnings[0u64].contains("js/blood-motion.min.js")
+        assert rep.warnings[1u64].contains("js/blood-net.min.js")
+        assert rep.warnings[2u64].contains("js/blood-host.min.js")
+
+        let m_hash = content_hash(std.bytes.of_str(web.runtime.MOTION_JS))
+        let n_hash = content_hash(std.bytes.of_str(web.runtime.NET_JS))
+        let h_hash = content_hash(std.bytes.of_str(web.runtime.HOST_JS))
+        assert std.sys.Fs.exists("dist-nomix/assets/blood-motion.${m_hash}.js")?
+        assert std.sys.Fs.exists("dist-nomix/assets/blood-net.${n_hash}.js")?
+        assert std.sys.Fs.exists("dist-nomix/assets/blood-host.${h_hash}.js")?
+
+        let sm_hash = content_hash(std.bytes.of_str(stale_m))
+        let sn_hash = content_hash(std.bytes.of_str(stale_n))
+        let sh_hash = content_hash(std.bytes.of_str(stale_h))
+        assert !std.sys.Fs.exists("dist-nomix/assets/blood-motion.${sm_hash}.js")?
+        assert !std.sys.Fs.exists("dist-nomix/assets/blood-net.${sn_hash}.js")?
+        assert !std.sys.Fs.exists("dist-nomix/assets/blood-host.${sh_hash}.js")?
+    }
+}
+
+test "Site.build warns when on-disk boot mixes with an embedded lazy sibling" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/blood-boot-prod.min.js", "export const b=()=>import(\"./blood-motion.min.js\");")?
+
+        let s = Site.new("dist-mix")
+        s.add_page("/", web.Head { title: "Mix" }) { v =>
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let rep = s.build()?
+        assert rep.boot_emitted
+        assert rep.lazy_js.raw == web.runtime.MOTION_LEN
+        assert rep.warnings.len() == 1u64
+        assert rep.warnings[0u64].contains("js/blood-boot-prod.min.js")
+        assert rep.warnings[0u64].contains("blood-motion.min.js")
+        assert rep.warnings[0u64].contains("embedded web.runtime")
+    }
+}
+
+test "head asset injection finds the real closing tag, not one in text the browser does not parse as a tag" {
+    provide { std.sys.MemFs } {
+        // `@` marks where the runtime script must land.
+        let tap = "<div data-bw-tap=\"toggle\" data-bw-target=\"x\">t</div>"
+        let cases: [str; 14] = [
+            "<html><head><title>L</title>@</head><body>${tap}</body></html>",
+            "<HTML><HEAD><title>U</title>@</HEAD><BODY>${tap}</BODY></HTML>",
+            "<html><head><title>W</title>@</Head\n><body>${tap}</body></html>",
+            "<html><head><!-- </head> --><title>C</title>@</head><body>${tap}</body></html>",
+            "<html><head><!--></head--><!-- > </head> -->@</head><body>${tap}</body></html>",
+            "<html><head><script>var s='</head>';</script>@</head><body>${tap}</body></html>",
+            "<html><head><SCRIPT>var s='</scripty></head>';</Script >@</head><body>${tap}</body></html>",
+            "<html><head><style>/* </head> */</style>@</head><body>${tap}</body></html>",
+            "<html><head><title>the </head> tag</title>@</head><body>${tap}</body></html>",
+            "<html><head><meta content=\"a > </head>\"><meta content = '</head>'>@</head><body>${tap}</body></html>",
+            "<html><header>h</header></header><BODY>${tap}<!-- </body> -->@</BODY></html>",
+            "<body>${tap}<textarea></body></textarea><script>'</body>'</script>@</body>",
+            "${tap}<p>no closing tags, 1 < 2</p>@",
+            "${tap}<!-- </head></body> -->@",
+        ]
+        let site = Site.new("dist-inject")
+        for i in 0..cases.len() {
+            site.add_html("/p${i}", cases[i].replace("@", ""))
+        }
+        let rep = site.build()?
+        let script = "<script type=\"module\" src=\"${rep.tap_url}\"></script>"
+        for i in 0..cases.len() {
+            let html = std.sys.Fs.read_text("dist-inject/p${i}/index.html")?
+            assert html == cases[i].replace("@", script)
+        }
+    }
+}
+
+test "Site.prefetch is opt-in, emits valid Speculation-Rules JSON and _headers, and respects base_path" {
+    provide { std.sys.MemFs } {
+        // Default: prefetch is false and _headers matches cloudflare_headers() verbatim.
+        let def = Site.new("dist-pf-off")
+        assert !def.prefetch
+        assert def.prefetch_exclude.is_empty()
+        def.add_page("/", web.Head { title: "Home" }) { v => v.text("hi") }
+        let def_rep = def.build()?
+        assert !def_rep.runtime_emitted
+        assert !std.sys.Fs.exists("dist-pf-off/speculation-rules.json")?
+        assert std.sys.Fs.read_text("dist-pf-off/_headers")? == cloudflare_headers()
+
+        // Enabled at root with custom exclusions (including characters needing JSON escaping).
+        let on = Site.new("dist-pf-on")
+        on.prefetch = true
+        on.prefetch_exclude = ["/billing/*", "/bad\"quote\\slash\n\t", ""]
+        on.add_page("/", web.Head { title: "Home" }) { v => v.text("hi") }
+        let on_rep = on.build()?
+        assert !on_rep.runtime_emitted
+        assert on_rep.pages[0u64].js_bytes == 0u64
+        let raw_json = std.sys.Fs.read_text("dist-pf-on/speculation-rules.json")?
+        let _parsed = std.json.Value.parse(raw_json)?
+        assert raw_json.contains("\"source\":\"document\"")
+        assert raw_json.contains("\"href_matches\":\"/*\"")
+        assert raw_json.contains("\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/checkout/*\",\"/billing/*\",\"/bad\\\"quote\\\\slash\\n\\t\"")
+        assert raw_json.contains("\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch], [target=_blank], [data-bw-no-prefetch], [href^=\\\"#\\\"]\"")
+        assert raw_json.contains("\"eagerness\":\"moderate\"")
+
+        let hdr = std.sys.Fs.read_text("dist-pf-on/_headers")?
+        assert hdr.contains("  Speculation-Rules: \"/speculation-rules.json\"\n")
+        assert hdr.contains("/speculation-rules.json\n  Content-Type: application/speculationrules+json\n  Cache-Control: public, max-age=60, stale-while-revalidate=300\n")
+
+        // Root site with base_path scopes the header pattern and rules URL.
+        let bp = Site.new("dist-pf-bp")
+        bp.base_path = "/docs"
+        bp.prefetch = true
+        bp.add_page("/", web.Head { title: "Docs" }) { v => v.text("hi") }
+        let _ = bp.build()?
+        let bp_json = std.sys.Fs.read_text("dist-pf-bp/speculation-rules.json")?
+        let _bp_parsed = std.json.Value.parse(bp_json)?
+        assert bp_json.contains("\"href_matches\":[\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/checkout/*\"]")
+        assert bp_json.contains("\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch], [target=_blank], [data-bw-no-prefetch], [href^=\\\"#\\\"]\"")
+        let bp_hdr = std.sys.Fs.read_text("dist-pf-bp/_headers")?
+        assert bp_hdr.contains("/docs/*\n  Speculation-Rules: \"/docs/speculation-rules.json\"\n")
+        assert bp_hdr.contains("/docs/speculation-rules.json\n  Content-Type: application/speculationrules+json\n  Cache-Control: public, max-age=60, stale-while-revalidate=300\n")
+
+        // for_subpath defaults to prefetch = false and never emits root _headers even when enabled.
+        let sub = Site.for_subpath("dist-pf-sub", "/news")
+        assert !sub.prefetch
+        sub.prefetch = true
+        sub.add_page("/", web.Head { title: "News" }) { v => v.text("hi") }
+        let _ = sub.build()?
+        assert !std.sys.Fs.exists("dist-pf-sub/_headers")?
+        assert !std.sys.Fs.exists("dist-pf-sub/speculation-rules.json")?
+    }
+}
+
+test "cloudflare_headers includes security parity headers and Site.header overrides them" {
+    let def = cloudflare_headers()
+    assert def.contains("  Cross-Origin-Opener-Policy: same-origin\n")
+    assert def.contains("  Cross-Origin-Resource-Policy: same-origin\n")
+    assert def.contains("  Permissions-Policy: camera=(), microphone=(), geolocation=()\n")
+    assert def.contains("  Strict-Transport-Security: max-age=31536000; includeSubDomains\n")
+    assert !def.contains("Content-Security-Policy")
+
+    provide { std.sys.MemFs } {
+        let s = Site.new("dist-sec")
+        s.header("/*", "cross-origin-resource-policy", "cross-origin")
+        s.add_page("/", web.Head { title: "Sec" }) { _v => () }
+        let _ = s.build()?
+        let hdr = std.sys.Fs.read_text("dist-sec/_headers")?
+        assert hdr.contains("  cross-origin-resource-policy: cross-origin\n")
+        assert !hdr.contains("Cross-Origin-Resource-Policy: same-origin")
+        assert hdr.contains("  Cross-Origin-Opener-Policy: same-origin\n")
+        assert hdr.contains("  Permissions-Policy: camera=(), microphone=(), geolocation=()\n")
+        assert hdr.contains("  Strict-Transport-Security: max-age=31536000; includeSubDomains\n")
+    }
+}
+
+test "Site.emit_csp is opt-in, tier-matched, overridable, and surfaces PaintHold warnings" {
+    assert csp_for_site(false) == csp_for_tier(.Tap)
+    assert csp_for_site(true) == csp_for_tier(.Island)
+    assert !csp_for_site(false).contains("wasm-unsafe-eval")
+    assert csp_for_site(true).contains("'wasm-unsafe-eval'")
+    assert !csp_for_tier(.Static).contains("script-src")
+
+    provide { std.sys.MemFs } {
+        // Default: emit_csp is false and no CSP is emitted.
+        let off = Site.new("dist-csp-off")
+        assert !off.emit_csp
+        off.add_page("/", web.Head { title: "Off" }) { _v => () }
+        let _ = off.build()?
+        assert !std.sys.Fs.read_text("dist-csp-off/_headers")?.contains("Content-Security-Policy")
+
+        // Tier 0 (static): no script-src, no wasm-unsafe-eval, 0 B JS.
+        let t0 = Site.new("dist-csp-t0")
+        t0.emit_csp = true
+        t0.add_page("/", web.Head { title: "T0" }) { v => v.text("static") }
+        let r0 = t0.build()?
+        assert r0.pages[0u64].js_bytes == 0u64
+        let h0 = std.sys.Fs.read_text("dist-csp-t0/_headers")?
+        assert h0.contains("  Content-Security-Policy: ${csp_for_tier(.Static)}\n")
+        assert !h0.contains("wasm-unsafe-eval")
+
+        // Tier 1 (tap): script-src 'self', no wasm-unsafe-eval.
+        let t1 = Site.new("dist-csp-t1")
+        t1.emit_csp = true
+        t1.add_page("/", web.Head { title: "T1" }) { v =>
+            v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) }
+        }
+        let _ = t1.build()?
+        let h1 = std.sys.Fs.read_text("dist-csp-t1/_headers")?
+        assert h1.contains("  Content-Security-Policy: ${csp_for_tier(.Tap)}\n")
+        assert !h1.contains("wasm-unsafe-eval")
+
+        // Tier 2 (island): adds 'wasm-unsafe-eval', and combines cleanly with prefetch.
+        let t2 = Site.new("dist-csp-t2")
+        t2.emit_csp = true
+        t2.prefetch = true
+        t2.add_page("/", web.Head { title: "Static" }) { _v => () }
+        t2.add_page("/app", web.Head { title: "App" }) { v =>
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let _ = t2.build()?
+        let h2 = std.sys.Fs.read_text("dist-csp-t2/_headers")?
+        assert h2.contains("  Content-Security-Policy: ${csp_for_tier(.Island)}\n")
+        assert h2.contains("  Speculation-Rules: \"/speculation-rules.json\"\n")
+
+        // Caller Site.header overrides emit_csp; PaintHold produces a CSP warning.
+        let ov = Site.new("dist-csp-ov")
+        ov.emit_csp = true
+        ov.header("/*", "content-security-policy", "default-src 'self'")
+        ov.add_page("/", web.Head {
+            title: "Hold",
+            hold: .Some(web.PaintHold { class: "intro" }),
+        }) { _v => () }
+        let rov = ov.build()?
+        let hov = std.sys.Fs.read_text("dist-csp-ov/_headers")?
+        assert hov.contains("  content-security-policy: default-src 'self'\n")
+        assert !hov.contains("default-src 'none'")
+        assert rov.warnings.len() == 1u64
+        assert rov.warnings[0u64].contains("strict CSP")
+
+        // for_subpath leaves emit_cf_headers = false, so emit_csp does not write root _headers.
+        let sub = Site.for_subpath("dist-csp-sub", "/news")
+        sub.emit_csp = true
+        sub.add_page("/", web.Head { title: "News" }) { _v => () }
+        let _ = sub.build()?
+        assert !std.sys.Fs.exists("dist-csp-sub/_headers")?
+    }
+}
+
+test "CspOptions customizes csp_for_tier and Site.csp while rejecting invalid sources" {
+    let def = CspOptions {}
+    assert def.inline_style
+    assert def.img_src.is_empty()
+    assert def.connect_src.is_empty()
+    assert CspOptions.default() == def
+
+    let exp_static = "default-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    let exp_tap = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    let exp_island = "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    let exp_island_strict = "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    assert csp_for_tier(.Static) == exp_static
+    assert csp_for_tier(.Tap) == exp_tap
+    assert csp_for_tier(.Island) == exp_island
+    assert csp_for_tier(.Static, CspOptions { inline_style: true }) == exp_static
+    assert csp_for_tier(.Tap, CspOptions { inline_style: true }) == exp_tap
+    assert csp_for_tier(.Island, CspOptions { inline_style: false }) == exp_island_strict
+
+    let opts = CspOptions {
+        inline_style: false,
+        img_src: ["https://img.example.com", "'self'", "data:", "https://img.example.com", "https://cdn.example.com"],
+        connect_src: ["https://api.example.com", "'self'", "https://api.example.com", "wss://ws.example.com"],
+    }
+    let s_csp = csp_for_tier(.Static, opts)
+    assert s_csp.contains("img-src 'self' data: https://img.example.com https://cdn.example.com;")
+    assert !s_csp.contains("connect-src")
+    let t_csp = csp_for_tier(.Tap, opts)
+    assert t_csp.contains("img-src 'self' data: https://img.example.com https://cdn.example.com;")
+    assert t_csp.contains("connect-src 'self' https://api.example.com wss://ws.example.com;")
+    let i_csp = csp_for_tier(.Island, opts)
+    assert i_csp.contains("style-src 'self'; script-src 'self' 'wasm-unsafe-eval';")
+    assert i_csp.contains("img-src 'self' data: https://img.example.com https://cdn.example.com;")
+    assert i_csp.contains("connect-src 'self' https://api.example.com wss://ws.example.com;")
+
+    let bad: Vec<str> = [
+        "",
+        "https://a.test https://b.test",
+        " https://a.test",
+        "https://a.test\t",
+        "https://a.test; script-src *",
+        "https://a.test,https://b.test",
+        "https://a.test\r\nX-Injected: 1",
+        "https://a.test\r",
+        "https://a.test\n",
+        "https://a.test\0",
+        "https://a.test\x7f",
+        "https://é.test",
+    ]
+    let bad_opts = CspOptions { img_src: bad.clone(), connect_src: bad }
+    assert csp_for_tier(.Static, bad_opts) == exp_static
+    assert csp_for_tier(.Tap, bad_opts) == exp_tap
+    assert csp_for_tier(.Island, bad_opts) == exp_island
+
+    provide { std.sys.MemFs } {
+        let on = Site.new("dist-csp-opts-on")
+        on.emit_csp = true
+        on.csp = CspOptions { inline_style: false, img_src: ["https://img.example.com"] }
+        on.add_page("/", web.Head { title: "App" }) { v =>
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let _ = on.build()?
+        let hon = std.sys.Fs.read_text("dist-csp-opts-on/_headers")?
+        let expected = "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data: https://img.example.com; font-src 'self'; manifest-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        assert hon.contains("  Content-Security-Policy: ${expected}\n")
+
+        let off = Site.new("dist-csp-opts-off")
+        off.csp = CspOptions { inline_style: false, img_src: ["https://img.example.com"] }
+        off.add_page("/", web.Head { title: "Off" }) { _v => () }
+        let _ = off.build()?
+        assert !std.sys.Fs.read_text("dist-csp-opts-off/_headers")?.contains("Content-Security-Policy")
+    }
+}

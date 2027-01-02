@@ -1,0 +1,283 @@
+/// Deterministic Capo.js / Unhead v2 `<head>` HTML emission helpers.
+namespace web
+
+priv fn push_meta_name(mut out: std.bytes.Bytes, name: str, content: str) {
+    out.push_str("<meta name=\"")
+    out.push_str(name)
+    out.push_str("\" content=\"")
+    push_head_escaped(mut out, content)
+    out.push_str("\">")
+}
+
+priv fn push_meta_prop(mut out: std.bytes.Bytes, prop: str, content: str) {
+    out.push_str("<meta property=\"")
+    out.push_str(prop)
+    out.push_str("\" content=\"")
+    push_head_escaped(mut out, content)
+    out.push_str("\">")
+}
+
+priv fn push_meta_prop_u32(mut out: std.bytes.Bytes, prop: str, val: u32) {
+    out.push_str("<meta property=\"")
+    out.push_str(prop)
+    out.push_str("\" content=\"")
+    out.push_u64(val.to_u64())
+    out.push_str("\">")
+}
+
+priv fn push_paint_hold(mut out: std.bytes.Bytes, hold: PaintHold) {
+    if hold.timeout_ms == 0u32 || !is_valid_class_token(hold.class) { return }
+    out.push_str("<script>(function(){try{if(matchMedia(\"(prefers-reduced-motion: reduce)\").matches)return;")
+    if !hold.once_key.is_empty() {
+        out.push_str("var k=")
+        push_js_string(mut out, hold.once_key)
+        out.push_byte(';')
+        if hold.on_reload {
+            out.push_str("var n=performance.getEntriesByType(\"navigation\")[0],r=n&&n.type===\"reload\";if(!r&&sessionStorage.getItem(k))return;")
+        } else {
+            out.push_str("if(sessionStorage.getItem(k))return;")
+        }
+        out.push_str("sessionStorage.setItem(k,\"1\")")
+    }
+    out.push_str("}catch(e){}var d=document.documentElement,c=")
+    push_js_string(mut out, hold.class)
+    out.push_str(";d.classList.add(c);setTimeout(function(){d.classList.remove(c)},")
+    out.push_u64(hold.timeout_ms.to_u64())
+    out.push_str(")})()</script>")
+}
+
+priv fn push_icons(mut out: std.bytes.Bytes, icon: str, icons: Icons) {
+    if is_safe_head_url(icon) {
+        out.push_str("<link rel=\"icon\" href=\"")
+        push_head_escaped(mut out, icon.trim())
+        out.push_str("\">")
+    }
+    if is_safe_head_url(icons.ico) {
+        out.push_str("<link rel=\"icon\" href=\"")
+        push_head_escaped(mut out, icons.ico.trim())
+        out.push_str("\" sizes=\"32x32\">")
+    }
+    if is_safe_head_url(icons.svg) {
+        out.push_str("<link rel=\"icon\" type=\"image/svg+xml\" href=\"")
+        push_head_escaped(mut out, icons.svg.trim())
+        out.push_str("\">")
+    }
+    if is_safe_head_url(icons.png32) {
+        out.push_str("<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"")
+        push_head_escaped(mut out, icons.png32.trim())
+        out.push_str("\">")
+    }
+    if is_safe_head_url(icons.apple) {
+        out.push_str("<link rel=\"apple-touch-icon\" href=\"")
+        push_head_escaped(mut out, icons.apple.trim())
+        out.push_str("\">")
+    }
+}
+
+priv fn push_social(mut out: std.bytes.Bytes, head: Head) {
+    let s = head.social
+    if !social_is_active(s) { return }
+    let og_type = if s.og_type.is_empty() { "website" } else { s.og_type }
+    push_meta_prop(mut out, "og:type", og_type)
+    if !s.site_name.is_empty() { push_meta_prop(mut out, "og:site_name", s.site_name) }
+    if !head.title.is_empty() { push_meta_prop(mut out, "og:title", head.title) }
+    if !head.description.is_empty() { push_meta_prop(mut out, "og:description", head.description) }
+    if is_safe_head_url(head.canonical) {
+        push_meta_prop(mut out, "og:url", head.canonical.trim())
+    }
+    let has_img = is_safe_head_url(s.image)
+    if has_img {
+        push_meta_prop(mut out, "og:image", s.image.trim())
+        if s.image_width > 0u32 { push_meta_prop_u32(mut out, "og:image:width", s.image_width) }
+        if s.image_height > 0u32 { push_meta_prop_u32(mut out, "og:image:height", s.image_height) }
+        if !s.image_alt.is_empty() { push_meta_prop(mut out, "og:image:alt", s.image_alt) }
+    }
+    match s.card {
+        .None => (),
+        .Summary => push_meta_name(mut out, "twitter:card", "summary"),
+        .LargeImage => push_meta_name(mut out, "twitter:card", "summary_large_image"),
+    }
+    if !s.site.is_empty() { push_meta_name(mut out, "twitter:site", s.site) }
+    if !s.creator.is_empty() { push_meta_name(mut out, "twitter:creator", s.creator) }
+    if !head.title.is_empty() { push_meta_name(mut out, "twitter:title", head.title) }
+    if !head.description.is_empty() { push_meta_name(mut out, "twitter:description", head.description) }
+    if has_img {
+        push_meta_name(mut out, "twitter:image", s.image.trim())
+        if !s.image_alt.is_empty() { push_meta_name(mut out, "twitter:image:alt", s.image_alt) }
+    }
+}
+
+priv fn push_head_tag(mut out: std.bytes.Bytes, t: Head.Tag) {
+    if !is_safe_tag_name(t.kind) { return }
+    out.push_byte('<')
+    out.push_str(t.kind)
+    for j in 0..t.attrs.len() {
+        let (k, val) = t.attrs[j]
+        if is_safe_attr_name(k) && (!is_url_attr(k) || (is_safe_url(val) && !has_ascii_control(val))) {
+            out.push_byte(' ')
+            out.push_str(k)
+            if !val.is_empty() || !(eq_ci(k, "async") || eq_ci(k, "defer") || eq_ci(k, "crossorigin") || eq_ci(k, "nomodule")) {
+                out.push_str("=\"")
+                push_head_escaped(mut out, val)
+                out.push_byte('"')
+            }
+        }
+    }
+    out.push_byte('>')
+    if !is_void_tag_ci(t.kind) {
+        out.push_str(t.body)
+        out.push_str("</")
+        out.push_str(t.kind)
+        out.push_byte('>')
+    }
+}
+
+priv fn emit_more_tier(more: [Head.Tag], weights: [i32], tier: i32, mut out: std.bytes.Bytes) {
+    if more.is_empty() { return }
+    for i in 0..more.len() {
+        if weights[i] == tier {
+            push_head_tag(mut out, more[i])
+        }
+    }
+}
+
+/// Writes `<!doctype html><html ...><head>...</head><body>` in deterministic 16-tier Capo.js order.
+priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
+    out.push_str("<!doctype html><html lang=\"")
+    if head.lang.is_empty() { out.push_str("en") } else { push_head_escaped(mut out, head.lang) }
+    out.push_byte('"')
+    match head.dir {
+        .Rtl => out.push_str(" dir=\"rtl\""),
+        .Auto => out.push_str(" dir=\"auto\""),
+        _ => (),
+    }
+    out.push_str("><head>")
+
+    let weights: Vec<i32> = []
+    if !head.more.is_empty() {
+        weights = Vec.with_capacity<i32>(head.more.len())
+        for i in 0..head.more.len() {
+            weights.push(head.more[i].weight())
+        }
+    }
+
+    // -30: Content-Security-Policy
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_CSP, mut out)
+
+    // -20: charset
+    out.push_str("<meta charset=\"utf-8\">")
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_CHARSET, mut out)
+
+    // -15: viewport
+    out.push_str("<meta name=\"viewport\" content=\"")
+    if head.viewport.is_empty() {
+        out.push_str("width=device-width, initial-scale=1")
+    } else {
+        push_head_escaped(mut out, head.viewport)
+    }
+    out.push_str("\">")
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_VIEWPORT, mut out)
+
+    // -10: base
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_BASE, mut out)
+
+    // -5: color-scheme (early, before sync scripts and stylesheets)
+    if !head.color_scheme.is_empty() {
+        push_meta_name(mut out, "color-scheme", head.color_scheme)
+    }
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_COLOR_SCHEME, mut out)
+
+    // 10: title
+    if !head.title.is_empty() {
+        out.push_str("<title>")
+        push_head_escaped(mut out, head.title)
+        out.push_str("</title>")
+    }
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_TITLE, mut out)
+
+    // 20: preconnect
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_PRECONNECT, mut out)
+
+    // 30: async script
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_ASYNC_SCRIPT, mut out)
+
+    // 40: <style> containing @import
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_IMPORT_STYLE, mut out)
+
+    // 50: sync script (including pre-paint hold and importmap)
+    if head.hold is .Some(hold) {
+        push_paint_hold(mut out, hold)
+    }
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_SYNC_SCRIPT, mut out)
+
+    // 60: stylesheets
+    for i in 0..head.styles.len() {
+        let href = head.styles[i]
+        if is_safe_head_url(href) {
+            out.push_str("<link rel=\"stylesheet\" href=\"")
+            push_head_escaped(mut out, href.trim())
+            out.push_str("\">")
+        }
+    }
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_STYLESHEET, mut out)
+
+    // 70: preload (fonts, fetch, image, ...)
+    for i in 0..head.preload_fonts.len() {
+        let href = head.preload_fonts[i]
+        if is_safe_head_url(href) {
+            let trimmed = href.trim()
+            out.push_str("<link rel=\"preload\" as=\"font\" type=\"")
+            out.push_str(font_mime_type(trimmed))
+            out.push_str("\" href=\"")
+            push_head_escaped(mut out, trimmed)
+            out.push_str("\" crossorigin>")
+        }
+    }
+    if is_safe_head_url(head.preload) {
+        out.push_str("<link rel=\"preload\" href=\"")
+        push_head_escaped(mut out, head.preload.trim())
+        out.push_str("\" as=\"fetch\" crossorigin>")
+    }
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_PRELOAD, mut out)
+
+    // 75: modulepreload
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_MODULEPRELOAD, mut out)
+
+    // 80: defer / module scripts
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_DEFER_SCRIPT, mut out)
+
+    // 90: prefetch / dns-prefetch / prerender
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_PREFETCH, mut out)
+
+    // 100: rest (meta, canonical, icons, social, JSON-LD, manifest, alternate, ...)
+    if !head.description.is_empty() {
+        push_meta_name(mut out, "description", head.description)
+    }
+    if !head.theme_color.is_empty() {
+        push_meta_name(mut out, "theme-color", head.theme_color)
+    }
+    if head.noindex {
+        out.push_str("<meta name=\"robots\" content=\"noindex\">")
+    }
+    if is_safe_head_url(head.canonical) {
+        out.push_str("<link rel=\"canonical\" href=\"")
+        push_head_escaped(mut out, head.canonical.trim())
+        out.push_str("\">")
+    }
+    push_icons(mut out, head.icon, head.icons)
+    if is_safe_head_url(head.manifest) {
+        out.push_str("<link rel=\"manifest\" href=\"")
+        push_head_escaped(mut out, head.manifest.trim())
+        out.push_str("\">")
+    }
+    push_social(mut out, head)
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_REST, mut out)
+
+    if head.body_style.is_empty() {
+        out.push_str("</head><body>")
+    } else {
+        out.push_str("</head><body style=\"")
+        push_head_escaped(mut out, head.body_style)
+        out.push_str("\">")
+    }
+}

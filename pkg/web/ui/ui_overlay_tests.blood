@@ -405,6 +405,17 @@ test "Combobox filtering, keyboard nav skipping disabled, select, close, and SSR
     // Empty state.
     let _ = cb.step(.Query("zzz"), items, mut c)
     assert cb.active == .None
+    // Enter while open with no active, filtered-out, or disabled option still prevents form submit.
+    let before_enter = c.host_count()
+    assert cb.step(.Key { event: web.KeyEvent { key: "Enter" }, list: list_id }, items, mut c) == .None
+    assert cb.open && c.host_count() == before_enter + 1u64
+    cb.active = .Some(1u64) // filtered out by "zzz"
+    assert cb.step(.Key { event: web.KeyEvent { key: "Enter" }, list: list_id }, items, mut c) == .None
+    assert cb.open && c.host_count() == before_enter + 2u64
+    cb.active = .Some(0u64) // disabled item, visible under .External
+    assert cb.step(.Key { event: web.KeyEvent { key: "Enter" }, list: list_id }, items, mut c, Combobox.Options { filter: .External }) == .None
+    assert cb.open && c.host_count() == before_enter + 3u64
+    cb.active = .None
     let empty_html = web.render_view<Combobox.Event>() { v =>
         cb.draw(mut v, "fruit", items, Combobox.Options { empty_text: "Nothing found" }) { move ev => ev }
     }
@@ -419,9 +430,28 @@ test "Combobox filtering, keyboard nav skipping disabled, select, close, and SSR
     assert raw_html.contains("aria-selected=\"true\"")
     assert raw_html.contains("aria-disabled=\"true\"")
 
+    // Escape while open restores the selected item's label, clears filtering, and closes.
     assert cb.step(.Key { event: web.KeyEvent { key: "Escape" }, list: list_id }, items, mut c) == .Some(.Closed)
     assert !cb.open
+    assert !cb.filtering
+    assert cb.query == "Banana"
+    assert cb.selected == .Some("ba")
+    let before_closed_enter = c.host_count()
+    assert cb.step(.Key { event: web.KeyEvent { key: "Enter" }, list: list_id }, items, mut c) == .None
+    assert cb.step(.Key { event: web.KeyEvent { key: "Escape" }, list: list_id }, items, mut c) == .None
+    assert c.host_count() == before_closed_enter
     assert cb.step(.Close, items, mut c) == .None
+
+    // Reopening after Escape shows the full list with the selected item active again.
+    cb.open_menu(items)
+    assert cb.active == .Some(1u64)
+
+    // Escape while open and unselected clears the draft query and resets filtering.
+    let unsel = Combobox.new()
+    let _ = unsel.step(.Query("da"), items, mut c)
+    assert unsel.open && unsel.filtering && unsel.query == "da"
+    assert unsel.step(.Key { event: web.KeyEvent { key: "Escape" }, list: list_id }, items, mut c) == .Some(.Closed)
+    assert !unsel.open && !unsel.filtering && unsel.query == "" && unsel.selected == .None
 
     // Empty-string item value is distinct from unselected (.None).
     let with_empty: Vec<Combobox.Item> = [
@@ -457,6 +487,19 @@ test "Segmented navigation, roving tabindex, roles, and Choice helper" {
     assert segmented_step(items, .Key { index: 1u64, event: web.KeyEvent { key: "ArrowRight", ctrl: true }, group: grp }, mut c) == .None
     assert segmented_step(items, .Key { index: 1u64, event: web.KeyEvent { key: "Home", meta: true }, group: grp }, mut c) == .None
     assert c.host_count() == 2u64
+    // Clamped arrow keys still call prevent_default (without moving focus) so the page does not scroll.
+    let clamp = SegmentedOptions { wrap: .Clamp }
+    assert segmented_step(items, .Key { index: 1u64, event: web.KeyEvent { key: "ArrowLeft" }, group: grp }, mut c, clamp) == .None
+    assert c.host_count() == 3u64
+    assert segmented_step(items, .Key { index: 1u64, event: web.KeyEvent { key: "ArrowUp" }, group: grp }, mut c, clamp) == .None
+    assert c.host_count() == 4u64
+    assert segmented_step(items, .Key { index: 3u64, event: web.KeyEvent { key: "ArrowRight" }, group: grp }, mut c, clamp) == .None
+    assert c.host_count() == 5u64
+    assert segmented_step(items, .Key { index: 3u64, event: web.KeyEvent { key: "ArrowDown" }, group: grp }, mut c, clamp) == .None
+    assert c.host_count() == 6u64
+    // Unhandled keys do not call prevent_default.
+    assert segmented_step(items, .Key { index: 1u64, event: web.KeyEvent { key: "x" }, group: grp }, mut c, clamp) == .None
+    assert c.host_count() == 6u64
     // Disabled click ignored.
     assert segmented_step(items, .Select { index: 0u64, value: "a", target: grp }, mut c) == .None
 

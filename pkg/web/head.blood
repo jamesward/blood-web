@@ -1,25 +1,44 @@
 /// Typed `<head>` metadata (`Icons`, `Social`, `SocialCard`, `PaintHold`), validation,
-/// and deterministic 14-tier Capo.js / Unhead v2 `<head>` emission.
+/// and deterministic Capo.js / Unhead v2 `<head>` emission.
 namespace web
 
 /// Capo.js / Unhead v2 priority weights (lower emits earlier inside `<head>`).
 ///
-/// `preload_fonts` and `preload` sit at tier `70`, immediately after tier `60`
-/// stylesheets, so render-blocking CSS is discovered first and critical fonts
-/// follow right after without delaying stylesheet fetches.
+/// `color-scheme` sits at tier `-5` (after `charset`/`viewport`/`base`, before
+/// `title`, sync scripts, and stylesheets) so the browser picks the right canvas
+/// color before first paint. `preload_fonts` and `preload` sit at tier `70`,
+/// immediately after tier `60` stylesheets, followed by `modulepreload` at `75`
+/// and `defer`/module scripts at `80`.
 pub const HEAD_WEIGHT_CSP: i32 = -30
+/// `<head>` sort weight for `<meta charset>`.
 pub const HEAD_WEIGHT_CHARSET: i32 = -20
+/// `<head>` sort weight for `<meta name="viewport">`.
 pub const HEAD_WEIGHT_VIEWPORT: i32 = -15
+/// `<head>` sort weight for `<base>`.
 pub const HEAD_WEIGHT_BASE: i32 = -10
+/// `<head>` sort weight for `<meta name="color-scheme">`.
+pub const HEAD_WEIGHT_COLOR_SCHEME: i32 = -5
+/// `<head>` sort weight for `<title>`.
 pub const HEAD_WEIGHT_TITLE: i32 = 10
+/// `<head>` sort weight for `<link rel="preconnect">`.
 pub const HEAD_WEIGHT_PRECONNECT: i32 = 20
+/// `<head>` sort weight for async `<script>` tags.
 pub const HEAD_WEIGHT_ASYNC_SCRIPT: i32 = 30
+/// `<head>` sort weight for inline `<style>` containing `@import`.
 pub const HEAD_WEIGHT_IMPORT_STYLE: i32 = 40
+/// `<head>` sort weight for synchronous blocking `<script>` tags.
 pub const HEAD_WEIGHT_SYNC_SCRIPT: i32 = 50
+/// `<head>` sort weight for stylesheets and inline `<style>` tags.
 pub const HEAD_WEIGHT_STYLESHEET: i32 = 60
+/// `<head>` sort weight for `<link rel="preload">`.
 pub const HEAD_WEIGHT_PRELOAD: i32 = 70
+/// `<head>` sort weight for `<link rel="modulepreload">`.
+pub const HEAD_WEIGHT_MODULEPRELOAD: i32 = 75
+/// `<head>` sort weight for `defer` and `type="module"` scripts.
 pub const HEAD_WEIGHT_DEFER_SCRIPT: i32 = 80
+/// `<head>` sort weight for prefetch and prerender hints.
 pub const HEAD_WEIGHT_PREFETCH: i32 = 90
+/// `<head>` sort weight for remaining metadata, icons, and social tags.
 pub const HEAD_WEIGHT_REST: i32 = 100
 
 /// Card layout for Open Graph and Twitter/X social previews.
@@ -67,9 +86,14 @@ pub struct Social {
     pub og_type: str = ""
 }
 
-/// Optional synchronous pre-paint `<script>` (tier `50`) that adds `class` to `<html>`
+/// Optional synchronous inline pre-paint `<script>` (tier `50`) that adds `class` to `<html>`
 /// before first paint and removes it after `timeout_ms`.
 /// Skips automatically when the user prefers reduced motion.
+///
+/// Note: because this emits an inline `<script>`, strict CSP (`script-src 'self'`, including
+/// `web.http.csp_for` and `web.build.Site.emit_csp`) blocks it; `Head.validate` emits a warning
+/// when active (`timeout_ms > 0`). Prefer `Head.color_scheme`, `Head.theme` (for CSP-safe
+/// zero-FOUC restoration of remembered `data-*` attributes), or an external script.
 @derive(Eq, Show)
 pub struct PaintHold {
     /// Single CSS class token added to `document.documentElement`.
@@ -112,6 +136,123 @@ priv fn is_safe_tag_name(name: str) -> bool {
         if !ok { return false }
     }
     true
+}
+
+/// Returns `true` when `name` matches `/^data-[a-z0-9-]+$/i` (ASCII only), matching
+/// `js/blood-tap.js` and `js/blood-theme.js`.
+pub fn is_valid_theme_attr(name: str) -> bool {
+    if name.len() < 6u64 || !starts_with_ci(name, "data-") { return false }
+    for i in 5u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Appends `name` to `out` if it passes `is_valid_theme_attr` and is not already present,
+/// preserving ASCII case and first-seen order to match `localStorage["bw:" + name]` in `blood-tap.js`.
+priv fn push_theme_attr(mut out: Vec<str>, name: str) {
+    if !is_valid_theme_attr(name) { return }
+    for i in 0..out.len() {
+        if out[i] == name { return }
+    }
+    out.push(name.clone())
+}
+
+/// Appends `<script src="..." data-bw-theme="..." blocking="render"></script>` (classic
+/// synchronous script; no `type="module"`, `defer`, or `async`) when `attrs` contains at least
+/// one valid `data-*` attribute name.
+pub fn push_theme_script(mut out: std.bytes.Bytes, src: str, attrs: [str]) {
+    let first = true
+    for i in 0..attrs.len() {
+        let name = attrs[i]
+        if !is_valid_theme_attr(name) { continue }
+        if first {
+            out.push_str("<script src=\"")
+            push_escaped(mut out, src)
+            out.push_str("\" data-bw-theme=\"")
+            first = false
+        } else {
+            out.push_byte(',')
+        }
+        out.push_str(name)
+    }
+    if !first {
+        out.push_str("\" blocking=\"render\"></script>")
+    }
+}
+
+priv fn head_scan_tag_at(html: str, limit: u64, at: u64, want: str) -> bool {
+    let end = at + want.len()
+    if end >= limit { return false }
+    for k in 0..want.len() {
+        if to_lower_ascii(html.byte(at + k)) != want.byte(k) { return false }
+    }
+    let b = html.byte(end)
+    b == '>' || b == '/' || is_ascii_ws(b)
+}
+
+priv fn head_scan_tag_end(html: str, limit: u64, at: u64) -> u64 {
+    let i = at + 1u64
+    if i >= limit { return limit }
+    let first = to_lower_ascii(html.byte(i))
+    let is_tag = first >= 'a' && first <= 'z'
+    if !is_tag && first != '/' && first != '!' && first != '?' { return i }
+    let after_eq = false
+    while i < limit {
+        let b = html.byte(i)
+        if b == '>' { return i + 1u64 }
+        if after_eq && (b == '"' || b == '\'') {
+            i += 1u64
+            while i < limit && html.byte(i) != b { i += 1u64 }
+            after_eq = false
+        } else if !is_ascii_ws(b) {
+            after_eq = b == '='
+        }
+        i += 1u64
+    }
+    limit
+}
+
+/// Returns the byte offset inside `html[0..head_end]` for an early blocking `<script>` in
+/// `<head>`: right after `<head>` and any immediately following `<meta>`/`<base>` tags
+/// (keeping CSP, `charset`, `viewport`, `base`, and `color-scheme` first), strictly before
+/// `<title>`, `<link rel="stylesheet">`, `<style>`, other scripts, and `head_end`.
+pub fn theme_head_insert_at(html: str, head_end: u64) -> u64 {
+    let limit = if head_end < html.len() { head_end } else { html.len() }
+    let i: u64 = 0u64
+    while i < limit {
+        if html.byte(i) != '<' {
+            i += 1u64
+        } else if i + 3u64 < limit && html.byte(i + 1u64) == '!' && html.byte(i + 2u64) == '-' && html.byte(i + 3u64) == '-' {
+            let end = html.find_from("-->", i + 2u64) ?? limit
+            i = if end + 3u64 <= limit { end + 3u64 } else { limit }
+        } else if head_scan_tag_at(html, limit, i, "<head") {
+            let pos = head_scan_tag_end(html, limit, i)
+            let j = pos
+            while j < limit {
+                while j < limit && is_ascii_ws(html.byte(j)) { j += 1u64 }
+                if j + 3u64 < limit && html.byte(j) == '<' && html.byte(j + 1u64) == '!' && html.byte(j + 2u64) == '-' && html.byte(j + 3u64) == '-' {
+                    let end = html.find_from("-->", j + 2u64) ?? limit
+                    j = if end + 3u64 <= limit { end + 3u64 } else { limit }
+                } else if j < limit && (head_scan_tag_at(html, limit, j, "<meta") || head_scan_tag_at(html, limit, j, "<base")) {
+                    let next = head_scan_tag_end(html, limit, j)
+                    pos = next
+                    j = next
+                } else {
+                    break
+                }
+            }
+            return pos
+        } else {
+            i = head_scan_tag_end(html, limit, i)
+        }
+    }
+    limit
 }
 
 priv fn is_valid_class_token(s: str) -> bool {
@@ -240,9 +381,9 @@ priv fn rel_has_token(rel: str, token: str) -> bool {
     let n = rel.len()
     let i: u64 = 0u64
     while i < n {
-        while i < n && rel.byte(i) <= 32u8 { i += 1u64 }
+        while i < n && is_ascii_ws(rel.byte(i)) { i += 1u64 }
         let start = i
-        while i < n && rel.byte(i) > 32u8 { i += 1u64 }
+        while i < n && !is_ascii_ws(rel.byte(i)) { i += 1u64 }
         if i > start && eq_ci(rel[start..i], token) { return true }
     }
     false
@@ -264,7 +405,9 @@ pub fn Head.Tag.weight(t: Head.Tag) -> i32 {
         }
         if tag_has_attr_ci(t, "charset") { return HEAD_WEIGHT_CHARSET }
         if tag_attr_ci(t, "name") is .Some(nm) {
-            if eq_ci(nm.trim(), "viewport") { return HEAD_WEIGHT_VIEWPORT }
+            let trimmed = nm.trim()
+            if eq_ci(trimmed, "viewport") { return HEAD_WEIGHT_VIEWPORT }
+            if eq_ci(trimmed, "color-scheme") { return HEAD_WEIGHT_COLOR_SCHEME }
         }
         return HEAD_WEIGHT_REST
     }
@@ -278,9 +421,8 @@ pub fn Head.Tag.weight(t: Head.Tag) -> i32 {
         let rel = tag_attr_ci(t, "rel") ?? ""
         if rel_has_token(rel, "preconnect") { return HEAD_WEIGHT_PRECONNECT }
         if rel_has_token(rel, "stylesheet") { return HEAD_WEIGHT_STYLESHEET }
-        if rel_has_token(rel, "preload") || rel_has_token(rel, "modulepreload") {
-            return HEAD_WEIGHT_PRELOAD
-        }
+        if rel_has_token(rel, "preload") { return HEAD_WEIGHT_PRELOAD }
+        if rel_has_token(rel, "modulepreload") { return HEAD_WEIGHT_MODULEPRELOAD }
         if rel_has_token(rel, "prefetch")
             || rel_has_token(rel, "dns-prefetch")
             || rel_has_token(rel, "prerender")
@@ -329,8 +471,23 @@ pub fn Head.validate(h: Head) -> Vec<str> {
     if !h.icon.is_empty() && !is_safe_head_url(h.icon) {
         out.push("Head.icon omitted (unsafe URL)")
     }
+    if !h.icons.ico.is_empty() && !is_safe_head_url(h.icons.ico) {
+        out.push("Head.icons.ico omitted (unsafe URL)")
+    }
+    if !h.icons.png32.is_empty() && !is_safe_head_url(h.icons.png32) {
+        out.push("Head.icons.png32 omitted (unsafe URL)")
+    }
+    if !h.icons.svg.is_empty() && !is_safe_head_url(h.icons.svg) {
+        out.push("Head.icons.svg omitted (unsafe URL)")
+    }
+    if !h.icons.apple.is_empty() && !is_safe_head_url(h.icons.apple) {
+        out.push("Head.icons.apple omitted (unsafe URL)")
+    }
     if !h.manifest.is_empty() && !is_safe_head_url(h.manifest) {
         out.push("Head.manifest omitted (unsafe URL)")
+    }
+    if !h.preload.is_empty() && !is_safe_head_url(h.preload) {
+        out.push("Head.preload omitted (unsafe URL)")
     }
     for i in 0..h.styles.len() {
         if !h.styles[i].is_empty() && !is_safe_head_url(h.styles[i]) {
@@ -342,281 +499,17 @@ pub fn Head.validate(h: Head) -> Vec<str> {
             out.push("Head.preload_fonts entry omitted (unsafe URL)")
         }
     }
+    for i in 0..h.theme.len() {
+        if !is_valid_theme_attr(h.theme[i]) {
+            out.push("Head.theme entry omitted (invalid data-* attribute name)")
+        }
+    }
     if h.hold is .Some(hold) {
         if !is_valid_class_token(hold.class) {
             out.push("Head.hold omitted (class must be a single non-empty token without whitespace)")
+        } else if hold.timeout_ms > 0u32 {
+            out.push("Head.hold emits an inline <script> blocked by strict CSP (script-src 'self'); prefer color-scheme or an external script")
         }
     }
     out
-}
-
-priv fn push_meta_name(mut out: std.bytes.Bytes, name: str, content: str) {
-    out.push_str("<meta name=\"")
-    out.push_str(name)
-    out.push_str("\" content=\"")
-    push_head_escaped(mut out, content)
-    out.push_str("\">")
-}
-
-priv fn push_meta_prop(mut out: std.bytes.Bytes, prop: str, content: str) {
-    out.push_str("<meta property=\"")
-    out.push_str(prop)
-    out.push_str("\" content=\"")
-    push_head_escaped(mut out, content)
-    out.push_str("\">")
-}
-
-priv fn push_meta_prop_u32(mut out: std.bytes.Bytes, prop: str, val: u32) {
-    out.push_str("<meta property=\"")
-    out.push_str(prop)
-    out.push_str("\" content=\"")
-    out.push_u64(val.to_u64())
-    out.push_str("\">")
-}
-
-priv fn push_paint_hold(mut out: std.bytes.Bytes, hold: PaintHold) {
-    if hold.timeout_ms == 0u32 || !is_valid_class_token(hold.class) { return }
-    out.push_str("<script>(function(){try{if(matchMedia(\"(prefers-reduced-motion: reduce)\").matches)return;")
-    if !hold.once_key.is_empty() {
-        out.push_str("var k=")
-        push_js_string(mut out, hold.once_key)
-        out.push_byte(';')
-        if hold.on_reload {
-            out.push_str("var n=performance.getEntriesByType(\"navigation\")[0],r=n&&n.type===\"reload\";if(!r&&sessionStorage.getItem(k))return;")
-        } else {
-            out.push_str("if(sessionStorage.getItem(k))return;")
-        }
-        out.push_str("sessionStorage.setItem(k,\"1\")")
-    }
-    out.push_str("}catch(e){}var d=document.documentElement,c=")
-    push_js_string(mut out, hold.class)
-    out.push_str(";d.classList.add(c);setTimeout(function(){d.classList.remove(c)},")
-    out.push_u64(hold.timeout_ms.to_u64())
-    out.push_str(")})()</script>")
-}
-
-priv fn push_icons(mut out: std.bytes.Bytes, icon: str, icons: Icons) {
-    if is_safe_head_url(icon) {
-        out.push_str("<link rel=\"icon\" href=\"")
-        push_head_escaped(mut out, icon.trim())
-        out.push_str("\">")
-    }
-    if is_safe_head_url(icons.ico) {
-        out.push_str("<link rel=\"icon\" href=\"")
-        push_head_escaped(mut out, icons.ico.trim())
-        out.push_str("\" sizes=\"32x32\">")
-    }
-    if is_safe_head_url(icons.svg) {
-        out.push_str("<link rel=\"icon\" type=\"image/svg+xml\" href=\"")
-        push_head_escaped(mut out, icons.svg.trim())
-        out.push_str("\">")
-    }
-    if is_safe_head_url(icons.png32) {
-        out.push_str("<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"")
-        push_head_escaped(mut out, icons.png32.trim())
-        out.push_str("\">")
-    }
-    if is_safe_head_url(icons.apple) {
-        out.push_str("<link rel=\"apple-touch-icon\" href=\"")
-        push_head_escaped(mut out, icons.apple.trim())
-        out.push_str("\">")
-    }
-}
-
-priv fn push_social(mut out: std.bytes.Bytes, head: Head) {
-    let s = head.social
-    if !social_is_active(s) { return }
-    let og_type = if s.og_type.is_empty() { "website" } else { s.og_type }
-    push_meta_prop(mut out, "og:type", og_type)
-    if !s.site_name.is_empty() { push_meta_prop(mut out, "og:site_name", s.site_name) }
-    if !head.title.is_empty() { push_meta_prop(mut out, "og:title", head.title) }
-    if !head.description.is_empty() { push_meta_prop(mut out, "og:description", head.description) }
-    if is_safe_head_url(head.canonical) {
-        push_meta_prop(mut out, "og:url", head.canonical.trim())
-    }
-    let has_img = is_safe_head_url(s.image)
-    if has_img {
-        push_meta_prop(mut out, "og:image", s.image.trim())
-        if s.image_width > 0u32 { push_meta_prop_u32(mut out, "og:image:width", s.image_width) }
-        if s.image_height > 0u32 { push_meta_prop_u32(mut out, "og:image:height", s.image_height) }
-        if !s.image_alt.is_empty() { push_meta_prop(mut out, "og:image:alt", s.image_alt) }
-    }
-    match s.card {
-        .None => (),
-        .Summary => push_meta_name(mut out, "twitter:card", "summary"),
-        .LargeImage => push_meta_name(mut out, "twitter:card", "summary_large_image"),
-    }
-    if !s.site.is_empty() { push_meta_name(mut out, "twitter:site", s.site) }
-    if !s.creator.is_empty() { push_meta_name(mut out, "twitter:creator", s.creator) }
-    if !head.title.is_empty() { push_meta_name(mut out, "twitter:title", head.title) }
-    if !head.description.is_empty() { push_meta_name(mut out, "twitter:description", head.description) }
-    if has_img {
-        push_meta_name(mut out, "twitter:image", s.image.trim())
-        if !s.image_alt.is_empty() { push_meta_name(mut out, "twitter:image:alt", s.image_alt) }
-    }
-}
-
-priv fn push_head_tag(mut out: std.bytes.Bytes, t: Head.Tag) {
-    if !is_safe_tag_name(t.kind) { return }
-    out.push_byte('<')
-    out.push_str(t.kind)
-    for j in 0..t.attrs.len() {
-        let (k, val) = t.attrs[j]
-        if is_safe_attr_name(k) && (!is_url_attr(k) || (is_safe_url(val) && !has_ascii_control(val))) {
-            out.push_byte(' ')
-            out.push_str(k)
-            if !val.is_empty() || !(eq_ci(k, "async") || eq_ci(k, "defer") || eq_ci(k, "crossorigin") || eq_ci(k, "nomodule")) {
-                out.push_str("=\"")
-                push_head_escaped(mut out, val)
-                out.push_byte('"')
-            }
-        }
-    }
-    out.push_byte('>')
-    if !is_void_tag(t.kind) {
-        out.push_str(t.body)
-        out.push_str("</")
-        out.push_str(t.kind)
-        out.push_byte('>')
-    }
-}
-
-priv fn emit_more_tier(more: [Head.Tag], weights: [i32], tier: i32, mut out: std.bytes.Bytes) {
-    for i in 0..more.len() {
-        if weights[i] == tier {
-            push_head_tag(mut out, more[i])
-        }
-    }
-}
-
-/// Writes `<!doctype html><html ...><head>...</head><body>` in deterministic 14-tier Capo.js order.
-priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
-    out.push_str("<!doctype html><html lang=\"")
-    if head.lang.is_empty() { out.push_str("en") } else { push_head_escaped(mut out, head.lang) }
-    out.push_byte('"')
-    match head.dir {
-        .Rtl => out.push_str(" dir=\"rtl\""),
-        .Auto => out.push_str(" dir=\"auto\""),
-        _ => (),
-    }
-    out.push_str("><head>")
-
-    let weights = Vec.with_capacity<i32>(head.more.len())
-    for i in 0..head.more.len() {
-        weights.push(head.more[i].weight())
-    }
-
-    // -30: Content-Security-Policy
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_CSP, mut out)
-
-    // -20: charset
-    out.push_str("<meta charset=\"utf-8\">")
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_CHARSET, mut out)
-
-    // -15: viewport
-    out.push_str("<meta name=\"viewport\" content=\"")
-    if head.viewport.is_empty() {
-        out.push_str("width=device-width, initial-scale=1")
-    } else {
-        push_head_escaped(mut out, head.viewport)
-    }
-    out.push_str("\">")
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_VIEWPORT, mut out)
-
-    // -10: base
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_BASE, mut out)
-
-    // 10: title
-    if !head.title.is_empty() {
-        out.push_str("<title>")
-        push_head_escaped(mut out, head.title)
-        out.push_str("</title>")
-    }
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_TITLE, mut out)
-
-    // 20: preconnect
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_PRECONNECT, mut out)
-
-    // 30: async script
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_ASYNC_SCRIPT, mut out)
-
-    // 40: <style> containing @import
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_IMPORT_STYLE, mut out)
-
-    // 50: sync script (including pre-paint hold and importmap)
-    if head.hold is .Some(hold) {
-        push_paint_hold(mut out, hold)
-    }
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_SYNC_SCRIPT, mut out)
-
-    // 60: stylesheets
-    for i in 0..head.styles.len() {
-        let href = head.styles[i]
-        if is_safe_head_url(href) {
-            out.push_str("<link rel=\"stylesheet\" href=\"")
-            push_head_escaped(mut out, href.trim())
-            out.push_str("\">")
-        }
-    }
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_STYLESHEET, mut out)
-
-    // 70: preload (fonts, fetch, modulepreload)
-    for i in 0..head.preload_fonts.len() {
-        let href = head.preload_fonts[i]
-        if is_safe_head_url(href) {
-            let trimmed = href.trim()
-            out.push_str("<link rel=\"preload\" as=\"font\" type=\"")
-            out.push_str(font_mime_type(trimmed))
-            out.push_str("\" href=\"")
-            push_head_escaped(mut out, trimmed)
-            out.push_str("\" crossorigin>")
-        }
-    }
-    if is_safe_head_url(head.preload) {
-        out.push_str("<link rel=\"preload\" href=\"")
-        push_head_escaped(mut out, head.preload.trim())
-        out.push_str("\" as=\"fetch\" crossorigin>")
-    }
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_PRELOAD, mut out)
-
-    // 80: defer / module scripts
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_DEFER_SCRIPT, mut out)
-
-    // 90: prefetch / dns-prefetch / prerender
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_PREFETCH, mut out)
-
-    // 100: rest (meta, canonical, icons, social, JSON-LD, manifest, alternate, ...)
-    if !head.description.is_empty() {
-        push_meta_name(mut out, "description", head.description)
-    }
-    if !head.color_scheme.is_empty() {
-        push_meta_name(mut out, "color-scheme", head.color_scheme)
-    }
-    if !head.theme_color.is_empty() {
-        push_meta_name(mut out, "theme-color", head.theme_color)
-    }
-    if head.noindex {
-        out.push_str("<meta name=\"robots\" content=\"noindex\">")
-    }
-    if is_safe_head_url(head.canonical) {
-        out.push_str("<link rel=\"canonical\" href=\"")
-        push_head_escaped(mut out, head.canonical.trim())
-        out.push_str("\">")
-    }
-    push_icons(mut out, head.icon, head.icons)
-    if is_safe_head_url(head.manifest) {
-        out.push_str("<link rel=\"manifest\" href=\"")
-        push_head_escaped(mut out, head.manifest.trim())
-        out.push_str("\">")
-    }
-    push_social(mut out, head)
-    emit_more_tier(head.more, weights, HEAD_WEIGHT_REST, mut out)
-
-    if head.body_style.is_empty() {
-        out.push_str("</head><body>")
-    } else {
-        out.push_str("</head><body style=\"")
-        push_head_escaped(mut out, head.body_style)
-        out.push_str("\">")
-    }
 }

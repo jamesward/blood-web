@@ -166,3 +166,346 @@ test "Vec.take allows more than 4096 non-zero-byte elements" {
         .Err(_) => assert false,
     }
 }
+
+test "decode rejects trailing bytes with BadData" {
+    let raw = encode<u32>(42u32)
+    assert decode<u32>(raw)? == 42u32
+    let extra = raw.clone()
+    extra.push(0u8)
+    let res: Result<u32, WireError> = try { decode<u32>(extra)? }
+    assert res == .Err(.BadData)
+
+    let unit_raw = encode<()>(())
+    unit_raw.push(1u8)
+    let unit_res: Result<(), WireError> = try { decode<()>(unit_raw)? }
+    assert unit_res == .Err(.BadData)
+}
+
+test "decode_raw rejects trailing bytes" {
+    let raw = encode_raw<u32>(0x1234_5678u32)
+    assert decode_raw<u32>(raw)? == 0x1234_5678u32
+    let extra = raw.clone()
+    extra.push(0u8)
+    let res: Result<u32, WireError> = try { decode_raw<u32>(extra)? }
+    assert res == .Err(.BadData)
+
+    let unit_res: Result<(), WireError> = try { decode_raw<()>([1u8])? }
+    assert unit_res == .Err(.BadData)
+
+    let s = encode_raw<str>("ok")
+    s.push(0x21u8)
+    let s_res: Result<str, WireError> = try { decode_raw<str>(s)? }
+    assert s_res == .Err(.BadData)
+}
+
+priv fn tree_snap_header() -> WireOut {
+    let out = WireOut.new()
+    out.u32(TREE_WIRE_VERSION)
+    out.u32(1u32) // next_dom_id
+    out.u32(NO_NODE) // first_root
+    out.u32(NO_NODE) // last_root
+    out.u32(0u32) // root_count
+    out.bytes([]) // strs
+    out
+}
+
+test "read_tree_snap and read_store_snap reject huge counts before allocating" {
+    let huge = 0xffff_ffffu32
+
+    // attrs, handlers, extras, str_props, bool_props, nodes
+    let t_attrs = tree_snap_header()
+    t_attrs.u32(huge)
+    let r1 = WireIn.from_vec(t_attrs.into_vec())
+    assert read_tree_snap(mut r1) is .None
+
+    let t_handlers = tree_snap_header()
+    t_handlers.u32(0u32); t_handlers.u32(huge)
+    let r2 = WireIn.from_vec(t_handlers.into_vec())
+    assert read_tree_snap(mut r2) is .None
+
+    let t_extras = tree_snap_header()
+    t_extras.u32(0u32); t_extras.u32(0u32); t_extras.u32(huge)
+    let r3 = WireIn.from_vec(t_extras.into_vec())
+    assert read_tree_snap(mut r3) is .None
+
+    let t_sp = tree_snap_header()
+    t_sp.u32(0u32); t_sp.u32(0u32); t_sp.u32(1u32); t_sp.u32(huge); t_sp.u32(0u32)
+    let r4 = WireIn.from_vec(t_sp.into_vec())
+    assert read_tree_snap(mut r4) is .None
+
+    let t_bp = tree_snap_header()
+    t_bp.u32(0u32); t_bp.u32(0u32); t_bp.u32(1u32); t_bp.u32(0u32); t_bp.u32(huge)
+    let r5 = WireIn.from_vec(t_bp.into_vec())
+    assert read_tree_snap(mut r5) is .None
+
+    let t_nodes = tree_snap_header()
+    t_nodes.u32(0u32); t_nodes.u32(0u32); t_nodes.u32(0u32); t_nodes.u32(huge)
+    let r6 = WireIn.from_vec(t_nodes.into_vec())
+    assert read_tree_snap(mut r6) is .None
+
+    // Valid empty tree snapshot still decodes.
+    let t_ok = tree_snap_header()
+    t_ok.u32(0u32); t_ok.u32(0u32); t_ok.u32(0u32); t_ok.u32(0u32)
+    let r_ok = WireIn.from_vec(t_ok.into_vec())
+    assert read_tree_snap(mut r_ok) is .Some(_)
+
+    // Store snapshot with huge locals / in_flight / springs / presences / presence items.
+    let s1 = WireOut.new(); s1.u32(huge)
+    let sr1 = WireIn.from_vec(s1.into_vec())
+    assert (try { read_store_snap(mut sr1)? }) is .Err(.UnexpectedEof)
+
+    let s2 = WireOut.new(); s2.u32(0u32); s2.u64(1u64); s2.u32(huge)
+    let sr2 = WireIn.from_vec(s2.into_vec())
+    assert (try { read_store_snap(mut sr2)? }) is .Err(.UnexpectedEof)
+
+    let s3 = WireOut.new(); s3.u32(0u32); s3.u64(1u64); s3.u32(0u32); s3.u32(huge)
+    let sr3 = WireIn.from_vec(s3.into_vec())
+    assert (try { read_store_snap(mut sr3)? }) is .Err(.UnexpectedEof)
+
+    let s4 = WireOut.new(); s4.u32(0u32); s4.u64(1u64); s4.u32(0u32); s4.u32(0u32); s4.bool(true); s4.u32(huge)
+    let sr4 = WireIn.from_vec(s4.into_vec())
+    assert (try { read_store_snap(mut sr4)? }) is .Err(.UnexpectedEof)
+
+    let s5 = WireOut.new(); s5.u32(0u32); s5.u64(1u64); s5.u32(0u32); s5.u32(0u32); s5.bool(true); s5.u32(1u32); s5.u64(7u64); s5.u32(huge)
+    let sr5 = WireIn.from_vec(s5.into_vec())
+    assert (try { read_store_snap(mut sr5)? }) is .Err(.UnexpectedEof)
+}
+
+priv fn sample_valid_tree_snap() -> Vec<u8> {
+    let t = Tree.new()
+    let tag = Tree.intern(mut t, "div")
+    let root = Tree.push_node(mut t, NO_NODE, Node.new(.Elem, tag, 11u64, 0u32, 0u32))
+    t.nodes[root.to_u64()].dom_id = 1u32
+    Tree.set_attr(mut t, root.to_u64(), "class", "box")
+    Tree.push_handler(mut t, root.to_u64(), HandlerSpec { ev_code: EV_CLICK, flags: 0u8, id: 99u64 })
+    Tree.set_str_prop(mut t, root.to_u64(), "value", "hi")
+    Tree.set_bool_prop(mut t, root.to_u64(), "checked", true)
+    let txt = Tree.intern(mut t, "hello")
+    let ch = Tree.push_node(mut t, root, Node.new(.Text, txt, 0u64, TEXT_BOUND, 0u32))
+    t.nodes[ch.to_u64()].dom_id = 2u32
+    let out = WireOut.new()
+    write_tree_snap(t, 3u32, mut out)
+    out.into_vec()
+}
+
+priv fn write_raw_node(mut out: WireOut, kind: u8, n: Node) {
+    out.u8(kind)
+    out.u64(n.key_id)
+    out.u32(n.text.off); out.u32(n.text.len)
+    out.u32(n.dom_id)
+    out.u32(n.first_child); out.u32(n.last_child); out.u32(n.next_sib); out.u32(n.child_count)
+    out.u32(n.attr_off); out.u32(n.handler_off); out.u32(n.extra_idx)
+    out.u16(n.attr_len); out.u16(n.handler_len)
+}
+
+priv fn one_node_snap(kind: u8, n: Node, first_root: u32, last_root: u32, root_count: u32) -> Vec<u8> {
+    let out = WireOut.new()
+    out.u32(TREE_WIRE_VERSION)
+    out.u32(2u32)
+    out.u32(first_root); out.u32(last_root); out.u32(root_count)
+    out.bytes("div")
+    out.u32(0u32) // attrs
+    out.u32(0u32) // handlers
+    out.u32(0u32) // extras
+    out.u32(1u32) // nodes
+    write_raw_node(mut out, kind, n)
+    out.into_vec()
+}
+
+priv fn touch_decoded_tree(t: Tree) {
+    for i in 0..t.attrs.len() {
+        let _ = Tree.span_str(t, t.attrs[i].name)
+        let _ = Tree.span_str(t, t.attrs[i].val)
+    }
+    for i in 0..t.extras.len() {
+        for j in 0..t.extras[i].str_props.len() {
+            let _ = Tree.span_str(t, t.extras[i].str_props[j].name)
+            let _ = Tree.span_str(t, t.extras[i].str_props[j].val)
+        }
+        for j in 0..t.extras[i].bool_props.len() {
+            let _ = Tree.span_str(t, t.extras[i].bool_props[j].name)
+        }
+    }
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        let _ = Tree.span_str(t, n.text)
+        if n.extra_idx != NO_NODE {
+            assert n.extra_idx.to_u64() < t.extras.len()
+        }
+        if !(n.kind is .Text) {
+            for k in 0..n.attr_len.to_u64() {
+                let _ = t.attrs[n.attr_off.to_u64() + k]
+            }
+        }
+        for k in 0..n.handler_len.to_u64() {
+            let _ = t.handlers[n.handler_off.to_u64() + k]
+        }
+    }
+    let cur = t.first_root
+    let count: u32 = 0u32
+    while cur != NO_NODE {
+        count += 1u32
+        cur = t.nodes[cur.to_u64()].next_sib
+    }
+    assert count == t.root_count
+}
+
+test "read_tree_snap rejects OOB spans, overflow, invalid indices, and cycles" {
+    let valid = sample_valid_tree_snap()
+    let rv = WireIn.new(valid)
+    let .Some((vt, next_id)) = read_tree_snap(mut rv) else { assert false; return }
+    assert next_id == 3u32
+    touch_decoded_tree(vt)
+
+    // Bound text node with zero attrs stays valid (attr_off == TEXT_BOUND).
+    let bound = Node.new(.Text, StrSpan { off: 0u32, len: 3u32 }, 0u64, TEXT_BOUND, 0u32)
+    let rb = WireIn.from_vec(one_node_snap(1u8, bound, 0u32, 0u32, 1u32))
+    assert read_tree_snap(mut rb) is .Some(_)
+
+    // next_dom_id == 0 is rejected.
+    let z = WireOut.new()
+    z.u32(TREE_WIRE_VERSION); z.u32(0u32); z.u32(NO_NODE); z.u32(NO_NODE); z.u32(0u32)
+    z.bytes([]); z.u32(0u32); z.u32(0u32); z.u32(0u32); z.u32(0u32)
+    let rz = WireIn.from_vec(z.into_vec())
+    assert read_tree_snap(mut rz) is .None
+
+    // Attr StrSpan overflow (0xffff_ffff + 2) and OOB.
+    let bad_attr = tree_snap_header()
+    bad_attr.u32(1u32); bad_attr.u32(0xffff_ffffu32); bad_attr.u32(2u32); bad_attr.u32(0u32); bad_attr.u32(0u32)
+    bad_attr.u32(0u32); bad_attr.u32(0u32); bad_attr.u32(0u32)
+    let ra = WireIn.from_vec(bad_attr.into_vec())
+    assert read_tree_snap(mut ra) is .None
+
+    // Extra str_prop and bool_prop OOB StrSpan.
+    let bad_sp = tree_snap_header()
+    bad_sp.u32(0u32); bad_sp.u32(0u32); bad_sp.u32(1u32)
+    bad_sp.u32(1u32); bad_sp.u32(0u32); bad_sp.u32(1u32); bad_sp.u32(0u32); bad_sp.u32(0u32)
+    bad_sp.u32(0u32); bad_sp.u32(0u32)
+    let rsp = WireIn.from_vec(bad_sp.into_vec())
+    assert read_tree_snap(mut rsp) is .None
+
+    let bad_bp = tree_snap_header()
+    bad_bp.u32(0u32); bad_bp.u32(0u32); bad_bp.u32(1u32)
+    bad_bp.u32(0u32); bad_bp.u32(1u32); bad_bp.u32(1u32); bad_bp.u32(0u32); bad_bp.bool(true)
+    bad_bp.u32(0u32)
+    let rbp = WireIn.from_vec(bad_bp.into_vec())
+    assert read_tree_snap(mut rbp) is .None
+
+    let base = Node.new(.Elem, StrSpan { off: 0u32, len: 3u32 }, 0u64, 0u32, 0u32)
+
+    // Unknown node kind (including Memo = 3).
+    let rk = WireIn.from_vec(one_node_snap(3u8, base, 0u32, 0u32, 1u32))
+    assert read_tree_snap(mut rk) is .None
+
+    // Node text span overflow / OOB.
+    let n_txt = base; n_txt.text = StrSpan { off: 0xffff_fffeu32, len: 4u32 }
+    let rt = WireIn.from_vec(one_node_snap(0u8, n_txt, 0u32, 0u32, 1u32))
+    assert read_tree_snap(mut rt) is .None
+
+    // OOB extra_idx, attr range (with u32 overflow), handler range, and text attr_off.
+    let n_ex = base; n_ex.extra_idx = 0u32
+    let rex = WireIn.from_vec(one_node_snap(0u8, n_ex, 0u32, 0u32, 1u32))
+    assert read_tree_snap(mut rex) is .None
+
+    let n_ao = base; n_ao.attr_off = 0xffff_ffffu32; n_ao.attr_len = 1u16
+    let rao = WireIn.from_vec(one_node_snap(0u8, n_ao, 0u32, 0u32, 1u32))
+    assert read_tree_snap(mut rao) is .None
+
+    let n_ho = base; n_ho.handler_off = 0u32; n_ho.handler_len = 1u16
+    let rho = WireIn.from_vec(one_node_snap(0u8, n_ho, 0u32, 0u32, 1u32))
+    assert read_tree_snap(mut rho) is .None
+
+    let n_ta = bound; n_ta.attr_off = 2u32
+    let rta = WireIn.from_vec(one_node_snap(1u8, n_ta, 0u32, 0u32, 1u32))
+    assert read_tree_snap(mut rta) is .None
+
+    // OOB root, mismatched root_count, child_count mismatch, self-cycle via next_sib and first_child.
+    let rr1 = WireIn.from_vec(one_node_snap(0u8, base, 1u32, 1u32, 1u32))
+    assert read_tree_snap(mut rr1) is .None
+    let rr2 = WireIn.from_vec(one_node_snap(0u8, base, NO_NODE, NO_NODE, 1u32))
+    assert read_tree_snap(mut rr2) is .None
+
+    let n_cc = base; n_cc.child_count = 1u32
+    let rcc = WireIn.from_vec(one_node_snap(0u8, n_cc, 0u32, 0u32, 1u32))
+    assert read_tree_snap(mut rcc) is .None
+
+    let n_sib = base; n_sib.next_sib = 0u32
+    let rsib = WireIn.from_vec(one_node_snap(0u8, n_sib, 0u32, 0u32, 1u32))
+    assert read_tree_snap(mut rsib) is .None
+
+    let n_cyc = base; n_cyc.first_child = 0u32; n_cyc.last_child = 0u32; n_cyc.child_count = 1u32
+    let rcyc = WireIn.from_vec(one_node_snap(0u8, n_cyc, 0u32, 0u32, 1u32))
+    assert read_tree_snap(mut rcyc) is .None
+}
+
+priv fn draw_snap_u32(mut t: std.Tape) -> u32 {
+    match t.pick(6u64) {
+        0u64 => 0u32,
+        1u64 => 1u32,
+        2u64 => 2u32,
+        3u64 => NO_NODE,
+        4u64 => 0xffff_fffeu32,
+        _ => t.pick(16u64).to_u32(),
+    }
+}
+
+test "tape: read_tree_snap and parse_restore_frame never trap on malformed snapshots" (_seed: u64, mut t: std.Tape) {
+    let valid = sample_valid_tree_snap()
+
+    // Truncated valid snapshot.
+    let cut = t.pick(valid.len() + 1u64)
+    let r_cut = WireIn.new(valid[0u64..cut])
+    let cut_res = read_tree_snap(mut r_cut)
+    assert (cut_res is .Some(_)) == (cut == valid.len())
+    if move cut_res is .Some((dt, _)) { touch_decoded_tree(dt) }
+
+    // Mutated valid snapshot (1..4 byte flips).
+    let buf = valid.clone()
+    let flips = t.uint_span(1u64, 4u64)
+    for _i in 0..flips {
+        let idx = t.pick(buf.len())
+        buf[idx] = buf[idx] ^ t.uint_span(1u64, 255u64).to_u8()
+    }
+    let r_mut = WireIn.new(buf)
+    if read_tree_snap(mut r_mut) is .Some((dt, _)) { touch_decoded_tree(dt) }
+
+    // Structured snapshot with boundary/OOB spans and indices.
+    let s = WireOut.new()
+    s.u32(TREE_WIRE_VERSION)
+    s.u32(draw_snap_u32(mut t))
+    s.u32(draw_snap_u32(mut t)); s.u32(draw_snap_u32(mut t)); s.u32(draw_snap_u32(mut t))
+    s.bytes(t.bytes(8u64))
+    let na = t.pick(3u64)
+    s.u32(na.to_u32())
+    for _i in 0..na {
+        s.u32(draw_snap_u32(mut t)); s.u32(draw_snap_u32(mut t))
+        s.u32(draw_snap_u32(mut t)); s.u32(draw_snap_u32(mut t))
+    }
+    let nh = t.pick(2u64)
+    s.u32(nh.to_u32())
+    for _i in 0..nh { s.u8(1u8); s.u8(0u8); s.u64(t.pick(100u64)) }
+    let ne = t.pick(2u64)
+    s.u32(ne.to_u32())
+    for _i in 0..ne { s.u32(0u32); s.u32(0u32) }
+    let nn = t.pick(4u64)
+    s.u32(nn.to_u32())
+    for _i in 0..nn {
+        s.u8(t.pick(5u64).to_u8())
+        s.u64(t.pick(10u64))
+        s.u32(draw_snap_u32(mut t)); s.u32(draw_snap_u32(mut t))
+        s.u32(draw_snap_u32(mut t))
+        s.u32(draw_snap_u32(mut t)); s.u32(draw_snap_u32(mut t))
+        s.u32(draw_snap_u32(mut t)); s.u32(draw_snap_u32(mut t))
+        s.u32(draw_snap_u32(mut t)); s.u32(draw_snap_u32(mut t)); s.u32(draw_snap_u32(mut t))
+        s.u16(t.pick(4u64).to_u16()); s.u16(t.pick(4u64).to_u16())
+    }
+    let r_st = WireIn.from_vec(s.into_vec())
+    if read_tree_snap(mut r_st) is .Some((dt, _)) { touch_decoded_tree(dt) }
+
+    // Arbitrary bytes fed into read_tree_snap and parse_restore_frame.
+    let junk = t.bytes(64u64)
+    let r_junk = WireIn.new(junk)
+    if read_tree_snap(mut r_junk) is .Some((dt, _)) { touch_decoded_tree(dt) }
+    let frame = parse_restore_frame(junk, t.bool())
+    if frame.rec.mounted { touch_decoded_tree(frame.rec.current) }
+}

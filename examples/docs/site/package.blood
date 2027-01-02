@@ -4,6 +4,7 @@ Package {
     src: "."
     entry: "docs.site.main"
     caps: [.Env, .Fs, .Process, .Stdio]
+    test_caps: [.Fs]
     deps: [
         Dep { name: "web" }
         Dep { name: "web.build", caps: [.Fs, .Stdio] }

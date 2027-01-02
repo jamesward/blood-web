@@ -28,18 +28,172 @@ test "accepts_encoding respects tokens and q=0" {
     assert accepts_encoding("br;q=0.8, gzip;q=1.0", "br")
     assert !accepts_encoding("x-gzip", "gzip")
     assert !accepts_encoding("", "br")
+    // Wildcard `*` and precedence of explicit entries (RFC 9110 §12.5.3).
+    assert accepts_encoding("*", "br")
+    assert accepts_encoding("*;q=0.5", "gzip")
+    assert !accepts_encoding("*;q=0", "br")
+    assert !accepts_encoding("*; q=0.000", "gzip")
+    assert !accepts_encoding("*, br;q=0", "br")
+    assert accepts_encoding("*, br;q=0", "gzip")
+    assert !accepts_encoding("gzip;q=0, *", "gzip")
+    assert accepts_encoding("gzip;q=0, *", "br")
+    assert accepts_encoding("*;q=0, gzip", "gzip")
+    assert !accepts_encoding("*;q=0, gzip", "br")
+    assert !accepts_encoding("*", "")
 }
 
-test "csp_for allows self-hosted fonts across all tiers" {
+test "mime_for is case-insensitive and covers common web extensions" {
+    assert mime_for("app.WASM") == "application/wasm"
+    assert mime_for("mod.MJS") == "text/javascript; charset=utf-8"
+    assert mime_for("app.js.MAP") == "application/json; charset=utf-8"
+    assert mime_for("site.webmanifest") == "application/manifest+json"
+    assert mime_for("pic.WEBP") == "image/webp"
+    assert mime_for("pic.avif") == "image/avif"
+    assert mime_for("pic.JPEG") == "image/jpeg"
+    assert mime_for("pic.gif") == "image/gif"
+    assert mime_for("favicon.ICO") == "image/x-icon"
+    assert mime_for("f.woff") == "font/woff"
+    assert mime_for("f.WOFF2") == "font/woff2"
+    assert mime_for("f.ttf") == "font/ttf"
+    assert mime_for("f.otf") == "font/otf"
+    assert mime_for("robots.TXT") == "text/plain; charset=utf-8"
+    assert mime_for("sitemap.xml") == "application/xml; charset=utf-8"
+    assert mime_for("doc.PDF") == "application/pdf"
+    assert mime_for("a.mp3") == "audio/mpeg"
+    assert mime_for("a.ogg") == "audio/ogg"
+    assert mime_for("a.wav") == "audio/wav"
+    assert mime_for("v.mp4") == "video/mp4"
+    assert mime_for("v.WEBM") == "video/webm"
+    assert mime_for("blob.bin") == "application/octet-stream"
+}
+
+test "csp_for allows self-hosted fonts and manifests across all tiers" {
     let s = csp_for(.Static)
     let t = csp_for(.Tap)
     let i = csp_for(.Island)
-    assert s.contains("default-src 'none'") && s.contains("font-src 'self'")
-    assert t.contains("default-src 'none'") && t.contains("font-src 'self'")
-    assert i.contains("default-src 'none'") && i.contains("font-src 'self'")
+    assert s.contains("default-src 'none'") && s.contains("font-src 'self'") && s.contains("manifest-src 'self'")
+    assert t.contains("default-src 'none'") && t.contains("font-src 'self'") && t.contains("manifest-src 'self'")
+    assert i.contains("default-src 'none'") && i.contains("font-src 'self'") && i.contains("manifest-src 'self'")
     assert !s.contains("'wasm-unsafe-eval'")
     assert !t.contains("'wasm-unsafe-eval'")
     assert i.contains("'wasm-unsafe-eval'")
+    assert i.contains("'unsafe-inline'")
+
+    let strict_i = csp_for(.Island, CspOptions { inline_style: false })
+    assert strict_i.contains("style-src 'self';")
+    assert !strict_i.contains("'unsafe-inline'")
+    assert strict_i.contains("'wasm-unsafe-eval'")
+    assert strict_i.contains("font-src 'self'")
+    assert strict_i.contains("manifest-src 'self'")
+    assert !csp_for(.Static, CspOptions { inline_style: true }).contains("'unsafe-inline'")
+    assert !csp_for(.Tap, CspOptions { inline_style: true }).contains("'unsafe-inline'")
+    assert CspOptions.default() == CspOptions {}
+}
+
+test "csp_for matches web.build.csp_for_tier across options and rejects invalid sources" {
+    assert csp_for(.Static) == web.build.csp_for_tier(.Static)
+    assert csp_for(.Tap) == web.build.csp_for_tier(.Tap)
+    assert csp_for(.Island) == web.build.csp_for_tier(.Island)
+
+    let imgs: Vec<str> = [
+        "https://img.example.com",
+        "'self'",
+        "data:",
+        "https://img.example.com",
+        "https://cdn.example.com",
+    ]
+    let conns: Vec<str> = [
+        "https://api.example.com",
+        "'self'",
+        "https://api.example.com",
+        "wss://ws.example.com",
+    ]
+    let h_opts = CspOptions { inline_style: false, img_src: imgs.clone(), connect_src: conns.clone() }
+    let b_opts = web.build.CspOptions { inline_style: false, img_src: imgs, connect_src: conns }
+    assert csp_for(.Static, h_opts) == web.build.csp_for_tier(.Static, b_opts)
+    assert csp_for(.Tap, h_opts) == web.build.csp_for_tier(.Tap, b_opts)
+    assert csp_for(.Island, h_opts) == web.build.csp_for_tier(.Island, b_opts)
+    assert !csp_for(.Static, h_opts).contains("connect-src")
+    assert csp_for(.Tap, h_opts).contains("img-src 'self' data: https://img.example.com https://cdn.example.com;")
+    assert csp_for(.Tap, h_opts).contains("connect-src 'self' https://api.example.com wss://ws.example.com;")
+    assert !csp_for(.Island, h_opts).contains("'unsafe-inline'")
+
+    let h_inline = CspOptions { inline_style: true, img_src: ["https://img.example.com"] }
+    let b_inline = web.build.CspOptions { inline_style: true, img_src: ["https://img.example.com"] }
+    assert csp_for(.Island, h_inline) == web.build.csp_for_tier(.Island, b_inline)
+
+    let bad: Vec<str> = [
+        "",
+        "https://a.test https://b.test",
+        " https://a.test",
+        "https://a.test\t",
+        "https://a.test; script-src *",
+        "https://a.test,https://b.test",
+        "https://a.test\r\nX-Injected: 1",
+        "https://a.test\r",
+        "https://a.test\n",
+        "https://a.test\0",
+        "https://a.test\x7f",
+        "https://é.test",
+    ]
+    let h_bad = CspOptions { img_src: bad.clone(), connect_src: bad.clone() }
+    let b_bad = web.build.CspOptions { img_src: bad.clone(), connect_src: bad }
+    assert csp_for(.Static, h_bad) == csp_for(.Static)
+    assert csp_for(.Tap, h_bad) == csp_for(.Tap)
+    assert csp_for(.Island, h_bad) == csp_for(.Island)
+    assert csp_for(.Static, h_bad) == web.build.csp_for_tier(.Static, b_bad)
+    assert csp_for(.Tap, h_bad) == web.build.csp_for_tier(.Tap, b_bad)
+    assert csp_for(.Island, h_bad) == web.build.csp_for_tier(.Island, b_bad)
+}
+
+test "html_bytes_response, html_response, and page honor HtmlOptions and fail closed" {
+    let opts = HtmlOptions {
+        referrer_policy: "strict-origin-when-cross-origin",
+        inline_style: false,
+    }
+    let strict_csp = csp_for(.Island, CspOptions { inline_style: false })
+
+    let r_str = html_response(200u16, "<p>hi</p>", .Island, false, opts)
+    assert r_str.header("Referrer-Policy") == .Some("strict-origin-when-cross-origin")
+    assert r_str.header("Content-Security-Policy") == .Some(strict_csp.clone())
+
+    let raw: Vec<u8> = std.bytes.of_str("<p>hi</p>")
+    let r_bytes = html_bytes_response(201u16, move raw, .Island, false, HtmlOptions {
+        referrer_policy: "no-referrer",
+        csp: "default-src 'none'",
+    })
+    assert r_bytes.status == 201u16
+    assert r_bytes.header("Referrer-Policy") == .Some("no-referrer")
+    assert r_bytes.header("Content-Security-Policy") == .Some("default-src 'none'")
+
+    let r_def = page(web.Head { title: "Def" }, .Island) { v => v.p { v => v.text("ok") } }
+    assert r_def.header("Referrer-Policy") == .Some("same-origin")
+    assert r_def.header("Content-Security-Policy") == .Some(csp_for(.Island))
+
+    let r_page = page(web.Head { title: "Strict" }, .Island, false, HtmlOptions {
+        referrer_policy: "strict-origin",
+        inline_style: false,
+    }) { v => v.p { v => v.text("ok") } }
+    assert r_page.header("Referrer-Policy") == .Some("strict-origin")
+    assert r_page.header("Content-Security-Policy") == .Some(strict_csp.clone())
+
+    // Empty, whitespace-only, embedded CRLF, and trailing CRLF fail closed to strict defaults.
+    let r_bad = html_response(200u16, "<p>x</p>", .Island, false, HtmlOptions {
+        referrer_policy: "no-referrer\r\nX-Injected: 1",
+        inline_style: false,
+        csp: "default-src *\nSet-Cookie: a=b",
+    })
+    assert r_bad.header("Referrer-Policy") == .Some("same-origin")
+    assert r_bad.header("Content-Security-Policy") == .Some(strict_csp)
+    assert r_bad.header("X-Injected") is .None
+    assert r_bad.header("Set-Cookie") is .None
+
+    let r_trail = html_response(200u16, "<p>x</p>", .Tap, false, HtmlOptions {
+        referrer_policy: "no-referrer\r\n",
+        csp: "   ",
+    })
+    assert r_trail.header("Referrer-Policy") == .Some("same-origin")
+    assert r_trail.header("Content-Security-Policy") == .Some(csp_for(.Tap))
 }
 
 test "precompress_file removes stale siblings when shrunk or incompressible" {
@@ -80,11 +234,112 @@ test "precompress_file removes stale siblings when shrunk or incompressible" {
             noisy.push((st & 255u64).to_u8())
         }
         assert std.compress.gzip.compress_level(noisy, 9u8).len() >= noisy.len()
-        assert brotli.compress(noisy).len() >= noisy.len()
+        assert brotli.compress_with(noisy, brotli.EncodeOptions { quality: 6u8 })?.len() >= noisy.len()
         std.sys.Fs.write("app.bin", noisy)?
         assert precompress_file("app.bin")
         assert !std.sys.Fs.exists("app.bin.gz")?
         assert !std.sys.Fs.exists("app.bin.br")?
+    }
+}
+
+test "precompress_file defaults to Brotli quality 6 and clamps higher values" {
+    provide { std.sys.MemFs } {
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        for i in 0..128u64 {
+            buf.push_str(".card-${i % 16u64} { display: flex; padding: ${i % 8u64}px; color: #eee; }\n")
+        }
+        let src = buf.view_of().to_vec()
+        std.sys.Fs.write("style.css", src)?
+        assert precompress_file("style.css")
+
+        let want_q6 = brotli.compress_with(src, brotli.EncodeOptions { quality: 6u8 })?
+        let got_def = std.sys.Fs.read("style.css.br")?
+        assert got_def == want_q6
+        assert brotli.decompress(got_def, 65536u64)? == src
+
+        // Values above pkg/brotli's max quality (6) clamp cleanly to 6.
+        assert precompress_file("style.css", PrecompressOptions { brotli_quality: 11u8, keep_fresh: false })
+        assert std.sys.Fs.read("style.css.br")? == want_q6
+
+        // Explicit lower quality is honored.
+        let want_q1 = brotli.compress_with(src, brotli.EncodeOptions { quality: 1u8 })?
+        assert precompress_file("style.css", PrecompressOptions { brotli_quality: 1u8, keep_fresh: false })
+        assert std.sys.Fs.read("style.css.br")? == want_q1
+    }
+}
+
+test "compressed_sibling_is_fresh checks size, kind, and positive mtime" {
+    assert compressed_sibling_is_fresh(512u64, 100i64, true, 120u64, 100i64)
+    assert compressed_sibling_is_fresh(512u64, 100i64, true, 120u64, 200i64)
+    assert !compressed_sibling_is_fresh(256u64, 100i64, true, 120u64, 200i64)
+    assert !compressed_sibling_is_fresh(512u64, 0i64, true, 120u64, 200i64)
+    assert !compressed_sibling_is_fresh(512u64, -1i64, true, 120u64, 200i64)
+    assert !compressed_sibling_is_fresh(512u64, 100i64, false, 120u64, 200i64)
+    assert !compressed_sibling_is_fresh(512u64, 100i64, true, 0u64, 200i64)
+    assert !compressed_sibling_is_fresh(512u64, 100i64, true, 512u64, 200i64)
+    assert !compressed_sibling_is_fresh(512u64, 100i64, true, 600u64, 200i64)
+    assert !compressed_sibling_is_fresh(512u64, 100i64, true, 120u64, 99i64)
+}
+
+priv fn set_mtime_ns(path: str, ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns } })?
+}
+
+test "precompress_file preserves fresh smaller siblings and replaces stale ones" {
+    provide { std.sys.MemFs } {
+        let src = Vec.with_capacity<u8>(1024u64)
+        for _k in 0..1024u64 { src.push('a') }
+        std.sys.Fs.write("app.css", src)?
+        set_mtime_ns("app.css", 1_000i64)?
+
+        // Equal-mtime, strictly smaller .br is kept while missing .gz is generated.
+        std.sys.write_text("app.css.br", "custom-q11")?
+        set_mtime_ns("app.css.br", 1_000i64)?
+        assert precompress_file("app.css")
+        assert std.sys.Fs.read_text("app.css.br")? == "custom-q11"
+        assert std.sys.Fs.exists("app.css.gz")?
+
+        // Newer-mtime, strictly smaller .gz and .br are both kept.
+        std.sys.write_text("app.css.gz", "custom-gz")?
+        set_mtime_ns("app.css.gz", 2_000i64)?
+        set_mtime_ns("app.css.br", 2_000i64)?
+        assert precompress_file("app.css")
+        assert std.sys.Fs.read_text("app.css.gz")? == "custom-gz"
+        assert std.sys.Fs.read_text("app.css.br")? == "custom-q11"
+
+        // Empty or non-smaller siblings are regenerated even when newer.
+        std.sys.write_text("app.css.gz", "")?
+        set_mtime_ns("app.css.gz", 2_000i64)?
+        std.sys.Fs.write("app.css.br", src)?
+        set_mtime_ns("app.css.br", 2_000i64)?
+        assert precompress_file("app.css")
+        let want_q6 = brotli.compress_with(src, brotli.EncodeOptions { quality: 6u8 })?
+        assert std.sys.Fs.read("app.css.gz")?.len() > 0u64
+        assert std.sys.Fs.read("app.css.br")? == want_q6
+
+        // keep_fresh: false forces regeneration of a fresh sibling.
+        std.sys.write_text("app.css.br", "custom-q11")?
+        set_mtime_ns("app.css.br", 2_000i64)?
+        assert precompress_file("app.css", PrecompressOptions { keep_fresh: false })
+        assert std.sys.Fs.read("app.css.br")? == want_q6
+
+        // When the source becomes strictly newer than a sibling, the stale sibling is replaced.
+        std.sys.write_text("app.css.br", "stale-q11")?
+        set_mtime_ns("app.css.br", 2_000i64)?
+        let src2 = Vec.with_capacity<u8>(1024u64)
+        for _k in 0..1024u64 { src2.push('b') }
+        std.sys.Fs.write("app.css", src2)?
+        set_mtime_ns("app.css", 3_000i64)?
+        assert precompress_file("app.css")
+        let want_q6_2 = brotli.compress_with(src2, brotli.EncodeOptions { quality: 6u8 })?
+        assert std.sys.Fs.read("app.css.br")? == want_q6_2
+
+        // Zero source mtime does not trust existing siblings.
+        std.sys.write_text("app.css.br", "untrusted")?
+        set_mtime_ns("app.css.br", 5_000i64)?
+        set_mtime_ns("app.css", 0i64)?
+        assert precompress_file("app.css")
+        assert std.sys.Fs.read("app.css.br")? == want_q6_2
     }
 }
 
@@ -184,4 +439,37 @@ test "check_csrf honors X-Forwarded-Host only when trust_forwarded_host is true"
     assert !check_mutation_csrf(r_proxied, .None)
     assert check_mutation_csrf(r_proxied, .None, CsrfOptions { trust_forwarded_host: true })
     assert !check_mutation_csrf(r_proxied_evil, .None, CsrfOptions { trust_forwarded_host: true })
+}
+
+test "serve_file caches only hashed and font files as immutable" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist/fonts")?
+        std.sys.write_text("dist/app.css", "body{}")?
+        std.sys.write_text("dist/app.css.br", "BR")?
+        std.sys.write_text("dist/app.a1b2c3d4e5f6.css", "body{color:red}")?
+        std.sys.write_text("dist/app.a1b2c3d4.min.js", "/*js*/")?
+        std.sys.write_text("dist/fonts/inter.woff2", "font")?
+
+        let plain = serve_file("dist/app.css", false)
+        assert plain.status == 200u16
+        assert plain.header("Cache-Control") == .Some("public, max-age=0, must-revalidate")
+        assert plain.header("Vary") == .Some("Accept-Encoding")
+
+        let plain_br = serve_file("dist/app.css", false, "br")
+        assert plain_br.header("Content-Encoding") == .Some("br")
+        assert plain_br.header("Cache-Control") == .Some("public, max-age=0, must-revalidate")
+
+        let hashed = serve_file("dist/app.a1b2c3d4e5f6.css", false)
+        assert hashed.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+
+        let hashed_min = serve_file("dist/app.a1b2c3d4.min.js", false)
+        assert hashed_min.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+
+        let font = serve_file("dist/fonts/inter.woff2", false)
+        assert font.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+
+        let no_store_hashed = serve_file("dist/app.a1b2c3d4e5f6.css", true, "br")
+        assert no_store_hashed.header("Cache-Control") == .Some("no-store")
+        assert no_store_hashed.header("Vary") is .None
+    }
 }

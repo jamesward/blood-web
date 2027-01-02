@@ -276,46 +276,52 @@ priv fn build_one_worker(
     }
 }
 
+priv struct BuildPaths {
+    pub blood_bin: str
+    pub abs_root: str
+    pub abs_out: str
+}
+
+priv struct SiteOutPaths {
+    pub disp: str
+    pub abs: str
+}
+
 priv fn build_one_server(
     args: BuildArgs,
-    blood_bin: str,
-    abs_root: str,
-    abs_out: str,
+    paths: BuildPaths,
     entry: str,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
     validate_entry_path(entry)?
     let stem = entry_stem(entry)
-    let bin_abs = join_path(abs_out, stem)
+    let bin_abs = join_path(paths.abs_out, stem)
     let bin_disp = join_path(args.out, stem)
     let argv = native_build_argv(entry, bin_abs, args.dev)
-    let _ = run_cmd(blood_bin, argv.view_of(), abs_root)?
+    let _ = run_cmd(paths.blood_bin, argv.view_of(), paths.abs_root)?
     let sz = format_bytes(file_size(bin_abs)?)
     std.sys.Stdio.write_out("built server  ${bin_disp} (${sz})\n")?
 }
 
 priv fn build_one_site(
     args: BuildArgs,
-    blood_bin: str,
-    abs_root: str,
-    abs_out: str,
-    site_out_disp: str,
-    site_out_abs: str,
+    paths: BuildPaths,
+    site_out: SiteOutPaths,
     entry: str,
 ) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
     validate_entry_path(entry)?
     let stem = entry_stem(entry)
-    let bin_abs = join_path(abs_out, "${stem}-build")
+    let bin_abs = join_path(paths.abs_out, "${stem}-build")
     let argv = native_build_argv(entry, bin_abs, args.dev)
-    let _ = run_cmd(blood_bin, argv.view_of(), abs_root)?
+    let _ = run_cmd(paths.blood_bin, argv.view_of(), paths.abs_root)?
 
-    let run_argv: Vec<str> = [site_out_abs.clone()]
-    let env = site_builder_env(abs_out)
-    let report = run_cmd_env(bin_abs, run_argv.view_of(), abs_root, .Some(move env))?
+    let run_argv: Vec<str> = [site_out.abs.clone()]
+    let env = site_builder_env(paths.abs_out)
+    let report = run_cmd_env(bin_abs, run_argv.view_of(), paths.abs_root, .Some(move env))?
     if !report.trim().is_empty() {
         std.sys.Stdio.write_out(report)?
         if !report.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
     }
-    std.sys.Stdio.write_out("built site    ${site_out_disp} (via ${entry})\n")?
+    std.sys.Stdio.write_out("built site    ${site_out.disp} (via ${entry})\n")?
 }
 
 /// Runs `blood-web build`.
@@ -404,10 +410,18 @@ pub fn run_build(args: BuildArgs)
     for i in 0u64..workers.len() {
         build_one_worker(args, blood_bin, abs_root, abs_out, ws, workers[i])?
     }
-    for i in 0u64..servers.len() {
-        build_one_server(args, blood_bin, abs_root, abs_out, servers[i])?
+    let paths = BuildPaths {
+        blood_bin: blood_bin.clone(),
+        abs_root: abs_root.clone(),
+        abs_out: abs_out.clone(),
     }
-    for i in 0u64..sites.len() {
-        build_one_site(args, blood_bin, abs_root, abs_out, site_out_disp, site_out_abs, sites[i])?
+    for i in 0u64..servers.len() {
+        build_one_server(args, paths, servers[i])?
+    }
+    if !sites.is_empty() {
+        let site_out = SiteOutPaths { disp: site_out_disp.clone(), abs: site_out_abs.clone() }
+        for i in 0u64..sites.len() {
+            build_one_site(args, paths, site_out, sites[i])?
+        }
     }
 }

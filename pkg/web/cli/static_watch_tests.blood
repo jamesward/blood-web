@@ -1,0 +1,157 @@
+/// Unit tests for extended static-site dev watching (`public/` and source assets) and
+/// `build-manifest.json` `base_path` stripping in `serve_static_request`.
+namespace web.cli
+
+test "is_watched_source_file covers static-site assets and skips hidden or unrelated files" {
+    let watched: [str; 17] = [
+        "main.blood", "app.css", "guide.md", "index.html", "app.js", "mod.mjs",
+        "data.json", "icon.svg", "hero.png", "a.jpg", "b.jpeg", "c.webp",
+        "font.woff2", "favicon.ico", "llms.txt", "feed.xml", "config.toml",
+    ]
+    for i in 0u64..watched.len() {
+        assert is_watched_source_file(watched[i])
+    }
+    assert is_watched_source_file("HERO.PNG")
+    assert is_watched_source_file("Style.CSS")
+
+    assert !is_watched_source_file("")
+    assert !is_watched_source_file(".hidden.json")
+    assert !is_watched_source_file(".DS_Store")
+    assert !is_watched_source_file("debug.log")
+    assert !is_watched_source_file("notes.bak")
+    assert !is_watched_source_file("app.o")
+    assert !is_watched_source_file("main.BLOOD")
+}
+
+test "snapshot_sources watches public/ files and source assets while skipping ignored dirs and site_out" {
+    provide { std.sys.SystemFs } {
+        let root = temp_dir("sdev-watch-public")?
+        defer std.sys.Fs.remove_tree(root) ?? ()
+
+        std.sys.Fs.make_dir_all("${root}/public/sub")?
+        std.sys.Fs.make_dir_all("${root}/public/generated")?
+        std.sys.Fs.make_dir_all("${root}/public/node_modules")?
+        std.sys.Fs.make_dir_all("${root}/site/public")?
+        std.sys.Fs.make_dir_all("${root}/assets")?
+        std.sys.Fs.make_dir_all("${root}/target/public")?
+        std.sys.Fs.make_dir_all("${root}/.git")?
+        std.sys.Fs.make_dir_all("${root}/.blood")?
+
+        std.sys.write_text("${root}/public/data.bin", "v1")?
+        std.sys.write_text("${root}/public/sub/site.webmanifest", "{}")?
+        std.sys.write_text("${root}/public/.DS_Store", "ignored")?
+        std.sys.write_text("${root}/public/.bw-manifest", "ignored")?
+        std.sys.write_text("${root}/public/generated/out.html", "ignored")?
+        std.sys.write_text("${root}/public/node_modules/pkg.js", "ignored")?
+        std.sys.write_text("${root}/site/public/raw.dat", "a")?
+        std.sys.write_text("${root}/assets/logo.svg", "<svg/>")?
+        std.sys.write_text("${root}/llms.txt", "hello")?
+        std.sys.write_text("${root}/scratch.log", "ignored")?
+        std.sys.write_text("${root}/target/public/out.bin", "ignored")?
+        std.sys.write_text("${root}/.git/config.toml", "ignored")?
+        std.sys.write_text("${root}/.blood/cache.json", "ignored")?
+
+        let skip: [str; 1] = ["${root}/public/generated"]
+        let s0 = snapshot_sources(root, skip)
+        assert s0.len() == 5u64
+
+        // Edits in ignored dirs, site_out, and ignored public metadata files are invisible.
+        std.sys.write_text("${root}/public/generated/out.html", "changed")?
+        std.sys.write_text("${root}/public/.DS_Store", "changed")?
+        std.sys.write_text("${root}/target/public/out.bin", "changed")?
+        std.sys.write_text("${root}/scratch.log", "changed")?
+        let s1 = snapshot_sources(root, skip)
+        assert !diff_snapshots(s0.view_of(), s1.view_of()).any()
+
+        // Editing an arbitrary regular file inside public/ triggers asset_changed only.
+        std.sys.write_text("${root}/public/data.bin", "v2-updated")?
+        let s2 = snapshot_sources(root, skip)
+        let d_pub = diff_snapshots(s1.view_of(), s2.view_of())
+        assert d_pub.asset_changed && !d_pub.blood_changed
+
+        // Adding a new source asset outside public/ triggers asset_changed only.
+        std.sys.write_text("${root}/assets/theme.toml", "mode = 'dark'\n")?
+        let s3 = snapshot_sources(root, skip)
+        let d_toml = diff_snapshots(s2.view_of(), s3.view_of())
+        assert d_toml.asset_changed && !d_toml.blood_changed
+    }
+}
+
+test "strip_static_base_path matches exact segment boundaries" {
+    assert strip_static_base_path("/about", "") == .Some("/about")
+    assert strip_static_base_path("/about", "/") == .Some("/about")
+    assert strip_static_base_path("/about", "  ///  ") == .Some("/about")
+
+    assert strip_static_base_path("/news", "/news") == .Some("/")
+    assert strip_static_base_path("/news/", "/news") == .Some("/")
+    assert strip_static_base_path("/news/post", "/news") == .Some("/post")
+    assert strip_static_base_path("/news/post/", "/news/") == .Some("/post/")
+    assert strip_static_base_path("/news/a/b.css", "news/") == .Some("/a/b.css")
+
+    assert strip_static_base_path("/newsletter", "/news") == .None
+    assert strip_static_base_path("/newsletter/", "/news") == .None
+    assert strip_static_base_path("/", "/news") == .None
+    assert strip_static_base_path("/other", "/news") == .None
+}
+
+test "serve_static_request honors build-manifest.json base_path and keeps SSE reload script" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("sdev-base-path")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let dist = "${base}/dist"
+        std.sys.Fs.make_dir_all("${dist}/assets")?
+        std.sys.Fs.make_dir_all("${dist}/about")?
+        std.sys.write_text("${dist}/build-manifest.json", "{\n  \"base_path\": \"/news\"\n}\n")?
+        std.sys.write_text("${dist}/index.html", "<html><body>News Home</body></html>")?
+        std.sys.write_text("${dist}/about/index.html", "<html><body>About News</body></html>")?
+        std.sys.write_text("${dist}/newsletter.html", "<html><body>Newsletter</body></html>")?
+        std.sys.write_text("${dist}/assets/app.css", "body{margin:0}")?
+        std.sys.write_text("${dist}/404.html", "<html><body>Missing</body></html>")?
+
+        let .Some(r_base) = parse_test_req("GET /news HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res_base = serve_static_request(dist, r_base)
+        assert res_base.status == 200u16
+        let home_body = body_str(res_base)
+        assert home_body.contains("News Home")
+        assert home_body.contains("/__bw_dev/events")
+
+        let .Some(r_slash) = parse_test_req("GET /news/ HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        assert serve_static_request(dist, r_slash).status == 200u16
+
+        let .Some(r_about) = parse_test_req("GET /news/about HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        assert body_str(serve_static_request(dist, r_about)).contains("About News")
+
+        let .Some(r_css) = parse_test_req("GET /news/assets/app.css HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res_css = serve_static_request(dist, r_css)
+        assert res_css.status == 200u16
+        assert body_str(res_css) == "body{margin:0}"
+
+        // Prefix collision (/newsletter) and unprefixed paths are rejected with 404.
+        let .Some(r_nl) = parse_test_req("GET /newsletter HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res_nl = serve_static_request(dist, r_nl)
+        assert res_nl.status == 404u16
+        assert body_str(res_nl).contains("Missing")
+
+        let .Some(r_nl_ok) = parse_test_req("GET /news/newsletter HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        assert serve_static_request(dist, r_nl_ok).status == 200u16
+
+        let .Some(r_root) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        assert serve_static_request(dist, r_root).status == 404u16
+
+        // Traversal under base_path is still rejected with 400.
+        if parse_test_req("GET /news/../index.html HTTP/1.1\r\nHost: localhost\r\n\r\n") is .Some(r_trav) {
+            assert serve_static_request(dist, r_trav).status == 400u16
+        }
+
+        // Symlink-escaped build-manifest.json is ignored.
+        if std.path.host_flavor() is .Posix {
+            let outside = "${base}/outside-manifest.json"
+            std.sys.write_text(outside, "{\"base_path\":\"/evil\"}")?
+            std.sys.Fs.remove("${dist}/build-manifest.json")?
+            std.sys.Fs.symlink(outside, "${dist}/build-manifest.json")?
+            let .Some(r_plain) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+            assert serve_static_request(dist, r_plain).status == 200u16
+        }
+    }
+}

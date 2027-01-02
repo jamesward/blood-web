@@ -337,3 +337,31 @@ test "Reconciler never reuses an iframe across sandbox presence or value changes
     assert count_op(p4, web.internal.OP_CREATE_EL) == 1u32
     assert count_op(p4, web.internal.OP_DEL_ATTR) == 0u32
 }
+
+test "hash_multipart detects boundary prefix across fields and files including leading extra dashes" {
+    let clean = Multipart.new()
+    clean.field("k", "plain ---bloodweb- value")
+    clean.file("f", "a.bin", "application/octet-stream", ['-', '-', '-', '-', 'x', 'y', 'z'])
+    let (seed_c, saw_c) = hash_multipart(clean)
+    assert !saw_c
+    assert resolve_boundary(clean) == "----bloodweb-${hex_u64(seed_c)}"
+
+    let in_field = Multipart.new()
+    in_field.field("k", "prefix -----bloodweb-0000000000000000 suffix")
+    let (_, saw_f) = hash_multipart(in_field)
+    assert saw_f
+
+    let in_file = Multipart.new()
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("xx-----bloodweb-deadbeef01234567")
+    in_file.file("f", "a.bin", "application/octet-stream", raw.into_vec())
+    let (_, saw_b) = hash_multipart(in_file)
+    assert saw_b
+
+    // Custom boundary with >4 collisions falls back to deterministic hashed attempt 5.
+    let col = Multipart.new("b")
+    col.field("k", "b b-1 b-2 b-3 b-4")
+    let (seed_col, saw_col) = hash_multipart(col)
+    assert !saw_col
+    assert resolve_boundary(col) == "----bloodweb-${hex_u64(wire_mix(seed_col, 5u64))}"
+}

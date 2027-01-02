@@ -21,6 +21,8 @@ priv struct Options {
     pub extra_css: str
     @cli.Command(long: "clean", help: "Replace the output folder before writing")
     pub clean: bool
+    @cli.Command(long: "check", help: "Check docs content and signatures without writing files")
+    pub check: bool
 }
 
 @derive(Show)
@@ -53,10 +55,14 @@ priv fn safe_source_path(path: str) -> bool {
     !has_bad_segment(path)
 }
 
+priv fn host_path(rel: str) -> str {
+    if std.path.host_flavor() is .Windows { rel.replace("/", "\\") } else { rel.clone() }
+}
+
 priv fn source_file(path: str) -> Option<str> needs { std.sys.Fs } {
     if !safe_source_path(path) { return .None }
     let full = if path.starts_with("pkg/") { path.clone() } else { "${ROOT}/${path}" }
-    let text: Option<str> = try std.sys.Fs.read_text(full)
+    let text: Option<str> = try std.sys.Fs.read_text(host_path(full))
     let .Some(found) = text else { return .None }
     if path.starts_with("pkg/") || path.starts_with("content/") { return .Some(found) }
     if !path.starts_with("tutorial/step") { return .Some(as_app(found)) }
@@ -143,6 +149,41 @@ priv fn check_live_copy() needs { std.sys.Fs } fails { BuildError } {
     if live.replace("demo.tasks", "tasks") != shown {
         fail BuildError { why: "demos/tasks/tasks.blood no longer matches tutorial/step4/tasks.blood" }
     }
+}
+
+priv fn has_slug(gs: [web.docs.Group], slug: str) -> bool {
+    for g in gs {
+        for s in g.slugs {
+            if s == slug { return true }
+        }
+    }
+    false
+}
+
+/// Expands and validates every `content/*.md` file (all `api=`, `sample=` and `{{size}}` entries,
+/// `<= 86`-char code lines on rendered pages, diagram timelines, and the live tutorial copy)
+/// without requiring compiled demo `.wasm` files.
+priv fn check_content(base: str) -> (Vec<web.docs.Group>, Vec<web.docs.Page>, str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, BuildError }
+{
+    check_live_copy()?
+    let gs = groups()
+    let entries = std.sys.Fs.list(host_path("${ROOT}/content"))?
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".md") || name == "cheatsheet.md" { continue }
+        let slug = name[..(name.len() - 3)]
+        if !has_slug(gs, slug) {
+            fail BuildError { why: "content/${name} is not listed in groups()" }
+        }
+    }
+    let pages = load_pages(gs, base)?
+    for i in 0..pages.len() {
+        let _ = motion_css(pages[i])?
+    }
+    let cheatsheet = markdown("cheatsheet", base)?
+    (move gs, move pages, move cheatsheet)
 }
 
 priv fn has_bad_segment(s: str) -> bool {
@@ -247,6 +288,9 @@ priv fn open_site(o: Options, base: str, origin: str) -> web.build.Site {
     out.origin = origin.clone()
     out.clean = o.clean
     out.prune = false // Keep `.bw-manifest` out of the published folder; pass `--clean` to replace it.
+    out.check_html = true
+    out.emit_csp = true
+    out.prefetch = true
     out.public_dir = "${ROOT}/site/public"
     out
 }
@@ -261,29 +305,30 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
         let cleaned = clean_base(o.brand_href)?
         if cleaned.is_empty() { "/" } else { "${cleaned}/" }
     }
+    let (gs, pages, cheatsheet) = check_content(base)?
+    if o.check {
+        return "checked ${pages.len()} pages and cheatsheet.md\n"
+    }
     let out = open_site(o, base, origin)
 
     let css_buf = std.bytes.Bytes.new()
     css_buf.push_bytes(std.bytes.of_str(web.docs.stylesheet()))
     css_buf.push_byte('\n')
-    css_buf.push_bytes(std.sys.Fs.read("${ROOT}/site/styles.css")?)
+    css_buf.push_bytes(std.sys.Fs.read(host_path("${ROOT}/site/styles.css"))?)
     css_buf.push_byte('\n')
     css_buf.push_bytes(std.bytes.of_str(web.docs.diagram.figures_stylesheet()))
     if !o.extra_css.is_empty() {
         css_buf.push_byte('\n')
         css_buf.push_bytes(std.sys.Fs.read(o.extra_css)?)
     }
-    let css = out.add_asset_bytes("docs.css", std.bytes.Bytes.into_vec(move css_buf))
+    let css = out.add_css_bytes("docs.css", std.bytes.Bytes.into_vec(move css_buf))
     let search = out.add_asset("search.wasm", "target/docs-search.wasm")?
     let app = out.add_asset("counter-app.wasm", "target/demo-app.wasm")?
     let slots = out.add_asset("counter-slots.wasm", "target/demo-slots.wasm")?
     let tasks = out.add_asset("tasks.wasm", "target/demo-tasks.wasm")?
     let kit = out.add_asset("kit.wasm", "target/demo-kit.wasm")?
-    let kit_css = out.add_asset_bytes("ui.css", std.bytes.of_str(web.ui.stylesheet()))
+    let kit_css = out.add_css_bytes("ui.css", std.bytes.of_str(web.ui.stylesheet()))
 
-    check_live_copy()?
-    let gs = groups()
-    let pages = load_pages(gs, base)?
     let index = out.add_asset_bytes("search.bin", web.encode(web.docs.Index.build(pages, base)))
 
     let site = web.docs.Site {
@@ -310,21 +355,21 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
         let styles: Vec<str> = [css.clone()]
         let motion = motion_css(page)?
         if !motion.is_empty() {
-            styles.push(out.add_asset_bytes("${page.slug}.css", std.bytes.of_str(motion)))
+            styles.push(out.add_css_bytes("${page.slug}.css", std.bytes.of_str(motion)))
         }
         web.docs.with_head(site, page, move styles) { head =>
             out.add_page(page.path(), head) { v => web.docs.draw_page(site, pages, i, chrome, mut v) }
         }
         out.add_raw("${page.slug}.md", page.markdown)
     }
-    out.add_raw("llms.txt", web.docs.llms_txt(site, pages, markdown("cheatsheet", base)?))
+    out.add_raw("llms.txt", web.docs.llms_txt(site, pages, cheatsheet))
     out.build()?.format_table()
 }
 
-/// The search island. `.Idle`, because an island has to be awake to hear Cmd+K.
+/// The search island. `.Interact` with `wake_key` fetches no Wasm until opened or Cmd/Ctrl+K.
 priv fn draw_search(site: web.docs.Site, mut v: web.View<()>) {
     let src = site.asset("search")
-    v.mount(web.docs.search.app(site.asset("index")), src: src, boot: .Idle)
+    v.mount(web.docs.search.app(site.asset("index")), src: src, boot: .Interact, wake_key: "mod+k")
 }
 
 pub fn main() -> u8 {
@@ -386,4 +431,12 @@ test "only code has to fit on a line" {
     assert long_line(long) is .None
     assert long_line("```text\n${fits}\n```\n") is .None
     assert long_line("```text\n${long}\n```\n") is .Some(_)
+}
+
+test "all docs content expands, parses and fits code width" {
+    provide { std.sys.Host } {
+        let (_, pages, cheatsheet) = check_content("")?
+        assert !pages.is_empty()
+        assert !cheatsheet.is_empty()
+    }
 }

@@ -13,6 +13,7 @@ namespace web
 
 priv const AUD_MAGIC: u32 = 0x55415742u32
 priv const AUD_VERSION: u16 = 1u16
+/// Default nominal PCM sample rate in Hz (48 kHz).
 pub const AUD_SAMPLE_RATE: f32 = 48000.0
 
 priv const AUD_OP_UNLOCK: u8 = 1u8
@@ -35,6 +36,7 @@ pub struct AudioBuffer {
     pub count: u32
 }
 
+/// Creates an empty Web Audio `AudioBuffer` command batch.
 pub fn AudioBuffer.new() -> AudioBuffer {
     AudioBuffer {
         ops: std.bytes.Bytes.new(),
@@ -43,14 +45,17 @@ pub fn AudioBuffer.new() -> AudioBuffer {
     }
 }
 
+/// Clears all recorded commands while retaining allocated buffer capacity.
 pub fn AudioBuffer.clear(mut b: AudioBuffer) {
     b.ops.clear()
     b.data.clear()
     b.count = 0u32
 }
 
+/// Returns `true` when no commands have been recorded.
 pub fn AudioBuffer.is_empty(b: AudioBuffer) -> bool { b.count == 0u32 }
 
+/// Returns the total byte length of the framed `BWAU` v1 batch.
 pub fn AudioBuffer.encoded_len(b: AudioBuffer) -> u64 {
     16u64 + b.ops.len() + b.data.len()
 }
@@ -91,17 +96,20 @@ priv fn aud_push_str(mut b: AudioBuffer, s: str) -> (u32, u32) {
     (off, len)
 }
 
+/// Creates or resumes the host `AudioContext` (typically triggered from a user gesture).
 pub fn AudioBuffer.unlock(mut b: AudioBuffer) {
     b.ops.push_byte(AUD_OP_UNLOCK)
     b.count += 1u32
 }
 
+/// Mutes or unmutes master output without overwriting the stored master gain.
 pub fn AudioBuffer.set_muted(mut b: AudioBuffer, muted: bool) {
     b.ops.push_byte(AUD_OP_SET_MUTED)
     b.ops.push_byte(if muted { 1u8 } else { 0u8 })
     b.count += 1u32
 }
 
+/// Sets the linear master output gain.
 pub fn AudioBuffer.set_master_gain(mut b: AudioBuffer, gain: f32) {
     b.ops.push_byte(AUD_OP_SET_MASTER_GAIN)
     aud_f32(mut b, gain)
@@ -123,6 +131,7 @@ pub fn AudioBuffer.load_pcm_f32(mut b: AudioBuffer, id: u32, sample_rate: u32, c
     b.count += 1u32
 }
 
+/// Starts playing sample `id` as `voice_id` with linear `gain`, playback `rate`, stereo `pan`, looping, and start `delay_s`.
 pub fn AudioBuffer.play(mut b: AudioBuffer, id: u32, voice_id: u32, gain: f32, rate: f32, pan: f32, loop_on: bool, delay_s: f32) {
     b.ops.push_byte(AUD_OP_PLAY)
     aud_var(mut b, id)
@@ -135,6 +144,7 @@ pub fn AudioBuffer.play(mut b: AudioBuffer, id: u32, voice_id: u32, gain: f32, r
     b.count += 1u32
 }
 
+/// Stops active `voice_id` after fading out over `fade_s` seconds.
 pub fn AudioBuffer.stop(mut b: AudioBuffer, voice_id: u32, fade_s: f32) {
     b.ops.push_byte(AUD_OP_STOP)
     aud_var(mut b, voice_id)
@@ -142,6 +152,7 @@ pub fn AudioBuffer.stop(mut b: AudioBuffer, voice_id: u32, fade_s: f32) {
     b.count += 1u32
 }
 
+/// Ramps active `voice_id` to linear `gain` over `ramp_s` seconds.
 pub fn AudioBuffer.set_voice_gain(mut b: AudioBuffer, voice_id: u32, gain: f32, ramp_s: f32) {
     b.ops.push_byte(AUD_OP_SET_VOICE_GAIN)
     aud_var(mut b, voice_id)
@@ -150,6 +161,7 @@ pub fn AudioBuffer.set_voice_gain(mut b: AudioBuffer, voice_id: u32, gain: f32, 
     b.count += 1u32
 }
 
+/// Ramps active `voice_id` to playback `rate` over `ramp_s` seconds.
 pub fn AudioBuffer.set_voice_rate(mut b: AudioBuffer, voice_id: u32, rate: f32, ramp_s: f32) {
     b.ops.push_byte(AUD_OP_SET_VOICE_RATE)
     aud_var(mut b, voice_id)
@@ -158,6 +170,7 @@ pub fn AudioBuffer.set_voice_rate(mut b: AudioBuffer, voice_id: u32, rate: f32, 
     b.count += 1u32
 }
 
+/// Removes the decoded sample buffer registered under `id` from the host.
 pub fn AudioBuffer.unload(mut b: AudioBuffer, id: u32) {
     b.ops.push_byte(AUD_OP_UNLOAD)
     aud_var(mut b, id)

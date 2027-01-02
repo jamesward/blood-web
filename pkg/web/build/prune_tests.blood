@@ -391,7 +391,7 @@ test "prune preserves case-only rename and same-inode aliases on real host files
             let emitted: std.BTreeSet<str> = std.BTreeSet.new()
             let _ = emitted.insert("about/index.html")
             let warnings: Vec<str> = []
-            let retained = prune_stale_outputs(flavor, dist, [], emitted, mut warnings)?
+            let retained = prune_stale_outputs(flavor, dist, [], emitted, std.BTreeSet.new(), mut warnings)?
             assert warnings.is_empty()
             assert retained.is_empty()
             assert std.sys.Fs.exists(upper_html)?
@@ -524,5 +524,155 @@ test "entry.blood generates slots entries and strictly rejects invalid identifie
         }
         assert bad_ns_err
         assert !std.sys.Fs.exists("target/bw-entries/bad/entry.blood")?
+    }
+}
+
+test "retain_previous_assets keeps an N-1 hashed-asset ring and drops N-2 with no extra state files" {
+    provide { std.sys.MemFs } {
+        // Build 1: asset A (with independently tracked .gz via add_raw_file and .br via public/),
+        // asset U (with an untracked .gz sidecar), and a page that will be removed in build 2.
+        let s1 = Site.new("dist")
+        assert !s1.retain_previous_assets
+        s1.retain_previous_assets = true
+        let a_url = s1.add_asset_bytes("site.css", std.bytes.of_str("body{color:red}"))
+        let a_rel = strip_leading_slash(a_url)
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/a.gz", "gz-a")?
+        s1.add_raw_file("${a_rel}.gz", "src/a.gz")?
+        std.sys.Fs.make_dir_all("pub/assets")?
+        std.sys.write_text("pub/${a_rel}.br", "br-a")?
+        s1.public_dir = "pub"
+        let u_url = s1.add_asset_bytes("extra.css", std.bytes.of_str("p{margin:0}"))
+        s1.add_page("/", web.Head { title: "V1" }) { _v => () }
+        s1.add_page("/old", web.Head { title: "Old" }) { _v => () }
+        let _ = s1.build()?
+        let a_path = "dist/${a_rel}"
+        let u_path = "dist/${strip_leading_slash(u_url)}"
+        std.sys.write_text("${u_path}.gz", "gz-u")?
+        assert std.sys.Fs.exists(a_path)?
+        let pm1 = std.sys.Fs.read_text("dist/.bw-manifest")?
+        assert pm1.contains("${a_rel}.gz")
+        assert pm1.contains("${a_rel}.br")
+
+        // Build 2: asset B -> A (N-1), its tracked .gz/.br sidecars, and U's untracked .gz stay;
+        // removed page /old is pruned immediately.
+        let s2 = Site.new("dist")
+        s2.retain_previous_assets = true
+        let b_url = s2.add_asset_bytes("site.css", std.bytes.of_str("body{color:green}"))
+        s2.add_page("/", web.Head { title: "V2" }) { _v => () }
+        let r2 = s2.build()?
+        assert r2.warnings.is_empty()
+        let b_path = "dist/${strip_leading_slash(b_url)}"
+        assert a_path != b_path
+        assert std.sys.Fs.exists(a_path)?
+        assert std.sys.Fs.exists("${a_path}.gz")?
+        assert std.sys.Fs.exists("${a_path}.br")?
+        assert std.sys.Fs.exists(u_path)?
+        assert std.sys.Fs.exists("${u_path}.gz")?
+        assert std.sys.Fs.exists(b_path)?
+        assert !std.sys.Fs.exists("dist/old/index.html")?
+        assert !std.sys.Fs.read_text("dist/build-manifest.json")?.contains(a_url)
+        let pm2 = std.sys.Fs.read_text("dist/.bw-manifest")?
+        assert pm2.contains("${a_rel}.gz")
+        assert pm2.contains("${a_rel}.br")
+
+        // Build 3: asset C -> B (N-1) kept; A (N-2), its tracked .gz/.br sidecars, and U pruned.
+        let s3 = Site.new("dist")
+        s3.retain_previous_assets = true
+        let c_url = s3.add_asset_bytes("site.css", std.bytes.of_str("body{color:blue}"))
+        s3.add_page("/", web.Head { title: "V3" }) { _v => () }
+        let r3 = s3.build()?
+        assert r3.warnings.is_empty()
+        let c_path = "dist/${strip_leading_slash(c_url)}"
+        assert !std.sys.Fs.exists(a_path)?
+        assert !std.sys.Fs.exists("${a_path}.gz")?
+        assert !std.sys.Fs.exists("${a_path}.br")?
+        assert !std.sys.Fs.exists(u_path)?
+        assert !std.sys.Fs.exists("${u_path}.gz")?
+        assert std.sys.Fs.exists(b_path)?
+        assert std.sys.Fs.exists(c_path)?
+        let pm3 = std.sys.Fs.read_text("dist/.bw-manifest")?
+        assert !pm3.contains("${a_rel}.gz")
+        assert !pm3.contains("${a_rel}.br")
+
+        // Tampered build-manifest.json: traversal, nested, and unhashed entries are ignored.
+        std.sys.write_text(
+            "dist/build-manifest.json",
+            "{\"base_path\":\"\",\"assets\":{\"ok\":\"${c_url}\",\"trav\":\"/assets/../escape.0123456789ab.css\",\"sub\":\"/assets/sub/x.0123456789ab.css\",\"bs\":\"/assets/..\\\\x.0123456789ab.css\",\"raw\":\"/assets/unhashed.css\",\"dos\":\"/assets/CON.0123456789ab.css\"}}",
+        )?
+        let kept = read_previous_manifest_assets("dist/build-manifest.json", "")?
+        assert kept.len() == 1u64
+        assert kept.contains(strip_leading_slash(c_url))
+
+        // Respects base_path recorded in build-manifest.json.
+        let bp1 = Site.new("dist-bp")
+        bp1.base_path = "/docs"
+        bp1.retain_previous_assets = true
+        let bp_a = bp1.add_asset_bytes("app.css", std.bytes.of_str("a{color:red}"))
+        bp1.add_page("/", web.Head { title: "BP1" }) { _v => () }
+        let _ = bp1.build()?
+        let bp_a_rel = bp_a[6u64..bp_a.len()].clone()
+
+        let bp2 = Site.new("dist-bp")
+        bp2.base_path = "/docs"
+        bp2.retain_previous_assets = true
+        let bp_b = bp2.add_asset_bytes("app.css", std.bytes.of_str("a{color:blue}"))
+        bp2.add_page("/", web.Head { title: "BP2" }) { _v => () }
+        let _ = bp2.build()?
+        let bp_b_rel = bp_b[6u64..bp_b.len()].clone()
+        assert std.sys.Fs.exists("dist-bp/${bp_a_rel}")?
+        assert std.sys.Fs.exists("dist-bp/${bp_b_rel}")?
+    }
+}
+
+test "retain_previous_assets ignores stale manifest and warns when emit_manifest is false" {
+    provide { std.sys.MemFs } {
+        // Build 1 emits asset A and writes dist/build-manifest.json.
+        let s1 = Site.new("dist")
+        s1.retain_previous_assets = true
+        let a_url = s1.add_asset_bytes("site.css", std.bytes.of_str("body{color:red}"))
+        s1.add_page("/", web.Head { title: "V1" }) { _v => () }
+        let _ = s1.build()?
+        let a_path = "dist/${strip_leading_slash(a_url)}"
+        assert std.sys.Fs.exists("dist/build-manifest.json")?
+
+        // Build 2 with emit_manifest = false ignores the stale manifest, prunes A, and warns.
+        let s2 = Site.new("dist")
+        s2.emit_manifest = false
+        s2.retain_previous_assets = true
+        let b_url = s2.add_asset_bytes("site.css", std.bytes.of_str("body{color:green}"))
+        s2.add_page("/", web.Head { title: "V2" }) { _v => () }
+        let r2 = s2.build()?
+        let b_path = "dist/${strip_leading_slash(b_url)}"
+        assert !std.sys.Fs.exists(a_path)?
+        assert std.sys.Fs.exists(b_path)?
+        assert r2.warnings.len() == 1u64
+        assert r2.warnings[0u64] == "retain_previous_assets ignored because emit_manifest is false"
+
+        // Build 3 also ignores a stale custom manifest_path when emit_manifest = false.
+        std.sys.write_text(
+            "stale-manifest.json",
+            "{\"base_path\":\"\",\"assets\":{\"site.css\":\"${b_url}\"}}",
+        )?
+        let s3 = Site.new("dist")
+        s3.emit_manifest = false
+        s3.manifest_path = "stale-manifest.json"
+        s3.retain_previous_assets = true
+        let c_url = s3.add_asset_bytes("site.css", std.bytes.of_str("body{color:blue}"))
+        s3.add_page("/", web.Head { title: "V3" }) { _v => () }
+        let r3 = s3.build()?
+        let c_path = "dist/${strip_leading_slash(c_url)}"
+        assert !std.sys.Fs.exists(b_path)?
+        assert std.sys.Fs.exists(c_path)?
+        assert r3.warnings.len() == 1u64
+        assert r3.warnings[0u64] == "retain_previous_assets ignored because emit_manifest is false"
+
+        // Site.for_subpath defaults emit_manifest = false and likewise warns.
+        let sp = Site.for_subpath("dist-sub", "/docs")
+        sp.retain_previous_assets = true
+        sp.add_page("/", web.Head { title: "Sub" }) { _v => () }
+        let rsp = sp.build()?
+        assert rsp.warnings.len() == 1u64
+        assert rsp.warnings[0u64] == "retain_previous_assets ignored because emit_manifest is false"
     }
 }

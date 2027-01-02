@@ -121,6 +121,30 @@ test "auto_page avoids duplicate script tags, skips decoy </head>, and respects 
         }
     }
     assert big.header("Content-Encoding") == .Some("gzip")
+
+    // Custom Referrer-Policy and strict Island CSP (no 'unsafe-inline'), failing closed on CRLF.
+    let strict_csp = csp_for(.Island, CspOptions { inline_style: false })
+    let strict = auto_page(
+        web.Head { title: "Strict" },
+        referrer_policy: "no-referrer",
+        inline_style: false,
+    ) { v =>
+        v.div { v => v.attr("data-bw-island", "counter") }
+    }
+    assert strict.header("Referrer-Policy") == .Some("no-referrer")
+    assert strict.header("Content-Security-Policy") == .Some(strict_csp.clone())
+
+    let bad_hdr = auto_page(
+        web.Head { title: "Bad" },
+        referrer_policy: "no-referrer\r\nX-Injected: 1",
+        inline_style: false,
+        csp: "default-src *\nX-Bad: 1",
+    ) { v =>
+        v.div { v => v.attr("data-bw-island", "counter") }
+    }
+    assert bad_hdr.header("Referrer-Policy") == .Some("same-origin")
+    assert bad_hdr.header("Content-Security-Policy") == .Some(strict_csp)
+    assert bad_hdr.header("X-Injected") is .None
 }
 
 test "auto_page resolves missing data-bw-src by islands map and islands_prefix" {
@@ -256,6 +280,31 @@ test "serve_assets serves embedded runtime bundles with prod and dev Cache-Contr
             assert false; return
         }
         assert serve_assets(miss) is .None
+
+        // serve_assets_cached matches serve_assets for compressed runtime bundles, dev mode, and disk fallback.
+        let cache = RuntimeCache.new()
+        let .Some(br_req) = parse_page_req("GET /assets/${nm} HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: br, gzip\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(uncached_br) = serve_assets(br_req) else { assert false; return }
+        let .Some(cached_br) = serve_assets_cached(br_req, cache) else { assert false; return }
+        assert cached_br.status == 200u16
+        assert cached_br.header("Content-Encoding") == .Some("br")
+        assert cached_br.header("ETag") == uncached_br.header("ETag")
+        assert cached_br.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        assert std.bytes.eq(cached_br.body.as_bytes(), uncached_br.body.as_bytes())
+
+        let .Some(cached_dev) = serve_assets_cached(br_req, cache, dev: true) else { assert false; return }
+        assert cached_dev.header("Cache-Control") == .Some("no-cache")
+
+        std.sys.Fs.make_dir_all("cached-dist")?
+        std.sys.write_text("cached-dist/note.txt", "hi")?
+        let .Some(disk_req) = parse_page_req("GET /assets/note.txt HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(disk_resp) = serve_assets_cached(disk_req, cache, dir: "cached-dist") else { assert false; return }
+        assert disk_resp.status == 200u16 && disk_resp.content_type == "text/plain; charset=utf-8"
+        assert serve_assets_cached(miss, cache) is .None
     }
 }
 
@@ -404,4 +453,89 @@ test "serve_assets rejects traversal, encoded escapes, hidden files, and DOS dev
         assert is_safe_asset_rel_path("console.js")
         assert is_safe_asset_rel_path("sub/ok.txt")
     }
+}
+
+test "auto_page injects blood-theme early in head, promotes Static to Tap CSP, deduplicates, and omits when unused" {
+    let theme_url = web.runtime.theme_url()
+
+    // Unused -> omitted and Static CSP.
+    let plain = auto_page(web.Head { title: "Plain", styles: ["/assets/app.css"] }) { v =>
+        v.p { v => v.text("Plain") }
+    }
+    assert (plain.header("Content-Security-Policy") ?? "") == csp_for(.Static)
+    assert !resp_text(plain).contains("blood-theme")
+
+    // Head.theme on otherwise Static page -> promotes to Tap CSP, classic blocking script before stylesheet, no blood-tap.
+    let themed = auto_page(web.Head {
+        title: "Themed",
+        styles: ["/assets/app.css"],
+        theme: ["data-theme", "class", "data-theme"],
+    }) { v =>
+        v.p { v => v.text("Themed") }
+    }
+    let csp = themed.header("Content-Security-Policy") ?? ""
+    assert csp == csp_for(.Tap)
+    assert csp.contains("script-src 'self'")
+    assert !csp.contains("wasm-unsafe-eval")
+    let html = resp_text(themed)
+    let tag = "<script src=\"${theme_url}\" data-bw-theme=\"data-theme\" blocking=\"render\"></script>"
+    let tag_at = html.find(tag) ?? html.len()
+    let vp_at = html.find("name=\"viewport\"") ?? html.len()
+    let css_at = html.find("<link rel=\"stylesheet\"") ?? html.len()
+    let head_end = html.find("</head>") ?? html.len()
+    assert tag_at < html.len()
+    assert vp_at < tag_at
+    assert tag_at < css_at
+    assert tag_at < head_end
+    assert !html.contains("blood-tap")
+    assert count_substr(html, "<script") == 1u64
+
+    // Remembered doc-attr + island stays Island tier and injects theme early + tap & boot before </head>.
+    let both = auto_page(web.Head { title: "App", styles: ["/assets/app.css"] }) { v =>
+        v.tap_button(.DocAttr { name: "data-theme", value: "dark", remember: true }) { v => v.text("Dark") }
+        v.div { v =>
+            v.attr("data-bw-island", "counter")
+            v.attr("data-bw-src", "/assets/counter.wasm")
+        }
+    }
+    assert (both.header("Content-Security-Policy") ?? "") == csp_for(.Island)
+    let bhtml = resp_text(both)
+    assert bhtml.contains(tag)
+    assert bhtml.contains(web.runtime.tap_url())
+    assert bhtml.contains(web.runtime.boot_url())
+    assert (bhtml.find(tag) ?? bhtml.len()) < (bhtml.find("<link rel=\"stylesheet\"") ?? bhtml.len())
+
+    // Manual blood-theme script in head.more suppresses duplicate injection.
+    let manual = auto_page(web.Head {
+        title: "Manual",
+        theme: ["data-theme"],
+        more: [web.Head.Tag.script("/assets/blood-theme.min.js", false)],
+    }) { v =>
+        v.p { v => v.text("Manual") }
+    }
+    let mhtml = resp_text(manual)
+    assert mhtml.contains("/assets/blood-theme.min.js")
+    assert !mhtml.contains(theme_url)
+    assert count_substr(mhtml, "<script") == 1u64
+}
+
+test "resolve_island_srcs uses HTML ASCII whitespace delimiters" {
+    let islands: [(str, str); 0] = []
+    let vt_div = resolve_island_srcs("<div\x0bdata-bw-island=\"counter\"></div>", 0u64, islands, "/assets")
+    assert !vt_div.contains("data-bw-src")
+
+    let ff_div = resolve_island_srcs("<div\x0cdata-bw-island=\"counter\"></div>", 0u64, islands, "/assets")
+    assert ff_div.contains("data-bw-src=\"/assets/counter.wasm\"")
+
+    let vt_script = resolve_island_srcs("<script\x0b><div data-bw-island=\"counter\"></div></script>", 0u64, islands, "/assets")
+    assert vt_script.contains("data-bw-src=\"/assets/counter.wasm\"")
+
+    let ff_script = resolve_island_srcs("<script\x0c><div data-bw-island=\"counter\"></div></script>", 0u64, islands, "/assets")
+    assert !ff_script.contains("data-bw-src")
+
+    let vt_close = resolve_island_srcs("<script></script\x0b><div data-bw-island=\"counter\"></div></script>", 0u64, islands, "/assets")
+    assert !vt_close.contains("data-bw-src")
+
+    let ff_close = resolve_island_srcs("<script></script\x0c><div data-bw-island=\"counter\"></div>", 0u64, islands, "/assets")
+    assert ff_close.contains("data-bw-src=\"/assets/counter.wasm\"")
 }

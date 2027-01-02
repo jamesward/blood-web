@@ -147,10 +147,28 @@ test "tokens and stylesheet are layered, non-empty, and brace-balanced" {
     assert css.contains(".bw-segmented")
     assert css.contains(".bw-toast")
     assert css.contains(".bw-toast-region__lane")
+    assert css.contains("scrollbar-gutter: stable;")
+    assert !css.contains("overflow-x: clip")
+    assert !css.contains("overflow-x: hidden")
+    assert css.contains("touch-action: manipulation;")
+    assert css.contains("@media (pointer: coarse)")
+    assert css.contains("font-size: max(1rem, 16px);")
+    assert css.contains("@media (forced-colors: active)")
+    assert !css.contains("@view-transition")
     assert !css.contains("<style")
     assert has_balanced_braces(css)
     assert has_balanced_braces(tokens_css())
     assert has_balanced_braces(base_css())
+
+    let vt = view_transitions_css()
+    assert vt.contains("@layer bw-ui.base {")
+    assert vt.contains("@media (prefers-reduced-motion: no-preference)")
+    assert vt.contains("@view-transition")
+    assert vt.contains("navigation: auto;")
+    assert vt.contains("::view-transition-group(*)")
+    assert vt.contains("pointer-events: none;")
+    assert !vt.contains("<style")
+    assert has_balanced_braces(vt)
 }
 
 test "InlineEdit Enter commit, trim, no double-commit on blur, and accept" {
@@ -549,4 +567,45 @@ test "Sortable reorder, reorder_by_key, move_between, hit_test_vertical, and SSR
     assert html.contains("aria-label=\"Move down\"")
     assert html.contains("aria-live=\"assertive\"")
     assert html.contains("A, position 2 of 2.")
+}
+
+test "Sortable fresh primary PointerDown recovers stale same-pointer drag and container_attrs" {
+    let s = Sortable.new()
+    let c = web.Cmds.new<()>()
+    let h1 = web.Id.root().child("h1")
+    let h2 = web.Id.root().child("h2")
+    let mouse = web.PointerEvent { button: 0u8, buttons: 1u16, pointer_id: 1i32, kind: .Mouse, x: 5.0, y: 10.0 }
+
+    // Start a drag on key 1 and move over index 2, then simulate a missed outside release.
+    assert s.step(.PointerDown { key: 1u64, group: 0u64, index: 0u64, label: "One", handle: h1, event: mouse }, mut c) == .None
+    let _ = s.step(.PointerEnter { group: 0u64, index: 2u64, count: 3u64, pointer_id: 1i32, buttons: 1u16 }, mut c)
+    assert s.active_key() == .Some(1u64) && s.over_index() == .Some(2u64)
+
+    // Secondary button from the same pointer does not replace the drag.
+    let right = web.PointerEvent { button: 2u8, buttons: 2u16, pointer_id: 1i32, kind: .Mouse }
+    assert s.step(.PointerDown { key: 2u64, group: 0u64, index: 1u64, label: "Two", handle: h2, event: right }, mut c) == .None
+    assert s.active_key() == .Some(1u64)
+
+    // Fresh primary PointerDown with the same pointer_id replaces the stale drag cleanly.
+    let before = c.host_count()
+    assert s.step(.PointerDown { key: 2u64, group: 0u64, index: 1u64, label: "Two", handle: h2, event: mouse }, mut c) == .None
+    assert s.active_key() == .Some(2u64)
+    assert s.over_index() == .Some(1u64)
+    assert c.host_count() == before + 1u64 // release_pointer_capture on h2
+
+    // container_attrs renders cleanly while dragging; bubbled duplicate PointerUp is a no-op.
+    let html = web.render_view<Sortable.Event>() { v =>
+        v.ul { v =>
+            s.container_attrs(mut v) { move ev => ev }
+            v.li(key: "r0") { v =>
+                s.row_attrs(mut v, 2u64, 0u64, 1u64, 3u64) { move ev => ev }
+            }
+        }
+    }
+    assert html.contains("data-dragging=\"true\"")
+
+    let _ = s.step(.PointerEnter { group: 0u64, index: 0u64, count: 3u64, pointer_id: 1i32, buttons: 1u16 }, mut c)
+    assert s.step(.PointerUp { pointer_id: 1i32 }, mut c) == .Some(.Reorder { key: 2u64, from: 1u64, to: 0u64 })
+    assert s.step(.PointerUp { pointer_id: 1i32 }, mut c) == .None
+    assert !s.is_dragging()
 }

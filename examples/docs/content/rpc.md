@@ -108,7 +108,7 @@ Bad requests never reach your code:
 
 `serve` tells other websites apart by the `Origin` header, which browsers add to every save. `curl` and your own tests have to send it too, or they get the 403.
 
-Change the limits with options, such as `web.http.serve(notes.create_note(), req, max_body_bytes: 5_000_000)`. Every reply says `no-store`, so nobody's data ends up in a cache.
+Change the limits with options, such as `web.http.serve(notes.create_note(), req, max_body_bytes: 5_000_000)`. Every reply says `no-store`, so nobody's data ends up in a cache. On the browser side, `Request` also defaults to `CacheMode.NoStore`; call `Request.with_cache` with `.Default`, `.Reload`, `.NoCache`, `.ForceCache` or `.OnlyIfCached` (which also sets `mode: "same-origin"`) when calling a cacheable route.
 
 > [!WARNING]
 > In `routes`, you still write the method and pick the handler yourself. If they don't match the endpoint, every request gets a 405 or a 400. One test that sends a real request finds that.

@@ -289,6 +289,10 @@ test "resolve_dev_config generates dev entry when workspace includes target/bw-e
         assert cfg.wasm_entry == "bw_entry.demo_ui.bw_call"
         assert cfg.server_entry == "demo.srv.main"
         assert cfg.wasm_out == "target/demo-ui.wasm"
+        assert cfg.wasm_url == "/__bw_dev/demo-ui.wasm"
+        assert cfg.server_bin_prefix == "demo-srv"
+        assert cfg.client_dirs == ["ui"]
+        assert cfg.server_dirs == ["srv"]
         assert cfg.blood_bin == "blood"
         let gen = std.sys.Fs.read_text("${root}/target/bw-entries/demo-ui/entry.blood")?
         assert gen.contains("web.host.dispatch(demo.ui.app()")
@@ -305,7 +309,7 @@ test "resolve_dev_config generates dev entry when workspace includes target/bw-e
             js_dir: "js",
             x64: false,
         })?
-        assert rel_cfg.blood_bin == "${cwd}/bin/blood"
+        assert rel_cfg.blood_bin == join_path(join_path(cwd, "bin"), "blood")
     }
 }
 
@@ -338,7 +342,6 @@ test "validate_site_out refuses unsafe destinations and accepts target/dist" {
         std.sys.Fs.make_dir_all("${root}/pkg/lib")?
         std.sys.Fs.make_dir_all(out)?
         std.sys.Fs.make_dir_all(cwd)?
-        std.sys.Fs.symlink(root, "${root}/link-root")?
 
         let with_git = "${base}/with-git"
         let with_pkg = "${base}/with-pkg"
@@ -350,7 +353,7 @@ test "validate_site_out refuses unsafe destinations and accepts target/dist" {
         std.sys.write_text("${with_ws}/workspace.blood", "Workspace { members: [] }\n")?
 
         let members: [str; 2] = ["app", "pkg/lib"]
-        let bad: [str; 19] = [
+        let bad: [str; 18] = [
             ".",
             "./",
             "..",
@@ -367,27 +370,31 @@ test "validate_site_out refuses unsafe destinations and accepts target/dist" {
             "pkg",
             ".git",
             ".git/objects",
-            "link-root",
             with_git,
             with_pkg,
         ]
-        for i in 0u64..19u64 {
+        for i in 0u64..18u64 {
             assert site_out_refused(bad[i], root, cwd, out, members)?
+        }
+        if std.path.host_flavor() is .Posix {
+            std.sys.Fs.symlink(root, "${root}/link-root")?
+            assert site_out_refused("link-root", root, cwd, out, members)?
         }
         assert site_out_refused(with_ws, root, cwd, out, members)?
 
         let abs_root = std.sys.Fs.resolve(root)?
+        let expected_dist = join_path(join_path(abs_root, "target"), "dist")
         let ok_dist = validate_site_out("target/dist", root, cwd, out, members)?
-        assert ok_dist == "${abs_root}/target/dist"
+        assert ok_dist == expected_dist
         let ok_nested = validate_site_out("target/dist/sub/", root, cwd, out, members)?
-        assert ok_nested == "${abs_root}/target/dist/sub"
+        assert ok_nested == join_path(expected_dist, "sub")
 
         // Standalone root package at `.` is exempt from the "inside" check so target/dist works.
         let standalone: [str; 1] = ["."]
         assert site_out_refused(".", root, cwd, out, standalone)?
         assert site_out_refused(root, root, cwd, out, standalone)?
         let ok_standalone = validate_site_out("target/dist", root, cwd, out, standalone)?
-        assert ok_standalone == "${abs_root}/target/dist"
+        assert ok_standalone == expected_dist
 
         // --out must not point at the project root or inside .git.
         let bad_out_root: Result<str, Error> = try { validate_out_dir(root, root, ".")? }
@@ -396,6 +403,106 @@ test "validate_site_out refuses unsafe destinations and accepts target/dist" {
         assert bad_out_git is .Err(_)
         let ok_out: Result<str, Error> = try { validate_out_dir(root, out, "target")? }
         assert ok_out is .Ok(_)
+    }
+}
+
+test "validate_out_dir and validate_site_out reject any .git path segment" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("nested-git")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let repo = "${base}/repo"
+        let root = "${repo}/sub"
+        let cwd = "${base}/caller"
+        let out = "${root}/target"
+        std.sys.Fs.make_dir_all("${repo}/.git/objects")?
+        std.sys.Fs.make_dir_all(out)?
+        std.sys.Fs.make_dir_all(cwd)?
+
+        let members: [str; 1] = ["."]
+        let bad_paths: [str; 5] = [
+            "../.git",
+            "../.git/foo",
+            "${repo}/.git",
+            "${repo}/.git/foo",
+            "${base}/other/.git/out",
+        ]
+        for i in 0u64..5u64 {
+            let p = bad_paths[i]
+            let resolved_arg = resolve_under(root, p)
+            let out_res: Result<str, Error> = try { validate_out_dir(root, resolved_arg, p)? }
+            assert out_res is .Err(_)
+            assert site_out_refused(p, root, cwd, out, members)?
+        }
+        if std.path.host_flavor() is .Posix {
+            std.sys.Fs.symlink("${repo}/.git", "${root}/link-parent-git")?
+            let resolved_link = resolve_under(root, "link-parent-git")
+            let link_out: Result<str, Error> = try {
+                validate_out_dir(root, resolved_link, "link-parent-git")?
+            }
+            assert link_out is .Err(_)
+            assert site_out_refused("link-parent-git", root, cwd, out, members)?
+        }
+
+        // Segments that merely contain `.git` as a substring are allowed.
+        let ok_sub_out: Result<str, Error> = try {
+            validate_out_dir(root, "${root}/target/foo.git", "target/foo.git")?
+        }
+        assert ok_sub_out is .Ok(_)
+        assert !site_out_refused("target/foo.git", root, cwd, out, members)?
+        assert !site_out_refused("target/.github-out", root, cwd, out, members)?
+    }
+}
+
+test "validate_out_dir rejects ancestors of project root on POSIX and Windows flavors" {
+    assert is_same_or_ancestor_in(.Posix, "/repo/app", "/repo/app")
+    assert is_same_or_ancestor_in(.Posix, "/repo", "/repo/app")
+    assert is_same_or_ancestor_in(.Posix, "/", "/repo/app")
+    assert !is_same_or_ancestor_in(.Posix, "/repo/app/target", "/repo/app")
+    assert !is_same_or_ancestor_in(.Posix, "/repo/app-out", "/repo/app")
+    assert !is_same_or_ancestor_in(.Posix, "/repo2", "/repo/app")
+
+    assert is_same_or_ancestor_in(.Windows, "C:\\repo\\app", "C:\\repo\\app")
+    assert is_same_or_ancestor_in(.Windows, "C:\\repo", "C:\\repo\\app")
+    assert is_same_or_ancestor_in(.Windows, "C:\\", "C:\\repo\\app")
+    assert !is_same_or_ancestor_in(.Windows, "C:\\repo\\app\\target", "C:\\repo\\app")
+    assert !is_same_or_ancestor_in(.Windows, "C:\\repo\\app-out", "C:\\repo\\app")
+    assert !is_same_or_ancestor_in(.Windows, "D:\\repo", "C:\\repo\\app")
+
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("out-ancestor")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let parent = "${base}/parent"
+        let root = "${parent}/app"
+        let sibling = "${parent}/app-out"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(sibling)?
+
+        let bad_parent: Result<str, Error> = try { validate_out_dir(root, parent, "..")? }
+        assert bad_parent is .Err(_)
+        let bad_grand: Result<str, Error> = try { validate_out_dir(root, base, "../..")? }
+        assert bad_grand is .Err(_)
+        let bad_rel: Result<str, Error> = try {
+            validate_out_dir(root, resolve_under(root, ".."), "..")?
+        }
+        assert bad_rel is .Err(_)
+        if std.path.host_flavor() is .Posix {
+            let bad_fs_root: Result<str, Error> = try { validate_out_dir(root, "/", "/")? }
+            assert bad_fs_root is .Err(_)
+            std.sys.Fs.symlink(parent, "${root}/link-parent")?
+            let bad_link: Result<str, Error> = try {
+                validate_out_dir(root, "${root}/link-parent", "link-parent")?
+            }
+            assert bad_link is .Err(_)
+        }
+
+        let ok_sibling: Result<str, Error> = try { validate_out_dir(root, sibling, "../app-out")? }
+        assert ok_sibling is .Ok(_)
+        let ok_child: Result<str, Error> = try {
+            validate_out_dir(root, "${root}/target", "target")?
+        }
+        assert ok_child is .Ok(_)
     }
 }
 
@@ -414,6 +521,8 @@ test "stages standalone package.blood lifting toolchain and grants without mutat
         let .Some(pkg) = find_package(ws, "app") else { assert false; return }
         let prep = prepare_island_entry(root, ws, pkg, .App, EntryGenOptions {})?
         assert prep.staged
+        let gen_entry = std.sys.Fs.read_text("${prep.build_dir}/_entries/app/entry.blood")?
+        assert gen_entry.contains("web.host.dispatch_prod(app.app()")
 
         // Original hardlink target must be completely untouched.
         assert std.sys.Fs.read_text(src_pkg_path)? == orig
@@ -499,12 +608,13 @@ test "validate_build_targets rejects stem collisions and ambiguous auto-discover
 }
 
 test "resolve_blood_bin anchors relative paths to caller cwd and keeps bare names" {
+    let flavor = std.path.host_flavor()
     assert resolve_blood_bin("blood", "/home/u/work") == "blood"
-    assert resolve_blood_bin("./bin/blood", "/home/u/work") == "/home/u/work/bin/blood"
-    assert resolve_blood_bin("../dist/blood", "/home/u/work") == "/home/u/dist/blood"
-    assert resolve_blood_bin("tools/blood", "/home/u/work") == "/home/u/work/tools/blood"
-    assert resolve_blood_bin("/opt/blood/blood", "/home/u/work") == "/opt/blood/blood"
-    assert resolve_blood_bin("bin\\blood", "/home/u/work").starts_with("/home/u/work")
+    assert resolve_blood_bin("./bin/blood", "/home/u/work") == std.path.normalize_in(flavor, "/home/u/work/bin/blood")
+    assert resolve_blood_bin("../dist/blood", "/home/u/work") == std.path.normalize_in(flavor, "/home/u/dist/blood")
+    assert resolve_blood_bin("tools/blood", "/home/u/work") == std.path.normalize_in(flavor, "/home/u/work/tools/blood")
+    assert resolve_blood_bin("/opt/blood/blood", "/home/u/work") == std.path.normalize_in(flavor, "/opt/blood/blood")
+    assert resolve_blood_bin("bin\\blood", "/home/u/work").starts_with(std.path.normalize_in(flavor, "/home/u/work"))
 }
 
 test "site_builder_env inherits environment and overrides BW_ISLANDS_DIR" {
@@ -523,5 +633,60 @@ test "site_builder_env inherits environment and overrides BW_ISLANDS_DIR" {
         assert saw_path
         assert saw_new
         assert !saw_old
+    }
+}
+
+test "dev --contract flag and contract/ directory discovery populate contract_files" {
+    let parsed = cli.parse<Command>([
+        "dev", "--server", "demo.srv.main", "--island", "demo.ui",
+        "--contract", "proto/z.blood", "--contract", "proto/a.blood",
+    ])?
+    match parsed {
+        .Dev(a) => assert a.contracts == ["proto/z.blood", "proto/a.blood"],
+        _ => assert false,
+    }
+
+    provide { std.sys.SystemFs } {
+        let root = temp_dir("devcontract")?
+        defer std.sys.Fs.remove_tree(root) ?? ()
+
+        std.sys.write_text("${root}/workspace.blood", "Workspace {\n    toolchain: \"0.0.30\"\n    members: [\"contract\", \"ui\", \"srv\", \"target/bw-entries/*\"]\n}\n")?
+        std.sys.Fs.make_dir_all("${root}/contract")?
+        std.sys.write_text("${root}/contract/package.blood", "Package { name: \"demo.contract\", caps: [] }\n")?
+        std.sys.write_text("${root}/contract/types.blood", "namespace demo.contract\n")?
+        std.sys.write_text("${root}/contract/api.blood", "namespace demo.contract\n")?
+        std.sys.write_text("${root}/contract/api_tests.blood", "namespace demo.contract\n")?
+        std.sys.Fs.make_dir_all("${root}/ui")?
+        std.sys.write_text("${root}/ui/package.blood", "Package { name: \"demo.ui\", caps: [], deps: [Dep { name: \"web\" }] }\n")?
+        std.sys.write_text("${root}/ui/app.blood", "namespace demo.ui\npub fn app() {}\n")?
+        std.sys.Fs.make_dir_all("${root}/srv")?
+        std.sys.write_text("${root}/srv/package.blood", "Package { name: \"demo.srv\", deps: [Dep { name: \"http\", source: .Blood }] }\n")?
+        std.sys.write_text("${root}/srv/main.blood", "namespace demo.srv\npub fn main() -> u8 { 0u8 }\n")?
+
+        let auto_cfg = resolve_dev_config(DevArgs {
+            server: "", island: "", port: 4000u16, root: root.clone(),
+            blood: "blood", db: "target/dev.db", js_dir: "js", x64: false,
+        })?
+        assert auto_cfg.contract_files == ["contract/api.blood", "contract/types.blood"]
+
+        let exp_cfg = resolve_dev_config(DevArgs {
+            server: "", island: "", port: 4000u16, root: root.clone(),
+            blood: "blood", db: "target/dev.db", js_dir: "js",
+            contracts: ["proto/z.blood", "proto/a.blood"], x64: false,
+        })?
+        assert exp_cfg.contract_files == ["proto/z.blood", "proto/a.blood"]
+
+        let refused = try {
+            let _ = resolve_dev_config(DevArgs {
+                server: "", island: "", port: 4000u16, root: root.clone(),
+                blood: "blood", db: "target/dev.db", js_dir: "js",
+                contracts: ["--evil"], x64: false,
+            })?
+            false
+        } catch {
+            Error { .. } => true,
+            _ => ?,
+        }
+        assert refused
     }
 }

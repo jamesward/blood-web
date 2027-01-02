@@ -7,7 +7,7 @@ namespace web.cli
 pub enum Command {
     /// Build islands, edge workers, servers, and static sites.
     Build(BuildArgs)
-    /// Start the hot-reload dev supervisor.
+    /// Start the hot-reload dev supervisor or static-site dev server.
     Dev(DevArgs)
     /// Create a new blood-web starter workspace.
     New(NewArgs)
@@ -19,7 +19,7 @@ pub fn main() -> u8 {
         let ok = try {
             match cmd {
                 .Build(args) => run_build(args)?,
-                .Dev(args) => run_dev(args)?,
+                .Dev(args) => provide { http.SseHub.Memory(http.SseHubConfig {}) } { run_dev(args)? },
                 .New(args) => run_new(args)?,
             }
             true

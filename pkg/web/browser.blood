@@ -353,6 +353,8 @@ pub const EV_CLOSE: u8 = 38u8
 pub const EV_TOGGLE: u8 = 39u8
 pub const EV_SCROLL: u8 = 40u8
 pub const EV_CONTEXT_MENU: u8 = 41u8
+pub const EV_LOAD: u8 = 42u8
+pub const EV_ERROR: u8 = 43u8
 
 pub const LOST_POINTER_CAPTURE: On<PointerEvent> = On { code: 8u8 }
 /// Non-bubbling `<dialog>` `close` event (delegated in capture phase on the island root).
@@ -363,10 +365,28 @@ pub const TOGGLE: On<ToggleEvent> = On { code: 39u8 }
 pub const SCROLL: On<ScrollEvent> = On { code: 40u8 }
 /// Element `contextmenu` event; pass `prevent: true` to suppress the native menu.
 pub const CONTEXT_MENU: On<PointerEvent> = On { code: 41u8 }
+/// Non-bubbling resource `load` event (e.g. `<img>`, `<iframe>`; delegated in capture phase).
+pub const LOAD: On<()> = On { code: 42u8 }
+/// Non-bubbling resource `error` event (e.g. `<img>`, `<video>`; delegated in capture phase).
+pub const ERROR: On<()> = On { code: 43u8 }
 
 /// Sends `msg` when the open `<dialog>` element fires `close`.
 pub fn View.on_close<M>(mut v: View<M>, move msg: M) {
     if ViewCore.register_handler(mut v.core, EV_CLOSE, 0u8) {
+        v.routed.push(move msg)
+    }
+}
+
+/// Sends `msg` when the open element fires `load`.
+pub fn View.on_load<M>(mut v: View<M>, move msg: M) {
+    if ViewCore.register_handler(mut v.core, EV_LOAD, 0u8) {
+        v.routed.push(move msg)
+    }
+}
+
+/// Sends `msg` when the open element fires `error`.
+pub fn View.on_error<M>(mut v: View<M>, move msg: M) {
+    if ViewCore.register_handler(mut v.core, EV_ERROR, 0u8) {
         v.routed.push(move msg)
     }
 }

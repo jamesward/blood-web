@@ -1,0 +1,243 @@
+/// Compositor-first `View.animate` (`OP_ANIMATE = 51`) metadata and helpers.
+namespace web
+
+/// Handler flag bit marking a `View.animate` trigger handled directly by `blood-motion.js`
+/// when WAAPI + `KeyframeEffect.prototype.composite` are available.
+priv const MOTION_HANDLER: u8 = 4u8
+
+priv const ANIM_PROP_X: u8 = 0u8
+priv const ANIM_PROP_Y: u8 = 1u8
+priv const ANIM_PROP_SCALE: u8 = 2u8
+priv const ANIM_PROP_ROTATE: u8 = 3u8
+priv const ANIM_PROP_OPACITY: u8 = 4u8
+
+priv const ANIM_FLAG_FROM: u8 = 1u8
+
+/// Plain numeric WAAPI animation descriptor stored in `NodeExtra.anims` (`std.Storable`).
+/// Wire size in `OP_ANIMATE` is 37 bytes per entry.
+@derive(Copy, Eq, Show)
+priv struct AnimSpec {
+    pub sid: u64
+    pub prop: u8
+    pub unit: u8
+    pub when: u8
+    pub lane: u8
+    pub flags: u8
+    pub to: f32
+    pub from: f32
+    pub enter_dur: f32
+    pub enter_bounce: f32
+    pub exit_dur: f32
+    pub exit_bounce: f32
+    /// Node-relative trigger handler range (not serialized on the wire); used to clear
+    /// `MOTION_HANDLER` strictly on this animation when demoted back to Wasm.
+    pub h_start: u16
+    pub h_len: u8
+}
+
+priv fn anim_unit_code(u: Unit) -> u8 {
+    match u {
+        .Px => 0u8,
+        .Em => 1u8,
+        .Rem => 2u8,
+        .Ch => 3u8,
+        .Pct => 4u8,
+        .Deg => 5u8,
+        .Vw => 6u8,
+        .Vh => 7u8,
+        .Raw => 8u8,
+    }
+}
+
+priv fn anim_prop_code(p: Prop) -> Option<(u8, u8)> {
+    match p {
+        .X(u) => .Some((ANIM_PROP_X, anim_unit_code(u))),
+        .Y(u) => .Some((ANIM_PROP_Y, anim_unit_code(u))),
+        .Scale => .Some((ANIM_PROP_SCALE, 8u8)),
+        .Rotate(u) => .Some((ANIM_PROP_ROTATE, anim_unit_code(u))),
+        .Opacity => .Some((ANIM_PROP_OPACITY, 8u8)),
+        _ => .None,
+    }
+}
+
+priv fn anim_when_code(w: When) -> u8 {
+    match w {
+        .Always => 0u8,
+        .Hover => 1u8,
+        .Press => 2u8,
+        .Focus => 3u8,
+    }
+}
+
+priv fn anim_lane_code(l: Lane) -> u8 {
+    match l {
+        .Geometry => 0u8,
+        .Fade => 1u8,
+        .Essential => 2u8,
+    }
+}
+
+/// Returns `(prop_code, unit_code)` when the currently open element can run this
+/// `View.animate` call on the compositor via `OP_ANIMATE`, or `.None` to keep it on
+/// the Wasm spring path.
+priv fn anim_compositor_codes(c: ViewCore, prop: Prop, to: f32, o: AnimateOptions) -> Option<(u8, u8)> {
+    if ViewCore.is_route(c) || c.open_stack.is_empty() { return .None }
+    let .Some((pc, uc)) = anim_prop_code(prop) else { return .None }
+    if !std.f32.is_finite(to)
+        || !std.f32.is_finite(o.token.enter.duration)
+        || !std.f32.is_finite(o.token.enter.bounce)
+        || !std.f32.is_finite(o.token.exit.duration)
+        || !std.f32.is_finite(o.token.exit.bounce)
+    {
+        return .None
+    }
+    if o.from is .Some(f) {
+        if !std.f32.is_finite(f) { return .None }
+    }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    let ei = c.tree.nodes[idx].extra_idx
+    if ei != NO_NODE {
+        let ex = c.tree.extras[ei.to_u64()]
+        for i in 0..ex.anims.len() {
+            if ex.anims[i].prop == pc { return .None }
+        }
+        if pc == ANIM_PROP_OPACITY {
+            for i in 0..ex.bindings.len() {
+                if !ex.bindings[i].compositor && (ex.bindings[i].prop is .Opacity) {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some((pc, uc))
+}
+
+/// Demotes an existing compositor `.Opacity` `View.animate` on the currently open element
+/// back to the Wasm spring path so two `.Opacity` bindings never split ownership between
+/// WAAPI and Wasm.
+@inline(never)
+priv fn demote_opacity_anim(mut c: ViewCore) {
+    if ViewCore.is_route(c) || ViewCore.is_ssr(c) || c.open_stack.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    let ei_u = c.tree.nodes[idx].extra_idx
+    if ei_u == NO_NODE { return }
+    let ei = ei_u.to_u64()
+    let ex = std.mem.replace(mut c.tree.extras[ei], NodeExtra.new())
+    let n = ex.anims.len()
+    let ai = for i in 0..n {
+        if ex.anims[i].prop == ANIM_PROP_OPACITY { break i }
+    } else { n }
+    if ai < n {
+        let removed = ex.anims[ai]
+        let _ = ex.anims.remove(ai) catch { NotFound => removed }
+        for i in 0..ex.bindings.len() {
+            if ex.bindings[i].compositor && (ex.bindings[i].prop is .Opacity) {
+                ex.bindings[i].compositor = false
+            }
+        }
+        if removed.h_len != 0u8 {
+            let ho = c.tree.nodes[idx].handler_off.to_u64()
+            let hl = c.tree.nodes[idx].handler_len.to_u64()
+            let start = removed.h_start.to_u64()
+            let raw_end = start + removed.h_len.to_u64()
+            let end = if raw_end < hl { raw_end } else { hl }
+            let mask: u8 = 255u8 ^ MOTION_HANDLER
+            for i in start..end {
+                c.tree.handlers[ho + i].flags = c.tree.handlers[ho + i].flags & mask
+            }
+        }
+    }
+    c.tree.extras[ei] = move ex
+}
+
+priv fn open_handler_len(c: ViewCore) -> u16 {
+    if c.open_stack.is_empty() { return 0u16 }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    c.tree.nodes[idx].handler_len
+}
+
+priv fn anim_specs_eq(a: [AnimSpec], b: [AnimSpec]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.sid != y.sid
+            || x.prop != y.prop
+            || x.unit != y.unit
+            || x.when != y.when
+            || x.lane != y.lane
+            || x.flags != y.flags
+            || x.to != y.to
+            || x.from != y.from
+            || x.enter_dur != y.enter_dur
+            || x.enter_bounce != y.enter_bounce
+            || x.exit_dur != y.exit_dur
+            || x.exit_bounce != y.exit_bounce
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_anim_spec(mut c: ViewCore, sid: u64, pc: u8, uc: u8, to: f32, o: AnimateOptions, h_start: u16, h_len: u8) {
+    if c.open_stack.is_empty() { return }
+    if pc == ANIM_PROP_OPACITY { c.has_opacity_anim = true }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    let ei = Tree.ensure_extra(mut c.tree, idx)
+    let (flags, from_val): (u8, f32) = match o.from {
+        .Some(f) => (ANIM_FLAG_FROM, f),
+        .None => (0u8, 0.0),
+    }
+    c.tree.extras[ei].anims.push(AnimSpec {
+        sid,
+        prop: pc,
+        unit: uc,
+        when: anim_when_code(o.when),
+        lane: anim_lane_code(o.lane),
+        flags,
+        to,
+        from: from_val,
+        enter_dur: o.token.enter.duration,
+        enter_bounce: o.token.enter.bounce,
+        exit_dur: o.token.exit.duration,
+        exit_bounce: o.token.exit.bounce,
+        h_start,
+        h_len,
+    })
+}
+
+/// Touches a compositor `When.Always` shadow spring at rest (`x = to, v = 0`) so Wasm
+/// never schedules `HOST_FRAME` `rAF`s, while marking it dirty when `to` changes so the
+/// CSS base longhand updates.
+priv fn touch_spring_stationary(mut s: Store, id: u64, to: f32, sp: motion.Spring, lane: Lane) {
+    if s.spring_idx.lookup(id) is .Some(i) {
+        let was_init = s.springs[i].initialized
+        let prev_x = s.springs[i].val.x
+        s.springs[i].seen = true
+        s.springs[i].spring = sp
+        s.springs[i].spring_neg = sp
+        s.springs[i].lane = lane
+        s.springs[i].is_presence = false
+        s.springs[i].val = motion.rest(to)
+        s.springs[i].delay_s = 0.0
+        s.springs[i].moving_neg = false
+        s.springs[i].initialized = true
+        if !was_init || prev_x != to { Store.mark_spring_dirty(mut s, i) }
+        return
+    }
+    Store.touch_spring(mut s, id, to, sp, lane, .None)
+}
+
+/// Registers a boolean `Local` trigger handler with optional `MOTION_HANDLER` flag bit,
+/// matching `View.on_local` payload decoding and handler ID/order semantics.
+priv fn on_anim_flag<E: Wire>(mut c: ViewCore, ev: On<E>, flags: u8, l: Local<bool>, val: bool) {
+    if ViewCore.register_handler(mut c, ev.code, flags) {
+        let .Ok(_decoded) = try { decode_raw<E>(c.payload)? } else { return }
+        let schema = Wire.schema<bool>()
+        let .Some(bytes) = Store.get_local_bytes(mut c.store, l.id.raw(), schema) else { return }
+        let .Ok(_cur) = try { decode_raw<bool>(bytes)? } else { return }
+        Store.set_local_bytes(mut c.store, l.id.raw(), schema, encode_raw<bool>(val))
+        c.local_dirty = true
+    }
+}

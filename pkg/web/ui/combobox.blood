@@ -193,6 +193,7 @@ priv fn step_enabled_in(
     .None
 }
 
+/// Creates a closed `Combobox` state with no selection or query.
 pub fn Combobox.new() -> Combobox {
     Combobox.default()
 }
@@ -262,6 +263,20 @@ priv fn select_value(
         }
     }
     .None
+}
+
+priv fn restore_selected_query(mut cb: Combobox, items: [Combobox.Item]) {
+    let label = ""
+    if cb.selected is .Some(sel) {
+        for i in 0..items.len() {
+            if items[i].value == sel {
+                label = items[i].label.clone()
+                break
+            }
+        }
+    }
+    cb.query = move label
+    cb.filtering = false
 }
 
 priv fn scroll_active_into_view<M>(list: web.Id, prev: Option<u64>, next: Option<u64>, mut c: web.Cmds<M>) {
@@ -338,14 +353,15 @@ pub fn Combobox.step<M>(
                 return .None
             }
             if k.key == "Enter" && cb.open {
+                c.prevent_default()
                 let .Some(idx) = cb.active else { return .None }
                 if pos_in(vis, idx).is_none() || items[idx].disabled { return .None }
-                c.prevent_default()
                 let val = items[idx].value.clone()
                 return select_value(mut cb, items, val, options.close_on_select)
             }
             if k.key == "Escape" && cb.open {
                 c.prevent_default()
+                restore_selected_query(mut cb, items)
                 return cb.close_menu()
             }
             .None

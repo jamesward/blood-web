@@ -1,10 +1,18 @@
 // blood-net.js — fetch, SSE (EventSource), timers, and client-side routing for blood-web v4.
 const te = new TextEncoder();
+const CACHE_MODES = ["no-store", "default", "reload", "no-cache", "force-cache", "only-if-cached"];
+const MAX_TIMEOUT_MS = 0x7fffffff;
+
+function armTimeout(ms, store, fn) {
+  const wait = ms > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : ms;
+  store(setTimeout(() => (ms > MAX_TIMEOUT_MS ? armTimeout(ms - MAX_TIMEOUT_MS, store, fn) : fn()), wait));
+}
 
 export function createNet(host, emitTrace) {
   const MAX_RESP_HEADERS = 64;
   const MAX_RESP_HEADER_BYTES = 16384;
   const fetches = new Map(); // reqId (BigInt) -> { ac, timer, timedOut }
+  const pendingCache = new Map(); // reqId (BigInt) -> cache mode u8 (set before runFetch)
   const streams = new Map(); // key -> { es, timer, closed }
   const timers = new Map();  // key -> timeoutId
   let routeOn = false;
@@ -157,16 +165,22 @@ export function createNet(host, emitTrace) {
     if (entry.timer !== null) { clearTimeout(entry.timer); entry.timer = null; }
   }
 
+  function setFetchCache(reqId, mode) {
+    const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
+    pendingCache.set(id, mode);
+  }
+
   function setFetchTimeout(reqId, ms) {
     const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
     const entry = fetches.get(id);
-    if (!entry || !(ms > 0)) return;
+    if (!entry) return;
     clearFetchEntry(entry);
-    entry.timer = setTimeout(() => {
+    if (!(ms > 0)) return;
+    armTimeout(ms, (id) => { entry.timer = id; }, () => {
       entry.timer = null;
       entry.timedOut = true;
       entry.ac.abort();
-    }, ms);
+    });
   }
 
   function collectHeaders(resp) {
@@ -203,7 +217,11 @@ export function createNet(host, emitTrace) {
     if (Array.isArray(extraHeaders)) {
       for (const [k, v] of extraHeaders) headers[k] = v;
     }
-    const init = { method, headers, signal: entry.ac.signal, cache: "no-store" };
+    const cacheMode = pendingCache.get(id);
+    pendingCache.delete(id);
+    const cache = CACHE_MODES[cacheMode] || "no-store";
+    const init = { method, headers, signal: entry.ac.signal, cache };
+    if (cache === "only-if-cached") init.mode = "same-origin";
     if (bodyBytes && bodyBytes.byteLength > 0 && method !== "GET" && method !== "HEAD") {
       init.body = bodyBytes;
     }
@@ -241,6 +259,7 @@ export function createNet(host, emitTrace) {
 
   function abortFetch(reqId) {
     const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
+    pendingCache.delete(id);
     const entry = fetches.get(id);
     if (entry) {
       fetches.delete(id);
@@ -260,13 +279,24 @@ export function createNet(host, emitTrace) {
   }
 
   function openSse(key, url, events, gen) {
+    if (!host.isCurrentGen(gen)) return;
     closeSse(key);
     const names = [...new Set(Array.isArray(events) && events.length > 0 ? events : ["message"])];
     const entry = { es: null, timer: null, closed: false };
     let retries = 0;
     const connect = () => {
-      if (entry.closed || !host.isCurrentGen(gen)) return;
-      const es = new EventSource(url);
+      if (entry.closed || !host.isCurrentGen(gen)) {
+        if (streams.get(key) === entry) streams.delete(key);
+        return;
+      }
+      let es;
+      try {
+        es = new EventSource(url);
+      } catch {
+        entry.closed = true;
+        if (streams.get(key) === entry) streams.delete(key);
+        return;
+      }
       entry.es = es;
       es.addEventListener("open", () => {
         if (entry.closed || !host.isCurrentGen(gen)) return;
@@ -313,11 +343,10 @@ export function createNet(host, emitTrace) {
 
   function setTimer(key, ms, gen) {
     cancelTimer(key);
-    const id = setTimeout(() => {
+    armTimeout(ms, (id) => timers.set(key, id), () => {
       timers.delete(key);
       if (host.isCurrentGen(gen)) host.sendTimer(key);
-    }, ms);
-    timers.set(key, id);
+    });
   }
 
   function cancelTimer(key) {
@@ -326,9 +355,16 @@ export function createNet(host, emitTrace) {
   }
 
   function navigate(url, replace) {
-    const parsed = new URL(url, location.origin);
-    if (replace) history.replaceState(null, "", url);
-    else history.pushState(null, "", url);
+    let parsed;
+    try {
+      parsed = new URL(url, location.origin);
+      if (parsed.origin === "null" || parsed.origin !== location.origin ||
+          (parsed.protocol !== "http:" && parsed.protocol !== "https:")) return;
+      if (replace) history.replaceState(null, "", url);
+      else history.pushState(null, "", url);
+    } catch {
+      return;
+    }
     host.sendRoute(parsed.pathname + parsed.search);
   }
 
@@ -346,8 +382,9 @@ export function createNet(host, emitTrace) {
   function stopAll() {
     for (const entry of fetches.values()) { clearFetchEntry(entry); entry.ac.abort(); }
     fetches.clear();
+    pendingCache.clear();
     stopSubs();
   }
 
-  return { runFetch, setFetchTimeout, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setVisibleSub, setOnlineSub, setShortcuts, stopSubs, stopAll, te };
+  return { runFetch, setFetchCache, setFetchTimeout, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setVisibleSub, setOnlineSub, setShortcuts, stopSubs, stopAll, te };
 }

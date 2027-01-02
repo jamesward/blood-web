@@ -344,6 +344,13 @@ test "worker v2 dispatch multi-step fetch, scheduled, WK_READ overflow, WK_CLOSE
     assert sr2 == .Ok(Step.reply(Reply.text(200u16, "/a:ok")))
     assert dispatch(handler, WK_RESUME, h, 10u32, now_in, mut buf) == 0u64
 
+    // Malformed WK_RESUME returns 0 and drops pending state so the handle cannot leak.
+    let nb = dispatch(handler, WK_FETCH, h, 12u32, encode_fetch_event(sample_fetch_event("/bad")), mut buf)
+    assert nb > 0u64
+    let bad_in: [u8; 3] = [0u8, 1u8, 2u8]
+    assert dispatch(handler, WK_RESUME, h, 12u32, bad_in, mut buf) == 0u64
+    assert dispatch(handler, WK_RESUME, h, 12u32, body_in, mut buf) == 0u64
+
     // WK_READ overflow: small buffer leaves last_out intact until a large enough buffer reads it.
     let tiny = make_buf(16u64)
     let need = dispatch(handler, WK_FETCH, h, 20u32, encode_fetch_event(sample_fetch_event("/big")), mut tiny)
@@ -459,14 +466,39 @@ test "Show redacts worker secrets, env bindings, JWTs, HMAC keys/sigs, and heade
     assert env_out_s.contains("DB_PASS") && env_out_s.contains("ABSENT")
     assert env_out_s.contains("<redacted>") && !env_out_s.contains(env_secret)
 
+    let body_ok = Outcome.Body(.Ok([213u8, 224u8, 235u8]))
+    let body_ok_s = "${body_ok}"
+    assert body_ok_s.contains("<redacted>") && !body_ok_s.contains("213") && !body_ok_s.contains("235")
+    let body_err = Outcome.Body(.Err(.TooLarge))
+    assert "${body_err}".contains("TooLarge")
+
     let fetch_out = Outcome.Fetch(FetchReply {
         status: 200u16,
         headers: [Header.new("Set-Cookie", hdr_secret)],
-        body: [],
+        body: [215u8, 226u8, 237u8],
         error: "",
     })
     let fetch_out_s = "${fetch_out}"
     assert fetch_out_s.contains("Set-Cookie") && !fetch_out_s.contains(hdr_secret)
+    assert fetch_out_s.contains("body: \"<redacted>\"") && !fetch_out_s.contains("215") && !fetch_out_s.contains("237")
+
+    let r2_meta = R2Meta {
+        key: "secrets/blob",
+        size: 3u64,
+        etag: "e1",
+        http_etag: "\"e1\"",
+        uploaded_ms: 0i64,
+        content_type: "application/octet-stream",
+        custom: [],
+    }
+    let r2_ok = Outcome.R2Object(.Ok(.Some((r2_meta, [217u8, 228u8, 239u8]))))
+    let r2_ok_s = "${r2_ok}"
+    assert r2_ok_s.contains("secrets/blob") && r2_ok_s.contains("<redacted>")
+    assert !r2_ok_s.contains("217") && !r2_ok_s.contains("239")
+    let r2_none = Outcome.R2Object(.Ok(.None))
+    assert "${r2_none}" == "Outcome.R2Object(Ok(None))"
+    let r2_err = Outcome.R2Object(.Err("r2 down"))
+    assert "${r2_err}".contains("r2 down")
 
     let reply = Reply.empty(200u16).with_header("Set-Cookie", hdr_secret)
     let reply_s = "${reply}"
@@ -478,4 +510,141 @@ test "Show redacts worker secrets, env bindings, JWTs, HMAC keys/sigs, and heade
     assert !bytes_ok_s.contains("211") && !bytes_ok_s.contains("244")
     let bytes_err = Outcome.BytesResult(.Err("hmac failed"))
     assert "${bytes_err}".contains("hmac failed")
+}
+
+priv fn batch_fetch(move ev: FetchEvent) -> (DemoState, Step) {
+    if ev.path == "/race-first" {
+        return (
+            DemoState { phase: 2u32, label: "r" },
+            Step.race([.Sleep { ms: 50u32 }, .Now]),
+        )
+    }
+    (
+        DemoState { phase: 1u32, label: ev.path },
+        Step.all([.Now, .RandomUuid]),
+    )
+}
+
+priv fn batch_resume(mut st: DemoState, move outcome: Outcome) -> Step {
+    if st.phase == 1u32 {
+        st.phase = 2u32
+        if outcome is .All(items) {
+            st.label = "${st.label}:all=${items.len()}"
+        }
+        return Step.race([.Now, .Sleep { ms: 10u32 }])
+    }
+    if st.phase == 2u32 {
+        if move outcome is .Race { index, outcome: inner } {
+            let tag = if inner.into_inner() is .Now(_) { "now" } else { "other" }
+            return Step.reply(Reply.text(200u16, "${st.label}:race=${index}:${tag}"))
+        }
+        return Step.reply(Reply.text(400u16, "unexpected"))
+    }
+    Step.reply(Reply.empty(500u16))
+}
+
+test "worker v2 Step.all / Step.race and Outcome.All / Outcome.Race codec and guards" {
+    // Empty and populated Step.all / Step.race round-trips.
+    assert_step_rt(Step.all([]))
+    assert_step_rt(Step.race([]))
+    assert_step_rt(Step.all([.Now, .Sleep { ms: 25u32 }, .RandomUuid]).log(.Info, "fanout"))
+    assert_step_rt(Step.race([
+        .Fetch(FetchOptions { url: "https://a.test/1", timeout_ms: 500u32 }),
+        .Sleep { ms: 100u32 },
+    ]))
+
+    // Exact MAX_BATCH_CALLS succeeds; MAX_BATCH_CALLS + 1 is rejected on decode.
+    let max_calls = Vec.with_capacity<Call>(MAX_BATCH_CALLS.to_u64())
+    for _i in 0..MAX_BATCH_CALLS.to_u64() { max_calls.push(.Now) }
+    assert_step_rt(Step.all(max_calls.clone()))
+    assert_step_rt(Step.race(max_calls.clone()))
+
+    let over_calls = max_calls
+    over_calls.push(.Now)
+    let over_all_raw = encode_step(Step.all(over_calls.clone()))
+    let over_all: Result<Step, web.WireError> = try { decode_step(over_all_raw)? }
+    assert over_all == .Err(.BadData)
+    let over_race_raw = encode_step(Step.race(move over_calls))
+    let over_race: Result<Step, web.WireError> = try { decode_step(over_race_raw)? }
+    assert over_race == .Err(.BadData)
+
+    // Outcome.All and Outcome.Race round-trips (including empty All and boundary index).
+    assert_outcome_rt(.All([]))
+    assert_outcome_rt(.All([.Now(42i64), .Text("ok"), .Unit(.Err("boom"))]))
+    assert_outcome_rt(.Race { index: 0u32, outcome: Box.new(.Now(99i64)) })
+    assert_outcome_rt(.Race { index: MAX_BATCH_CALLS - 1u32, outcome: Box.new(.TextResult(.Ok("win"))) })
+
+    // Outcome.All > MAX_BATCH_CALLS and Outcome.Race index >= MAX_BATCH_CALLS rejected.
+    let over_outs = Vec.with_capacity<Outcome>(MAX_BATCH_CALLS.to_u64() + 1u64)
+    for _i in 0..(MAX_BATCH_CALLS.to_u64() + 1u64) { over_outs.push(.Now(1i64)) }
+    let over_out_raw = encode_outcome(.All(move over_outs))
+    let over_out: Result<Outcome, web.WireError> = try { decode_outcome(over_out_raw)? }
+    assert over_out == .Err(.BadData)
+
+    let bad_idx_raw = encode_outcome(.Race { index: MAX_BATCH_CALLS, outcome: Box.new(.Now(1i64)) })
+    let bad_idx: Result<Outcome, web.WireError> = try { decode_outcome(bad_idx_raw)? }
+    assert bad_idx == .Err(.BadData)
+
+    // Nested Outcome.All / Outcome.Race (depth > 1) rejected on decode.
+    let nested: Vec<Outcome> = [
+        .All([.All([])]),
+        .All([.Race { index: 0u32, outcome: Box.new(.Now(1i64)) }]),
+        .Race { index: 0u32, outcome: Box.new(.All([])) },
+        .Race { index: 0u32, outcome: Box.new(.Race { index: 0u32, outcome: Box.new(.Now(1i64)) }) },
+    ]
+    for o in move nested {
+        let raw = encode_outcome(o)
+        let got: Result<Outcome, web.WireError> = try { decode_outcome(raw)? }
+        assert got == .Err(.BadData)
+    }
+
+    // Show delegates redaction inside Outcome.All and Outcome.Race.
+    let secret = "SENTINEL_BATCH_SECRET_8a1c"
+    let all_s = std.text.show(Outcome.All([.Env([("K", .Some(secret.clone()))])]))
+    assert all_s.contains("Outcome.All(") && all_s.contains("<redacted>") && !all_s.contains(secret)
+    let race_s = std.text.show(Outcome.Race {
+        index: 1u32,
+        outcome: Box.new(.Env([("K", .Some(secret.clone()))])),
+    })
+    assert race_s.contains("Outcome.Race") && race_s.contains("<redacted>") && !race_s.contains(secret)
+}
+
+test "worker v2 dispatch retains state across Step.all and Step.race" {
+    let handler = Handler.new<DemoState>(batch_fetch, batch_resume)
+    let empty: Vec<u8> = []
+    let buf = make_buf(1024u64)
+    let h = dispatch(handler, WK_INIT, 0u64, 0u32, empty, mut buf)
+    assert h != 0u64
+
+    // Start with Step.all -> resume into Step.race -> resume into Reply -> auto-drop.
+    let n1 = dispatch(handler, WK_FETCH, h, 1u32, encode_fetch_event(sample_fetch_event("/b")), mut buf)
+    let s1: Result<Step, web.WireError> = try { decode_step(buf[0u64..n1])? }
+    assert s1 == .Ok(Step.all([.Now, .RandomUuid]))
+
+    let all_in = encode_outcome(.All([.Now(7i64), .Text("uuid-1")]))
+    let n2 = dispatch(handler, WK_RESUME, h, 1u32, all_in, mut buf)
+    assert n2 > 0u64
+    let s2: Result<Step, web.WireError> = try { decode_step(buf[0u64..n2])? }
+    assert s2 == .Ok(Step.race([.Now, .Sleep { ms: 10u32 }]))
+
+    let race_in = encode_outcome(.Race { index: 0u32, outcome: Box.new(.Now(8i64)) })
+    let n3 = dispatch(handler, WK_RESUME, h, 1u32, race_in, mut buf)
+    assert n3 > 0u64
+    let s3: Result<Step, web.WireError> = try { decode_step(buf[0u64..n3])? }
+    assert s3 == .Ok(Step.reply(Reply.text(200u16, "/b:all=2:race=0:now")))
+    assert dispatch(handler, WK_RESUME, h, 1u32, race_in, mut buf) == 0u64
+
+    // Start directly with Step.race -> resume into Reply -> auto-drop.
+    let nr1 = dispatch(handler, WK_FETCH, h, 2u32, encode_fetch_event(sample_fetch_event("/race-first")), mut buf)
+    let sr1: Result<Step, web.WireError> = try { decode_step(buf[0u64..nr1])? }
+    assert sr1 == .Ok(Step.race([.Sleep { ms: 50u32 }, .Now]))
+
+    let race_in2 = encode_outcome(.Race { index: 1u32, outcome: Box.new(.Now(9i64)) })
+    let nr2 = dispatch(handler, WK_RESUME, h, 2u32, race_in2, mut buf)
+    assert nr2 > 0u64
+    let sr2: Result<Step, web.WireError> = try { decode_step(buf[0u64..nr2])? }
+    assert sr2 == .Ok(Step.reply(Reply.text(200u16, "r:race=1:now")))
+    assert dispatch(handler, WK_RESUME, h, 2u32, race_in2, mut buf) == 0u64
+
+    let _ = std.hot.try_box_drop<WorkerTable<DemoState>>(h)
 }
