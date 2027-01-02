@@ -13,14 +13,22 @@ namespace web
 priv const GPU_MAGIC: u32 = 0x4c475742u32
 priv const GPU_VERSION: u16 = 1u16
 
+/// Disables WebGL2 blending (opaque overwrite).
 pub const GPU_BLEND_NONE: u8 = 0u8
+/// Standard straight-alpha blending mode for `GpuBuffer.set_blend`.
 pub const GPU_BLEND_ALPHA: u8 = 1u8
+/// Additive blending mode for `GpuBuffer.set_blend`.
 pub const GPU_BLEND_ADD: u8 = 2u8
+/// Premultiplied-alpha blending mode for `GpuBuffer.set_blend`.
 pub const GPU_BLEND_PREMUL: u8 = 3u8
 
+/// WebGL2 `TRIANGLES` primitive mode.
 pub const GPU_TRIANGLES: u8 = 0u8
+/// WebGL2 `TRIANGLE_STRIP` primitive mode.
 pub const GPU_TRIANGLE_STRIP: u8 = 1u8
+/// WebGL2 `POINTS` primitive mode.
 pub const GPU_POINTS: u8 = 2u8
+/// WebGL2 `LINES` primitive mode.
 pub const GPU_LINES: u8 = 3u8
 
 priv const GPU_OP_RESIZE: u8 = 1u8
@@ -63,6 +71,7 @@ pub struct GpuBuffer {
     pub count: u32
 }
 
+/// Creates an empty WebGL2 `GpuBuffer` command batch.
 pub fn GpuBuffer.new() -> GpuBuffer {
     GpuBuffer {
         ops: std.bytes.Bytes.new(),
@@ -71,14 +80,17 @@ pub fn GpuBuffer.new() -> GpuBuffer {
     }
 }
 
+/// Clears all recorded commands while retaining allocated buffer capacity.
 pub fn GpuBuffer.clear(mut b: GpuBuffer) {
     b.ops.clear()
     b.data.clear()
     b.count = 0u32
 }
 
+/// Returns `true` when no commands have been recorded.
 pub fn GpuBuffer.is_empty(b: GpuBuffer) -> bool { b.count == 0u32 }
 
+/// Returns the total byte length of the framed `BWGL` v1 batch.
 pub fn GpuBuffer.encoded_len(b: GpuBuffer) -> u64 {
     16u64 + b.ops.len() + b.data.len()
 }
@@ -142,6 +154,7 @@ pub fn GpuBuffer.resize(mut b: GpuBuffer, css_w: f32, css_h: f32, dpr: f32) {
     b.count += 1u32
 }
 
+/// Compiles and links a WebGL2 GLSL shader program under `id`, replacing any prior program with that `id`.
 pub fn GpuBuffer.create_program(mut b: GpuBuffer, id: u32, vert_glsl: str, frag_glsl: str) {
     b.ops.push_byte(GPU_OP_CREATE_PROGRAM)
     b.push_var(id)
@@ -159,12 +172,14 @@ pub fn GpuBuffer.create_frag_program(mut b: GpuBuffer, id: u32, frag_glsl: str) 
     b.count += 1u32
 }
 
+/// Activates the WebGL2 shader program registered under `id`.
 pub fn GpuBuffer.use_program(mut b: GpuBuffer, id: u32) {
     b.ops.push_byte(GPU_OP_USE_PROGRAM)
     b.push_var(id)
     b.count += 1u32
 }
 
+/// Creates or respecifies an `ARRAY_BUFFER` under `id` (`DYNAMIC_DRAW` when `dynamic`, else `STATIC_DRAW`).
 pub fn GpuBuffer.create_buffer(mut b: GpuBuffer, id: u32, bytes: [u8], dynamic: bool) {
     b.ops.push_byte(GPU_OP_CREATE_BUFFER)
     b.push_var(id)
@@ -173,6 +188,7 @@ pub fn GpuBuffer.create_buffer(mut b: GpuBuffer, id: u32, bytes: [u8], dynamic: 
     b.count += 1u32
 }
 
+/// Uploads `bytes` into existing `ARRAY_BUFFER` `id` starting at byte `offset`.
 pub fn GpuBuffer.update_buffer(mut b: GpuBuffer, id: u32, offset: u32, bytes: [u8]) {
     b.ops.push_byte(GPU_OP_UPDATE_BUFFER)
     b.push_var(id)
@@ -188,6 +204,7 @@ pub struct TextureOptions {
     pub repeat: bool = false
 }
 
+/// Creates or respecifies a 2D RGBA8 texture under `id` (pass empty `rgba` to allocate without initial pixels).
 pub fn GpuBuffer.create_texture_rgba(
     mut b: GpuBuffer,
     id: u32,
@@ -206,6 +223,7 @@ pub fn GpuBuffer.create_texture_rgba(
     b.count += 1u32
 }
 
+/// Creates or respecifies a repeating 3D `R8` texture under `id` (empty `bytes` allocates without initial data).
 pub fn GpuBuffer.create_texture_3d_r8(
     mut b: GpuBuffer, id: u32, w: u32, h: u32, d: u32, bytes: [u8], linear: bool
 ) {
@@ -219,6 +237,7 @@ pub fn GpuBuffer.create_texture_3d_r8(
     b.count += 1u32
 }
 
+/// Replaces the `w` by `h` RGBA8 pixel region at `(0, 0)` of existing 2D texture `id`.
 pub fn GpuBuffer.update_texture_rgba(mut b: GpuBuffer, id: u32, w: u32, h: u32, rgba: [u8]) {
     b.ops.push_byte(GPU_OP_UPDATE_TEXTURE_RGBA)
     b.push_var(id)
@@ -228,6 +247,7 @@ pub fn GpuBuffer.update_texture_rgba(mut b: GpuBuffer, id: u32, w: u32, h: u32, 
     b.count += 1u32
 }
 
+/// Creates a WebGL2 framebuffer under `id` with 2D texture `tex_id` attached to `COLOR_ATTACHMENT0`.
 pub fn GpuBuffer.create_fbo(mut b: GpuBuffer, id: u32, tex_id: u32) {
     b.ops.push_byte(GPU_OP_CREATE_FBO)
     b.push_var(id)
@@ -235,12 +255,14 @@ pub fn GpuBuffer.create_fbo(mut b: GpuBuffer, id: u32, tex_id: u32) {
     b.count += 1u32
 }
 
+/// Binds framebuffer `id` as the render target, or the default canvas framebuffer when `id == 0`.
 pub fn GpuBuffer.bind_fbo(mut b: GpuBuffer, id: u32) {
     b.ops.push_byte(GPU_OP_BIND_FBO)
     b.push_var(id)
     b.count += 1u32
 }
 
+/// Sets the WebGL2 viewport rectangle in physical pixels.
 pub fn GpuBuffer.viewport(mut b: GpuBuffer, x: u32, y: u32, w: u32, h: u32) {
     b.ops.push_byte(GPU_OP_VIEWPORT)
     b.push_var(x)
@@ -250,6 +272,7 @@ pub fn GpuBuffer.viewport(mut b: GpuBuffer, x: u32, y: u32, w: u32, h: u32) {
     b.count += 1u32
 }
 
+/// Clears the active framebuffer's color buffer to `(r, g, blue, a)`.
 pub fn GpuBuffer.clear_color(mut b: GpuBuffer, r: f32, g: f32, blue: f32, a: f32) {
     b.ops.push_byte(GPU_OP_CLEAR)
     b.push_f32(r)
@@ -259,12 +282,14 @@ pub fn GpuBuffer.clear_color(mut b: GpuBuffer, r: f32, g: f32, blue: f32, a: f32
     b.count += 1u32
 }
 
+/// Sets the WebGL2 blending mode using one of the `GPU_BLEND_*` constants.
 pub fn GpuBuffer.set_blend(mut b: GpuBuffer, mode: u8) {
     b.ops.push_byte(GPU_OP_SET_BLEND)
     b.ops.push_byte(mode)
     b.count += 1u32
 }
 
+/// Sets a `float` uniform on the active shader program.
 pub fn GpuBuffer.uniform_1f(mut b: GpuBuffer, name: str, x: f32) {
     b.ops.push_byte(GPU_OP_UNIFORM_1F)
     b.push_str_ref(name)
@@ -272,6 +297,7 @@ pub fn GpuBuffer.uniform_1f(mut b: GpuBuffer, name: str, x: f32) {
     b.count += 1u32
 }
 
+/// Sets a `vec2` uniform on the active shader program.
 pub fn GpuBuffer.uniform_2f(mut b: GpuBuffer, name: str, x: f32, y: f32) {
     b.ops.push_byte(GPU_OP_UNIFORM_2F)
     b.push_str_ref(name)
@@ -280,6 +306,7 @@ pub fn GpuBuffer.uniform_2f(mut b: GpuBuffer, name: str, x: f32, y: f32) {
     b.count += 1u32
 }
 
+/// Sets a `vec3` uniform on the active shader program.
 pub fn GpuBuffer.uniform_3f(mut b: GpuBuffer, name: str, x: f32, y: f32, z: f32) {
     b.ops.push_byte(GPU_OP_UNIFORM_3F)
     b.push_str_ref(name)
@@ -289,6 +316,7 @@ pub fn GpuBuffer.uniform_3f(mut b: GpuBuffer, name: str, x: f32, y: f32, z: f32)
     b.count += 1u32
 }
 
+/// Sets a `vec4` uniform on the active shader program.
 pub fn GpuBuffer.uniform_4f(mut b: GpuBuffer, name: str, x: f32, y: f32, z: f32, w: f32) {
     b.ops.push_byte(GPU_OP_UNIFORM_4F)
     b.push_str_ref(name)
@@ -299,6 +327,7 @@ pub fn GpuBuffer.uniform_4f(mut b: GpuBuffer, name: str, x: f32, y: f32, z: f32,
     b.count += 1u32
 }
 
+/// Sets an `int` or sampler uniform on the active shader program.
 pub fn GpuBuffer.uniform_1i(mut b: GpuBuffer, name: str, v: i32) {
     b.ops.push_byte(GPU_OP_UNIFORM_1I)
     b.push_str_ref(name)
@@ -319,6 +348,7 @@ pub fn GpuBuffer.uniform_mat4(mut b: GpuBuffer, name: str, m: [f32]) {
     b.count += 1u32
 }
 
+/// Binds 2D texture `tex_id` to `unit` and sets sampler `uniform_name` when non-empty.
 pub fn GpuBuffer.bind_texture(mut b: GpuBuffer, unit: u32, tex_id: u32, uniform_name: str) {
     b.ops.push_byte(GPU_OP_BIND_TEXTURE)
     b.push_var(unit)
@@ -327,6 +357,7 @@ pub fn GpuBuffer.bind_texture(mut b: GpuBuffer, unit: u32, tex_id: u32, uniform_
     b.count += 1u32
 }
 
+/// Binds 3D texture `tex_id` to `unit` and sets sampler `uniform_name` when non-empty.
 pub fn GpuBuffer.bind_texture_3d(mut b: GpuBuffer, unit: u32, tex_id: u32, uniform_name: str) {
     b.ops.push_byte(GPU_OP_BIND_TEXTURE_3D)
     b.push_var(unit)
@@ -335,6 +366,7 @@ pub fn GpuBuffer.bind_texture_3d(mut b: GpuBuffer, unit: u32, tex_id: u32, unifo
     b.count += 1u32
 }
 
+/// Binds and enables a per-vertex `FLOAT` attribute at `loc` reading from buffer `buf_id`.
 pub fn GpuBuffer.bind_attrib(mut b: GpuBuffer, buf_id: u32, loc: u32, size: u32, stride_bytes: u32, offset_bytes: u32) {
     b.ops.push_byte(GPU_OP_BIND_ATTRIB)
     b.push_var(buf_id)
@@ -345,6 +377,7 @@ pub fn GpuBuffer.bind_attrib(mut b: GpuBuffer, buf_id: u32, loc: u32, size: u32,
     b.count += 1u32
 }
 
+/// Binds and enables a `FLOAT` vertex attribute at `loc` with instance-rate `divisor`.
 pub fn GpuBuffer.bind_attrib_instanced(
     mut b: GpuBuffer, buf_id: u32, loc: u32, size: u32, stride_bytes: u32, offset_bytes: u32, divisor: u32
 ) {
@@ -358,6 +391,7 @@ pub fn GpuBuffer.bind_attrib_instanced(
     b.count += 1u32
 }
 
+/// Draws `count` vertices starting at `first` using a `GPU_*` primitive `mode`.
 pub fn GpuBuffer.draw_arrays(mut b: GpuBuffer, mode: u8, first: u32, count: u32) {
     b.ops.push_byte(GPU_OP_DRAW_ARRAYS)
     b.ops.push_byte(mode)
@@ -366,6 +400,7 @@ pub fn GpuBuffer.draw_arrays(mut b: GpuBuffer, mode: u8, first: u32, count: u32)
     b.count += 1u32
 }
 
+/// Draws `instances` instances of `count` vertices starting at `first` using a `GPU_*` primitive `mode`.
 pub fn GpuBuffer.draw_arrays_instanced(mut b: GpuBuffer, mode: u8, first: u32, count: u32, instances: u32) {
     b.ops.push_byte(GPU_OP_DRAW_ARRAYS_INSTANCED)
     b.ops.push_byte(mode)
@@ -381,24 +416,28 @@ pub fn GpuBuffer.draw_fullscreen(mut b: GpuBuffer) {
     b.count += 1u32
 }
 
+/// Deletes the WebGL2 shader program registered under `id`.
 pub fn GpuBuffer.delete_program(mut b: GpuBuffer, id: u32) {
     b.ops.push_byte(GPU_OP_DELETE_PROGRAM)
     b.push_var(id)
     b.count += 1u32
 }
 
+/// Deletes the WebGL2 vertex buffer registered under `id`.
 pub fn GpuBuffer.delete_buffer(mut b: GpuBuffer, id: u32) {
     b.ops.push_byte(GPU_OP_DELETE_BUFFER)
     b.push_var(id)
     b.count += 1u32
 }
 
+/// Deletes the WebGL2 texture registered under `id`.
 pub fn GpuBuffer.delete_texture(mut b: GpuBuffer, id: u32) {
     b.ops.push_byte(GPU_OP_DELETE_TEXTURE)
     b.push_var(id)
     b.count += 1u32
 }
 
+/// Sets a `float[]` uniform array on the active shader program.
 pub fn GpuBuffer.uniform_1fv(mut b: GpuBuffer, name: str, vals: [f32]) {
     b.ops.push_byte(GPU_OP_UNIFORM_1FV)
     b.push_str_ref(name)
@@ -407,6 +446,7 @@ pub fn GpuBuffer.uniform_1fv(mut b: GpuBuffer, name: str, vals: [f32]) {
     b.count += 1u32
 }
 
+/// Sets a `vec4[]` uniform array from flat `f32` components (4 per element) on the active program.
 pub fn GpuBuffer.uniform_4fv(mut b: GpuBuffer, name: str, vals: [f32]) {
     b.ops.push_byte(GPU_OP_UNIFORM_4FV)
     b.push_str_ref(name)

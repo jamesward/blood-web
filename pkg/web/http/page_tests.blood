@@ -518,3 +518,24 @@ test "auto_page injects blood-theme early in head, promotes Static to Tap CSP, d
     assert !mhtml.contains(theme_url)
     assert count_substr(mhtml, "<script") == 1u64
 }
+
+test "resolve_island_srcs uses HTML ASCII whitespace delimiters" {
+    let islands: [(str, str); 0] = []
+    let vt_div = resolve_island_srcs("<div\x0bdata-bw-island=\"counter\"></div>", 0u64, islands, "/assets")
+    assert !vt_div.contains("data-bw-src")
+
+    let ff_div = resolve_island_srcs("<div\x0cdata-bw-island=\"counter\"></div>", 0u64, islands, "/assets")
+    assert ff_div.contains("data-bw-src=\"/assets/counter.wasm\"")
+
+    let vt_script = resolve_island_srcs("<script\x0b><div data-bw-island=\"counter\"></div></script>", 0u64, islands, "/assets")
+    assert vt_script.contains("data-bw-src=\"/assets/counter.wasm\"")
+
+    let ff_script = resolve_island_srcs("<script\x0c><div data-bw-island=\"counter\"></div></script>", 0u64, islands, "/assets")
+    assert !ff_script.contains("data-bw-src")
+
+    let vt_close = resolve_island_srcs("<script></script\x0b><div data-bw-island=\"counter\"></div></script>", 0u64, islands, "/assets")
+    assert !vt_close.contains("data-bw-src")
+
+    let ff_close = resolve_island_srcs("<script></script\x0c><div data-bw-island=\"counter\"></div>", 0u64, islands, "/assets")
+    assert ff_close.contains("data-bw-src=\"/assets/counter.wasm\"")
+}

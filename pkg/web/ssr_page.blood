@@ -86,7 +86,7 @@ priv fn skip_raw_text_end(html: str, start: u64, tag: str) -> u64 {
             } else { true }
             if matched {
                 let b = html.byte(after)
-                if b == '>' || b <= 32u8 || b == '/' {
+                if b == '>' || is_ascii_ws(b) || b == '/' {
                     let j = after
                     while j < n && html.byte(j) != '>' { j += 1u64 }
                     return if j < n { j + 1u64 } else { n }
@@ -126,7 +126,7 @@ pub fn scan_runtime_attrs_into(html: str, start: u64, mut theme_attrs: Vec<str>)
         i = ts
         while i < n {
             let b = html.byte(i)
-            if b <= 32u8 || b == '>' || b == '/' { break }
+            if is_ascii_ws(b) || b == '>' || b == '/' { break }
             i += 1u64
         }
         let tag = html[ts..i]
@@ -136,21 +136,21 @@ pub fn scan_runtime_attrs_into(html: str, start: u64, mut theme_attrs: Vec<str>)
         let name_s: u64 = 0u64
         let name_e: u64 = 0u64
         while i < n {
-            while i < n && (html.byte(i) <= 32u8 || html.byte(i) == '/') { i += 1u64 }
+            while i < n && (is_ascii_ws(html.byte(i)) || html.byte(i) == '/') { i += 1u64 }
             if i >= n || html.byte(i) == '>' { break }
             let ns = i
             while i < n {
                 let b = html.byte(i)
-                if b <= 32u8 || b == '=' || b == '>' || b == '/' { break }
+                if is_ascii_ws(b) || b == '=' || b == '>' || b == '/' { break }
                 i += 1u64
             }
             let ne = i
             let vs = i
             let ve = i
-            while i < n && html.byte(i) <= 32u8 { i += 1u64 }
+            while i < n && is_ascii_ws(html.byte(i)) { i += 1u64 }
             if i < n && html.byte(i) == '=' {
                 i += 1u64
-                while i < n && html.byte(i) <= 32u8 { i += 1u64 }
+                while i < n && is_ascii_ws(html.byte(i)) { i += 1u64 }
                 if i < n && (html.byte(i) == '"' || html.byte(i) == '\'') {
                     let q = html.byte(i); i += 1u64; vs = i
                     while i < n && html.byte(i) != q { i += 1u64 }
@@ -158,7 +158,7 @@ pub fn scan_runtime_attrs_into(html: str, start: u64, mut theme_attrs: Vec<str>)
                     if i < n { i += 1u64 }
                 } else {
                     vs = i
-                    while i < n && html.byte(i) > 32u8 && html.byte(i) != '>' { i += 1u64 }
+                    while i < n && !is_ascii_ws(html.byte(i)) && html.byte(i) != '>' { i += 1u64 }
                     ve = i
                 }
             }

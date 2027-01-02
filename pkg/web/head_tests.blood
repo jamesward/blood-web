@@ -507,3 +507,46 @@ test "is_valid_theme_attr and render_page validate, dedup, and detect remembered
     assert early == title_at
     assert early <= hend
 }
+
+test "HTML ASCII whitespace tag delimiters accept form feed and reject vertical tab/NUL" {
+    // <head\x0b> and <head\x00> are not <head> tags in HTML5; <head\x0c> is.
+    let vt_head = "<html><head\x0b><title>T</title></head></html>"
+    let vt_end = vt_head.find("</head>") ?? vt_head.len()
+    assert theme_head_insert_at(vt_head, vt_end) == vt_end
+
+    let nul_head = "<html><head\x00><title>T</title></head></html>"
+    let nul_end = nul_head.find("</head>") ?? nul_head.len()
+    assert theme_head_insert_at(nul_head, nul_end) == nul_end
+
+    let ff_head = "<html><head\x0c>\x0c<meta\x0ccharset=\"utf-8\"><meta\x0bname=\"x\"><title>T</title></head></html>"
+    let ff_end = ff_head.find("</head>") ?? ff_head.len()
+    let stop_at = ff_head.find("<meta\x0b") ?? ff_head.len()
+    assert theme_head_insert_at(ff_head, ff_end) == stop_at
+
+    // Vertical tab between <head> and <meta> is not ASCII whitespace, so scanning stops at <head>.
+    let vt_gap = "<html><head>\x0b<meta charset=\"utf-8\"><title>T</title></head></html>"
+    let vt_gap_end = vt_gap.find("</head>") ?? vt_gap.len()
+    assert theme_head_insert_at(vt_gap, vt_gap_end) == (vt_gap.find("\x0b") ?? vt_gap.len())
+
+    // After '=', \x0c allows a quoted value containing '>'; \x0b starts an unquoted value.
+    let ff_eq = "<html><head x=\x0c\"a>b\"><title>T</title></head></html>"
+    let ff_eq_end = ff_eq.find("</head>") ?? ff_eq.len()
+    assert theme_head_insert_at(ff_eq, ff_eq_end) == (ff_eq.find("<title>") ?? ff_eq.len())
+
+    let vt_eq = "<html><head x=\x0b\"a>b\"><title>T</title></head></html>"
+    let vt_eq_end = vt_eq.find("</head>") ?? vt_eq.len()
+    assert theme_head_insert_at(vt_eq, vt_eq_end) == (vt_eq.find("b\">") ?? vt_eq.len())
+
+    // Raw-text closing tags and start-tag delimiters in scan_runtime_attrs.
+    assert scan_runtime_attrs("<script></script\x0b><div data-bw-island=\"x\"></script>") == (false, 0u64)
+    assert scan_runtime_attrs("<script></script\x00><div data-bw-island=\"x\"></script>") == (false, 0u64)
+    assert scan_runtime_attrs("<script></script\x0c><div data-bw-island=\"x\">") == (false, 1u64)
+    assert scan_runtime_attrs("<script\x0b><div data-bw-island=\"x\"></script>") == (false, 1u64)
+    assert scan_runtime_attrs("<script\x0c><div data-bw-island=\"x\"></script>") == (false, 0u64)
+    assert scan_runtime_attrs("<div\x0bdata-bw-island=\"x\">") == (false, 0u64)
+    assert scan_runtime_attrs("<div\x0cdata-bw-island=\"x\">") == (false, 1u64)
+
+    // Link rel token splitting uses HTML ASCII whitespace.
+    assert Head.Tag.link("alternate\x0cstylesheet", "/a.css").weight() == HEAD_WEIGHT_STYLESHEET
+    assert Head.Tag.link("alternate\x0bstylesheet", "/a.css").weight() == HEAD_WEIGHT_REST
+}

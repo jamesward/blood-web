@@ -339,28 +339,28 @@ priv fn resolve_island_srcs(
         i = ts
         while i < n {
             let b = html.byte(i)
-            if b <= 32u8 || b == '>' || b == '/' { break }
+            if is_html_space(b) || b == '>' || b == '/' { break }
             i += 1u64
         }
         let tag = html[ts..i]
         let island_name = ""
         let has_src = false
         while i < n {
-            while i < n && (html.byte(i) <= 32u8 || html.byte(i) == '/') { i += 1u64 }
+            while i < n && (is_html_space(html.byte(i)) || html.byte(i) == '/') { i += 1u64 }
             if i >= n || html.byte(i) == '>' { break }
             let ns = i
             while i < n {
                 let b = html.byte(i)
-                if b <= 32u8 || b == '=' || b == '>' || b == '/' { break }
+                if is_html_space(b) || b == '=' || b == '>' || b == '/' { break }
                 i += 1u64
             }
             let aname = html[ns..i]
             let is_island = web.eq_ci(aname, "data-bw-island")
             if web.eq_ci(aname, "data-bw-src") { has_src = true }
-            while i < n && html.byte(i) <= 32u8 { i += 1u64 }
+            while i < n && is_html_space(html.byte(i)) { i += 1u64 }
             if i < n && html.byte(i) == '=' {
                 i += 1u64
-                while i < n && html.byte(i) <= 32u8 { i += 1u64 }
+                while i < n && is_html_space(html.byte(i)) { i += 1u64 }
                 if i < n && (html.byte(i) == '"' || html.byte(i) == '\'') {
                     let q = html.byte(i)
                     i += 1u64
@@ -372,7 +372,7 @@ priv fn resolve_island_srcs(
                     if i < n { i += 1u64 }
                 } else {
                     let vs = i
-                    while i < n && html.byte(i) > 32u8 && html.byte(i) != '>' { i += 1u64 }
+                    while i < n && !is_html_space(html.byte(i)) && html.byte(i) != '>' { i += 1u64 }
                     if is_island && island_name.is_empty() {
                         island_name = html[vs..i].clone()
                     }
