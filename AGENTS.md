@@ -45,3 +45,12 @@ This is `jamesward/blood-web`, a fork of `anomalyco/blood-web` (the `upstream` r
 - **CI:** `.github/workflows/fork.yml`, upstream's Linux job on GitHub's runners with `bun js/test-fork.mjs`, runs on pushes to `dev` and on pull requests. Upstream's `ci.yml` runs on a schedule on Blacksmith runners, which a fork doesn't run.
 - **Bundles:** build the minified bundles with the Bun that made upstream's (1.4.5 for upstream's 8c85c3e: it leaves the bundles the fork doesn't change as they are), then `sh scripts/embed-js.sh`.
 - **Upstream is a dependency:** every maintenance run merges `upstream/dev` into the rolling PR (`git fetch upstream dev && git merge upstream/dev`, with `git remote add upstream https://github.com/anomalyco/blood-web` where it's missing), keeps the fork's additions, rebuilds the bundles and `pkg/web/js`, and validates with the commands above and `bun js/test-fork.mjs`. A merge that needs only conflict resolution and the fixes it needs counts as a dependency bump. A merge in which upstream changed something the fork adds (upstream gained its own workers, say) needs a decision: label it `needs-human` and say what overlaps.
+
+## Hostile input
+
+Reviewed 2027-01 (the fork's additions only, not upstream's code): nothing to fix. Keep:
+
+- `Cmds.go` refuses `javascript:`, `data:`, `vbscript:`, `file:` and control characters; it takes any other scheme or host, so an app must not pass it a URL from an untrusted source.
+- `is_safe_url` allows `blob:` because only this origin's scripts can make a working one. Server-written links (`web.http`) must not use it.
+- A worker URL is the app's own constant: `Cmds.worker_start` is no place for input. A worker's object URLs live until `Cmds.revoke_url`.
+- `js/blood-gpu.js` trusts BWGL frames from the app's own WASM; new ops with a length read from the frame call `need` before allocating.
