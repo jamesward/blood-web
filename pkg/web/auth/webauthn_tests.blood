@@ -193,6 +193,17 @@ test "webauthn: RelyingParty validation and exact origin matching" {
         RelyingParty { id: "localhost", name: "X", origins: ["http://[::1]:0"] },
         RelyingParty { id: "localhost", name: "X", origins: ["http://[::1]:65536"] },
         RelyingParty { id: "localhost", name: "X", origins: ["http://[not-ipv6]:8080"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://evil.example"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://notexample.com"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://example.com.evil.example"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["http://example.com"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["http://app.example.com:8080"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://example.com", "https://evil.example"] },
+        RelyingParty { id: "localhost", name: "X", origins: ["http://127.0.0.1:8080"] },
+        RelyingParty { id: "localhost", name: "X", origins: ["http://[::1]"] },
+        RelyingParty { id: "localhost", name: "X", origins: ["http://[::1]:8080"] },
+        RelyingParty { id: "localhost", name: "X", origins: ["http://sub.localhost:3000"] },
+        RelyingParty { id: "localhost", name: "X", origins: ["https://my-app.example.com:65535"] },
     ]
     for i in 0u64..bad_rps.len() {
         let r: Result<(), WebAuthnError> = try bad_rps[i].validate()
@@ -206,12 +217,13 @@ test "webauthn: RelyingParty validation and exact origin matching" {
     assert too_long_id.len() == 254u64
     assert (try RelyingParty { id: too_long_id, name: "X", origins: ["https://example.com"] }.validate()) == .Err(.InvalidRelyingParty)
 
-    let local = RelyingParty {
-        id: "localhost",
-        name: "Dev",
-        origins: ["http://localhost:3000", "http://127.0.0.1:8080", "http://[::1]", "http://[::1]:8080", "https://my-app.example.com:65535"],
-    }
-    local.validate()?
+    RelyingParty { id: "localhost", name: "Dev", origins: ["http://localhost:3000", "https://sub.localhost:3000"] }.validate()?
+    RelyingParty { id: "127.0.0.1", name: "Dev", origins: ["http://127.0.0.1:8080"] }.validate()?
+    RelyingParty { id: "example.com", name: "App", origins: ["https://my-app.example.com:65535"] }.validate()?
+    assert is_valid_origin_for_rp("http://[::1]", "[::1]")
+    assert is_valid_origin_for_rp("http://[::1]:8080", "[::1]")
+    assert !is_valid_origin_for_rp("http://[2001:db8::1]:8080", "[2001:db8::1]")
+    assert is_valid_origin_for_rp("https://[2001:db8::1]:8080", "[2001:db8::1]")
 }
 
 test "webauthn: begin_registration and begin_authentication L3 JSON and redacted Show" {

@@ -549,3 +549,46 @@ test "Migrating between Wasm fallback and compositor clears obsolete transform/l
     Reconciler.commit(mut rec, move t5, mut ops)
     assert find_style(scan_anim_ops(ops).styles, 1u32, "transform") == .Some("")
 }
+
+priv fn pres_spring_target(s: Store, list_key: str, item_key: str) -> Option<f32> {
+    let sid = prefixed_id2(Id.root(), "pres:", list_key, item_key).raw()
+    for i in 0..s.springs.len() {
+        if s.springs[i].id == sid { return .Some(s.springs[i].val.to) }
+    }
+    .None
+}
+
+priv fn render_presence_step(move st: Store, items: [str]) -> (Store, str) {
+    let v = view_from_core<()>(ViewCore.new_render(move st, false))
+    v.presence("list", items, { x => x.clone() }) { move item, move p, mut v =>
+        v.text(if p.leaving { "${item}:out" } else { "${item}:in" })
+    }
+    let View { core, .. } = v
+    let ViewCore { tree, store, .. } = core
+    let out = std.bytes.Bytes.new()
+    render_tree_html(tree, mut out)
+    (move store, std.bytes.Bytes.into_str_lossy(move out))
+}
+
+test "View.presence reorder does not emit phantom exiting items or retarget live springs" {
+    // [A, B] -> [B, A]
+    let (st1, h1) = render_presence_step(Store.new(), ["A", "B"])
+    assert h1 == "<div>A:in</div><div>B:in</div>"
+    st1.hydrated = true
+    let (st2, h2) = render_presence_step(move st1, ["B", "A"])
+    assert h2 == "<div>B:in</div><div>A:in</div>"
+    assert st2.presences.len() == 1u64 && st2.presences[0u64].items.len() == 2u64
+    assert pres_spring_target(st2, "list", "A") == .Some(1.0)
+    assert pres_spring_target(st2, "list", "B") == .Some(1.0)
+
+    // [A, B, C] -> [C, A] with B exiting
+    let (st3, h3) = render_presence_step(Store.new(), ["A", "B", "C"])
+    assert h3 == "<div>A:in</div><div>B:in</div><div>C:in</div>"
+    st3.hydrated = true
+    let (st4, h4) = render_presence_step(move st3, ["C", "A"])
+    assert h4 == "<div>C:in</div><div>A:in</div><div inert>B:out</div>"
+    assert st4.presences.len() == 1u64 && st4.presences[0u64].items.len() == 3u64
+    assert pres_spring_target(st4, "list", "A") == .Some(1.0)
+    assert pres_spring_target(st4, "list", "C") == .Some(1.0)
+    assert pres_spring_target(st4, "list", "B") == .Some(0.0)
+}

@@ -220,10 +220,16 @@ priv fn write_store_snap(s: Store, mut out: WireOut) {
     }
 }
 
+priv fn read_snap_count(mut src: WireIn, min_bytes: u64) -> u64 fails { WireError } {
+    let n = src.u32()?.to_u64()
+    if n > src.remaining() / min_bytes { fail WireError.UnexpectedEof }
+    n
+}
+
 @inline(never)
 priv fn read_store_snap(mut src: WireIn) -> Store fails { WireError } {
     let s = Store.new()
-    let nl = src.u32()?.to_u64()
+    let nl = read_snap_count(mut src, 20u64)?
     for _i in 0..nl {
         let id = src.u64()?
         let schema = src.u64()?
@@ -233,11 +239,11 @@ priv fn read_store_snap(mut src: WireIn) -> Store fails { WireError } {
     Store.rebuild_local_idx(mut s)
     let nr = src.u64()?
     s.next_req = if nr == 0u64 { 1u64 } else { nr }
-    let nf = src.u32()?.to_u64()
+    let nf = read_snap_count(mut src, 8u64)?
     for _i in 0..nf {
         s.in_flight.push(src.u64()?)
     }
-    let ns = src.u32()?.to_u64()
+    let ns = read_snap_count(mut src, 22u64)?
     for _i in 0..ns {
         let id = src.u64()?
         let x = src.f32()?
@@ -261,10 +267,10 @@ priv fn read_store_snap(mut src: WireIn) -> Store fails { WireError } {
     }
     Store.rebuild_spring_idx(mut s)
     s.hydrated = src.bool()?
-    let np = src.u32()?.to_u64()
+    let np = read_snap_count(mut src, 12u64)?
     for _i in 0..np {
         let pid = src.u64()?
-        let ni = src.u32()?.to_u64()
+        let ni = read_snap_count(mut src, 25u64)?
         let items: Vec<PresenceItem> = []
         for _j in 0..ni {
             items.push(PresenceItem {
@@ -346,7 +352,7 @@ priv fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
         let root_count = src.u32()?
         let raw_strs = src.bytes()?
         let strs = std.bytes.Bytes.from_vec(move raw_strs)
-        let na = src.u32()?.to_u64()
+        let na = read_snap_count(mut src, 16u64)?
         let attrs = Vec.with_capacity<AttrRec>(na)
         for _i in 0..na {
             attrs.push(AttrRec {
@@ -354,15 +360,15 @@ priv fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
                 val: StrSpan { off: src.u32()?, len: src.u32()? },
             })
         }
-        let nh = src.u32()?.to_u64()
+        let nh = read_snap_count(mut src, 10u64)?
         let handlers = Vec.with_capacity<HandlerSpec>(nh)
         for _i in 0..nh {
             handlers.push(HandlerSpec { ev_code: src.u8()?, flags: src.u8()?, id: src.u64()? })
         }
-        let ne = src.u32()?.to_u64()
+        let ne = read_snap_count(mut src, 8u64)?
         let extras = Vec.with_capacity<NodeExtra>(ne)
         for _i in 0..ne {
-            let nsp = src.u32()?.to_u64()
+            let nsp = read_snap_count(mut src, 16u64)?
             let str_props = Vec.with_capacity<AttrRec>(nsp)
             for _j in 0..nsp {
                 str_props.push(AttrRec {
@@ -370,7 +376,7 @@ priv fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
                     val: StrSpan { off: src.u32()?, len: src.u32()? },
                 })
             }
-            let nbp = src.u32()?.to_u64()
+            let nbp = read_snap_count(mut src, 9u64)?
             let bool_props = Vec.with_capacity<BoolPropRec>(nbp)
             for _j in 0..nbp {
                 bool_props.push(BoolPropRec {
@@ -380,7 +386,7 @@ priv fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
             }
             extras.push(NodeExtra { str_props, bool_props, bindings: [], anims: [] })
         }
-        let nn = src.u32()?.to_u64()
+        let nn = read_snap_count(mut src, 53u64)?
         let nodes = Vec.with_capacity<Node>(nn)
         for _i in 0..nn {
             let kb = src.u8()?

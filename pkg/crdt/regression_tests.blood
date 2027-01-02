@@ -482,3 +482,46 @@ test "diff_bounded single-LV fast path respects base boundary" {
     assert(ol.cg.diff_bounded([2], [10], .None, mut only_a, mut only_b, mut heap))
     assert(only_a.is_empty() && only_b.len() == 1 && only_b[0] == Span { start: 3, len: 8 })
 }
+
+test "merge_bytes merges already-present unmerged delta tips" {
+    // 1. Delta-to-self when an op is already in oplog (merge_now = false) and next_lv doesn't grow.
+    let d: Doc = Doc.new()
+    let alice: u32 = d.get_or_create_agent("alice")
+    let bob: u32 = d.get_or_create_agent("bob")
+    assert(d.insert(alice, 0, "hi") is .Ok(()))
+    assert(d.add_insert_at(bob, [1], 2, "!", 0, 1, false) is .Ok(2))
+    assert(d.to_string() == "hi" && d.oplog_len() == 3)
+    assert(frontier_eq(d.frontier_view(), [1]))
+
+    let snap: Vec<u8> = d.encode()
+    assert(d.merge_bytes(snap.view_of()) is .Ok(()))
+    assert(d.to_string() == "hi!" && d.oplog_len() == 3)
+    assert(frontier_eq(d.frontier_view(), [2]))
+
+    // Re-merging an already-dominated snapshot is a clean no-op with zero patches.
+    let .Ok(patches) = d.merge_bytes_with_patches(snap.view_of()) else { assert(false); return }
+    assert(patches.is_empty() && d.to_string() == "hi!")
+
+    // 2. Peer delta containing only an already-present unmerged op (plus a concurrent new op).
+    let d1: Doc = Doc.new()
+    let a1: u32 = d1.get_or_create_agent("alice")
+    let b1: u32 = d1.get_or_create_agent("bob")
+    assert(d1.insert(a1, 0, "hi") is .Ok(()))
+    assert(d1.add_insert_at(b1, [1], 2, "!", 0, 1, false) is .Ok(2))
+
+    let peer: Doc = d1.fork()
+    assert(peer.merge_frontier([2]) is .Ok(()))
+    let .Ok(delta_only) = peer.encode_since([1]) else { assert(false); return }
+    let d1_only: Doc = d1.fork()
+    assert(d1_only.merge_bytes(delta_only.view_of()) is .Ok(()))
+    assert(d1_only.to_string() == "hi!")
+    assert(frontier_eq(d1_only.frontier_view(), [2]))
+
+    // Concurrent new op alongside the already-present unmerged op: both tips must merge.
+    let c_peer: u32 = peer.get_or_create_agent("carol")
+    assert(peer.add_insert_at(c_peer, [1], 0, ">", 0, 1, true) is .Ok(3))
+    let .Ok(delta_both) = peer.encode_since([1]) else { assert(false); return }
+    assert(d1.merge_bytes(delta_both.view_of()) is .Ok(()))
+    assert(d1.to_string() == peer.to_string())
+    assert(d1.to_string() == ">hi!")
+}

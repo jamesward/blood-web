@@ -162,6 +162,14 @@ test "API tokens CRUD, revoke, and authenticate_credential over sql.Db" {
             try { authenticate_credential(.MalformedBearer, 2000i64)? }
         assert mal_res == .Err(.InvalidToken)
 
+        let empty_cookie: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.Cookie(""), 2000i64)? }
+        assert empty_cookie == .Err(.Unauthenticated)
+
+        let empty_bearer: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.Bearer(""), 2000i64)? }
+        assert empty_bearer == .Err(.InvalidToken)
+
         let tok = web.auth.ApiToken {
             id: "t1",
             user_id: "alice",
@@ -208,6 +216,29 @@ test "API tokens CRUD, revoke, and authenticate_credential over sql.Db" {
         let rev_res: Result<web.auth.Principal, web.auth.Error> =
             try { authenticate_credential(.Bearer(api_tok.raw), 2000i64)? }
         assert rev_res == .Err(.InvalidToken)
+
+        // Expiring API token succeeds strictly before expires_at_ms and fails with Expired at/after.
+        let exp_tok = web.auth.mint_token(sample_entropy(21u8), .{ prefix: "pat_" })?
+        put_token(web.auth.ApiToken {
+            id: "t_exp",
+            user_id: "alice",
+            name: "short-lived",
+            preview: exp_tok.preview.clone(),
+            token_hash: exp_tok.hash_hex.clone(),
+            scopes: ["sync:read"],
+            roles: [],
+            actor_kind: .Service,
+            created_at_ms: 1000i64,
+            expires_at_ms: 4000i64,
+            revoked: false,
+        })?
+        assert authenticate_credential(.Bearer(exp_tok.raw.clone()), 3999i64)?.user_id == "alice"
+        let tok_exp_eq: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.Bearer(exp_tok.raw.clone()), 4000i64)? }
+        assert tok_exp_eq == .Err(.Expired)
+        let tok_exp_gt: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.Bearer(exp_tok.raw), 4001i64)? }
+        assert tok_exp_gt == .Err(.Expired)
     }
 }
 

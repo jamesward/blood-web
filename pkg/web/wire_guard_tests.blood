@@ -166,3 +166,90 @@ test "Vec.take allows more than 4096 non-zero-byte elements" {
         .Err(_) => assert false,
     }
 }
+
+test "decode rejects trailing bytes with BadData" {
+    let raw = encode<u32>(42u32)
+    assert decode<u32>(raw)? == 42u32
+    let extra = raw.clone()
+    extra.push(0u8)
+    let res: Result<u32, WireError> = try { decode<u32>(extra)? }
+    assert res == .Err(.BadData)
+
+    let unit_raw = encode<()>(())
+    unit_raw.push(1u8)
+    let unit_res: Result<(), WireError> = try { decode<()>(unit_raw)? }
+    assert unit_res == .Err(.BadData)
+}
+
+priv fn tree_snap_header() -> WireOut {
+    let out = WireOut.new()
+    out.u32(TREE_WIRE_VERSION)
+    out.u32(1u32) // next_dom_id
+    out.u32(NO_NODE) // first_root
+    out.u32(NO_NODE) // last_root
+    out.u32(0u32) // root_count
+    out.bytes([]) // strs
+    out
+}
+
+test "read_tree_snap and read_store_snap reject huge counts before allocating" {
+    let huge = 0xffff_ffffu32
+
+    // attrs, handlers, extras, str_props, bool_props, nodes
+    let t_attrs = tree_snap_header()
+    t_attrs.u32(huge)
+    let r1 = WireIn.from_vec(t_attrs.into_vec())
+    assert read_tree_snap(mut r1) is .None
+
+    let t_handlers = tree_snap_header()
+    t_handlers.u32(0u32); t_handlers.u32(huge)
+    let r2 = WireIn.from_vec(t_handlers.into_vec())
+    assert read_tree_snap(mut r2) is .None
+
+    let t_extras = tree_snap_header()
+    t_extras.u32(0u32); t_extras.u32(0u32); t_extras.u32(huge)
+    let r3 = WireIn.from_vec(t_extras.into_vec())
+    assert read_tree_snap(mut r3) is .None
+
+    let t_sp = tree_snap_header()
+    t_sp.u32(0u32); t_sp.u32(0u32); t_sp.u32(1u32); t_sp.u32(huge); t_sp.u32(0u32)
+    let r4 = WireIn.from_vec(t_sp.into_vec())
+    assert read_tree_snap(mut r4) is .None
+
+    let t_bp = tree_snap_header()
+    t_bp.u32(0u32); t_bp.u32(0u32); t_bp.u32(1u32); t_bp.u32(0u32); t_bp.u32(huge)
+    let r5 = WireIn.from_vec(t_bp.into_vec())
+    assert read_tree_snap(mut r5) is .None
+
+    let t_nodes = tree_snap_header()
+    t_nodes.u32(0u32); t_nodes.u32(0u32); t_nodes.u32(0u32); t_nodes.u32(huge)
+    let r6 = WireIn.from_vec(t_nodes.into_vec())
+    assert read_tree_snap(mut r6) is .None
+
+    // Valid empty tree snapshot still decodes.
+    let t_ok = tree_snap_header()
+    t_ok.u32(0u32); t_ok.u32(0u32); t_ok.u32(0u32); t_ok.u32(0u32)
+    let r_ok = WireIn.from_vec(t_ok.into_vec())
+    assert read_tree_snap(mut r_ok) is .Some(_)
+
+    // Store snapshot with huge locals / in_flight / springs / presences / presence items.
+    let s1 = WireOut.new(); s1.u32(huge)
+    let sr1 = WireIn.from_vec(s1.into_vec())
+    assert (try { read_store_snap(mut sr1)? }) is .Err(.UnexpectedEof)
+
+    let s2 = WireOut.new(); s2.u32(0u32); s2.u64(1u64); s2.u32(huge)
+    let sr2 = WireIn.from_vec(s2.into_vec())
+    assert (try { read_store_snap(mut sr2)? }) is .Err(.UnexpectedEof)
+
+    let s3 = WireOut.new(); s3.u32(0u32); s3.u64(1u64); s3.u32(0u32); s3.u32(huge)
+    let sr3 = WireIn.from_vec(s3.into_vec())
+    assert (try { read_store_snap(mut sr3)? }) is .Err(.UnexpectedEof)
+
+    let s4 = WireOut.new(); s4.u32(0u32); s4.u64(1u64); s4.u32(0u32); s4.u32(0u32); s4.bool(true); s4.u32(huge)
+    let sr4 = WireIn.from_vec(s4.into_vec())
+    assert (try { read_store_snap(mut sr4)? }) is .Err(.UnexpectedEof)
+
+    let s5 = WireOut.new(); s5.u32(0u32); s5.u64(1u64); s5.u32(0u32); s5.u32(0u32); s5.bool(true); s5.u32(1u32); s5.u64(7u64); s5.u32(huge)
+    let sr5 = WireIn.from_vec(s5.into_vec())
+    assert (try { read_store_snap(mut sr5)? }) is .Err(.UnexpectedEof)
+}

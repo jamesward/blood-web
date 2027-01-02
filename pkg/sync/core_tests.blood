@@ -144,6 +144,47 @@ test "overlay prefix-only confirm and reject (Rung 2)" {
     assert o.needs_refresh()
 }
 
+test "overlay drop_id and drop_through reconcile later acked ops" {
+    let base: Doc = doc_empty()
+    base.rows.push(Row { id: 1u64, title: "v0", done: false })
+    let o: Overlay<Doc, DocOp> = Overlay.new(move base)
+
+    let id1: OpId = o.push(.Rename { id: 1u64, title: "v1" })
+    let id2: OpId = o.push(.Rename { id: 1u64, title: "v2" })
+    let id3: OpId = o.push(.Rename { id: 1u64, title: "v3" })
+
+    assert o.confirm(id1)
+    assert o.base().rows[0].title == "v1"
+    assert !o.needs_refresh()
+
+    assert o.confirm(id3)
+    assert o.base().rows[0].title == "v1"
+    assert o.len() == 2u64
+    assert o.needs_refresh()
+
+    let dropped: Option<DocOp> = o.drop_id(id2)
+    assert dropped.is_some()
+    assert o.is_empty()
+    assert !o.has_cached()
+    assert o.base().rows[0].title == "v3"
+    assert o.get().rows[0].title == "v3"
+    assert o.needs_refresh()
+
+    // drop_through also folds a newly-contiguous acked prefix.
+    let fresh: Doc = o.base().to_owned()
+    o.replace_base(move fresh)
+    assert !o.needs_refresh()
+    let _id4: OpId = o.push(.Rename { id: 1u64, title: "v4" })
+    let id5: OpId = o.push(.Rename { id: 1u64, title: "v5" })
+    let id6: OpId = o.push(.Rename { id: 1u64, title: "v6" })
+    assert o.confirm(id6)
+    assert o.drop_through(id5.raw) == 2u64
+    assert o.is_empty()
+    assert !o.has_cached()
+    assert o.base().rows[0].title == "v6"
+    assert o.needs_refresh()
+}
+
 test "overlay create insert-only and total apply after rejected create" {
     let o: Overlay<Doc, DocOp> = Overlay.new(doc_empty())
     let _c1: OpId = o.push(.Create { id: 7u64, title: "original" })

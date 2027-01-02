@@ -626,6 +626,9 @@ pub fn read_pull<Event: std.Json>(
     if req.force_snapshot || (req.gen != 0u64 && req.gen != gen) || req.since > seq {
         return .NeedSnapshot { gen, seq, through }
     }
+    if req.since == seq {
+        return .Changes { gen, seq, through, from_seq: seq, events: [] }
+    }
     let tail_from: u64 = if seq == 0u64 {
         0u64
     } else {

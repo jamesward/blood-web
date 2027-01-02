@@ -606,12 +606,13 @@ pub fn View.presence<M, T: Wire + Storable>(
     for pi in 0..prev_items.len() {
         let match_li: Option<u64> = .None
         for li in 0..merged.len() {
-            if !live_used[li] && merged[li].key == prev_items[pi].key {
+            if merged[li].key == prev_items[pi].key {
                 match_li = .Some(li)
                 break
             }
         }
         if match_li is .Some(li) {
+            if live_used[li] { continue }
             // Emit any newly-inserted live items that appear before `li`.
             for pre in 0..li {
                 if !live_used[pre] {

@@ -226,14 +226,17 @@ priv fn wire_read_u64_le(src: [u8]) -> u64 {
     lo | (hi << 32u64)
 }
 
-/// Decodes `src`, verifying the 8-byte schema fingerprint first.
+/// Decodes a single framed value from `src`, verifying the 8-byte schema fingerprint and
+/// rejecting trailing bytes.
 pub fn decode<T: Wire>(src: [u8]) -> T fails { WireError } {
     if src.len() < 8u64 { fail .UnexpectedEof }
     let got = wire_read_u64_le(src)
     let expected = T.schema()
     if got != expected { fail .SchemaMismatch { expected, got } }
     let r = WireIn.new(src[8u64..])
-    T.take(mut r)?
+    let v = T.take(mut r)?
+    if r.remaining() != 0u64 { fail .BadData }
+    v
 }
 
 /// Encodes `x` without the schema header (caller stores `T.schema()` separately).

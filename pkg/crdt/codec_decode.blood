@@ -601,6 +601,7 @@ pub fn decode_and_merge_bytes_sink(mut ol: OpLog, mut content: TextRope, mut fro
                     }
                     op_cursor = chk_oi
                     push_span_map(mut dmap, cur_d, existing_lv, take)
+                    advance_frontier(mut added_tips, existing_lv + take - 1, norm_p.view_of())
                     cur_d = cur_d + take
                     cur_seq = cur_seq + take
                     continue
@@ -666,22 +667,24 @@ pub fn decode_and_merge_bytes_sink(mut ol: OpLog, mut content: TextRope, mut fro
             cur_seq = cur_seq + rem
         }
     }
-    if ol.cg.next_lv > cp.next_lv {
+    if !added_tips.is_empty() {
         if added_tips.len() > 1 {
             minimize_frontier(ol.cg, mut added_tips)
         }
-        if merge_into_branch_with_sink(mut content, mut frontier, ol, added_tips.view_of(), mut sink) is .Err(e) {
-            sink.items.clear()
-            sink.needs_resync = false
-            ol.restore(cp)
-            frontier.clear()
-            for i: u64 in 0..old_frontier.len() {
-                frontier.push(old_frontier[i])
+        if !frontier_eq(frontier.view_of(), added_tips.view_of()) {
+            if merge_into_branch_with_sink(mut content, mut frontier, ol, added_tips.view_of(), mut sink) is .Err(e) {
+                sink.items.clear()
+                sink.needs_resync = false
+                ol.restore(cp)
+                frontier.clear()
+                for i: u64 in 0..old_frontier.len() {
+                    frontier.push(old_frontier[i])
+                }
+                if checkout_at_frontier(ol, frontier.view_of()) is .Ok(restored) {
+                    content = move restored
+                }
+                return .Err(e)
             }
-            if checkout_at_frontier(ol, frontier.view_of()) is .Ok(restored) {
-                content = move restored
-            }
-            return .Err(e)
         }
     }
     .Ok(())
